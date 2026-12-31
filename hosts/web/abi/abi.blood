@@ -610,3 +610,18 @@ pub fn drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
         copy_n.to_u32()
     } ?? 0
 }
+
+/// Applies a UTF-8 `"key=value"` typed parameter override live in the running session.
+/// Returns 1 on success, 0 on unknown key or parse error.
+pub fn set_param(handle: u64, kv_utf8: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(kv_utf8) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let ov = bfqa.parse_override(text) catch {
+        bfqa.ParamError { .. } => return 0u32,
+    }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let r = try bfqa.apply_param(mut s.battle, ov)
+        if r.is_ok() { 1u32 } else { 0u32 }
+    } ?? 0
+}

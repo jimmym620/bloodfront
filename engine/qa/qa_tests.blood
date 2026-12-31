@@ -87,3 +87,25 @@ test "verify reports broken invariants and bad registry data" {
     assert !v.ok && v.failures.len() == 1 && v.ticks == 0
     assert v.failures[0].starts_with("registry: armor skin")
 }
+
+test "typed param overrides mutate battle config, archetype, and armor without recompiling" {
+    let b = tiny(1)
+    let o1 = parse_override("sim.gravity=15.5")?
+    let o2 = parse_override("archetype.walker.max_health=50")?
+    let o3 = parse_override("armor.skin.front=42")?
+    let o4 = parse_override("terrain.max_climb=4.5")?
+    apply_params(mut b, [o1, o2, o3, o4])?
+    assert b.config.gravity == 15.5
+    assert b.registry.archetypes[0].max_health == 50.0 && b.world.health[0] == 50.0
+    assert b.registry.armors[0].front == 42.0
+    assert b.terrain.max_climb == 4.5
+}
+
+test "self-describing catalog filters by query and encodes to JSON" {
+    let full = build_catalog("")
+    assert full.modules.len() >= 10 && full.commands.len() >= 6 && full.aovs.len() == 4
+    let filtered = build_catalog("los")
+    assert filtered.aovs.len() >= 1
+    let json = std.json.encode(full)
+    assert json.contains("\"engine\":\"bloodfront\"") && json.contains("\"capture\"")
+}

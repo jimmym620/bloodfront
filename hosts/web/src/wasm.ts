@@ -85,6 +85,7 @@ export interface BloodWasmExports {
   bf_write_audio_sfx: (handle: bigint, kind: number, ptr: number, len: number) => number;
   bf_audio_cue_count: (handle: bigint) => number;
   bf_drain_audio_cues: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_param?: (handle: bigint, ptr: number, len: number) => number;
 }
 
 export const RENDER_UNIT_STRIDE_FLOATS = 16;
@@ -246,6 +247,7 @@ export class WasmSim {
   private readonly scratchU8: ScratchBuf = { ptr: 0, bytes: 0 };
   private readonly matBuf: ScratchBuf = { ptr: 0, bytes: 0 };
   private readonly decoder = new TextDecoder();
+  private readonly encoder = new TextEncoder();
 
   private constructor(exports: BloodWasmExports, seed: bigint) {
     this.exports = exports;
@@ -596,6 +598,14 @@ export class WasmSim {
     const copy = new Float32Array(written * AUDIO_CUE_FLOATS);
     copy.set(new Float32Array(this.exports.memory.buffer, ptr, written * AUDIO_CUE_FLOATS));
     return { data: copy, count: written };
+  }
+
+  public setParam(kv: string): boolean {
+    if (typeof this.exports.bf_set_param !== 'function') return false;
+    const bytes = this.encoder.encode(kv);
+    const ptr = this.ensureScratch(this.scratchU8, bytes.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return this.exports.bf_set_param(this.handle, ptr, bytes.length) === 1;
   }
 
   public destroy(): void {

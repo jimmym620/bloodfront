@@ -1,4 +1,5 @@
 import { WebAudioRuntime } from './audio';
+import { DevBridgeClient } from './bridge';
 import { TacticalCamera } from './camera';
 import { TacticalHud } from './hud';
 import { parseGlbStaticMesh } from './meshes';
@@ -564,6 +565,12 @@ async function boot(): Promise<void> {
   syncTerrainFull(true);
   syncHudControls();
   syncTelemetry(sim.unitCount());
+
+  DevBridgeClient.maybeConnect({
+    sim: () => sim,
+    onToast: (msg) => hud.showToast(msg),
+    onReloadRequested: () => window.location.reload(),
+  });
 
   const resizeObserver = new ResizeObserver(() => {
     renderer.resize();

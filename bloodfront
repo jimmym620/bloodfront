@@ -1,30 +1,41 @@
 #!/usr/bin/env bash
 # The bloodfront command line.
 #
-#   bloodfront sim <target> [--ticks N] [--seed S] [--metrics json]
-#   bloodfront verify <target> [--ticks N] [--seed S] [--every N] [--json]
+#   bloodfront sim <target> [--ticks N] [--seed S] [--set k=v]... [--metrics json]
+#   bloodfront verify <target> [--ticks N] [--seed S] [--every N] [--set k=v]... [--json]
+#   bloodfront capture <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] [--aov LIST] [--out DIR] [--golden DIR] [--set k=v]... [--json]
+#   bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
+#   bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
+#   bloodfront catalog [query]
 #
 # <target> is the directory of a game or example package whose `main` hands its scenario to
-# tools/cli (see examples/defilade_fixture/main.blood). This launcher builds that program
-# when its sources changed, then runs it. `verify` also runs the target's `blood test`
-# suite, which holds its replay and std.Tape property tests.
+# tools/cli (see examples/skirmish_demo/main.blood). This launcher builds that program
+# when its sources changed, then runs it. `verify` also runs the target's `blood test` suite.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  sed -n '2,6p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
-[ $# -ge 2 ] || usage
+[ $# -ge 1 ] || usage
 command="$1"
-target="${2%/}"
-shift 2
-case "$command" in
-  sim|verify) ;;
-  *) usage ;;
-esac
+shift 1
+
+# `catalog` works standalone without naming a scenario target.
+if [ "$command" = "catalog" ]; then
+  target="$root/examples/skirmish_demo"
+else
+  [ $# -ge 1 ] || usage
+  target="${1%/}"
+  shift 1
+  case "$command" in
+    sim|verify|capture|pick|inspect) ;;
+    *) usage ;;
+  esac
+fi
 
 [ -f "$target/package.blood" ] || { echo "bloodfront: $target is not a Blood package (no package.blood)" >&2; exit 2; }
 target="$(cd "$target" && pwd)"
@@ -36,7 +47,7 @@ bin="$root/target/bloodfront/$name"
 cd "$root"
 
 # Rebuild only when a Blood source or manifest is newer than the program.
-if [ ! -x "$bin" ] || [ -n "$(find "$root/engine" "$root/tools" "$root/hosts/web/abi" "$target" "$root/workspace.blood" \
+if [ ! -x "$bin" ] || [ -n "$(find "$root/engine" "$root/tools" "$root/hosts/native" "$root/hosts/web/abi" "$target" "$root/workspace.blood" \
     \( -name '*.blood' \) -newer "$bin" -print -quit)" ]; then
   mkdir -p "$(dirname "$bin")"
   blood build "$name.main" -o "$bin" >&2

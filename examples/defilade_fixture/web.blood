@@ -149,3 +149,6 @@ pub fn bf_audio_cue_count(handle: u64) -> u32 { bfweb.audio_cue_count(handle) }
 
 @export("bf_drain_audio_cues")
 pub fn bf_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 { bfweb.drain_audio_cues(handle, mut out) }
+
+@export("bf_set_param")
+pub fn bf_set_param(handle: u64, kv_utf8: [u8]) -> u32 { bfweb.set_param(handle, kv_utf8) }

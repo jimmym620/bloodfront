@@ -1,0 +1,116 @@
+namespace bfnative
+
+// Headless camera specification and parsing (`overview`, `west`, `east`, `top`, `low`,
+// or explicit `eyeX,eyeY,eyeZ@targetX,targetY,targetZ[:fov]`).
+
+@derive(Copy, Show)
+pub struct CameraSpec {
+    pub eye: bfcore.Vec3
+    pub target: bfcore.Vec3
+    pub fov_deg: f32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Show)
+pub struct BadCamera { pub reason: str }
+
+priv fn parse_f32_part(text: str) -> f32 fails { BadCamera } {
+    let v = std.num.parse_f64(text.trim()) catch {
+        std.Malformed { .. } => fail BadCamera { reason: "'$text' is not a float" },
+    }
+    if !v.is_finite() { fail BadCamera { reason: "camera coordinate must be finite" } }
+    v.to_f32()
+}
+
+priv fn parse_vec3(text: str) -> bfcore.Vec3 fails { BadCamera } {
+    let parts = text.split(",")
+    if parts.len() != 3 { fail BadCamera { reason: "expected x,y,z triple, got '$text'" } }
+    bfcore.Vec3 {
+        x: parse_f32_part(parts[0])?
+        y: parse_f32_part(parts[1])?
+        z: parse_f32_part(parts[2])?
+    }
+}
+
+/// Builds a named tactical camera preset or parses an explicit `ex,ey,ez@tx,ty,tz` spec.
+pub fn CameraSpec.parse(spec: str, terrain: bfground.Terrain, width: u32, height: u32) -> CameraSpec fails { BadCamera } {
+    let span_x = (terrain.width - 1).to_f32() * terrain.cell
+    let span_z = (terrain.depth - 1).to_f32() * terrain.cell
+    let cx = terrain.origin.x + span_x * 0.5
+    let cz = terrain.origin.y + span_z * 0.5
+    let cy = terrain.height_at(cx, cz) + 2.0
+    let span = std.f32.max(span_x, span_z)
+    let trimmed = spec.trim()
+
+    if trimmed == "" || trimmed == "overview" {
+        return CameraSpec {
+            eye: bfcore.Vec3 { x: cx - span * 0.44, y: cy + span * 0.56, z: cz + span * 0.62 }
+            target: bfcore.Vec3 { x: cx, y: cy, z: cz }
+            fov_deg: 42.0
+            width
+            height
+        }
+    } else if trimmed == "top" {
+        return CameraSpec {
+            eye: bfcore.Vec3 { x: cx, y: cy + span * 1.15, z: cz + 0.5 }
+            target: bfcore.Vec3 { x: cx, y: cy, z: cz }
+            fov_deg: 45.0
+            width
+            height
+        }
+    } else if trimmed == "west" {
+        return CameraSpec {
+            eye: bfcore.Vec3 { x: cx - span * 0.58, y: cy + span * 0.28, z: cz + span * 0.22 }
+            target: bfcore.Vec3 { x: cx + span * 0.12, y: cy + 2.0, z: cz }
+            fov_deg: 42.0
+            width
+            height
+        }
+    } else if trimmed == "east" {
+        return CameraSpec {
+            eye: bfcore.Vec3 { x: cx + span * 0.58, y: cy + span * 0.28, z: cz - span * 0.22 }
+            target: bfcore.Vec3 { x: cx - span * 0.12, y: cy + 2.0, z: cz }
+            fov_deg: 42.0
+            width
+            height
+        }
+    } else if trimmed == "low" {
+        return CameraSpec {
+            eye: bfcore.Vec3 { x: cx - span * 0.35, y: cy + 14.0, z: cz + span * 0.42 }
+            target: bfcore.Vec3 { x: cx, y: cy + 3.0, z: cz }
+            fov_deg: 40.0
+            width
+            height
+        }
+    }
+
+    let at_idx = trimmed.find("@") catch {
+        NotFound => fail BadCamera { reason: "unknown camera preset '$trimmed' (expected overview|top|west|east|low or ex,ey,ez@tx,ty,tz)" },
+    }
+    let eye_str = trimmed[0..at_idx]
+    let rest = trimmed[(at_idx + 1)..trimmed.len()]
+    let fov_deg: f32 = 42.0
+    let found_colon = try rest.find(":")
+    let target_str = if found_colon is .Ok(col) {
+        fov_deg = std.f32.clamp(parse_f32_part(rest[(col + 1)..rest.len()])?, 15.0, 110.0)
+        rest[0..col]
+    } else {
+        rest
+    }
+    CameraSpec {
+        eye: parse_vec3(eye_str)?
+        target: parse_vec3(target_str)?
+        fov_deg
+        width
+        height
+    }
+}
+
+pub fn CameraSpec.view_proj(c: CameraSpec) -> bfcore.Mat4 {
+    let aspect = c.width.to_f32() / std.f32.max(1.0, c.height.to_f32())
+    let fov_rad = c.fov_deg * std.f32.PI / 180.0
+    let proj = bfcore.Mat4.perspective_zo(fov_rad, aspect, 0.5, 950.0)
+    let view = bfcore.Mat4.look_at(c.eye, c.target, bfcore.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    proj.mul(view)
+}

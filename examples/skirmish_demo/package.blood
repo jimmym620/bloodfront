@@ -1,7 +1,7 @@
 Package {
     name: "skirmish_demo"
     entry: "skirmish_demo.main"
-    caps: [.Stdio, .Env]
+    caps: [.Stdio, .Env, .Fs]
     test_caps: []
     deps: [
         Dep { name: "bfcore", caps: [] }
@@ -11,7 +11,7 @@ Package {
         Dep { name: "bfrender", caps: [] }
         Dep { name: "bfui", caps: [] }
         Dep { name: "bfqa", caps: [] }
-        Dep { name: "bfcli", caps: [.Stdio] }
+        Dep { name: "bfcli", caps: [.Stdio, .Fs] }
         Dep { name: "bfweb", caps: [] }
     ]
     ffi: Ffi { symbols: ["bf_*"] }

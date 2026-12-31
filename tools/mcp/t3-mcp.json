@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bloodfront-engine": {
+      "command": "bun",
+      "args": ["tools/mcp/server.ts"],
+      "env": {
+        "BLOODFRONT_WS_PORT": "7337"
+      }
+    }
+  }
+}

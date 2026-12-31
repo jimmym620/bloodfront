@@ -1,6 +1,6 @@
 namespace defilade_fixture
 
 /// `bloodfront sim|verify examples/defilade_fixture ...` ends up here.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     bfcli.run(std.os.args(), NAME) { seed => build(seed) }
 }

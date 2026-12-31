@@ -1,0 +1,177 @@
+namespace bfqa
+
+// Typed runtime parameter registry (`--set key=value`) so coding agents and designers can
+// sweep balance/physics knobs without recompiling scenarios.
+
+@derive(Show)
+pub struct ParamError {
+    pub key: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ParamSpec {
+    pub key: str
+    pub kind: str
+    pub default_value: str
+    pub description: str
+}
+
+@derive(Show)
+pub struct ParamOverride {
+    pub key: str
+    pub value: str
+}
+
+/// Parses `"key=value"` into a `ParamOverride`.
+pub fn parse_override(text: str) -> ParamOverride fails { ParamError } {
+    let eq = text.find("=") catch {
+        NotFound => fail ParamError { key: text.clone(), reason: "expected key=value" },
+    }
+    let key = text[0..eq].trim()
+    let value = text[(eq + 1)..text.len()].trim()
+    if key.is_empty() || value.is_empty() {
+        fail ParamError { key, reason: "key and value must be non-empty" }
+    }
+    ParamOverride { key, value }
+}
+
+priv fn parse_f32(key: str, text: str) -> f32 fails { ParamError } {
+    let v = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => fail ParamError { key: key.clone(), reason: "'$text' is not a float" },
+    }
+    if !v.is_finite() { fail ParamError { key: key.clone(), reason: "value must be finite" } }
+    v.to_f32()
+}
+
+priv fn parse_u32(key: str, text: str) -> u32 fails { ParamError } {
+    let v = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ParamError { key: key.clone(), reason: "'$text' is not a u32" },
+    }
+    if v > std.u32.MAX.to_u64() { fail ParamError { key: key.clone(), reason: "'$text' exceeds u32" } }
+    v.to_u32()
+}
+
+priv fn parse_u64(key: str, text: str) -> u64 fails { ParamError } {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ParamError { key: key.clone(), reason: "'$text' is not a u64" },
+    }
+}
+
+priv fn find_named(names: [str], target: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(names[i], target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Applies one typed `--set key=value` override to `battle` before or during simulation.
+/// Supported keys:
+/// - `sim.gravity`, `sim.formation_spacing`, `sim.acquire_ticks`, `sim.reverse_range`,
+///   `sim.direct_range`, `sim.max_shot_ticks`, `sim.flow_cache`, `terrain.max_climb`
+/// - `weapon.<name>.<damage|penetration|range|min_range|muzzle_speed|cooldown_ticks|blast_radius|crater_radius|crater_depth|dispersion|orbit_damage>`
+/// - `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height>`
+/// - `armor.<name>.<front|side|rear|top>`
+pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError } {
+    let k = ov.key
+    let v = ov.value
+    if k == "sim.gravity" {
+        b.config.gravity = parse_f32(k, v)?
+    } else if k == "sim.formation_spacing" {
+        b.config.formation_spacing = parse_f32(k, v)?
+    } else if k == "sim.acquire_ticks" {
+        b.config.acquire_ticks = parse_u32(k, v)?
+    } else if k == "sim.reverse_range" {
+        b.config.reverse_range = parse_f32(k, v)?
+    } else if k == "sim.direct_range" {
+        b.config.direct_range = parse_f32(k, v)?
+    } else if k == "sim.max_shot_ticks" {
+        b.config.max_shot_ticks = parse_u32(k, v)?
+    } else if k == "sim.flow_cache" {
+        b.config.flow_cache = parse_u64(k, v)?
+    } else if k == "terrain.max_climb" {
+        b.terrain.max_climb = parse_f32(k, v)?
+        b.terrain.nav_version += 1
+    } else if k.starts_with("weapon.") {
+        let parts = k.split(".")
+        if parts.len() != 3 { fail ParamError { key: k.clone(), reason: "expected weapon.<name>.<field>" } }
+        let .Some(idx) = find_named(b.registry.weapon_names, parts[1]) else {
+            fail ParamError { key: k.clone(), reason: "unknown weapon '${parts[1]}'" }
+        }
+        let field = parts[2]
+        if field == "damage" { b.registry.weapons[idx].damage = parse_f32(k, v)? }
+        else if field == "penetration" { b.registry.weapons[idx].penetration = parse_f32(k, v)? }
+        else if field == "range" { b.registry.weapons[idx].range = parse_f32(k, v)? }
+        else if field == "min_range" { b.registry.weapons[idx].min_range = parse_f32(k, v)? }
+        else if field == "muzzle_speed" { b.registry.weapons[idx].muzzle_speed = parse_f32(k, v)? }
+        else if field == "cooldown_ticks" { b.registry.weapons[idx].cooldown_ticks = parse_u32(k, v)? }
+        else if field == "blast_radius" { b.registry.weapons[idx].blast_radius = parse_f32(k, v)? }
+        else if field == "crater_radius" { b.registry.weapons[idx].crater_radius = parse_f32(k, v)? }
+        else if field == "crater_depth" { b.registry.weapons[idx].crater_depth = parse_f32(k, v)? }
+        else if field == "dispersion" { b.registry.weapons[idx].dispersion = parse_f32(k, v)? }
+        else if field == "orbit_damage" { b.registry.weapons[idx].orbit_damage = parse_f32(k, v)? }
+        else { fail ParamError { key: k.clone(), reason: "unknown weapon field '$field'" } }
+    } else if k.starts_with("archetype.") {
+        let parts = k.split(".")
+        if parts.len() != 3 { fail ParamError { key: k.clone(), reason: "expected archetype.<name>.<field>" } }
+        let .Some(idx) = find_named(b.registry.archetype_names, parts[1]) else {
+            fail ParamError { key: k.clone(), reason: "unknown archetype '${parts[1]}'" }
+        }
+        let field = parts[2]
+        if field == "max_health" {
+            let next_hp = parse_f32(k, v)?
+            let old_hp = b.registry.archetypes[idx].max_health
+            b.registry.archetypes[idx].max_health = next_hp
+            // Scale already-spawned units proportionally so live balance sweeps take effect at tick 0.
+            for i in 0..b.world.capacity() {
+                if b.world.is_live_at(i) && b.world.archetype[i] == idx.to_u32() && old_hp > 0.0 {
+                    b.world.health[i] = std.f32.min(next_hp, b.world.health[i] * (next_hp / old_hp))
+                }
+            }
+        }
+        else if field == "speed" { b.registry.archetypes[idx].speed = parse_f32(k, v)? }
+        else if field == "reverse_speed" { b.registry.archetypes[idx].reverse_speed = parse_f32(k, v)? }
+        else if field == "turn_rate" { b.registry.archetypes[idx].turn_rate = parse_f32(k, v)? }
+        else if field == "sight_range" { b.registry.archetypes[idx].sight_range = parse_f32(k, v)? }
+        else if field == "hull_height" { b.registry.archetypes[idx].hull_height = parse_f32(k, v)? }
+        else if field == "eye_height" { b.registry.archetypes[idx].eye_height = parse_f32(k, v)? }
+        else { fail ParamError { key: k.clone(), reason: "unknown archetype field '$field'" } }
+    } else if k.starts_with("armor.") {
+        let parts = k.split(".")
+        if parts.len() != 3 { fail ParamError { key: k.clone(), reason: "expected armor.<name>.<field>" } }
+        let .Some(idx) = find_named(b.registry.armor_names, parts[1]) else {
+            fail ParamError { key: k.clone(), reason: "unknown armor '${parts[1]}'" }
+        }
+        let field = parts[2]
+        if field == "front" { b.registry.armors[idx].front = parse_f32(k, v)? }
+        else if field == "side" { b.registry.armors[idx].side = parse_f32(k, v)? }
+        else if field == "rear" { b.registry.armors[idx].rear = parse_f32(k, v)? }
+        else if field == "top" { b.registry.armors[idx].top = parse_f32(k, v)? }
+        else { fail ParamError { key: k.clone(), reason: "unknown armor field '$field'" } }
+    } else {
+        fail ParamError { key: k.clone(), reason: "unknown parameter key '$k'" }
+    }
+}
+
+pub fn apply_params(mut b: bfground.Battle, overrides: [ParamOverride]) fails { ParamError } {
+    for ov in overrides {
+        apply_param(mut b, ov)?
+    }
+}
+
+/// Lists built-in tunable engine parameters for `bloodfront catalog`.
+pub fn builtin_param_specs() -> Vec<ParamSpec> {
+    [
+        ParamSpec { key: "sim.gravity", kind: "f32", default_value: "9.81", description: "Ballistic gravity in m/s^2" }
+        ParamSpec { key: "sim.formation_spacing", kind: "f32", default_value: "2.5", description: "Metres between squad formation slots" }
+        ParamSpec { key: "sim.acquire_ticks", kind: "u32", default_value: "6", description: "Ticks between target acquisition retries" }
+        ParamSpec { key: "sim.reverse_range", kind: "f32", default_value: "12.0", description: "Max metres a vehicle reverses to reach rear cover" }
+        ParamSpec { key: "sim.direct_range", kind: "f32", default_value: "12.0", description: "Direct-line shortcut radius near movement goal" }
+        ParamSpec { key: "terrain.max_climb", kind: "f32", default_value: "2.6", description: "Max crossable elevation step between adjacent cells" }
+        ParamSpec { key: "weapon.<name>.<field>", kind: "f32|u32", default_value: "per-weapon", description: "Override damage, penetration, range, muzzle_speed, cooldown_ticks, blast_radius, crater_radius, crater_depth, dispersion, orbit_damage" }
+        ParamSpec { key: "archetype.<name>.<field>", kind: "f32", default_value: "per-archetype", description: "Override max_health, speed, reverse_speed, turn_rate, sight_range, hull_height, eye_height" }
+        ParamSpec { key: "armor.<name>.<arc>", kind: "f32", default_value: "per-armor", description: "Override front, side, rear, or top armor thickness" }
+    ]
+}

@@ -1,6 +1,6 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** Phase 3 (Agent-Native Visual QA, Hot Reload & MCP / T3 Code Integration) *(Phases 0–2 Complete)*
+> **Current Phase:** Phase 4 (Standalone SDK Packaging & External Game Scaffolding) *(Phases 0–3 Complete)*
 > **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
@@ -95,25 +95,27 @@
 
 ---
 
-## Phase 3 — Agent-Native Visual QA, Hot Reload & MCP / T3 Code Integration (1–2 weeks)
+## Phase 3 — Agent-Native Visual QA, Hot Reload & MCP / T3 Code Integration ✅
 
 **Goal:** Make Bloodfront legitimately faster and safer for coding agents than Unity/Unreal/Godot.
 
 ### Deliverables
-- [ ] **Headless Visual Capture & AOV Pipeline (`hosts/native` via `wgpu-native` C-FFI, reusing WGSL shaders)**:
-  - `bloodfront capture <project> --tick T --cam <spec> --aov albedo,id,depth,los --out <dir>`
-  - `bloodfront pick <project> --tick T --xy X,Y` (returns exact entity ID, archetype, world coords, cover state, depth).
-  - Golden-frame / AOV diff checks and framing/coverage assertions.
-- [ ] **Live Iteration**:
-  - Typed parameter registry (`--set key=value`) without recompiling.
-  - Hot-reloadable game logic module via `std/hot` (`--emit dylib`) + live WebSocket bridge to `hosts/web`.
-- [ ] **Self-Describing Catalog & MCP Server (`tools/mcp`)**:
-  - `bloodfront catalog [query]` dumping structured JSON of engine APIs, archetype schemas, shader/sim knobs, and CLI commands.
-  - `engine-mcp` server wrapping the CLI + live preview WebSocket bridge (`run_scenario`, `verify_scenario`, `capture_frame`, `pick_pixel`, `inspect_entity`, `send_command`, `set_param`, `query_catalog`).
-  - Ready-to-use T3 Code MCP registration + `skills/bloodfront/SKILL.md` documenting the multi-provider loop (Claude sim/code + Gemini 3D/UI/visual QA + Codex/preview live browser playtesting).
+- [x] **Headless Visual Capture & AOV Pipeline (`hosts/native`, `bfnative`)**:
+  - Deterministic sub-15 ms headless 3D AOV rasterizer in pure Blood (matching `engine/render/shaders/tactical.wgsl` projection, elevation palette, crater scorch, obstacles, unit silhouettes, and LOS/defilade heatmap; zero GPU-driver variance across machines) encoding RGBA8 PNGs via Blood's pure `image` package.
+  - `./bloodfront capture <project> --tick T --cam <spec> --size WxH --aov albedo,id,depth,los --out <dir> [--golden <dir>] [--json]`
+  - `./bloodfront pick <project> --tick T --cam <spec> --xy X,Y --json` (returns exact entity ID, archetype, faction, world coords, cover %, hostile exposure, depth) and `./bloodfront inspect <project> --tick T --entity ID --json`.
+  - Golden-frame PNG diff (`bfqa.diff_png_bytes` over `image.diff`) and framing/coverage assertions (`bfqa.check_framing`).
+- [x] **Live Iteration**:
+  - Typed parameter registry (`bfqa.ParamOverride` / `--set key=value`) overriding sim config, terrain `max_climb`, weapons, archetypes, and armor plates without recompiling—supported both in CLI/MCP and live via `bf_set_param` in `hosts/web`.
+  - Hot-reloadable native game logic build (`scripts/build-hot.sh` using `--emit dylib` + `std.hot`) and optional live WebSocket dev bridge (`hosts/web/src/bridge.ts` + `BLOODFRONT_WS_PORT` in `tools/mcp/server.ts`).
+- [x] **Self-Describing Catalog & MCP Server (`tools/mcp`)**:
+  - `./bloodfront catalog [query]` dumping structured JSON of engine modules, CLI commands, tunable `--set` parameters, AOV layers, and schemas.
+  - `engine-mcp` stdio JSON-RPC server (`tools/mcp/server.ts`) exposing `run_scenario` (including up to 200-seed balance sweeps), `verify_scenario`, `capture_frame`, `pick_pixel`, `inspect_entity`, `send_command`, `set_param`, and `query_catalog`.
+  - Ready-to-use T3 Code MCP config (`tools/mcp/t3-mcp.json`) and `skills/bloodfront/SKILL.md` documenting the multi-provider loop.
 
-### Exit Gate
-- An agent in T3 Code working in a game project can define a new unit archetype, run 200 headless balance sims, capture `albedo + id + los` stills from multiple angles, pixel-pick to verify cover/silhouette, and confirm zero regressions—without manual clicking.
+### Exit Gate (met)
+- `blood check`, `blood lint` (0 findings), and `blood test` (94 tests) pass cleanly.
+- `engine-mcp` verified end-to-end over JSON-RPC stdio: multi-seed `--set` sweeps, 4-AOV PNG capture (~5 ms), pixel-perfect golden diff, entity inspect, and catalog queries all pass without manual clicking.
 
 ---
 

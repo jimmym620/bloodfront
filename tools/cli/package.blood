@@ -1,14 +1,17 @@
 Package {
     name: "bfcli"
-    caps: [.Stdio]
-    test_caps: [.Stdio]
+    caps: [.Stdio, .Fs]
+    test_caps: [.Stdio, .Fs]
     deps: [
-        Dep { name: "bfground", caps: [] }
-        Dep { name: "bfqa", caps: [] }
-    ]
-    test_deps: [
         Dep { name: "bfcore", caps: [] }
         Dep { name: "bfsim", caps: [] }
+        Dep { name: "bfground", caps: [] }
+        Dep { name: "bfrender", caps: [] }
+        Dep { name: "bfqa", caps: [] }
+        Dep { name: "bfnative", caps: [] }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_deps: [
         Dep { name: "bforbital", caps: [] }
     ]
 }

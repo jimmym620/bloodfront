@@ -10,6 +10,7 @@ Package {
         Dep { name: "bfrender", caps: [] }
         Dep { name: "bfui", caps: [] }
         Dep { name: "bfaudio", caps: [] }
+        Dep { name: "bfqa", caps: [] }
         Dep { name: "audio", source: .Blood }
     ]
 }

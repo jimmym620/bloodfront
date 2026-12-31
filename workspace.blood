@@ -1,4 +1,4 @@
 Workspace {
-    members: ["engine/core", "engine/sim", "engine/orbital", "engine/ground", "engine/render", "engine/ui", "engine/audio", "engine/qa", "hosts/web/abi", "tools/cli", "examples/defilade_fixture", "examples/skirmish_demo"]
+    members: ["engine/core", "engine/sim", "engine/orbital", "engine/ground", "engine/render", "engine/ui", "engine/audio", "engine/qa", "hosts/native", "hosts/web/abi", "tools/cli", "examples/defilade_fixture", "examples/skirmish_demo"]
     toolchain: "0.0.28"
 }
