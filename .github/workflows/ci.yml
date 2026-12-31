@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Baseline checks (Advin runner)
+    runs-on: [self-hosted, linux, x64, advin]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify runner environment
+        run: |
+          echo "Runner: $(hostname) ($(whoami))"
+          uname -a
+          node -v
+          python3 --version
+
+      - name: Run repository checks
+        run: |
+          test -f AGENTS.md
+          test -f ARCHITECTURE.md
+          test -f PLAN.md
+          test -f README.md
+          if [ -x scripts/ci.sh ]; then
+            scripts/ci.sh
+          else
+            echo "Phase 0 baseline OK (no scripts/ci.sh yet)"
+          fi
