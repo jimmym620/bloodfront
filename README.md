@@ -9,7 +9,7 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 - **Ground-first, multi-theater by architecture**: Start with deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, flow-field pathfinding, directional armor, squads, and orbital fire support) with a first-class `OrbitalTheater` contract that later plugs directly into live space/orbital combat and a strategic galaxy layer.
 - **WebGPU-first + Native headless**: One set of WGSL 3D shaders runs in the browser via `wasm32-unknown` + WebGPU for instant sharing/playtesting, and natively via `wgpu-native` for fast headless visual QA.
 - **Agent-native & provider-agnostic**: Pure fixed-tick simulation with zero hidden scene YAML/GUIDs, headless 1,000x battle/economy runners, `std/tape` repro shrinking, programmatic `--still` / `--aov` / `--pick` visual inspection, a structured JSON CLI, and a thin MCP server (`engine-mcp`) built for multi-provider workflows in T3 Code or any coding agent.
-- **Reusable SDK**: Built alongside a flagship ground-skirmish game (`games/ridge_skirmish`) with a strict `engine/*` vs `games/*` dependency boundary so other RTS/4X games can be built cleanly on top.
+- **Pure engine repo**: `bloodfront` contains only reusable engine subsystems, host adapters, agent tooling (`cli`/`mcp`/`skills`), and tiny smoke-test examples (`examples/`). Actual games live in their own external repositories and import Bloodfront as a dependency/SDK.
 
 ## Documents
 

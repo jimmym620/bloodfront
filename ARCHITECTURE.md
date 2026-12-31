@@ -15,27 +15,27 @@
 Dependencies flow strictly downward. A future `scripts/dag.sh` check enforces this graph automatically:
 
 ```text
-games/*                 (game-specific units, maps, factions, campaigns)
+external games / examples/*   (game-defined archetypes, maps, factions; examples are engine test fixtures)
    │
    ▼
-tools/cli, tools/mcp    (JSON CLI, catalog, MCP server, dev orchestrator)
+tools/cli, tools/mcp          (JSON CLI, catalog, MCP server, dev orchestrator)
    │
    ▼
-hosts/web, hosts/native (WASM/WebGPU browser shim, wgpu-native headless/window host)
+hosts/web, hosts/native       (WASM/WebGPU browser shim, wgpu-native headless/window host)
    │
    ▼
-engine/qa               (scenario runner, telemetry, invariants, AOV/golden checks)
+engine/qa                     (scenario runner, telemetry, invariants, AOV/golden checks)
    │
-   ├──► engine/render   (RenderFrame snapshot, instancing, WGSL shaders, AOV pass specs)
-   ├──► engine/audio    (procedural SFX & mix graph over pkg/audio & pkg/audio/sfx)
-   └──► engine/ui       (tactical HUD, selection/order overlays, minimap layout)
+   ├──► engine/render         (RenderFrame snapshot, instancing, WGSL shaders, AOV pass specs)
+   ├──► engine/audio          (procedural SFX & mix graph over pkg/audio & pkg/audio/sfx)
+   └──► engine/ui             (tactical HUD, selection/order overlays, minimap layout)
           │
           ▼
    engine/ground  ◄───► engine/orbital   (heightmap/LOS/flow-field/ballistics + OrbitalTheater)
           │                    │
           └────────┬───────────┘
                    ▼
-             engine/sim                  (std/soa world, command log, fixed tick, state hash)
+             engine/sim                  (std/soa world, archetype registries, command log, fixed tick, hash)
                    │
                    ▼
              engine/core                 (math, std/slot_map handles, std/arena, std/tape RNG)
