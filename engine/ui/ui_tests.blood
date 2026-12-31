@@ -1,0 +1,106 @@
+namespace bfui
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+priv fn ui_battle() -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let arm = r.add_armor("hull", bfsim.ArmorDef { front: 100.0, side: 50.0, rear: 25.0, top: 20.0 })
+    let gun = r.add_weapon("cannon", bfsim.WeaponDef {
+        trajectory: .Direct, range: 60.0, min_range: 0.0, muzzle_speed: 200.0, cooldown_ticks: 30
+        damage: 50.0, penetration: 80.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let a0 = r.add_archetype("armor", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 200.0, speed: 5.0, reverse_speed: 2.0, turn_rate: 1.5, radius: 1.6
+        hull_height: 1.0, eye_height: 2.2, size: v3(3.0, 2.2, 5.0), sight_range: 70.0
+        armor: arm, weapon: .Some(gun)
+    })
+    let a1 = r.add_archetype("trooper", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 40.0, speed: 3.0, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.5
+        hull_height: 0.8, eye_height: 1.6, size: v3(0.8, 1.6, 0.8), sight_range: 50.0
+        armor: arm, weapon: .Some(gun)
+    })
+    let f0 = r.add_faction("alpha", bfsim.FactionDef { alliance: 0 })
+    let f1 = r.add_faction("beta", bfsim.FactionDef { alliance: 1 })
+    let t = bfground.Terrain.flat(20, 20, 2.0, v2(-19.0, -19.0), 0.0)
+    let th = bforbital.OrbitalTheater.new()
+    let s0 = th.add_support(bforbital.SupportDef {
+        payload: .Strike { damage: 200.0, penetration: 200.0, blast_radius: 6.0, crater_radius: 4.0, crater_depth: 2.0, altitude: 200.0, fall_speed: 100.0 }
+        delay_ticks: 20, cooldown_ticks: 100, min_dominance: 0.5
+    })
+    let _ = th.add_asset(0, 500.0, 1.0, [s0])
+    let b = bfground.Battle.new(move r, move t, move th, 3, 1.0 / 30.0, bfground.Config.default())
+    let _ = b.spawn(a0, f0, v2(-8.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.spawn(a0, f0, v2(-8.0, 6.0), 0.0, bfsim.NO_SQUAD)
+    let sq = b.world.new_squad()
+    let _ = b.spawn(a1, f0, v2(-2.0, -6.0), 0.0, sq)
+    let _ = b.spawn(a1, f0, v2(-2.0, -4.0), 0.0, sq)
+    let _ = b.spawn(a0, f1, v2(10.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    b
+}
+
+test "ray picking, screen box select, control groups, and drag-facing commands work end to end" {
+    let b = ui_battle()
+    let sel = SelectionState.new(0)
+
+    // Ray pick directly onto unit 0 at (-8, 0, 0).
+    let hit = pick_unit_ray(b, v3(-8.0, 20.0, 0.0), v3(0.0, -1.0, 0.0), 50.0)
+    assert hit == .Some(b.world.id_at(0))
+
+    // Screen box select covering the whole screen selects all 4 friendly units (prefers player_faction).
+    let vp = bfcore.Mat4.perspective_zo(0.8, 1.0, 0.5, 200.0).mul(bfcore.Mat4.look_at(v3(0.0, 40.0, 35.0), v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)))
+    let count = sel.select_screen_box(b, vp, -1.0, -1.0, 1.0, 1.0, false)
+    assert count == 4
+
+    // Assign to group 1, clear, recall.
+    sel.assign_group(1)
+    sel.clear()
+    assert sel.selected.len() == 0
+    assert sel.recall_group(b.world, 1, false) == 4
+
+    // Build move commands: 2 solo vehicles + 1 squad = 3 commands.
+    let cmds = sel.build_move_commands(b, v2(4.0, 4.0), false, .Some(1.0))
+    assert cmds.len() == 3
+
+    // Focus command targets hostile unit 4.
+    let focus = sel.build_focus_commands(b, b.world.id_at(4))
+    assert focus.len() == 4
+
+    // Despawning unit 0 prunes both selection and control group 1.
+    assert b.world.despawn(b.world.id_at(0))
+    sel.prune(b.world)
+    assert sel.selected.len() == 3 && sel.groups[1].len() == 3
+}
+
+test "hud snapshot serializes selection card, minimap blips, and orbital abilities cleanly" {
+    let b = ui_battle()
+    let sel = SelectionState.new(0)
+    sel.select_unit(b.world, b.world.id_at(0), .Replace, true)
+    let snap = build_hud_snapshot(b, sel, [AbilityMeta { asset: 0, slot: 0, label: "KINETIC BARRAGE", hotkey: "1" }])
+    assert snap.selected_count == 1
+    assert snap.primary.is_some()
+    assert snap.abilities.len() == 1 && snap.abilities[0].ready && snap.abilities[0].label == "KINETIC BARRAGE"
+    assert snap.blips.len() == 5
+    let json = hud_snapshot_json(b, sel, [])
+    assert json.contains("\"selected_count\":1") && json.contains("\"ORBITAL STRIKE\"")
+}
+
+test "selection pruning never leaves stale handles for any tape-chosen sequence" (seed: u64, mut t: std.Tape) {
+    let b = ui_battle()
+    let sel = SelectionState.new(0)
+    for _ in 0..t.pick(12) {
+        let slot = t.pick(b.world.capacity())
+        let id = b.world.id_at(slot)
+        if t.pick(3) == 0 {
+            let _ = b.world.despawn(id)
+        } else {
+            sel.select_unit(b.world, id, if t.pick(2) == 1 { .Toggle } else { .Replace }, true)
+        }
+        sel.assign_group(t.pick(CONTROL_GROUPS))
+        sel.prune(b.world)
+        for s in sel.selected {
+            assert b.world.index_of(s).is_some()
+        }
+    }
+}

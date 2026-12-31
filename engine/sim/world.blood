@@ -1,0 +1,294 @@
+namespace bfsim
+
+/// Squad id of a unit that belongs to no squad.
+pub const NO_SQUAD: u32 = std.u32.MAX
+
+/// What a unit is currently trying to do.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Idle
+    Move { to: bfcore.Vec2 }
+    AttackMove { to: bfcore.Vec2 }
+    Focus { target: bfcore.EntityId }
+    Face { yaw: f32 }
+}
+
+@derive(Copy)
+pub struct Spawn {
+    pub archetype: ArchetypeId
+    pub faction: FactionId
+    /// World position; `y` is the ground height under the unit.
+    pub pos: bfcore.Vec3
+    pub yaw: f32
+    /// `NO_SQUAD`, or an id from `World.new_squad`.
+    pub squad: u32
+}
+
+/// Entity state as parallel columns, one entry per slot. Slots keep their index for life, so
+/// systems walk `0..capacity()` and skip slots that are not live.
+pub struct World {
+    pub tick: u64
+    /// Seconds per tick.
+    pub dt: f32
+    pub rng: bfcore.Rng
+    pub slots: bfcore.Slots
+    pub archetype: Vec<u32>
+    pub faction: Vec<u32>
+    pub pos_x: Vec<f32>
+    /// Ground height under the unit.
+    pub pos_y: Vec<f32>
+    pub pos_z: Vec<f32>
+    /// Radians about +Y; 0 faces +Z.
+    pub yaw: Vec<f32>
+    /// Independent turret / weapon azimuth in radians; tracks aimed target separately from hull.
+    pub turret_yaw: Vec<f32>
+    /// Visual/kinematic barrel recoil in `[0, 1]`, bumped on fire and decaying each tick.
+    pub recoil: Vec<f32>
+    pub health: Vec<f32>
+    /// Ticks until the weapon may fire again.
+    pub cooldown: Vec<u32>
+    pub order: Vec<Order>
+    /// Optional facing to turn toward upon arriving at a `Move`/`AttackMove` destination.
+    pub arrive_facing: Vec<Option<f32>>
+    /// Autonomous combat engagement stance.
+    pub stance: Vec<Stance>
+    /// Combat experience points driving deterministic veterancy ranks (0..3).
+    pub xp: Vec<u32>
+    /// Suppression buildup in `[0, 1]` from incoming fire (slows foot units, reduced in cover).
+    pub suppression: Vec<f32>
+    pub squad: Vec<u32>
+    /// Position of the unit within its squad's formation.
+    pub squad_slot: Vec<u32>
+    /// Supply the unit holds in its faction's economy, given back when it dies.
+    pub supply_cost: Vec<u32>
+    /// Ground point a unit on a leash returns to; its spawn point until something moves it.
+    pub leash_anchor: Vec<bfcore.Vec2>
+    priv next_squad: u32
+}
+
+pub fn World.new(seed: u64, dt: f32) -> World {
+    World {
+        tick: 0
+        dt
+        rng: bfcore.Rng.new(seed)
+        slots: bfcore.Slots.new()
+        archetype: []
+        faction: []
+        pos_x: []
+        pos_y: []
+        pos_z: []
+        yaw: []
+        turret_yaw: []
+        recoil: []
+        health: []
+        cooldown: []
+        order: []
+        arrive_facing: []
+        stance: []
+        xp: []
+        suppression: []
+        squad: []
+        squad_slot: []
+        supply_cost: []
+        leash_anchor: []
+        next_squad: 0
+    }
+}
+
+pub fn World.capacity(w: World) -> u64 { w.slots.capacity() }
+pub fn World.live_count(w: World) -> u64 { w.slots.live_count() }
+pub fn World.is_live_at(w: World, index: u64) -> bool { w.slots.is_live_at(index) }
+pub fn World.id_at(w: World, index: u64) -> bfcore.EntityId { w.slots.id_at(index) }
+
+/// Slot index of a live entity, or `.None` for a stale or empty handle.
+pub fn World.index_of(w: World, id: bfcore.EntityId) -> Option<u64> {
+    if w.slots.is_live(id) { .Some(id.index.to_u64()) } else { .None }
+}
+
+pub fn World.position(w: World, index: u64) -> bfcore.Vec3 {
+    bfcore.Vec3 { x: w.pos_x[index], y: w.pos_y[index], z: w.pos_z[index] }
+}
+
+pub fn World.ground_position(w: World, index: u64) -> bfcore.Vec2 {
+    bfcore.Vec2 { x: w.pos_x[index], y: w.pos_z[index] }
+}
+
+pub fn World.new_squad(mut w: World) -> u32 {
+    w.next_squad += 1
+    w.next_squad - 1
+}
+
+/// The id the next `new_squad` hands out; saved so a restored world keeps numbering.
+pub fn World.next_squad_id(w: World) -> u32 { w.next_squad }
+pub fn World.set_next_squad_id(mut w: World, v: u32) { w.next_squad = v }
+
+/// Swaps in a restored slot allocator. Columns grow to cover its capacity when they are shorter.
+pub fn World.replace_slots(mut w: World, move slots: bfcore.Slots) {
+    while w.archetype.len() < slots.capacity() { w.push_row() }
+    w.slots = slots
+}
+
+/// Slots in the squad that are still live, in slot order.
+pub fn World.squad_members(w: World, squad: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if squad != NO_SQUAD {
+        for i in 0..w.capacity() {
+            if w.is_live_at(i) && w.squad[i] == squad { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Grows every column by one empty slot.
+priv fn World.push_row(mut w: World) {
+    w.archetype.push(0)
+    w.faction.push(0)
+    w.pos_x.push(0.0)
+    w.pos_y.push(0.0)
+    w.pos_z.push(0.0)
+    w.yaw.push(0.0)
+    w.turret_yaw.push(0.0)
+    w.recoil.push(0.0)
+    w.health.push(0.0)
+    w.cooldown.push(0)
+    w.order.push(.Idle)
+    w.arrive_facing.push(.None)
+    w.stance.push(.Aggressive)
+    w.xp.push(0u32)
+    w.suppression.push(0.0)
+    w.squad.push(NO_SQUAD)
+    w.squad_slot.push(0)
+    w.supply_cost.push(0)
+    w.leash_anchor.push(bfcore.Vec2 { x: 0.0, y: 0.0 })
+}
+
+pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityId {
+    // One past the highest slot in use, so a reinforcement never shares a fallen member's
+    // place. Counted before the new entity exists: a reused slot still holds old columns.
+    let slot: u32 = 0
+    for m in w.squad_members(s.squad) {
+        slot = std.num.max(slot, w.squad_slot[m] + 1)
+    }
+    let id = w.slots.alloc()
+    let i = id.index.to_u64()
+    if i == w.archetype.len() { w.push_row() }
+    w.archetype[i] = s.archetype.index
+    w.faction[i] = s.faction.index
+    w.pos_x[i] = s.pos.x
+    w.pos_y[i] = s.pos.y
+    w.pos_z[i] = s.pos.z
+    let wrapped_yaw = bfcore.wrap_angle(s.yaw)
+    w.yaw[i] = wrapped_yaw
+    w.turret_yaw[i] = wrapped_yaw
+    w.recoil[i] = 0.0
+    w.health[i] = registry.archetype(s.archetype.index).max_health
+    w.cooldown[i] = 0
+    w.order[i] = .Idle
+    w.arrive_facing[i] = .None
+    w.stance[i] = .Aggressive
+    w.xp[i] = 0u32
+    w.suppression[i] = 0.0
+    w.squad[i] = s.squad
+    w.squad_slot[i] = slot
+    w.supply_cost[i] = 0
+    w.leash_anchor[i] = s.pos.ground()
+    id
+}
+
+pub fn World.despawn(mut w: World, id: bfcore.EntityId) -> bool { w.slots.release(id) }
+
+/// Applies a single-unit command to that unit. Returns false when the unit is gone, the values
+/// are not finite, or the command is not for a unit (support calls and economy commands).
+pub fn World.apply(mut w: World, command: Command) -> bool {
+    match command {
+        .Move { unit, to } => w.set_order(unit, .Move { to }, to.x.is_finite() && to.y.is_finite()),
+        .AttackMove { unit, to } => w.set_order(unit, .AttackMove { to }, to.x.is_finite() && to.y.is_finite()),
+        .FocusTarget { unit, target } => w.set_order(unit, .Focus { target }, w.slots.is_live(target) && unit != target),
+        .SetFacing { unit, yaw } => w.set_order(unit, .Face { yaw: bfcore.wrap_angle(yaw) }, yaw.is_finite()),
+        .Stop { unit } => w.set_order(unit, .Idle, true),
+        .CallSupport { .. } | .PlaceStructure { .. } | .QueueTrain { .. } | .StartResearch { .. } | .SetRally { .. } => false,
+        .SetStance { unit, stance } => {
+            if w.index_of(unit) is .Some(i) {
+                w.stance[i] = stance
+                true
+            } else {
+                false
+            }
+        },
+        .MoveFacing { unit, to, yaw, attack } => {
+            let valid = to.x.is_finite() && to.y.is_finite() && yaw.is_finite()
+            let ord = if attack { Order.AttackMove { to } } else { Order.Move { to } }
+            if w.set_order(unit, ord, valid) {
+                w.arrive_facing[unit.index.to_u64()] = .Some(bfcore.wrap_angle(yaw))
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+priv fn World.set_order(mut w: World, unit: bfcore.EntityId, order: Order, valid: bool) -> bool {
+    if valid && w.slots.is_live(unit) {
+        let i = unit.index.to_u64()
+        w.order[i] = order
+        w.arrive_facing[i] = .None
+        true
+    } else {
+        false
+    }
+}
+
+priv fn mix_order(h: u64, order: Order) -> u64 {
+    match order {
+        .Idle => bfcore.mix_u64(h, 0),
+        .Move { to } => bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 1), to.x), to.y),
+        .AttackMove { to } => bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 2), to.x), to.y),
+        .Focus { target } => bfcore.mix_u64(bfcore.mix_u64(h, 3), target.raw()),
+        .Face { yaw } => bfcore.mix_f32(bfcore.mix_u64(h, 4), yaw),
+    }
+}
+
+/// Deterministic veterancy rank (`0..=3`) derived from accumulated combat XP.
+pub fn World.veterancy_level(w: World, index: u64) -> u8 {
+    let x = w.xp[index]
+    if x >= 500u32 { 3u8 }
+    else if x >= 250u32 { 2u8 }
+    else if x >= 100u32 { 1u8 }
+    else { 0u8 }
+}
+
+/// Folds the tick, RNG position and every live entity into `seed`, in slot order.
+pub fn World.hash(w: World, seed: u64) -> u64 {
+    let rng = w.rng
+    let h = bfcore.mix_u64(bfcore.mix_u64(seed, w.tick), rng.next_u64())
+    h = bfcore.mix_u64(bfcore.mix_u64(h, w.live_count()), w.next_squad.to_u64())
+    for i in 0..w.capacity() {
+        if w.is_live_at(i) {
+            h = bfcore.mix_u64(h, w.id_at(i).raw())
+            h = bfcore.mix_u64(h, w.archetype[i].to_u64())
+            h = bfcore.mix_u64(h, w.faction[i].to_u64())
+            h = bfcore.mix_f32(h, w.pos_x[i])
+            h = bfcore.mix_f32(h, w.pos_y[i])
+            h = bfcore.mix_f32(h, w.pos_z[i])
+            h = bfcore.mix_f32(h, w.yaw[i])
+            h = bfcore.mix_f32(h, w.turret_yaw[i])
+            h = bfcore.mix_f32(h, w.recoil[i])
+            h = bfcore.mix_f32(h, w.health[i])
+            h = bfcore.mix_u64(h, w.cooldown[i].to_u64())
+            h = mix_order(h, w.order[i])
+            if w.arrive_facing[i] is .Some(af) {
+                h = bfcore.mix_f32(bfcore.mix_u64(h, 1), af)
+            } else {
+                h = bfcore.mix_u64(h, 0)
+            }
+            h = bfcore.mix_u64(bfcore.mix_u64(h, w.stance[i].tag().to_u64()), w.xp[i].to_u64())
+            h = bfcore.mix_f32(h, w.suppression[i])
+            h = bfcore.mix_u64(h, w.squad[i].to_u64())
+            h = bfcore.mix_u64(h, w.squad_slot[i].to_u64())
+            h = bfcore.mix_u64(h, w.supply_cost[i].to_u64())
+            h = bfcore.mix_f32(bfcore.mix_f32(h, w.leash_anchor[i].x), w.leash_anchor[i].y)
+        }
+    }
+    h
+}

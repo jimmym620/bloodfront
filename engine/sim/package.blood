@@ -1,0 +1,8 @@
+Package {
+    name: "bfsim"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+    ]
+}

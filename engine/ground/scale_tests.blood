@@ -1,0 +1,436 @@
+namespace bfground
+
+// Large-battle and combat-completeness suite: grid queries against brute force, a 1,000-unit
+// battle, experience, suppression, tech multipliers, the defensive leash, structures under
+// fire, supply, and economy commands.
+
+priv const SC_TANK: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 0 }
+priv const SC_RIFLE: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 1 }
+priv const SC_DUMMY: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 2 }
+priv const SC_WALKER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 3 }
+priv const SC_MORTAR: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 4 }
+priv const SC_US: bfsim.FactionId = bfsim.FactionId { index: 0 }
+priv const SC_THEM: bfsim.FactionId = bfsim.FactionId { index: 1 }
+
+priv fn sc_v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+
+/// 0 tank, 1 rifle (foot), 2 dummy (unarmed, immobile, 1000 health), 3 walker (unarmed foot),
+/// 4 mortar. No weapon scatters, so every aimed direct shot connects.
+priv fn sc_registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let plate = r.add_armor("plate", bfsim.ArmorDef { front: 40.0, side: 40.0, rear: 40.0, top: 40.0 })
+    let cloth = r.add_armor("cloth", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let gun = r.add_weapon("gun", bfsim.WeaponDef {
+        trajectory: .Direct, range: 50.0, min_range: 0.0, muzzle_speed: 300.0, cooldown_ticks: 20
+        damage: 40.0, penetration: 40.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let rifle = r.add_weapon("rifle", bfsim.WeaponDef {
+        trajectory: .Direct, range: 30.0, min_range: 0.0, muzzle_speed: 300.0, cooldown_ticks: 12
+        damage: 12.0, penetration: 4.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let mortar = r.add_weapon("mortar", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 60.0, min_range: 5.0, muzzle_speed: 30.0, cooldown_ticks: 30
+        damage: 40.0, penetration: 40.0, blast_radius: 6.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let hull = bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 200.0, speed: 6.0, reverse_speed: 3.0, turn_rate: 3.0, radius: 1.5
+        hull_height: 1.0, eye_height: 2.2, size: bfcore.Vec3 { x: 3.0, y: 2.2, z: 4.5 }, sight_range: 60.0
+        armor: plate, weapon: .Some(gun)
+    }
+    let foot = bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 60.0, speed: 4.0, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.5
+        hull_height: 0.9, eye_height: 1.7, size: bfcore.Vec3 { x: 0.8, y: 1.7, z: 0.8 }, sight_range: 40.0
+        armor: cloth, weapon: .Some(rifle)
+    }
+    let _ = r.add_archetype("tank", hull)
+    let _ = r.add_archetype("rifle", foot)
+    let _ = r.add_archetype("dummy", bfsim.ArchetypeDef { max_health: 1000.0, speed: 0.0, weapon: .None, ..hull })
+    let _ = r.add_archetype("walker", bfsim.ArchetypeDef { weapon: .None, ..foot })
+    let _ = r.add_archetype("mortar", bfsim.ArchetypeDef { weapon: .Some(mortar), ..hull })
+    let _ = r.add_faction("us", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("them", bfsim.FactionDef { alliance: 1 })
+    r
+}
+
+/// Flat field `points` across with 2 m cells, centred on the origin.
+priv fn sc_battle(points: u64, seed: u64) -> Battle {
+    let half = 0.0 - (points - 1).to_f32()
+    let t = Terrain.flat(points, points, 2.0, sc_v2(half, half), 0.0)
+    Battle.new(sc_registry(), move t, bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, Config.default())
+}
+
+priv fn sc_place(mut b: Battle, archetype: bfsim.ArchetypeId, faction: bfsim.FactionId, x: f32, z: f32) -> bfcore.EntityId {
+    b.spawn(archetype, faction, sc_v2(x, z), 0.0, bfsim.NO_SQUAD)
+}
+
+priv fn sc_segment_distance(p: bfcore.Vec2, a: bfcore.Vec2, b: bfcore.Vec2) -> f32 {
+    let d = b.sub(a)
+    let len_sq = d.len_sq()
+    let t = if len_sq > 0.0 { std.f32.clamp(p.sub(a).dot(d) / len_sq, 0.0, 1.0) } else { 0.0 }
+    p.dist(a.add(d.scale(t)))
+}
+
+test "segment queries find every unit near the line, once, and few others" {
+    let b = sc_battle(65, 1)
+    let rng = bfcore.Rng.new(404)
+    for _ in 0u64..400 {
+        let _ = sc_place(mut b, SC_WALKER, SC_US, rng.range_f32(-64.0, 64.0), rng.range_f32(-64.0, 64.0))
+    }
+    b.spatial.rebuild(b.world)
+    let found: Vec<u64> = []
+    let returned: u64 = 0
+    for k in 0u64..60 {
+        // Any direction, some reaching past the edge, some straight along an axis or a point.
+        let from = sc_v2(rng.range_f32(-80.0, 80.0), rng.range_f32(-80.0, 80.0))
+        let to = if k % 6 == 0 {
+            from
+        } else if k % 6 == 1 {
+            sc_v2(from.x, rng.range_f32(-80.0, 80.0))
+        } else if k % 6 == 2 {
+            sc_v2(rng.range_f32(-80.0, 80.0), from.y)
+        } else {
+            sc_v2(rng.range_f32(-80.0, 80.0), rng.range_f32(-80.0, 80.0))
+        }
+        b.spatial.query_segment(from, to, 1.5, mut found)
+        returned += found.len()
+        let seen: Vec<bool> = Vec.filled(b.world.capacity(), false)
+        for j in found {
+            assert !seen[j]
+            seen[j] = true
+        }
+        for j in 0..b.world.capacity() {
+            if sc_segment_distance(b.world.ground_position(j), from, to) <= 1.5 { assert seen[j] }
+        }
+    }
+    // Tight: on average well under half the field per query.
+    assert returned < 60 * 400 / 3
+    b.spatial.query_segment(sc_v2(std.f32.NAN, 0.0), sc_v2(0.0, 0.0), 1.0, mut found)
+    assert found.len() == 0
+}
+
+/// Two blocks of 500 that march into each other.
+priv fn sc_armies(seed: u64) -> Battle {
+    let b = sc_battle(161, seed)
+    for k in 0u64..500 {
+        let row = (k / 25).to_f32() * 3.0
+        let z = (k % 25).to_f32() * 5.0 - 60.0
+        let kind = if k % 5 == 0 { SC_TANK } else { SC_RIFLE }
+        let ours = sc_place(mut b, kind, SC_US, -20.0 - row, z)
+        let theirs = sc_place(mut b, kind, SC_THEM, 20.0 + row, z)
+        b.command(0, .AttackMove { unit: ours, to: sc_v2(30.0, z) })
+        b.command(0, .AttackMove { unit: theirs, to: sc_v2(-30.0, z) })
+    }
+    b
+}
+
+test "a thousand units march, fight and replay to the same hash" {
+    let a = sc_armies(21)
+    let b = sc_armies(21)
+    assert a.world.live_count() == 1000
+    let start = a.world.ground_position(998)
+    a.run(120)
+    b.run(120)
+    assert a.state_hash() == b.state_hash() && a.stats == b.stats
+    assert a.stats.shots > 500 && a.stats.hits > 300 && a.stats.kills > 20
+    assert a.world.live_count() + a.stats.kills == 1000
+    assert !a.world.is_live_at(998) || a.world.ground_position(998).dist(start) > 5.0
+    // Nobody ends up inside anybody else.
+    let near: Vec<u64> = []
+    a.spatial.rebuild(a.world)
+    for i in 0..a.world.capacity() {
+        if !a.world.is_live_at(i) { continue }
+        a.spatial.query_box(a.world.ground_position(i), 1.0, mut near)
+        for j in near {
+            if j != i { assert a.world.ground_position(i).dist(a.world.ground_position(j)) > 0.2 }
+        }
+    }
+}
+
+test "the nearest engageable hostile is chosen in any search ring" {
+    // Hostiles at growing distances: each time the nearest dies the next one out is engaged.
+    let b = sc_battle(65, 3)
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let far = sc_place(mut b, SC_DUMMY, SC_THEM, 45.0, 0.0)
+    let mid = sc_place(mut b, SC_DUMMY, SC_THEM, 0.0, 25.0)
+    let close = sc_place(mut b, SC_DUMMY, SC_THEM, -6.0, 0.0)
+    let out_of_range = sc_place(mut b, SC_DUMMY, SC_THEM, 0.0, -55.0)
+    for id in [close, mid, far] {
+        let slot = id.index.to_u64()
+        b.run(30)
+        assert b.world.health[slot] < 1000.0
+        assert b.world.despawn(id)
+        b.run(12)
+    }
+    b.run(60)
+    assert b.world.health[out_of_range.index.to_u64()] == 1000.0
+}
+
+test "hits and kills earn the shooter experience, and veterans hit harder" {
+    let b = sc_battle(65, 4)
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let target = sc_place(mut b, SC_DUMMY, SC_THEM, 20.0, 0.0)
+    let slot = target.index.to_u64()
+    b.run(5)
+    assert b.stats.hits == 1 && b.world.xp[0] == XP_HIT
+    assert b.world.health[slot] == 960.0
+    b.world.xp[0] = 500
+    b.world.health[slot] = 1000.0
+    while b.stats.hits < 2 { b.step() }
+    assert (1000.0 - b.world.health[slot] - 40.0 * 1.24).abs() < 0.01
+    b.world.health[slot] = 1.0
+    while b.stats.kills < 1 { b.step() }
+    assert b.world.xp[0] == 500 + 2 * XP_HIT + XP_KILL
+}
+
+test "off-map fire earns nobody experience, not even the unit in slot 0" {
+    let b = sc_battle(65, 5)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, -40.0, 0.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_THEM, 20.0, 0.0)
+    b.shots.push(Shot {
+        pos: bfcore.Vec3 { x: 20.0, y: 5.0, z: 0.0 }, vel: bfcore.Vec3 { x: 0.0, y: -100.0, z: 0.0 }, faction: 0
+        damage: 500.0, penetration: 500.0, blast_radius: 5.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age: 0
+    })
+    b.run(3)
+    assert b.stats.kills == 1 && b.world.xp[0] == 0
+}
+
+/// Shots a tank fires in 200 ticks while held at a suppression level.
+priv fn sc_shots_at(level: f32) -> u64 {
+    let s = sc_battle(65, 8)
+    let _ = sc_place(mut s, SC_TANK, SC_US, 0.0, 0.0)
+    let _ = sc_place(mut s, SC_DUMMY, SC_THEM, 20.0, 0.0)
+    for _ in 0..200 {
+        s.world.suppression[0] = level
+        s.step()
+    }
+    s.stats.shots
+}
+
+test "being shot at suppresses, cover halves it, and suppression slows walking and reloading" {
+    let b = sc_battle(65, 6)
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let open = sc_place(mut b, SC_WALKER, SC_THEM, 20.0, 0.0).index.to_u64()
+    b.world.health[open] = 60.0
+    b.registry.weapons[0].damage = 1.0
+    while b.stats.hits == 0 { b.step() }
+    let in_open = b.world.suppression[open]
+    assert (in_open - 0.22).abs() < 0.001
+
+    let c = sc_battle(65, 6)
+    let _ = sc_place(mut c, SC_TANK, SC_US, 0.0, 0.0)
+    let covered = sc_place(mut c, SC_WALKER, SC_THEM, 20.0, 0.0).index.to_u64()
+    let cell = c.terrain.cell_at(sc_v2(20.0, 0.0))
+    c.terrain.set_cover(cell.0, cell.1, 50)
+    c.registry.weapons[0].damage = 1.0
+    while c.stats.hits == 0 { c.step() }
+    assert (c.world.suppression[covered] - in_open * 0.5).abs() < 0.001
+
+    // One second's walk straight at a goal in direct range, fresh and pinned; a vehicle does not care.
+    let w = sc_battle(65, 7)
+    for k in 0u64..4 {
+        let kind = if k < 2 { SC_WALKER } else { SC_TANK }
+        let id = sc_place(mut w, kind, SC_US, k.to_f32() * 10.0, -30.0)
+        w.command(0, .Move { unit: id, to: sc_v2(k.to_f32() * 10.0, -19.0) })
+    }
+    for _ in 0..30 {
+        w.world.suppression[1] = 1.0
+        w.world.suppression[3] = 1.0
+        w.step()
+    }
+    let fresh = w.world.pos_z[0] + 30.0
+    let pinned = w.world.pos_z[1] + 30.0
+    assert fresh > 3.5 && pinned < fresh * 0.5 && pinned > fresh * 0.4
+    assert (w.world.pos_z[2] - w.world.pos_z[3]).abs() < 0.001
+
+    assert sc_shots_at(0.0) == 10 && sc_shots_at(1.0) == 7
+}
+
+test "blast suppresses with distance and reaches everyone inside it through the grid" {
+    let b = sc_battle(65, 9)
+    let near = sc_place(mut b, SC_DUMMY, SC_THEM, 2.0, 0.0).index.to_u64()
+    let far = sc_place(mut b, SC_DUMMY, SC_THEM, -9.0, 0.0).index.to_u64()
+    let outside = sc_place(mut b, SC_DUMMY, SC_THEM, 0.0, 14.0).index.to_u64()
+    let friend = sc_place(mut b, SC_DUMMY, SC_US, 0.0, -4.0).index.to_u64()
+    b.shots.push(Shot {
+        pos: bfcore.Vec3 { x: -3.5, y: 3.0, z: 0.0 }, vel: bfcore.Vec3 { x: 0.0, y: -120.0, z: 0.0 }, faction: 0
+        damage: 100.0, penetration: 500.0, blast_radius: 12.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age: 0
+    })
+    b.step()
+    assert b.shots.len() == 0
+    assert b.world.health[near] < 1000.0 && b.world.health[far] < 1000.0
+    assert b.world.suppression[near] > 0.0 && b.world.suppression[near] < 0.18
+    assert b.world.health[outside] == 1000.0 && b.world.health[friend] == 1000.0
+}
+
+/// Gives `b` one tech that `faction` has already finished.
+priv fn sc_finish_tech(mut b: Battle, faction: u64, armor_mult: f32, speed_mult: f32) {
+    let t = b.rts.add_tech(bfsim.TechDef {
+        name: "upgrade", costs: [], research_ticks: 1, prereq: .None
+        damage_mult: 1.0, armor_mult, speed_mult, income_mult: 1.0
+    })
+    b.rts.economies[faction].techs_done[t.index.to_u64()] = true
+}
+
+/// Damage one tank shell does to a target whose armor is multiplied by `armor_mult`.
+priv fn sc_damage_through(armor_mult: f32) -> f32 {
+    let b = sc_battle(65, 10)
+    sc_finish_tech(mut b, 1, armor_mult, 1.0)
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let slot = sc_place(mut b, SC_DUMMY, SC_THEM, 20.0, 0.0).index.to_u64()
+    while b.stats.hits == 0 { b.step() }
+    1000.0 - b.world.health[slot]
+}
+
+test "armor and speed techs thicken plates and quicken units of the faction that has them" {
+    // 40 penetration against a 40 plate, then a 50 one (ratio 0.8 lets 60% through), then 80.
+    assert sc_damage_through(1.0) == 40.0
+    assert (sc_damage_through(1.25) - 24.0).abs() < 0.01
+    assert sc_damage_through(2.0) == 0.0
+
+    let b = sc_battle(65, 11)
+    sc_finish_tech(mut b, 0, 1.0, 1.5)
+    let ours = sc_place(mut b, SC_WALKER, SC_US, -10.0, -30.0)
+    let theirs = sc_place(mut b, SC_WALKER, SC_THEM, 10.0, -30.0)
+    b.command(0, .Move { unit: ours, to: sc_v2(-10.0, -19.0) })
+    b.command(0, .Move { unit: theirs, to: sc_v2(10.0, -19.0) })
+    b.run(30)
+    let ratio = (b.world.pos_z[0] + 30.0) / (b.world.pos_z[1] + 30.0)
+    assert (ratio - 1.5).abs() < 0.02
+}
+
+test "a defensive unit gives up an attack-move past its leash; an explicit move re-anchors it" {
+    let b = sc_battle(65, 12)
+    let u = sc_place(mut b, SC_WALKER, SC_US, -30.0, 0.0)
+    b.command(0, .SetStance { unit: u, stance: .Defensive })
+    b.command(0, .AttackMove { unit: u, to: sc_v2(30.0, 0.0) })
+    let furthest: f32 = 0.0
+    for _ in 0..600 {
+        b.step()
+        furthest = std.f32.max(furthest, b.world.ground_position(0).dist(sc_v2(-30.0, 0.0)))
+    }
+    assert furthest > DEFENSIVE_LEASH - 1.0 && furthest < DEFENSIVE_LEASH + 1.0
+    assert b.world.order[0] == bfsim.Order.Idle && b.world.ground_position(0).dist(sc_v2(-30.0, 0.0)) < 1.0
+
+    // A plain move goes the whole way and the unit stays there.
+    b.command(600, .Move { unit: u, to: sc_v2(20.0, 0.0) })
+    b.run(600)
+    assert b.world.ground_position(0).dist(sc_v2(20.0, 0.0)) < 1.0
+    assert b.world.leash_anchor[0].dist(sc_v2(20.0, 0.0)) < 1.0
+
+    // Pushed off its post while idle, it walks back.
+    b.world.pos_x[0] = 0.0
+    b.run(300)
+    assert b.world.ground_position(0).dist(sc_v2(20.0, 0.0)) < 1.5
+
+    // Told to stop half-way, it holds there instead of returning.
+    b.command(b.world.tick, .Move { unit: u, to: sc_v2(-30.0, 0.0) })
+    b.run(200)
+    b.command(b.world.tick, .Stop { unit: u })
+    b.run(5)
+    let held = b.world.ground_position(0)
+    b.run(200)
+    assert held.dist(sc_v2(20.0, 0.0)) > DEFENSIVE_LEASH && b.world.ground_position(0) == held
+
+    // The same attack-move in the default stance crosses the map.
+    b.command(b.world.tick, .SetStance { unit: u, stance: .Aggressive })
+    b.command(b.world.tick, .AttackMove { unit: u, to: sc_v2(30.0, 0.0) })
+    b.run(700)
+    assert b.world.ground_position(0).dist(sc_v2(30.0, 0.0)) < 1.0
+}
+
+/// A structure that trains walkers for 5 supply each and grants 10; radius 3.
+priv fn sc_barracks(mut b: Battle) -> bfsim.StructureDefId {
+    b.rts.add_structure_def(bfsim.StructureDef {
+        name: "barracks", max_health: 100.0, build_ticks: 3, radius: 3.0, supply_grant: 10
+        costs: []
+        recipes: [bfsim.TrainRecipe { archetype: SC_WALKER, costs: [], train_ticks: 4, supply_cost: 5, prereq_tech: .None }]
+        prereq_tech: .None
+    })
+}
+
+test "shells and blasts destroy hostile structures and leave the owner's shells alone" {
+    let b = sc_battle(65, 13)
+    b.record_events = true
+    let def = sc_barracks(mut b)
+    let _ = b.rts.place_structure(1, def, sc_v2(0.0, 0.0), true)
+    let _ = b.rts.place_structure(1, def, sc_v2(0.0, 12.0), true)
+    let _ = b.rts.place_structure(0, def, sc_v2(0.0, -12.0), true)
+    let shell = Shot {
+        pos: bfcore.Vec3 { x: -20.0, y: 1.5, z: 0.0 }, vel: bfcore.Vec3 { x: 300.0, y: 0.0, z: 0.0 }, faction: 0
+        damage: 60.0, penetration: 1.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age: 0
+    }
+    // Its own side's shell flies straight through.
+    b.shots.push(Shot { faction: 1, ..shell })
+    b.run(3)
+    assert b.rts.structures[0].health == 100.0
+    b.shots.clear()
+    b.shots.push(shell)
+    b.run(3)
+    assert b.rts.structures[0].health == 40.0 && b.rts.structures[0].alive && b.shots.len() == 0
+    let cap = b.rts.economies[1].supply_cap
+    // A big blast at the first one finishes it and singes the second, but not our own.
+    b.shots.push(Shot { damage: 80.0, blast_radius: 10.0, ..shell })
+    b.run(3)
+    assert !b.rts.structures[0].alive && b.rts.economies[1].supply_cap == cap - 10
+    assert b.rts.structures[1].alive && b.rts.structures[1].health < 100.0
+    assert b.rts.structures[2].health == 100.0
+    let losses: u64 = 0
+    for e in b.take_events() {
+        if e is .Killed { .. } { losses += 1 }
+    }
+    assert losses == 1 && b.stats.kills == 0 && b.stats.hits == 0
+    // The ruin no longer stops shells.
+    b.shots.push(shell)
+    b.run(3)
+    assert b.shots.len() == 1
+}
+
+test "economy commands run from the log and a trained unit's supply comes back when it dies" {
+    let b = sc_battle(65, 14)
+    let def = sc_barracks(mut b)
+    let _ = b.rts.add_tech(bfsim.TechDef {
+        name: "drill", costs: [], research_ticks: 2, prereq: .None
+        damage_mult: 1.0, armor_mult: 1.0, speed_mult: 1.0, income_mult: 1.0
+    })
+    assert b.can_place_structure(0, def.index, sc_v2(0.0, 0.0)) && !b.can_place_structure(0, 9, sc_v2(0.0, 0.0))
+    b.command(0, .PlaceStructure { faction: 0, def_id: def.index, at: sc_v2(0.0, 0.0) })
+    b.command(0, .StartResearch { faction: 0, tech: 0 })
+    b.command(0, .StartResearch { faction: 0, tech: 0 })
+    b.command(0, .QueueTrain { faction: 0, structure: 0, recipe: 0 })
+    b.command(5, .SetRally { faction: 0, structure: 0, to: sc_v2(4.5, 10.0) })
+    b.command(5, .SetRally { faction: 1, structure: 0, to: sc_v2(0.0, 0.0) })
+    b.command(5, .QueueTrain { faction: 0, structure: 0, recipe: 0 })
+    b.run(5)
+    // Refused: the second research, and training at a building site.
+    assert b.stats.commands == 2 && b.stats.rejected == 2
+    assert b.rts.has_tech(0, bfsim.TechId { index: 0 }) && b.can_train(0, 0, 0) && !b.can_train(1, 0, 0)
+    b.run(120)
+    assert b.stats.commands == 5 && b.stats.rejected == 3
+    assert b.alive(0) == 1 && b.world.supply_cost[0] == 5 && b.rts.economies[0].supply_used == 5
+    assert b.world.ground_position(0).dist(sc_v2(4.5, 10.0)) < 1.0
+    let _ = sc_place(mut b, SC_TANK, SC_THEM, 25.0, 10.0)
+    b.run(60)
+    assert b.alive(0) == 0 && b.rts.economies[0].supply_used == 0
+}
+
+test "fog of war refreshes on its interval and decides what a faction sees" {
+    let b = sc_battle(97, 15)
+    b.config.fog_of_war = true
+    let _ = sc_place(mut b, SC_WALKER, SC_US, -40.0, 0.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_THEM, 40.0, 0.0)
+    b.step()
+    let theirs = sc_v2(40.0, 0.0)
+    assert !b.sees(0, 1, theirs) && b.sees(1, 1, theirs) && b.sees(std.u32.MAX, 1, theirs)
+    b.world.pos_x[0] = 20.0
+    b.run(3)
+    assert !b.sees(0, 1, theirs)
+    b.step()
+    assert b.sees(0, 1, theirs) && b.world.tick == 5
+    b.config.fog_of_war = false
+    b.world.pos_x[0] = -40.0
+    b.run(8)
+    assert b.sees(0, 1, theirs)
+}

@@ -1,0 +1,89 @@
+namespace bfcli
+
+priv fn args(text: str) -> Vec<str> { text.split(" ") }
+
+/// Minimal armed battle for testing sim, verify, capture, pick, inspect, catalog, and --set.
+priv fn tiny(seed: u64) -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let arm = r.add_armor("plate", bfsim.ArmorDef { front: 60.0, side: 30.0, rear: 15.0, top: 10.0 })
+    let gun = r.add_weapon("gun", bfsim.WeaponDef {
+        trajectory: .Direct, range: 50.0, min_range: 0.0, muzzle_speed: 180.0, cooldown_ticks: 20
+        damage: 25.0, penetration: 40.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let a0 = r.add_archetype("unit", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 100.0, speed: 4.0, reverse_speed: 2.0, turn_rate: 2.0, radius: 1.5
+        hull_height: 1.0, eye_height: 2.2, size: bfcore.Vec3 { x: 3.5, y: 2.4, z: 5.0 }, sight_range: 60.0
+        armor: arm, weapon: .Some(gun)
+    })
+    let f0 = r.add_faction("alpha", bfsim.FactionDef { alliance: 0 })
+    let f1 = r.add_faction("beta", bfsim.FactionDef { alliance: 1 })
+    let terrain = bfground.Terrain.flat(16, 16, 2.0, bfcore.Vec2 { x: -15.0, y: -15.0 }, 0.0)
+    let b = bfground.Battle.new(move r, move terrain, bforbital.OrbitalTheater.new(), seed, 0.1, bfground.Config.default())
+    let _ = b.spawn(a0, f0, bfcore.Vec2 { x: -6.0, y: 0.0 }, 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(a0, f1, bfcore.Vec2 { x: 6.0, y: 0.0 }, -1.57, bfsim.NO_SQUAD)
+    b
+}
+
+test "parses subcommands, flags, --set overrides, and defaults" {
+    let o1 = parse(args("sim"))?
+    assert o1.action == Action.Sim && o1.ticks == 1200 && o1.seed == 1 && !o1.json
+    let o2 = parse(args("sim --ticks 300 --metrics json --seed 9 --set sim.gravity=12.5"))?
+    assert o2.ticks == 300 && o2.seed == 9 && o2.json && o2.params.len() == 1
+    let o3 = parse(args("capture --tick 40 --cam top --size 160x120 --aov albedo,id --out /tmp/x --json"))?
+    assert o3.action == Action.Capture && o3.ticks == 40 && o3.width == 160 && o3.height == 120 && o3.aovs.len() == 2
+    let o4 = parse(args("pick --xy 80,60 --json"))?
+    assert o4.action == Action.Pick && o4.pick_x == 80 && o4.pick_y == 60
+    let o5 = parse(args("inspect --entity 0 --json"))?
+    assert o5.action == Action.Inspect && o5.entity_id == 0
+    let o6 = parse(args("catalog los"))?
+    assert o6.action == Action.Catalog && o6.query == "los"
+}
+
+test "refuses invalid flags and missing required arguments" {
+    assert (try parse([])).is_err()
+    assert (try parse(args("render"))).is_err()
+    assert (try parse(args("sim --ticks"))).is_err()
+    assert (try parse(args("sim --ticks many"))).is_err()
+    assert (try parse(args("sim --metrics yaml"))).is_err()
+    assert (try parse(args("pick"))).is_err()
+    assert (try parse(args("inspect"))).is_err()
+    assert (try parse(args("capture --aov bogus"))).is_err()
+}
+
+test "sim, verify, capture with golden diff, pick, inspect, and catalog run cleanly in MemFs" {
+    provide { std.sys.MemFs } {
+        let sim = execute(parse(args("sim --ticks 7 --metrics json --seed 4 --set weapon.gun.damage=40"))?, "tiny") { seed => tiny(seed) }
+        assert sim.1
+        let report = std.json.Cursor.new(sim.0)
+        assert report.field("ticks")?.as_u64()? == 7 && report.field("seed")?.as_u64()? == 4
+
+        let verdict = execute(parse(args("verify --ticks 20 --every 5"))?, "tiny") { seed => tiny(seed) }
+        assert verdict.1 && verdict.0.starts_with("tiny: deterministic over 20 ticks")
+
+        let cap1 = execute(parse(args("capture --tick 0 --size 96x64 --aov albedo,id --out /out/a --json"))?, "tiny") { seed => tiny(seed) }
+        assert cap1.1 && cap1.0.contains("\"ok\":true") && std.sys.Fs.exists("/out/a/albedo.png")?
+
+        let cap2 = execute(parse(args("capture --tick 0 --size 96x64 --aov albedo,id --out /out/b --golden /out/a --json"))?, "tiny") { seed => tiny(seed) }
+        assert cap2.1 && cap2.0.contains("\"golden_passed\":true")
+
+        let picked = execute(parse(args("pick --tick 0 --size 96x64 --xy 48,32 --json"))?, "tiny") { seed => tiny(seed) }
+        assert picked.1 && picked.0.contains("\"hit_kind\":")
+
+        let insp = execute(parse(args("inspect --tick 0 --entity 0 --json"))?, "tiny") { seed => tiny(seed) }
+        assert insp.1 && insp.0.contains("\"archetype\":\"unit\"")
+
+        let cat = execute(parse(args("catalog capture"))?, "tiny") { seed => tiny(seed) }
+        assert cat.1 && cat.0.contains("\"capture\"")
+    }
+}
+
+test "run prints the report and maps outcomes to exit codes" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Stdio.Capture } {
+            assert run(args("sim --ticks 3"), "tiny") { seed => tiny(seed) } == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.starts_with("tiny: 3 ticks in ")
+            assert run(args("explode"), "tiny") { seed => tiny(seed) } == 2
+        }
+    }
+}

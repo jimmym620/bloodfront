@@ -1,0 +1,309 @@
+namespace skirmish_demo
+
+// Phase 2 engine showcase scenario: rectangular 80 x 64 battlefield with twin ridges,
+// central bastion obstacles, rubble cover zones, five distinct data-driven unit archetypes,
+// styled factions, orbital bombardments, drop-pod reinforcements, and active combat, over a
+// small economy: two resources, a base and a factory per side, two techs, a contested capture
+// point and an ore field.
+
+pub const NAME: str = "skirmish_demo"
+pub const DT: f32 = 1.0 / 30.0
+
+pub const WIDTH: u64 = 80
+pub const DEPTH: u64 = 64
+pub const CELL: f32 = 2.0
+pub const HALF_X: f32 = 79.0
+pub const HALF_Z: f32 = 63.0
+
+pub const VANGUARD: bfsim.FactionId = bfsim.FactionId { index: 0 }
+pub const COALITION: bfsim.FactionId = bfsim.FactionId { index: 1 }
+
+pub const HEAVY_ARMOR: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 0 }
+pub const RECON_SCOUT: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 1 }
+pub const ASSAULT_SQUAD: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 2 }
+pub const ARTILLERY: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 3 }
+pub const ORBITAL_AA: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 4 }
+
+pub const SLOT_BARRAGE: u32 = 0
+pub const SLOT_POD: u32 = 1
+pub const VANGUARD_SHIP: u32 = 0
+pub const COALITION_SHIP: u32 = 1
+
+pub const CREDITS: u32 = 0
+pub const ALLOYS: u32 = 1
+
+pub const COMMAND_BASE: bfsim.StructureDefId = bfsim.StructureDefId { index: 0 }
+pub const VEHICLE_FACTORY: bfsim.StructureDefId = bfsim.StructureDefId { index: 1 }
+
+pub const COMPOSITE_PLATING: bfsim.TechId = bfsim.TechId { index: 0 }
+pub const OVERCHARGED_BARRELS: bfsim.TechId = bfsim.TechId { index: 1 }
+
+/// Structures by index, in the order the opening commands build them.
+pub const VANGUARD_BASE: u32 = 0
+pub const COALITION_BASE: u32 = 1
+pub const VANGUARD_FACTORY: u32 = 2
+pub const COALITION_FACTORY: u32 = 3
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+pub fn registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let heavy_plate = r.add_armor("heavy composite", bfsim.ArmorDef { front: 130.0, side: 65.0, rear: 30.0, top: 22.0 })
+    let scout_plate = r.add_armor("light alloy", bfsim.ArmorDef { front: 32.0, side: 18.0, rear: 12.0, top: 10.0 })
+    let light_plate = r.add_armor("carrier plate", bfsim.ArmorDef { front: 24.0, side: 14.0, rear: 10.0, top: 8.0 })
+    let infantry_kit = r.add_armor("tactical rig", bfsim.ArmorDef { front: 4.0, side: 3.0, rear: 3.0, top: 3.0 })
+
+    let rail_cannon = r.add_weapon("HV cannon", bfsim.WeaponDef {
+        trajectory: .Direct, range: 82.0, min_range: 0.0, muzzle_speed: 235.0, cooldown_ticks: 68
+        damage: 92.0, penetration: 105.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.012, orbit_damage: 0.0
+    })
+    let autocannon = r.add_weapon("autocannon", bfsim.WeaponDef {
+        trajectory: .Direct, range: 54.0, min_range: 0.0, muzzle_speed: 260.0, cooldown_ticks: 24
+        damage: 22.0, penetration: 34.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.018, orbit_damage: 0.0
+    })
+    let carbine = r.add_weapon("pulse rifle", bfsim.WeaponDef {
+        trajectory: .Direct, range: 44.0, min_range: 0.0, muzzle_speed: 300.0, cooldown_ticks: 18
+        damage: 7.0, penetration: 5.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.02, orbit_damage: 0.0
+    })
+    let howitzer = r.add_weapon("heavy mortar", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 112.0, min_range: 18.0, muzzle_speed: 42.0, cooldown_ticks: 105
+        damage: 78.0, penetration: 32.0, blast_radius: 6.5, crater_radius: 3.8, crater_depth: 1.4
+        dispersion: 0.016, orbit_damage: 0.0
+    })
+    let ion_array = r.add_weapon("ion array", bfsim.WeaponDef {
+        trajectory: .Direct, range: 1.0, min_range: 0.0, muzzle_speed: 1.0, cooldown_ticks: 85
+        damage: 0.0, penetration: 0.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 42.0
+    })
+
+    let _ = r.add_archetype("Vanguard MBT", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 260.0, speed: 5.2, reverse_speed: 2.6, turn_rate: 1.25, radius: 1.9
+        hull_height: 1.0, eye_height: 2.4, size: v3(3.4, 2.4, 5.8), sight_range: 52.0
+        armor: heavy_plate, weapon: .Some(rail_cannon)
+    })
+    let _ = r.add_archetype("Recon Striker", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 120.0, speed: 9.2, reverse_speed: 4.5, turn_rate: 2.4, radius: 1.4
+        hull_height: 0.85, eye_height: 2.0, size: v3(2.4, 1.8, 4.2), sight_range: 64.0
+        armor: scout_plate, weapon: .Some(autocannon)
+    })
+    let _ = r.add_archetype("Assault Trooper", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 34.0, speed: 3.4, reverse_speed: 0.0, turn_rate: 6.5, radius: 0.55
+        hull_height: 0.9, eye_height: 1.7, size: v3(0.9, 1.8, 0.9), sight_range: 38.0
+        armor: infantry_kit, weapon: .Some(carbine)
+    })
+    let _ = r.add_archetype("Siege Mortar", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 135.0, speed: 3.8, reverse_speed: 1.8, turn_rate: 1.0, radius: 1.7
+        hull_height: 0.95, eye_height: 2.1, size: v3(3.0, 2.1, 4.8), sight_range: 32.0
+        armor: light_plate, weapon: .Some(howitzer)
+    })
+    let _ = r.add_archetype("Orbital Battery", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 170.0, speed: 0.0, reverse_speed: 0.0, turn_rate: 0.0, radius: 2.2
+        hull_height: 1.2, eye_height: 3.2, size: v3(3.8, 3.2, 3.8), sight_range: 0.0
+        armor: light_plate, weapon: .Some(ion_array)
+    })
+
+    let _ = r.add_faction("vanguard", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("coalition", bfsim.FactionDef { alliance: 1 })
+    r
+}
+
+pub fn visuals() -> bfrender.VisualRegistry {
+    let vr = bfrender.VisualRegistry.new()
+    vr.set_archetype(HEAVY_ARMOR, bfrender.ArchetypeStyle { mesh: .TrackedArmor, scale_bias: v3(1.0, 1.0, 1.0) })
+    vr.set_archetype(RECON_SCOUT, bfrender.ArchetypeStyle { mesh: .ScoutVehicle, scale_bias: v3(1.0, 1.0, 1.0) })
+    vr.set_archetype(ASSAULT_SQUAD, bfrender.ArchetypeStyle { mesh: .SquadTrooper, scale_bias: v3(1.0, 1.0, 1.0) })
+    vr.set_archetype(ARTILLERY, bfrender.ArchetypeStyle { mesh: .ArtilleryCarrier, scale_bias: v3(1.0, 1.0, 1.0) })
+    vr.set_archetype(ORBITAL_AA, bfrender.ArchetypeStyle { mesh: .Emplacement, scale_bias: v3(1.0, 1.0, 1.0) })
+    vr.set_faction(VANGUARD, bfrender.FactionStyle {
+        primary: bfrender.Rgb.new(0.16, 0.52, 0.76)
+        secondary: bfrender.Rgb.new(0.28, 0.70, 0.90)
+        accent: bfrender.Rgb.new(0.55, 0.95, 1.0)
+    })
+    vr.set_faction(COALITION, bfrender.FactionStyle {
+        primary: bfrender.Rgb.new(0.76, 0.24, 0.16)
+        secondary: bfrender.Rgb.new(0.92, 0.40, 0.24)
+        accent: bfrender.Rgb.new(1.0, 0.74, 0.36)
+    })
+    vr
+}
+
+pub fn ability_metas() -> Vec<bfui.AbilityMeta> {
+    [
+        bfui.AbilityMeta { asset: VANGUARD_SHIP, slot: SLOT_BARRAGE, label: "KINETIC BARRAGE", hotkey: "1" }
+        bfui.AbilityMeta { asset: VANGUARD_SHIP, slot: SLOT_POD, label: "DROP POD SQUAD", hotkey: "2" }
+        bfui.AbilityMeta { asset: COALITION_SHIP, slot: SLOT_BARRAGE, label: "ORBITAL LANCE", hotkey: "1" }
+        bfui.AbilityMeta { asset: COALITION_SHIP, slot: SLOT_POD, label: "SHOCK POD", hotkey: "2" }
+    ]
+}
+
+priv fn bump(d: f32, half_width: f32) -> f32 {
+    let q = d / half_width
+    let t = std.f32.max(0.0, 1.0 - q * q)
+    t * t
+}
+
+/// Rectangular 80x64 valley flanked by twin sculpted defilade ridges, northern overlook knoll,
+/// three bastion bunkers, and infantry rubble cover patches.
+pub fn terrain() -> bfground.Terrain {
+    let t = bfground.Terrain.flat(WIDTH, DEPTH, CELL, v2(0.0 - HALF_X, 0.0 - HALF_Z), 0.0)
+    for iz in 0..DEPTH {
+        let z = t.world_z(iz)
+        let saddle = bump(z - 22.0, 11.0) + bump(z + 22.0, 11.0)
+        let ridge_h = 11.8 * (1.0 - 0.52 * saddle)
+        for ix in 0..WIDTH {
+            let x = t.world_x(ix)
+            let twin_ridges = ridge_h * bump(x.abs() - 36.0, 20.0)
+            let north_knoll = 6.2 * bump(x, 16.0) * bump(z + 44.0, 14.0)
+            let south_berm = 3.8 * bump(x - 4.0, 14.0) * bump(z - 42.0, 12.0)
+            t.set_height(ix, iz, twin_ridges + north_knoll + south_berm)
+            if (x.abs() <= 10.0 && z >= 8.0 && z <= 18.0) || (x.abs() <= 10.0 && z >= -20.0 && z <= -10.0) {
+                t.set_cover(ix, iz, 55)
+            }
+        }
+    }
+    t.max_climb = 2.6
+    // Central valley fortifications
+    t.add_obstacle(bfcore.Aabb { min: v3(-4.5, 0.0, -5.0), max: v3(4.5, 4.2, 5.0) })
+    t.add_obstacle(bfcore.Aabb { min: v3(-16.0, 0.0, -28.0), max: v3(-10.0, 3.2, -22.0) })
+    t.add_obstacle(bfcore.Aabb { min: v3(10.0, 0.0, 22.0), max: v3(16.0, 3.2, 28.0) })
+    let _ = t.take_dirty()
+    t
+}
+
+pub fn theater() -> bforbital.OrbitalTheater {
+    let t = bforbital.OrbitalTheater.new()
+    let barrage = t.add_support(bforbital.SupportDef {
+        payload: .Strike {
+            damage: 420.0, penetration: 320.0, blast_radius: 10.0, crater_radius: 7.2, crater_depth: 4.2
+            altitude: 420.0, fall_speed: 240.0
+        }
+        delay_ticks: 45, cooldown_ticks: 360, min_dominance: 0.50
+    })
+    let pod = t.add_support(bforbital.SupportDef {
+        payload: .DropPod { archetype: ASSAULT_SQUAD.index, count: 4, altitude: 340.0, fall_speed: 95.0 }
+        delay_ticks: 25, cooldown_ticks: 260, min_dominance: 0.0
+    })
+    let west = t.add_asset(VANGUARD.index, 640.0, 2.0, [barrage, pod])
+    let _ = t.add_asset(COALITION.index, 460.0, 1.0, [barrage, pod])
+    t.set_withdrawal(west, 0.45, 420)
+    t
+}
+
+priv fn price(credits: f32, alloys: f32) -> Vec<bfsim.ResourceCost> {
+    [bfsim.ResourceCost { resource: CREDITS, amount: credits }, bfsim.ResourceCost { resource: ALLOYS, amount: alloys }]
+}
+
+/// Resources, techs, buildings with what they train, the central capture point and the ore
+/// field. Also the template a saved battle of this scenario is loaded with.
+pub fn economy() -> bfsim.RtsState {
+    let r = bfsim.RtsState.new(2)
+    let _ = r.add_resource("Credits", 1200.0, 5000.0)
+    let _ = r.add_resource("Alloys", 400.0, 2000.0)
+
+    let _ = r.add_tech(bfsim.TechDef {
+        name: "Composite Plating", costs: price(150.0, 100.0), research_ticks: 600, prereq: .None
+        damage_mult: 1.0, armor_mult: 1.15, speed_mult: 1.0, income_mult: 1.0
+    })
+    let _ = r.add_tech(bfsim.TechDef {
+        name: "Overcharged Barrels", costs: price(200.0, 80.0), research_ticks: 600, prereq: .None
+        damage_mult: 1.15, armor_mult: 1.0, speed_mult: 1.0, income_mult: 1.0
+    })
+
+    let _ = r.add_structure_def(bfsim.StructureDef {
+        name: "Command Base", max_health: 2400.0, build_ticks: 90, radius: 5.0, supply_grant: 20
+        costs: price(400.0, 0.0), prereq_tech: .None
+        recipes: [
+            bfsim.TrainRecipe { archetype: ASSAULT_SQUAD, costs: price(50.0, 0.0), train_ticks: 90, supply_cost: 1, prereq_tech: .None }
+            bfsim.TrainRecipe { archetype: RECON_SCOUT, costs: price(110.0, 10.0), train_ticks: 150, supply_cost: 2, prereq_tech: .None }
+        ]
+    })
+    let _ = r.add_structure_def(bfsim.StructureDef {
+        name: "Vehicle Factory", max_health: 1500.0, build_ticks: 150, radius: 4.0, supply_grant: 10
+        costs: price(300.0, 100.0), prereq_tech: .None
+        recipes: [
+            bfsim.TrainRecipe { archetype: HEAVY_ARMOR, costs: price(240.0, 60.0), train_ticks: 300, supply_cost: 4, prereq_tech: .None }
+            bfsim.TrainRecipe { archetype: ARTILLERY, costs: price(200.0, 50.0), train_ticks: 270, supply_cost: 3, prereq_tech: .None }
+        ]
+    })
+
+    // The bastion fills the middle of the zone, so holding it means fighting around the walls.
+    let _ = r.add_capture_point(bfsim.CapturePoint {
+        pos: v2(0.0, 0.0), radius: 16.0, owner: .None, progress: 0.0
+        capturing_faction: .None, capture_rate_per_sec: 0.2, resource: CREDITS, income_per_sec: 8.0, vp_per_sec: 1.0
+    })
+    let _ = r.add_resource_node(bfsim.ResourceNode {
+        pos: v2(0.0, -28.0), radius: 12.0, resource: ALLOYS, remaining: 3000.0, harvest_per_sec: 2.5
+    })
+    r
+}
+
+pub fn build(seed: u64) -> bfground.Battle {
+    let b = bfground.Battle.new(registry(), terrain(), theater(), seed, DT, bfground.Config.default())
+    b.rts = economy()
+    let east_facing = std.f32.PI * 0.5
+    let west_facing = 0.0 - std.f32.PI * 0.5
+
+    // Vanguard forces (west ridge hull-down + scouts + infantry + artillery + AA)
+    let v_lanes: [f32; 4] = [-38.0, -10.0, 10.0, 38.0]
+    let v_tanks: Vec<bfcore.EntityId> = []
+    for z in v_lanes {
+        v_tanks.push(b.spawn(HEAVY_ARMOR, VANGUARD, v2(-39.0, z), east_facing, bfsim.NO_SQUAD))
+    }
+    let v_scout1 = b.spawn(RECON_SCOUT, VANGUARD, v2(-24.0, -24.0), east_facing, bfsim.NO_SQUAD)
+    let v_scout2 = b.spawn(RECON_SCOUT, VANGUARD, v2(-24.0, 24.0), east_facing, bfsim.NO_SQUAD)
+    let _ = b.spawn(ARTILLERY, VANGUARD, v2(-58.0, -4.0), east_facing, bfsim.NO_SQUAD)
+    let _ = b.spawn(ORBITAL_AA, VANGUARD, v2(-64.0, -26.0), east_facing, bfsim.NO_SQUAD)
+    let v_squad = b.world.new_squad()
+    for k in 0u32..5 {
+        let spot = v2(-7.0, 13.0).add(bfground.formation_offset(k, 5, 2.0))
+        let _ = b.spawn(ASSAULT_SQUAD, VANGUARD, spot, east_facing, v_squad)
+    }
+
+    // Coalition forces (east ridge + flanking strikers + assault squad + artillery + AA)
+    let c_tanks: Vec<bfcore.EntityId> = []
+    for z in v_lanes {
+        c_tanks.push(b.spawn(HEAVY_ARMOR, COALITION, v2(48.0, z * 0.85), west_facing, bfsim.NO_SQUAD))
+    }
+    let c_scout1 = b.spawn(RECON_SCOUT, COALITION, v2(34.0, -22.0), west_facing, bfsim.NO_SQUAD)
+    let c_scout2 = b.spawn(RECON_SCOUT, COALITION, v2(34.0, 22.0), west_facing, bfsim.NO_SQUAD)
+    let _ = b.spawn(ARTILLERY, COALITION, v2(60.0, 6.0), west_facing, bfsim.NO_SQUAD)
+    let _ = b.spawn(ORBITAL_AA, COALITION, v2(64.0, 26.0), west_facing, bfsim.NO_SQUAD)
+    let c_squad = b.world.new_squad()
+    let c_leader = b.spawn(ASSAULT_SQUAD, COALITION, v2(44.0, -14.0), west_facing, c_squad)
+    for k in 1u32..5 {
+        let spot = v2(44.0, -14.0).add(bfground.formation_offset(k, 5, 2.0))
+        let _ = b.spawn(ASSAULT_SQUAD, COALITION, spot, west_facing, c_squad)
+    }
+
+    // Each side opens by paying for its base and factory, then puts them to work. These are
+    // ordinary commands, so they replay like any player's.
+    b.command(0, .PlaceStructure { faction: VANGUARD.index, def_id: COMMAND_BASE.index, at: v2(-68.0, 12.0) })
+    b.command(0, .PlaceStructure { faction: COALITION.index, def_id: COMMAND_BASE.index, at: v2(66.0, -10.0) })
+    b.command(0, .PlaceStructure { faction: VANGUARD.index, def_id: VEHICLE_FACTORY.index, at: v2(-66.0, 38.0) })
+    b.command(0, .PlaceStructure { faction: COALITION.index, def_id: VEHICLE_FACTORY.index, at: v2(66.0, -38.0) })
+    b.command(100, .QueueTrain { faction: VANGUARD.index, structure: VANGUARD_BASE, recipe: 0 })
+    b.command(100, .QueueTrain { faction: COALITION.index, structure: COALITION_BASE, recipe: 0 })
+    b.command(130, .StartResearch { faction: VANGUARD.index, tech: OVERCHARGED_BARRELS.index })
+    b.command(130, .StartResearch { faction: COALITION.index, tech: COMPOSITE_PLATING.index })
+    b.command(160, .QueueTrain { faction: VANGUARD.index, structure: VANGUARD_FACTORY, recipe: 1 })
+    b.command(160, .QueueTrain { faction: COALITION.index, structure: COALITION_FACTORY, recipe: 0 })
+
+    // Opening tactical choreography (players can override any Vanguard unit live at any time!)
+    b.command(12, .AttackMove { unit: v_scout1, to: v2(-4.0, -18.0) })
+    b.command(14, .AttackMove { unit: v_scout2, to: v2(-2.0, 22.0) })
+    b.command(18, .AttackMove { unit: c_scout1, to: v2(6.0, -18.0) })
+    b.command(20, .AttackMove { unit: c_scout2, to: v2(8.0, 20.0) })
+    for k in 0u64..4 {
+        b.command(24 + k * 12, .AttackMove { unit: c_tanks[k], to: v2(-8.0, v_lanes[k] * 0.75) })
+    }
+    b.command(36, .AttackMove { unit: c_leader, to: v2(6.0, -14.0) })
+    b.command(70, .CallSupport { faction: VANGUARD.index, asset: VANGUARD_SHIP, slot: SLOT_BARRAGE, at: v2(60.0, 6.0) })
+    b.command(110, .CallSupport { faction: VANGUARD.index, asset: VANGUARD_SHIP, slot: SLOT_POD, at: v2(-12.0, -14.0) })
+    b.command(340, .AttackMove { unit: v_tanks[1], to: v2(-22.0, -8.0) })
+    b.command(340, .AttackMove { unit: v_tanks[2], to: v2(-22.0, 8.0) })
+    b
+}

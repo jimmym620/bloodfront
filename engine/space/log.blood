@@ -1,0 +1,129 @@
+namespace bfspace
+
+// Deterministic tick-stamped command log with canonical binary encode/decode for space battles.
+
+@derive(Copy, Eq, Show)
+pub struct StampedSpaceCommand {
+    pub tick: u64
+    pub command: SpaceCommand
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadSpaceReplay { pub at: u64 }
+
+pub struct SpaceCommandLog {
+    pub entries: Vec<StampedSpaceCommand>
+    priv cursor: u64
+}
+
+pub fn SpaceCommandLog.new() -> SpaceCommandLog { SpaceCommandLog { entries: [], cursor: 0 } }
+
+pub fn SpaceCommandLog.push(mut log: SpaceCommandLog, tick: u64, command: SpaceCommand) {
+    log.entries.push(StampedSpaceCommand { tick, command })
+    loop (i: u64 = log.entries.len() - 1) {
+        if i == log.cursor || log.entries[i - 1].tick <= tick { break }
+        log.entries.swap(i - 1, i)
+        continue(i - 1)
+    }
+}
+
+pub fn SpaceCommandLog.next_due(mut log: SpaceCommandLog, tick: u64) -> Option<SpaceCommand> {
+    if log.cursor < log.entries.len() && log.entries[log.cursor].tick <= tick {
+        log.cursor += 1
+        .Some(log.entries[log.cursor - 1].command)
+    } else {
+        .None
+    }
+}
+
+pub fn SpaceCommandLog.rewind(mut log: SpaceCommandLog) { log.cursor = 0 }
+
+priv fn sp_push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+
+pub fn SpaceCommandLog.encode(log: SpaceCommandLog) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + log.entries.len() * 32)
+    out.push_u64_le(log.entries.len())
+    for e in log.entries {
+        out.push_u64_le(e.tick)
+        match e.command {
+            .Move { ship, to } => {
+                out.push_byte(0u8)
+                out.push_u64_le(ship.raw())
+                sp_push_f32(mut out, to.x)
+                sp_push_f32(mut out, to.y)
+                sp_push_f32(mut out, to.z)
+            },
+            .Attack { ship, target, focus_hardpoint } => {
+                out.push_byte(1u8)
+                out.push_u64_le(ship.raw())
+                out.push_u64_le(target.raw())
+                if focus_hardpoint is .Some(hp) {
+                    out.push_byte(1u8)
+                    out.push_u32_le(hp)
+                } else {
+                    out.push_byte(0u8)
+                }
+            },
+            .Hold { ship } => {
+                out.push_byte(2u8)
+                out.push_u64_le(ship.raw())
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct SpReader { at: u64 }
+
+priv fn SpReader.u8(mut r: SpReader, b: [u8]) -> u8 fails { BadSpaceReplay } {
+    if r.at + 1 > b.len() { fail BadSpaceReplay { at: r.at } }
+    r.at += 1
+    b[r.at - 1]
+}
+priv fn SpReader.u32(mut r: SpReader, b: [u8]) -> u32 fails { BadSpaceReplay } {
+    if r.at + 4 > b.len() { fail BadSpaceReplay { at: r.at } }
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4)
+}
+priv fn SpReader.u64(mut r: SpReader, b: [u8]) -> u64 fails { BadSpaceReplay } {
+    if r.at + 8 > b.len() { fail BadSpaceReplay { at: r.at } }
+    r.at += 8
+    std.bytes.load_u64_le(b, r.at - 8)
+}
+priv fn SpReader.f32(mut r: SpReader, b: [u8]) -> f32 fails { BadSpaceReplay } {
+    std.f32.from_bits(r.u32(b)?)
+}
+
+pub fn SpaceCommandLog.decode(bytes: [u8]) -> SpaceCommandLog fails { BadSpaceReplay } {
+    let r = SpReader { at: 0 }
+    let count = r.u64(bytes)?
+    let log = SpaceCommandLog.new()
+    let last_tick: u64 = 0
+    for _ in 0..count {
+        let tick = r.u64(bytes)?
+        if tick < last_tick { fail BadSpaceReplay { at: r.at } }
+        last_tick = tick
+        let tag = r.u8(bytes)?
+        let cmd = if tag == 0u8 {
+            let ship = bfcore.EntityId.from_raw(r.u64(bytes)?)
+            let x = r.f32(bytes)?
+            let y = r.f32(bytes)?
+            let z = r.f32(bytes)?
+            SpaceCommand.Move { ship, to: bfcore.Vec3 { x, y, z } }
+        } else if tag == 1u8 {
+            let ship = bfcore.EntityId.from_raw(r.u64(bytes)?)
+            let target = bfcore.EntityId.from_raw(r.u64(bytes)?)
+            let has_hp = r.u8(bytes)? != 0u8
+            let hp: Option<u32> = if has_hp { .Some(r.u32(bytes)?) } else { .None }
+            SpaceCommand.Attack { ship, target, focus_hardpoint: hp }
+        } else if tag == 2u8 {
+            SpaceCommand.Hold { ship: bfcore.EntityId.from_raw(r.u64(bytes)?) }
+        } else {
+            fail BadSpaceReplay { at: r.at - 1 }
+        }
+        log.entries.push(StampedSpaceCommand { tick, command: cmd })
+    }
+    if r.at != bytes.len() { fail BadSpaceReplay { at: r.at } }
+    log
+}

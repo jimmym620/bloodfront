@@ -1,0 +1,111 @@
+namespace bfcore
+
+test "rng matches the splitmix64 reference and repeats per seed" {
+    let r = Rng.new(0)
+    assert r.next_u64() == 0xe220_a839_7b1d_cdaf
+    let a = Rng.new(7)
+    let b = Rng.new(7)
+    for _ in 0..1000 {
+        let x = a.range_f32(-2.0, 3.0)
+        assert x == b.range_f32(-2.0, 3.0)
+        assert x >= -2.0 && x < 3.0
+    }
+}
+
+test "hash is order sensitive" {
+    assert mix_u64(mix_u64(FNV_OFFSET, 1), 2) != mix_u64(mix_u64(FNV_OFFSET, 2), 1)
+    assert mix_f32(FNV_OFFSET, 0.0) != mix_f32(FNV_OFFSET, -0.0)
+}
+
+test "turning takes the short way and never overshoots" {
+    assert turn_toward(0.0, 1.0, 0.25) == 0.25
+    assert turn_toward(0.0, 0.1, 0.25) == 0.1
+    let across = turn_toward(3.0, -3.0, 0.1)
+    assert across > 3.0 && across < std.f32.PI
+}
+
+test "vector math" {
+    let v = Vec2 { x: 3.0, y: 4.0 }
+    assert v.len() == 5.0
+    assert v.sub(v).len() == 0.0
+    let w = Vec3 { x: 1.0, y: 2.0, z: 2.0 }
+    assert w.len() == 3.0
+}
+
+test "rotation and yaw agree on the forward convention" {
+    let f = forward(0.5)
+    assert (yaw_of(f) - 0.5).abs() < 0.00001
+    let r = Vec2 { x: 0.0, y: 2.0 }.rotated(0.5)
+    assert (r.x - f.x * 2.0).abs() < 0.00001 && (r.y - f.y * 2.0).abs() < 0.00001
+    let right = Vec2 { x: 1.0, y: 0.0 }.rotated(0.0)
+    assert right.x == 1.0 && right.y == 0.0
+    assert Vec2 { x: 0.0, y: 0.0 }.normalized().len() == 0.0
+}
+
+test "segment against box" {
+    let b = Aabb { min: Vec3 { x: -1.0, y: 0.0, z: -1.0 }, max: Vec3 { x: 1.0, y: 2.0, z: 1.0 } }
+    let hit = b.segment_hit(Vec3 { x: -3.0, y: 1.0, z: 0.0 }, Vec3 { x: 3.0, y: 1.0, z: 0.0 })
+    assert (hit ?? 9.0) > 0.33 && (hit ?? 9.0) < 0.34
+    assert b.segment_hit(Vec3 { x: -3.0, y: 3.0, z: 0.0 }, Vec3 { x: 3.0, y: 3.0, z: 0.0 }).is_none()
+    assert b.segment_hit(Vec3 { x: -3.0, y: 1.0, z: 0.0 }, Vec3 { x: -2.0, y: 1.0, z: 0.0 }).is_none()
+    assert b.segment_hit(Vec3 { x: 0.0, y: 9.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }).is_some()
+    assert b.contains(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+}
+
+test "handles go stale when their slot is reused" {
+    let s = Slots.new()
+    let a = s.alloc()
+    let b = s.alloc()
+    assert s.live_count() == 2 && s.is_live(a) && s.is_live(b)
+    assert EntityId.from_raw(b.raw()) == b
+    assert s.release(a)
+    assert !s.release(a) && !s.is_live(a)
+    let c = s.alloc()
+    assert c.index == a.index && c.generation == a.generation + 1
+    assert !s.is_live(a) && s.is_live(c) && s.capacity() == 2
+    assert s.id_at(0) == c
+    assert !s.is_live(EntityId.none()) && EntityId.none().is_none()
+}
+
+test "rng stays uniform for any tape-chosen seed" (seed: u64, mut t: std.Tape) {
+    let r = Rng.new(t.pick_any())
+    let sum: f32 = 0.0
+    for _ in 0..2000 {
+        let x = r.next_f32()
+        assert x >= 0.0 && x < 1.0
+        sum += x
+    }
+    assert sum > 900.0 && sum < 1100.0
+}
+
+test "quat yaw matches forward convention and slerp preserves unit length" {
+    let q = Quat.from_yaw(std.f32.PI * 0.5)
+    let r = q.rotate(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert (r.x - 1.0).abs() < 0.0001 && r.y.abs() < 0.0001 && r.z.abs() < 0.0001
+    let m = q.to_mat4()
+    let rm = m.transform_vec(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert rm.sub(r).len() < 0.0001
+    let mid = Quat.slerp(Quat.identity(), q, 0.5)
+    assert (mid.norm_sq() - 1.0).abs() < 0.0001
+}
+
+test "mat4 perspective look_at inverse and unproject roundtrip" {
+    let eye = Vec3 { x: 20.0, y: 30.0, z: 40.0 }
+    let target = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    let vp = Mat4.perspective_zo(0.75, 16.0 / 9.0, 0.5, 500.0).mul(Mat4.look_at(eye, target, Vec3 { x: 0.0, y: 1.0, z: 0.0 }))
+    let .Some(inv) = vp.inverse() else { assert false; return }
+    let id = vp.mul(inv)
+    assert (id.m[0] - 1.0).abs() < 0.001 && (id.m[5] - 1.0).abs() < 0.001 && (id.m[10] - 1.0).abs() < 0.001 && (id.m[15] - 1.0).abs() < 0.001
+    let ray = unproject_ray(inv, 0.0, 0.0)
+    let to_target = target.sub(eye).normalized()
+    assert ray.1.dot(to_target) > 0.999
+}
+
+test "quat rotation preserves vector length for any tape angle" (seed: u64, mut t: std.Tape) {
+    let raw = t.pick(628)
+    let angle = (raw.to_f32() - 314.0) * 0.01
+    let q = Quat.from_axis_angle(Vec3 { x: 1.0, y: 2.0, z: -1.0 }, angle)
+    let v = Vec3 { x: 3.0, y: -4.0, z: 5.0 }
+    let rv = q.rotate(v)
+    assert (rv.len() - v.len()).abs() < 0.001
+}

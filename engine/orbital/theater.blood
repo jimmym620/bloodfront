@@ -1,0 +1,457 @@
+namespace bforbital
+
+// The contract between a ground battle and whatever is overhead. Scenario configs fill it
+// today; a live space layer can drive the same struct later. Nothing here knows what the
+// assets or payloads are called: games register them.
+
+/// What a support call delivers to the ground.
+@derive(Copy, Eq, Show)
+pub enum Payload {
+    /// A projectile released straight down from `altitude` metres above the target point.
+    Strike {
+        damage: f32
+        penetration: f32
+        blast_radius: f32
+        crater_radius: f32
+        crater_depth: f32
+        altitude: f32
+        fall_speed: f32
+    }
+    /// A pod that falls from `altitude` and lands `count` units of ground archetype `archetype`.
+    DropPod { archetype: u32, count: u32, altitude: f32, fall_speed: f32 }
+}
+
+@derive(Copy)
+pub struct SupportDef {
+    pub payload: Payload
+    /// Ticks between a call being accepted and the payload being released.
+    pub delay_ticks: u32
+    /// Ticks after a call before the same slot accepts another.
+    pub cooldown_ticks: u32
+    /// Share of orbital dominance (0 to 1) the caller's faction must hold.
+    pub min_dominance: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SupportId { pub index: u32 }
+
+/// One support the asset carries, and the first tick it may be called again.
+@derive(Copy)
+pub struct Slot {
+    pub support: SupportId
+    pub ready_tick: u64
+}
+
+/// Something in orbit: it carries support slots, counts toward its faction's dominance and
+/// can be damaged from the ground.
+pub struct Asset {
+    pub faction: u32
+    pub max_health: f32
+    pub health: f32
+    /// Weight of this asset in the dominance share.
+    pub strength: f32
+    /// Health fraction at or below which the asset breaks orbit.
+    pub withdraw_at: f32
+    /// Ticks a withdrawn asset stays away.
+    pub withdraw_ticks: u32
+    /// While `tick < away_until` the asset is off station: no dominance, no calls, no target.
+    pub away_until: u64
+    pub slots: Vec<Slot>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// No such asset or slot, or the asset belongs to another faction.
+    Unknown
+    /// The target point is not finite.
+    BadTarget
+    Destroyed
+    /// The asset has been driven off station for now.
+    Withdrawn
+    Cooldown
+    /// The faction holds too little of the orbit for this support.
+    Contested
+}
+
+/// A payload arriving over the battlefield this tick.
+@derive(Copy, Eq, Show)
+pub struct Release {
+    pub faction: u32
+    pub payload: Payload
+    pub at: bfcore.Vec2
+}
+
+@derive(Copy)
+priv struct Pending {
+    release_tick: u64
+    release: Release
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReturnFire {
+    /// The asset was not on station, so nothing was hit.
+    Missed
+    Damaged
+    /// The hit drove the asset off station.
+    Withdrew
+    Destroyed
+}
+
+pub struct OrbitalTheater {
+    pub supports: Vec<SupportDef>
+    pub assets: Vec<Asset>
+    priv pending: Vec<Pending>
+}
+
+pub fn OrbitalTheater.new() -> OrbitalTheater {
+    OrbitalTheater { supports: [], assets: [], pending: [] }
+}
+
+pub fn OrbitalTheater.add_support(mut t: OrbitalTheater, def: SupportDef) -> SupportId {
+    t.supports.push(def)
+    SupportId { index: (t.supports.len() - 1).to_u32() }
+}
+
+/// Puts an asset on station at full health. Returns its index, the `asset` of a support call.
+pub fn OrbitalTheater.add_asset(
+    mut t: OrbitalTheater,
+    faction: u32,
+    max_health: f32,
+    strength: f32,
+    slots: Vec<SupportId>,
+) -> u32 {
+    t.assets.push(Asset {
+        faction
+        max_health
+        health: max_health
+        strength
+        withdraw_at: 0.0
+        withdraw_ticks: 0
+        away_until: 0
+        slots: [Slot { support, ready_tick: 0 } for support in slots]
+    })
+    (t.assets.len() - 1).to_u32()
+}
+
+/// Makes the asset break orbit for `ticks` whenever its health falls to `fraction` or less.
+pub fn OrbitalTheater.set_withdrawal(mut t: OrbitalTheater, asset: u32, fraction: f32, ticks: u32) {
+    t.assets[asset.to_u64()].withdraw_at = fraction
+    t.assets[asset.to_u64()].withdraw_ticks = ticks
+}
+
+/// True while the asset is alive and not driven off.
+pub fn OrbitalTheater.on_station(t: OrbitalTheater, asset: u32, tick: u64) -> bool {
+    let i = asset.to_u64()
+    i < t.assets.len() && t.assets[i].health > 0.0 && tick >= t.assets[i].away_until
+}
+
+/// The faction's share (0 to 1) of all strength on station. 0 when the orbit is empty.
+pub fn OrbitalTheater.dominance(t: OrbitalTheater, faction: u32, tick: u64) -> f32 {
+    let own: f32 = 0.0
+    let total: f32 = 0.0
+    for i in 0..t.assets.len() {
+        if t.on_station(i.to_u32(), tick) {
+            total += t.assets[i].strength
+            if t.assets[i].faction == faction { own += t.assets[i].strength }
+        }
+    }
+    if total > 0.0 { own / total } else { 0.0 }
+}
+
+/// Checks whether a support call would be accepted right now, without mutating state.
+pub fn OrbitalTheater.can_request(
+    t: OrbitalTheater,
+    faction: u32,
+    asset: u32,
+    slot: u32,
+    at: bfcore.Vec2,
+    tick: u64,
+) -> Option<Refusal> {
+    let a = asset.to_u64()
+    let s = slot.to_u64()
+    if a >= t.assets.len() || t.assets[a].faction != faction || s >= t.assets[a].slots.len() {
+        return .Some(.Unknown)
+    }
+    if !(at.x.is_finite() && at.y.is_finite()) { return .Some(.BadTarget) }
+    if t.assets[a].health <= 0.0 { return .Some(.Destroyed) }
+    if tick < t.assets[a].away_until { return .Some(.Withdrawn) }
+    let held = t.assets[a].slots[s]
+    if tick < held.ready_tick { return .Some(.Cooldown) }
+    let def = t.supports[held.support.index.to_u64()]
+    if t.dominance(faction, tick) < def.min_dominance { return .Some(.Contested) }
+    .None
+}
+
+/// Accepts or refuses a support call. An accepted call starts the slot's cooldown and
+/// releases its payload `delay_ticks` later, even if the asset is lost in between.
+pub fn OrbitalTheater.request(
+    mut t: OrbitalTheater,
+    faction: u32,
+    asset: u32,
+    slot: u32,
+    at: bfcore.Vec2,
+    tick: u64,
+) -> Option<Refusal> {
+    if t.can_request(faction, asset, slot, at, tick) is .Some(refusal) {
+        return .Some(refusal)
+    }
+    let a = asset.to_u64()
+    let s = slot.to_u64()
+    let held = t.assets[a].slots[s]
+    let def = t.supports[held.support.index.to_u64()]
+    t.assets[a].slots[s].ready_tick = tick + def.cooldown_ticks.to_u64()
+    t.pending.push(Pending {
+        release_tick: tick + def.delay_ticks.to_u64()
+        release: Release { faction, payload: def.payload, at }
+    })
+    .None
+}
+
+/// Moves every payload due at `tick` into `out`, in the order the calls were accepted.
+pub fn OrbitalTheater.step(mut t: OrbitalTheater, tick: u64, mut out: Vec<Release>) {
+    let kept: u64 = 0
+    for i in 0..t.pending.len() {
+        let p = t.pending[i]
+        if p.release_tick <= tick {
+            out.push(p.release)
+        } else {
+            t.pending[kept] = p
+            kept += 1
+        }
+    }
+    t.pending.truncate(kept)
+}
+
+pub fn OrbitalTheater.pending_count(t: OrbitalTheater) -> u64 { t.pending.len() }
+
+/// Ground-to-orbit fire against one asset.
+pub fn OrbitalTheater.return_fire(mut t: OrbitalTheater, asset: u32, damage: f32, tick: u64) -> ReturnFire {
+    if !t.on_station(asset, tick) || !(damage > 0.0) { return .Missed }
+    let a = asset.to_u64()
+    let health = std.f32.max(0.0, t.assets[a].health - damage)
+    t.assets[a].health = health
+    if health <= 0.0 {
+        .Destroyed
+    } else if health <= t.assets[a].withdraw_at * t.assets[a].max_health && t.assets[a].withdraw_ticks > 0 {
+        t.assets[a].away_until = tick + t.assets[a].withdraw_ticks.to_u64()
+        .Withdrew
+    } else {
+        .Damaged
+    }
+}
+
+/// First asset on station that `hostile_to(asset_faction)` accepts: what ground fire aims at.
+pub fn OrbitalTheater.first_target(t: OrbitalTheater, tick: u64, hostile_to: u32 -> bool) -> Option<u32> {
+    for i in 0..t.assets.len() {
+        if t.on_station(i.to_u32(), tick) && hostile_to(t.assets[i].faction) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn mix_payload(seed: u64, payload: Payload) -> u64 {
+    match payload {
+        .Strike { damage, penetration, blast_radius, crater_radius, crater_depth, altitude, fall_speed } => {
+            let h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(seed, 0), damage), penetration)
+            h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, blast_radius), crater_radius), crater_depth)
+            bfcore.mix_f32(bfcore.mix_f32(h, altitude), fall_speed)
+        },
+        .DropPod { archetype, count, altitude, fall_speed } => {
+            let h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(seed, 1), archetype.to_u64()), count.to_u64())
+            bfcore.mix_f32(bfcore.mix_f32(h, altitude), fall_speed)
+        },
+    }
+}
+
+/// Folds everything that can change during a battle into `seed`.
+pub fn OrbitalTheater.hash(t: OrbitalTheater, seed: u64) -> u64 {
+    let h = bfcore.mix_u64(seed, t.assets.len())
+    for a in t.assets {
+        h = bfcore.mix_f32(h, a.health)
+        h = bfcore.mix_u64(h, a.away_until)
+        for s in a.slots {
+            h = bfcore.mix_u64(h, s.ready_tick)
+        }
+    }
+    h = bfcore.mix_u64(h, t.pending.len())
+    for p in t.pending {
+        h = bfcore.mix_u64(h, p.release_tick)
+        h = bfcore.mix_u64(h, p.release.faction.to_u64())
+        h = mix_payload(h, p.release.payload)
+        h = bfcore.mix_f32(bfcore.mix_f32(h, p.release.at.x), p.release.at.y)
+    }
+    h
+}
+
+/// First bytes of `encode_state` output; bump it when the layout changes.
+const STATE_MAGIC: u32 = 0x3142_524f // "ORB1"
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+
+/// Canonical bytes of everything that changes during a battle: asset health, time off station,
+/// slot cooldowns and payloads on their way. Assets and supports themselves are not included:
+/// decode into a theater set up the same way.
+pub fn OrbitalTheater.encode_state(t: OrbitalTheater) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_u32_le(STATE_MAGIC)
+    out.push_u64_le(t.assets.len())
+    for a in t.assets {
+        push_f32(mut out, a.health)
+        out.push_u64_le(a.away_until)
+        out.push_u64_le(a.slots.len())
+        for s in a.slots { out.push_u64_le(s.ready_tick) }
+    }
+    out.push_u64_le(t.pending.len())
+    for p in t.pending {
+        out.push_u64_le(p.release_tick)
+        out.push_u32_le(p.release.faction)
+        push_f32(mut out, p.release.at.x)
+        push_f32(mut out, p.release.at.y)
+        match p.release.payload {
+            .Strike { damage, penetration, blast_radius, crater_radius, crater_depth, altitude, fall_speed } => {
+                out.push_byte(0)
+                push_f32(mut out, damage)
+                push_f32(mut out, penetration)
+                push_f32(mut out, blast_radius)
+                push_f32(mut out, crater_radius)
+                push_f32(mut out, crater_depth)
+                push_f32(mut out, altitude)
+                push_f32(mut out, fall_speed)
+            },
+            .DropPod { archetype, count, altitude, fall_speed } => {
+                out.push_byte(1)
+                out.push_u32_le(archetype)
+                out.push_u32_le(count)
+                push_f32(mut out, altitude)
+                push_f32(mut out, fall_speed)
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The bytes ended early or do not describe this theater.
+@derive(Copy)
+priv struct BadState {}
+
+@derive(Copy)
+priv struct Reader { at: u64 }
+
+priv fn Reader.u8(mut r: Reader, bytes: [u8]) -> u8 fails { BadState } {
+    if r.at + 1 > bytes.len() { fail BadState {} }
+    r.at += 1
+    bytes[r.at - 1]
+}
+
+priv fn Reader.u32(mut r: Reader, bytes: [u8]) -> u32 fails { BadState } {
+    if r.at + 4 > bytes.len() { fail BadState {} }
+    r.at += 4
+    std.bytes.load_u32_le(bytes, r.at - 4)
+}
+
+priv fn Reader.u64(mut r: Reader, bytes: [u8]) -> u64 fails { BadState } {
+    if r.at + 8 > bytes.len() { fail BadState {} }
+    r.at += 8
+    std.bytes.load_u64_le(bytes, r.at - 8)
+}
+
+priv fn Reader.f32(mut r: Reader, bytes: [u8]) -> f32 fails { BadState } { std.f32.from_bits(r.u32(bytes)?) }
+
+priv fn read_pending(mut r: Reader, bytes: [u8]) -> Pending fails { BadState } {
+    let release_tick = r.u64(bytes)?
+    let faction = r.u32(bytes)?
+    let x = r.f32(bytes)?
+    let y = r.f32(bytes)?
+    let tag = r.u8(bytes)?
+    let payload = if tag == 0 {
+        Payload.Strike {
+            damage: r.f32(bytes)?
+            penetration: r.f32(bytes)?
+            blast_radius: r.f32(bytes)?
+            crater_radius: r.f32(bytes)?
+            crater_depth: r.f32(bytes)?
+            altitude: r.f32(bytes)?
+            fall_speed: r.f32(bytes)?
+        }
+    } else if tag == 1 {
+        Payload.DropPod {
+            archetype: r.u32(bytes)?
+            count: r.u32(bytes)?
+            altitude: r.f32(bytes)?
+            fall_speed: r.f32(bytes)?
+        }
+    } else {
+        fail BadState {}
+    }
+    Pending { release_tick, release: Release { faction, payload, at: bfcore.Vec2 { x, y } } }
+}
+
+priv fn read_state(t: OrbitalTheater, bytes: [u8]) -> (Vec<Asset>, Vec<Pending>) fails { BadState } {
+    let r = Reader { at: 0 }
+    if r.u32(bytes)? != STATE_MAGIC || r.u64(bytes)? != t.assets.len() { fail BadState {} }
+    let assets = t.assets.clone()
+    for i in 0..assets.len() {
+        assets[i].health = r.f32(bytes)?
+        assets[i].away_until = r.u64(bytes)?
+        if r.u64(bytes)? != assets[i].slots.len() { fail BadState {} }
+        for s in 0..assets[i].slots.len() { assets[i].slots[s].ready_tick = r.u64(bytes)? }
+    }
+    let pending: Vec<Pending> = []
+    for _ in 0..r.u64(bytes)? { pending.push(read_pending(mut r, bytes)?) }
+    if r.at != bytes.len() { fail BadState {} }
+    (assets, pending)
+}
+
+/// Restores what `encode_state` wrote into a theater with the same assets and slots. Returns
+/// false and changes nothing when the bytes are damaged or do not fit.
+pub fn OrbitalTheater.decode_state(mut t: OrbitalTheater, bytes: [u8]) -> bool {
+    match move (try read_state(t, bytes)) {
+        .Ok((assets, pending)) => {
+            t.assets = assets
+            t.pending = pending
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "orbital state survives encode and decode, and damaged bytes change nothing" {
+    let build = OrbitalTheater.new()
+    let strike = build.add_support(SupportDef {
+        payload: .Strike {
+            damage: 9.0, penetration: 8.0, blast_radius: 7.0, crater_radius: 6.0, crater_depth: 5.0
+            altitude: 40.0, fall_speed: 30.0
+        }
+        delay_ticks: 20, cooldown_ticks: 90, min_dominance: 0.0
+    })
+    let pod = build.add_support(SupportDef {
+        payload: .DropPod { archetype: 2, count: 3, altitude: 50.0, fall_speed: 60.0 }
+        delay_ticks: 30, cooldown_ticks: 70, min_dominance: 0.0
+    })
+    let asset = build.add_asset(0, 100.0, 1.0, [strike, pod])
+    build.set_withdrawal(asset, 0.5, 40)
+    let fresh = OrbitalTheater { supports: build.supports.clone(), assets: build.assets.clone(), pending: [] }
+    let at = bfcore.Vec2 { x: 3.0, y: -4.0 }
+    assert build.request(0, asset, 0, at, 5).is_none() && build.request(0, asset, 1, at, 6).is_none()
+    assert build.return_fire(asset, 60.0, 7) == ReturnFire.Withdrew
+
+    let bytes = build.encode_state()
+    let untouched = fresh.hash(1)
+    for cut in 0..bytes.len() { assert !fresh.decode_state(bytes.view_of()[0..cut]) }
+    let long = bytes.clone()
+    long.push(0)
+    let bare = OrbitalTheater.new()
+    assert !fresh.decode_state(long) && !bare.decode_state(bytes)
+    assert fresh.hash(1) == untouched
+
+    assert fresh.decode_state(bytes)
+    assert fresh.hash(1) == build.hash(1) && fresh.encode_state() == bytes
+    assert fresh.assets[0].health == 40.0 && fresh.assets[0].away_until == 47 && fresh.assets[0].slots[0].ready_tick == 95
+    // Both go on to release the same payloads on the same ticks.
+    let a: Vec<Release> = []
+    let b: Vec<Release> = []
+    for tick in 7u64..40 {
+        build.step(tick, mut a)
+        fresh.step(tick, mut b)
+    }
+    assert a.len() == 2 && a == b
+}

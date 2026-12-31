@@ -1,0 +1,318 @@
+namespace bfsim
+
+/// One input to the simulation. Players, AI and agents all act only through these.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    /// Go to a ground point and hold there.
+    Move { unit: bfcore.EntityId, to: bfcore.Vec2 }
+    /// Go to a ground point, stopping to fight whatever comes into view on the way.
+    AttackMove { unit: bfcore.EntityId, to: bfcore.Vec2 }
+    /// Engage one target for as long as it lives.
+    FocusTarget { unit: bfcore.EntityId, target: bfcore.EntityId }
+    /// Hold position and turn to face `yaw`.
+    SetFacing { unit: bfcore.EntityId, yaw: f32 }
+    /// Drop the current order.
+    Stop { unit: bfcore.EntityId }
+    /// Trigger support slot `slot` of off-map asset `asset` at a ground point. The game
+    /// decides what the asset and slot are (an orbital strike, a drop pod, ...).
+    CallSupport { faction: u32, asset: u32, slot: u32, at: bfcore.Vec2 }
+    /// Move (or attack-move) to a ground point and turn to face `yaw` upon arrival.
+    MoveFacing { unit: bfcore.EntityId, to: bfcore.Vec2, yaw: f32, attack: bool }
+    /// Start building structure definition `def_id` at a ground point.
+    PlaceStructure { faction: u32, def_id: u32, at: bfcore.Vec2 }
+    /// Queue training recipe `recipe` on the structure at index `structure`.
+    QueueTrain { faction: u32, structure: u32, recipe: u32 }
+    /// Start researching technology `tech`.
+    StartResearch { faction: u32, tech: u32 }
+    /// Set where units trained by a structure gather.
+    SetRally { faction: u32, structure: u32, to: bfcore.Vec2 }
+    /// Change how a unit engages enemies on its own.
+    SetStance { unit: bfcore.EntityId, stance: Stance }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stamped {
+    pub tick: u64
+    pub command: Command
+}
+
+/// Tick-ordered command stream. Together with the seed it is the whole replay.
+pub struct CommandLog {
+    pub entries: Vec<Stamped>
+    priv cursor: u64
+}
+
+@derive(Copy, Show)
+pub struct BadReplay { pub at: u64 }
+
+pub fn CommandLog.new() -> CommandLog { CommandLog { entries: [], cursor: 0 } }
+
+/// Files `command` for `tick`. Commands for the same tick run in the order they were pushed.
+/// A command stamped earlier than ones already handed out is filed right after them, so
+/// nothing runs twice; stamp live input with the current tick to keep the log in tick order.
+pub fn CommandLog.push(mut log: CommandLog, tick: u64, command: Command) {
+    log.entries.push(Stamped { tick, command })
+    // Sink the new entry below every later-ticked one that has not been handed out yet.
+    loop (i: u64 = log.entries.len() - 1) {
+        if i == log.cursor || log.entries[i - 1].tick <= tick { break }
+        log.entries.swap(i - 1, i)
+        continue(i - 1)
+    }
+}
+
+/// Hands out the next command due at or before `tick`, once each.
+pub fn CommandLog.next_due(mut log: CommandLog, tick: u64) -> Option<Command> {
+    if log.cursor < log.entries.len() && log.entries[log.cursor].tick <= tick {
+        log.cursor += 1
+        .Some(log.entries[log.cursor - 1].command)
+    } else {
+        .None
+    }
+}
+
+/// Starts handing commands out from the beginning again.
+pub fn CommandLog.rewind(mut log: CommandLog) { log.cursor = 0 }
+
+priv fn push_id(mut out: std.bytes.Bytes, id: bfcore.EntityId) { out.push_u64_le(id.raw()) }
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+priv fn push_point(mut out: std.bytes.Bytes, p: bfcore.Vec2) {
+    push_f32(mut out, p.x)
+    push_f32(mut out, p.y)
+}
+
+/// Canonical bytes: `u64` count, then per entry `u64` tick, `u8` tag and fixed-width
+/// little-endian fields. Equal logs always encode to equal bytes.
+pub fn CommandLog.encode(log: CommandLog) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + log.entries.len() * 25)
+    out.push_u64_le(log.entries.len())
+    for e in log.entries {
+        out.push_u64_le(e.tick)
+        match e.command {
+            .Move { unit, to } => {
+                out.push_byte(0)
+                push_id(mut out, unit)
+                push_point(mut out, to)
+            },
+            .AttackMove { unit, to } => {
+                out.push_byte(1)
+                push_id(mut out, unit)
+                push_point(mut out, to)
+            },
+            .FocusTarget { unit, target } => {
+                out.push_byte(2)
+                push_id(mut out, unit)
+                push_id(mut out, target)
+            },
+            .SetFacing { unit, yaw } => {
+                out.push_byte(3)
+                push_id(mut out, unit)
+                push_f32(mut out, yaw)
+            },
+            .Stop { unit } => {
+                out.push_byte(4)
+                push_id(mut out, unit)
+            },
+            .CallSupport { faction, asset, slot, at } => {
+                out.push_byte(5)
+                out.push_u32_le(faction)
+                out.push_u32_le(asset)
+                out.push_u32_le(slot)
+                push_point(mut out, at)
+            },
+            .MoveFacing { unit, to, yaw, attack } => {
+                out.push_byte(6)
+                push_id(mut out, unit)
+                push_point(mut out, to)
+                push_f32(mut out, yaw)
+                out.push_byte(if attack { 1u8 } else { 0u8 })
+            },
+            .PlaceStructure { faction, def_id, at } => {
+                out.push_byte(7)
+                out.push_u32_le(faction)
+                out.push_u32_le(def_id)
+                push_point(mut out, at)
+            },
+            .QueueTrain { faction, structure, recipe } => {
+                out.push_byte(8)
+                out.push_u32_le(faction)
+                out.push_u32_le(structure)
+                out.push_u32_le(recipe)
+            },
+            .StartResearch { faction, tech } => {
+                out.push_byte(9)
+                out.push_u32_le(faction)
+                out.push_u32_le(tech)
+            },
+            .SetRally { faction, structure, to } => {
+                out.push_byte(10)
+                out.push_u32_le(faction)
+                out.push_u32_le(structure)
+                push_point(mut out, to)
+            },
+            .SetStance { unit, stance } => {
+                out.push_byte(11)
+                push_id(mut out, unit)
+                out.push_byte(stance.tag())
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Folds all pending (not yet consumed) commands into `seed` so `Battle.state_hash`
+/// captures future-deciding queued inputs.
+pub fn CommandLog.hash_pending(log: CommandLog, seed: u64) -> u64 {
+    let rem = if log.cursor < log.entries.len() { log.entries.len() - log.cursor } else { 0u64 }
+    let h = bfcore.mix_u64(seed, rem)
+    for idx in log.cursor..log.entries.len() {
+        let e = log.entries[idx]
+        h = bfcore.mix_u64(h, e.tick)
+        match e.command {
+            .Move { unit, to } => {
+                h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 0), unit.raw()), to.x), to.y)
+            },
+            .AttackMove { unit, to } => {
+                h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 1), unit.raw()), to.x), to.y)
+            },
+            .FocusTarget { unit, target } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 2), unit.raw()), target.raw())
+            },
+            .SetFacing { unit, yaw } => {
+                h = bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 3), unit.raw()), yaw)
+            },
+            .Stop { unit } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(h, 4), unit.raw())
+            },
+            .CallSupport { faction, asset, slot, at } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 5), faction.to_u64()), asset.to_u64()), slot.to_u64())
+                h = bfcore.mix_f32(bfcore.mix_f32(h, at.x), at.y)
+            },
+            .MoveFacing { unit, to, yaw, attack } => {
+                h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 6), unit.raw()), to.x), to.y)
+                h = bfcore.mix_u64(bfcore.mix_f32(h, yaw), if attack { 1u64 } else { 0u64 })
+            },
+            .PlaceStructure { faction, def_id, at } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 7), faction.to_u64()), def_id.to_u64())
+                h = bfcore.mix_f32(bfcore.mix_f32(h, at.x), at.y)
+            },
+            .QueueTrain { faction, structure, recipe } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(h, 8), faction.to_u64())
+                h = bfcore.mix_u64(bfcore.mix_u64(h, structure.to_u64()), recipe.to_u64())
+            },
+            .StartResearch { faction, tech } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 9), faction.to_u64()), tech.to_u64())
+            },
+            .SetRally { faction, structure, to } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 10), faction.to_u64()), structure.to_u64())
+                h = bfcore.mix_f32(bfcore.mix_f32(h, to.x), to.y)
+            },
+            .SetStance { unit, stance } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 11), unit.raw()), stance.tag().to_u64())
+            },
+        }
+    }
+    h
+}
+
+/// Bounds-checked little-endian reader shared by the command log and the RTS state codec.
+@derive(Copy)
+pub struct Reader {
+    pub at: u64
+}
+
+pub fn Reader.u8(mut r: Reader, bytes: [u8]) -> u8 fails { BadReplay } {
+    if r.at + 1 > bytes.len() { fail BadReplay { at: r.at } }
+    r.at += 1
+    bytes[r.at - 1]
+}
+
+pub fn Reader.u32(mut r: Reader, bytes: [u8]) -> u32 fails { BadReplay } {
+    if r.at + 4 > bytes.len() { fail BadReplay { at: r.at } }
+    r.at += 4
+    std.bytes.load_u32_le(bytes, r.at - 4)
+}
+
+pub fn Reader.u64(mut r: Reader, bytes: [u8]) -> u64 fails { BadReplay } {
+    if r.at + 8 > bytes.len() { fail BadReplay { at: r.at } }
+    r.at += 8
+    std.bytes.load_u64_le(bytes, r.at - 8)
+}
+
+pub fn Reader.f32(mut r: Reader, bytes: [u8]) -> f32 fails { BadReplay } {
+    std.f32.from_bits(r.u32(bytes)?)
+}
+
+pub fn Reader.id(mut r: Reader, bytes: [u8]) -> bfcore.EntityId fails { BadReplay } {
+    bfcore.EntityId.from_raw(r.u64(bytes)?)
+}
+
+pub fn Reader.point(mut r: Reader, bytes: [u8]) -> bfcore.Vec2 fails { BadReplay } {
+    let x = r.f32(bytes)?
+    let y = r.f32(bytes)?
+    bfcore.Vec2 { x, y }
+}
+
+/// Reads back what `encode` wrote. Fails on truncated input, unknown tags, trailing bytes or
+/// ticks out of order.
+pub fn CommandLog.decode(bytes: [u8]) -> CommandLog fails { BadReplay } {
+    let r = Reader { at: 0 }
+    let count = r.u64(bytes)?
+    let log = CommandLog.new()
+    let last_tick: u64 = 0
+    for _ in 0..count {
+        let tick = r.u64(bytes)?
+        if tick < last_tick { fail BadReplay { at: r.at } }
+        last_tick = tick
+        let tag = r.u8(bytes)?
+        let command = if tag == 0 {
+            let unit = r.id(bytes)?
+            Command.Move { unit, to: r.point(bytes)? }
+        } else if tag == 1 {
+            let unit = r.id(bytes)?
+            Command.AttackMove { unit, to: r.point(bytes)? }
+        } else if tag == 2 {
+            let unit = r.id(bytes)?
+            Command.FocusTarget { unit, target: r.id(bytes)? }
+        } else if tag == 3 {
+            let unit = r.id(bytes)?
+            Command.SetFacing { unit, yaw: r.f32(bytes)? }
+        } else if tag == 4 {
+            Command.Stop { unit: r.id(bytes)? }
+        } else if tag == 5 {
+            let faction = r.u32(bytes)?
+            let asset = r.u32(bytes)?
+            let slot = r.u32(bytes)?
+            Command.CallSupport { faction, asset, slot, at: r.point(bytes)? }
+        } else if tag == 6 {
+            let unit = r.id(bytes)?
+            let to = r.point(bytes)?
+            let yaw = r.f32(bytes)?
+            let attack = r.u8(bytes)? != 0u8
+            Command.MoveFacing { unit, to, yaw, attack }
+        } else if tag == 7 {
+            let faction = r.u32(bytes)?
+            let def_id = r.u32(bytes)?
+            Command.PlaceStructure { faction, def_id, at: r.point(bytes)? }
+        } else if tag == 8 {
+            let faction = r.u32(bytes)?
+            let structure = r.u32(bytes)?
+            Command.QueueTrain { faction, structure, recipe: r.u32(bytes)? }
+        } else if tag == 9 {
+            let faction = r.u32(bytes)?
+            Command.StartResearch { faction, tech: r.u32(bytes)? }
+        } else if tag == 10 {
+            let faction = r.u32(bytes)?
+            let structure = r.u32(bytes)?
+            Command.SetRally { faction, structure, to: r.point(bytes)? }
+        } else if tag == 11 {
+            let unit = r.id(bytes)?
+            let .Some(stance) = Stance.from_tag(r.u8(bytes)?) else { fail BadReplay { at: r.at - 1 } }
+            Command.SetStance { unit, stance }
+        } else {
+            fail BadReplay { at: r.at - 1 }
+        }
+        log.entries.push(Stamped { tick, command })
+    }
+    if r.at != bytes.len() { fail BadReplay { at: r.at } }
+    log
+}

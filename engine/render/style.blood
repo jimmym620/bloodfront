@@ -1,0 +1,201 @@
+namespace bfrender
+
+// Data-driven visual metadata supplied by games/examples. The render engine names no unit,
+// weapon, or faction: meshes and palettes come solely from this registry.
+
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+}
+
+pub fn Rgb.new(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+
+/// Built-in procedural kitbash mesh families, plus `Custom` for game-supplied glTF/GLB assets.
+@derive(Copy, Eq, Show)
+pub enum MeshKind {
+    /// Sloped armored chassis, turret, and direct-fire barrel.
+    TrackedArmor
+    /// Multi-figure tactical foot squad with directional chevron.
+    SquadTrooper
+    /// Armored chassis with elevated indirect-fire launcher/tube.
+    ArtilleryCarrier
+    /// Static or turreted emplacement with radar/skyward emitter.
+    Emplacement
+    /// Low-profile fast recon hull with dual sensor mast.
+    ScoutVehicle
+    /// External static mesh slot (glTF/GLB) loaded by the host.
+    Custom { slot: u32 }
+}
+
+pub fn MeshKind.code(k: MeshKind) -> u32 {
+    match k {
+        .TrackedArmor => 0u32,
+        .SquadTrooper => 1u32,
+        .ArtilleryCarrier => 2u32,
+        .Emplacement => 3u32,
+        .ScoutVehicle => 4u32,
+        .Custom { slot } => 16u32 + slot,
+    }
+}
+
+@derive(Copy)
+pub struct ArchetypeStyle {
+    pub mesh: MeshKind
+    pub scale_bias: bfcore.Vec3
+}
+
+@derive(Copy)
+pub struct FactionStyle {
+    pub primary: Rgb
+    pub secondary: Rgb
+    pub accent: Rgb
+}
+
+pub struct VisualRegistry {
+    pub archetypes: Vec<ArchetypeStyle>
+    pub factions: Vec<FactionStyle>
+    pub custom_mesh_uris: Vec<str>
+}
+
+pub fn VisualRegistry.new() -> VisualRegistry {
+    VisualRegistry {
+        archetypes: []
+        factions: []
+        custom_mesh_uris: []
+    }
+}
+
+/// URI behind `MeshKind.Custom { slot }`, or `.None` for a slot nobody registered.
+pub fn VisualRegistry.custom_mesh_uri(vr: VisualRegistry, slot: u32) -> Option<str> {
+    vr.custom_mesh_uris.get_cloned(slot.to_u64())
+}
+
+/// Registers a custom glTF/GLB URI (relative or absolute URL) and returns its `MeshKind`.
+pub fn VisualRegistry.add_custom_mesh(mut vr: VisualRegistry, uri: str) -> MeshKind {
+    let slot = vr.custom_mesh_uris.len().to_u32()
+    vr.custom_mesh_uris.push(uri.clone())
+    .Custom { slot }
+}
+
+pub fn VisualRegistry.set_archetype(mut vr: VisualRegistry, id: bfsim.ArchetypeId, style: ArchetypeStyle) {
+    let idx = id.index.to_u64()
+    if vr.archetypes.len() <= idx {
+        vr.archetypes.reserve(idx + 1 - vr.archetypes.len())
+        while vr.archetypes.len() <= idx {
+            vr.archetypes.push(ArchetypeStyle {
+                mesh: .TrackedArmor
+                scale_bias: bfcore.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+            })
+        }
+    }
+    vr.archetypes[idx] = style
+}
+
+pub fn VisualRegistry.set_faction(mut vr: VisualRegistry, id: bfsim.FactionId, style: FactionStyle) {
+    let idx = id.index.to_u64()
+    if vr.factions.len() <= idx {
+        vr.factions.reserve(idx + 1 - vr.factions.len())
+        while vr.factions.len() <= idx {
+            vr.factions.push(default_faction_palette(vr.factions.len().to_u32()))
+        }
+    }
+    vr.factions[idx] = style
+}
+
+/// Deterministic high-contrast tactical palette indexed by faction number when a caller
+/// has not registered custom faction colors.
+pub fn default_faction_palette(index: u32) -> FactionStyle {
+    let k = index % 6
+    if k == 0 {
+        FactionStyle {
+            primary: Rgb.new(0.18, 0.52, 0.74)
+            secondary: Rgb.new(0.28, 0.68, 0.88)
+            accent: Rgb.new(0.56, 0.94, 1.0)
+        }
+    } else if k == 1 {
+        FactionStyle {
+            primary: Rgb.new(0.72, 0.21, 0.17)
+            secondary: Rgb.new(0.88, 0.34, 0.24)
+            accent: Rgb.new(1.0, 0.70, 0.42)
+        }
+    } else if k == 2 {
+        FactionStyle {
+            primary: Rgb.new(0.22, 0.62, 0.42)
+            secondary: Rgb.new(0.36, 0.78, 0.54)
+            accent: Rgb.new(0.68, 1.0, 0.78)
+        }
+    } else if k == 3 {
+        FactionStyle {
+            primary: Rgb.new(0.74, 0.58, 0.18)
+            secondary: Rgb.new(0.88, 0.72, 0.30)
+            accent: Rgb.new(1.0, 0.92, 0.56)
+        }
+    } else if k == 4 {
+        FactionStyle {
+            primary: Rgb.new(0.52, 0.30, 0.72)
+            secondary: Rgb.new(0.68, 0.44, 0.88)
+            accent: Rgb.new(0.88, 0.72, 1.0)
+        }
+    } else {
+        FactionStyle {
+            primary: Rgb.new(0.52, 0.58, 0.64)
+            secondary: Rgb.new(0.68, 0.74, 0.80)
+            accent: Rgb.new(0.90, 0.94, 0.98)
+        }
+    }
+}
+
+/// Derives sensible generic visual styles purely from archetype capabilities (locomotion,
+/// trajectory, mobility, orbit weapon) so any caller works with zero manual styling.
+pub fn VisualRegistry.default_for(reg: bfsim.Registry) -> VisualRegistry {
+    let vr = VisualRegistry.new()
+    for i in 0..reg.archetypes.len() {
+        let def = reg.archetypes[i]
+        let mesh: MeshKind = if def.locomotion == bfsim.Locomotion.Foot {
+            .SquadTrooper
+        } else if def.speed <= 0.01 {
+            .Emplacement
+        } else if def.weapon is .Some(wid) {
+            let w = reg.weapon(wid)
+            if w.orbit_damage > 0.0 {
+                .Emplacement
+            } else if w.trajectory == bfsim.Trajectory.Arcing {
+                .ArtilleryCarrier
+            } else if def.speed >= 7.5 {
+                .ScoutVehicle
+            } else {
+                .TrackedArmor
+            }
+        } else {
+            .ScoutVehicle
+        }
+        vr.archetypes.push(ArchetypeStyle {
+            mesh
+            scale_bias: bfcore.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+        })
+    }
+    for f in 0..reg.factions.len() {
+        vr.factions.push(default_faction_palette(f.to_u32()))
+    }
+    vr
+}
+
+pub fn VisualRegistry.archetype_style(vr: VisualRegistry, index: u32) -> ArchetypeStyle {
+    let i = index.to_u64()
+    if i < vr.archetypes.len() {
+        vr.archetypes[i]
+    } else {
+        ArchetypeStyle { mesh: .TrackedArmor, scale_bias: bfcore.Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+    }
+}
+
+pub fn VisualRegistry.faction_style(vr: VisualRegistry, index: u32) -> FactionStyle {
+    let i = index.to_u64()
+    if i < vr.factions.len() {
+        vr.factions[i]
+    } else {
+        default_faction_palette(index)
+    }
+}

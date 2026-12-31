@@ -1,0 +1,2172 @@
+import postfxCode from '../../../engine/render/shaders/postfx.wgsl?raw';
+import shaderCode from '../../../engine/render/shaders/tactical.wgsl?raw';
+import {
+  type PbrMeshAsset,
+  type SkinningScratch,
+  createGltfGpuTexture,
+  createSkinningScratch,
+  evaluateSkinnedVertices,
+} from './gltf_pbr';
+import {
+  type UnitLodSet,
+  type UnitMeshGeometry,
+  buildLod2ImpostorMesh,
+  buildUnitCubeMesh,
+  buildUnitLodSet,
+  UNIT_VERTEX_FLOATS,
+} from './meshes';
+import {
+  VFX_EXPLOSION,
+  VFX_KIND_DECAL,
+  VFX_MUZZLE,
+  VFX_SKY_BEAM,
+} from './particles';
+import {
+  type ChunkInfo,
+  OBSTACLE_STRIDE_FLOATS,
+  OVERLAY_LINE_FLOATS,
+  RENDER_UNIT_STRIDE_FLOATS,
+  TERRAIN_VERTEX_FLOATS,
+  VFX_STRIDE_FLOATS,
+  type WasmSim,
+} from './wasm';
+
+export type GridMode = 0 | 1 | 2;
+
+/** GPU instance buffer always uses the upgraded 20-float (5 x vec4 = 80 byte) ABI layout. */
+export const GPU_UNIT_INSTANCE_FLOATS = 20;
+
+export interface TerrainStats {
+  centerX: number;
+  centerY: number;
+  centerZ: number;
+  spanX: number;
+  spanZ: number;
+  minHeight: number;
+  maxHeight: number;
+  originX: number;
+  originZ: number;
+}
+
+export interface DragOverlayState {
+  facingStart?: [number, number, number];
+  facingEnd?: [number, number, number];
+  facingAttack?: boolean;
+  targetReticle?: [number, number, number];
+  targetRadius?: number;
+  targetColor?: [number, number, number];
+}
+
+export interface FrameRenderStats {
+  drawCalls: number;
+  visibleUnits: number;
+  culledUnits: number;
+  visibleChunks: number;
+  particles: number;
+  decals: number;
+}
+
+interface GpuLodMesh {
+  vertexBuffer: GPUBuffer;
+  indexBuffer: GPUBuffer;
+  indexCount: number;
+}
+
+interface PbrExtraTextures {
+  normalTexture?: GPUTexture | null;
+  mrTexture?: GPUTexture | null;
+  emissiveTexture?: GPUTexture | null;
+}
+
+interface UnitMeshEntry {
+  lods: [GpuLodMesh, GpuLodMesh, GpuLodMesh];
+  albedoTexture: GPUTexture | null;
+  normalTexture: GPUTexture | null;
+  mrTexture: GPUTexture | null;
+  emissiveTexture: GPUTexture | null;
+  bindGroup: GPUBindGroup;
+  pbrAsset?: PbrMeshAsset;
+  animClipIndex: number;
+  skinScratch?: SkinningScratch;
+  animVertices?: Float32Array;
+}
+
+interface TerrainChunkGpu {
+  info: ChunkInfo;
+  vertexBuffer: GPUBuffer;
+  indexBuffer: GPUBuffer;
+  indexCount: number;
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+}
+
+interface UnitBucketDraw {
+  meshCode: number;
+  lodTier: 0 | 1 | 2;
+  firstInstance: number;
+  instanceCount: number;
+}
+
+// FrameUniforms layout (std140):
+// 3 mat4 (48) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) = 204 floats = 816 bytes
+const UNIFORM_BUFFER_FLOATS = 204;
+const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
+const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
+const SHADOW_MAP_SIZE = 2048;
+const OVERLAY_VERTEX_FLOATS = 7;
+const MAX_POINT_LIGHTS = 16;
+const MAX_MESH_SLOTS = 64;
+const MAX_BUCKETS = MAX_MESH_SLOTS * 3;
+const LOD0_MAX_DIST_SQ = 75 * 75;
+const LOD1_MAX_DIST_SQ = 165 * 165;
+const SUN_DIR: [number, number, number] = [0.56, 0.72, 0.41];
+
+function buildChunkIndices(widthSamples: number, depthSamples: number): Uint32Array {
+  const qx = widthSamples - 1;
+  const qz = depthSamples - 1;
+  const indices = new Uint32Array(qx * qz * 6);
+  let ptr = 0;
+  for (let iz = 0; iz < qz; iz++) {
+    for (let ix = 0; ix < qx; ix++) {
+      const i00 = iz * widthSamples + ix;
+      const i10 = i00 + 1;
+      const i01 = i00 + widthSamples;
+      const i11 = i01 + 1;
+      indices[ptr++] = i00;
+      indices[ptr++] = i01;
+      indices[ptr++] = i10;
+      indices[ptr++] = i10;
+      indices[ptr++] = i01;
+      indices[ptr++] = i11;
+    }
+  }
+  return indices;
+}
+
+/**
+ * Extracts the 6 normalized clip-space frustum planes (L, R, B, T, Near, Far)
+ * from a column-major WebGPU `[0, 1]` Z view-projection matrix into `out` (24 floats).
+ */
+function extractFrustumPlanes(m: Float32Array, out: Float32Array): void {
+  const m0 = m[0]!, m1 = m[1]!, m2 = m[2]!, m3 = m[3]!;
+  const m4 = m[4]!, m5 = m[5]!, m6 = m[6]!, m7 = m[7]!;
+  const m8 = m[8]!, m9 = m[9]!, m10 = m[10]!, m11 = m[11]!;
+  const m12 = m[12]!, m13 = m[13]!, m14 = m[14]!, m15 = m[15]!;
+
+  // Left: row3 + row0
+  writeNormPlane(out, 0, m3 + m0, m7 + m4, m11 + m8, m15 + m12);
+  // Right: row3 - row0
+  writeNormPlane(out, 4, m3 - m0, m7 - m4, m11 - m8, m15 - m12);
+  // Bottom: row3 + row1
+  writeNormPlane(out, 8, m3 + m1, m7 + m5, m11 + m9, m15 + m13);
+  // Top: row3 - row1
+  writeNormPlane(out, 12, m3 - m1, m7 - m5, m11 - m9, m15 - m13);
+  // Near (WebGPU z >= 0): row2
+  writeNormPlane(out, 16, m2, m6, m10, m14);
+  // Far (z <= w): row3 - row2
+  writeNormPlane(out, 20, m3 - m2, m7 - m6, m11 - m10, m15 - m14);
+}
+
+function writeNormPlane(out: Float32Array, off: number, a: number, b: number, c: number, d: number): void {
+  const invLen = 1 / (Math.hypot(a, b, c) || 1);
+  out[off] = a * invLen;
+  out[off + 1] = b * invLen;
+  out[off + 2] = c * invLen;
+  out[off + 3] = d * invLen;
+}
+
+function isSphereInFrustum(planes: Float32Array, x: number, y: number, z: number, radius: number): boolean {
+  for (let i = 0; i < 24; i += 4) {
+    if (planes[i]! * x + planes[i + 1]! * y + planes[i + 2]! * z + planes[i + 3]! < -radius) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isAabbInFrustum(
+  planes: Float32Array,
+  minX: number, minY: number, minZ: number,
+  maxX: number, maxY: number, maxZ: number,
+): boolean {
+  for (let i = 0; i < 24; i += 4) {
+    const a = planes[i]!;
+    const b = planes[i + 1]!;
+    const c = planes[i + 2]!;
+    const d = planes[i + 3]!;
+    const px = a >= 0 ? maxX : minX;
+    const py = b >= 0 ? maxY : minY;
+    const pz = c >= 0 ? maxZ : minZ;
+    if (a * px + b * py + c * pz + d < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Builds a texel-snapped orthographic directional shadow view-projection matrix
+ * centered around `(centerX, centerY, centerZ)` to eliminate shadow swimming when panning.
+ */
+function writeTexelSnappedLightViewProj(
+  out: Float32Array,
+  viewScratch: Float32Array,
+  orthoScratch: Float32Array,
+  centerX: number,
+  centerY: number,
+  centerZ: number,
+  radius: number,
+  sunDir: [number, number, number],
+): void {
+  const sLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
+  const sx = sunDir[0] / sLen;
+  const sy = sunDir[1] / sLen;
+  const sz = sunDir[2] / sLen;
+
+  // Orthonormal light basis
+  const zx = sx, zy = sy, zz = sz;
+  let xx = zz, xy = 0, xz = -zx;
+  const xLen = Math.hypot(xx, xy, xz) || 1;
+  xx /= xLen; xz /= xLen;
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  // Project target into light space and snap to shadow-map texel grid
+  const texelWorld = (radius * 2) / SHADOW_MAP_SIZE;
+  const lx = Math.round((xx * centerX + xy * centerY + xz * centerZ) / texelWorld) * texelWorld;
+  const ly = Math.round((yx * centerX + yy * centerY + yz * centerZ) / texelWorld) * texelWorld;
+  const lz = zx * centerX + zy * centerY + zz * centerZ;
+
+  // Reconstruct snapped world center
+  const snapX = xx * lx + yx * ly + zx * lz;
+  const snapY = xy * lx + yy * ly + zy * lz;
+  const snapZ = xz * lx + yz * ly + zz * lz;
+
+  const dist = radius * 2.0;
+  const eyeX = snapX + sx * dist;
+  const eyeY = snapY + sy * dist;
+  const eyeZ = snapZ + sz * dist;
+
+  viewScratch[0] = xx; viewScratch[1] = yx; viewScratch[2] = zx; viewScratch[3] = 0;
+  viewScratch[4] = xy; viewScratch[5] = yy; viewScratch[6] = zy; viewScratch[7] = 0;
+  viewScratch[8] = xz; viewScratch[9] = yz; viewScratch[10] = zz; viewScratch[11] = 0;
+  viewScratch[12] = -(xx * eyeX + xy * eyeY + xz * eyeZ);
+  viewScratch[13] = -(yx * eyeX + yy * eyeY + yz * eyeZ);
+  viewScratch[14] = -(zx * eyeX + zy * eyeY + zz * eyeZ);
+  viewScratch[15] = 1;
+
+  const near = 1.0;
+  const far = radius * 4.4;
+  const invSpan = 1 / (radius * 2);
+  const invDepth = 1 / (near - far);
+
+  orthoScratch.fill(0);
+  orthoScratch[0] = 2 * invSpan;
+  orthoScratch[5] = 2 * invSpan;
+  orthoScratch[10] = invDepth;
+  orthoScratch[14] = near * invDepth;
+  orthoScratch[15] = 1;
+
+  for (let col = 0; col < 4; col++) {
+    const b0 = viewScratch[col * 4]!;
+    const b1 = viewScratch[col * 4 + 1]!;
+    const b2 = viewScratch[col * 4 + 2]!;
+    const b3 = viewScratch[col * 4 + 3]!;
+    out[col * 4] = orthoScratch[0]! * b0 + orthoScratch[12]! * b3;
+    out[col * 4 + 1] = orthoScratch[5]! * b1 + orthoScratch[13]! * b3;
+    out[col * 4 + 2] = orthoScratch[10]! * b2 + orthoScratch[14]! * b3;
+    out[col * 4 + 3] = b3;
+  }
+}
+
+export class WebGpuRenderer {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly context: GPUCanvasContext;
+  private readonly device: GPUDevice;
+
+  private readonly uniformBuffer: GPUBuffer;
+  private readonly uniformData = new Float32Array(UNIFORM_BUFFER_FLOATS);
+  private readonly shadowFrameBindGroup: GPUBindGroup;
+  private readonly frameBgl: GPUBindGroupLayout;
+  private frameBindGroup: GPUBindGroup;
+
+  private readonly auxBindGroupLayout: GPUBindGroupLayout;
+  private readonly unitMatBindGroupLayout: GPUBindGroupLayout;
+  private readonly linearSampler: GPUSampler;
+  private readonly shadowSampler: GPUSampler;
+  private readonly whiteTexture: GPUTexture;
+  private readonly defaultNormalTexture: GPUTexture;
+  private readonly defaultMrTexture: GPUTexture;
+  private readonly defaultEmissiveTexture: GPUTexture;
+  private readonly defaultUnitMatBindGroup: GPUBindGroup;
+
+  private readonly shadowTexture: GPUTexture;
+  private readonly lightViewProj = new Float32Array(16);
+  private readonly lightViewScratch = new Float32Array(16);
+  private readonly lightOrthoScratch = new Float32Array(16);
+
+  private losTexture: GPUTexture;
+  private losBindGroup: GPUBindGroup;
+  private losWidth = 2;
+  private losHeight = 2;
+
+  private fowTexture: GPUTexture;
+  private fowWidth = 2;
+  private fowHeight = 2;
+  private fogOfWarEnabled = false;
+
+  // Shadow pipelines (strictly uniform-only bind group 0!)
+  private readonly shadowTerrainPipeline: GPURenderPipeline;
+  private readonly shadowObstaclePipeline: GPURenderPipeline;
+  private readonly shadowUnitPipeline: GPURenderPipeline;
+
+  // Main HDR scene pipelines
+  private readonly skyboxPipeline: GPURenderPipeline;
+  private readonly terrainPipeline: GPURenderPipeline;
+  private readonly decalPipeline: GPURenderPipeline;
+  private readonly unitPipeline: GPURenderPipeline;
+  private readonly obstaclePipeline: GPURenderPipeline;
+  private readonly vfxPipeline: GPURenderPipeline;
+  private readonly overlayPipeline: GPURenderPipeline;
+
+  // Post-processing (Bloom + FXAA + ACES Filmic Tonemapping)
+  private readonly postBindGroupLayout: GPUBindGroupLayout;
+  private readonly bloomExtractPipeline: GPURenderPipeline;
+  private readonly bloomBlurPipeline: GPURenderPipeline;
+  private readonly compositePipeline: GPURenderPipeline;
+  private readonly postUniformExtract: GPUBuffer;
+  private readonly postUniformBlurH: GPUBuffer;
+  private readonly postUniformBlurV: GPUBuffer;
+  private readonly postUniformComposite: GPUBuffer;
+  private hdrTexture: GPUTexture | null = null;
+  private bloomTexA: GPUTexture | null = null;
+  private bloomTexB: GPUTexture | null = null;
+  private bgExtract: GPUBindGroup | null = null;
+  private bgBlurH: GPUBindGroup | null = null;
+  private bgBlurV: GPUBindGroup | null = null;
+  private bgComposite: GPUBindGroup | null = null;
+
+  private terrainChunks: TerrainChunkGpu[] = [];
+  public totalChunksRebuilt = 0;
+
+  private readonly meshes = new Map<number, UnitMeshEntry>();
+  private readonly cubeVertexBuffer: GPUBuffer;
+  private readonly cubeIndexBuffer: GPUBuffer;
+  private readonly cubeIndexCount: number;
+  private readonly vfxQuadBuffer: GPUBuffer;
+
+  // Zero-alloc unit upload & LOD bucketing pools
+  private unitInstanceBuffer: GPUBuffer;
+  private unitInstanceCap = 256;
+  private sortedUnitScratch = new Float32Array(256 * GPU_UNIT_INSTANCE_FLOATS);
+  private readonly bucketLists: number[][] = Array.from({ length: MAX_BUCKETS }, () => []);
+  private readonly activeBucketKeys = new Int32Array(MAX_BUCKETS);
+  private readonly unitBuckets: UnitBucketDraw[] = Array.from({ length: MAX_BUCKETS }, () => ({
+    meshCode: 0,
+    lodTier: 0,
+    firstInstance: 0,
+    instanceCount: 0,
+  }));
+  private unitBucketCount = 0;
+
+  private obstacleInstanceBuffer: GPUBuffer;
+  private obstacleCap = 32;
+  private obstacleCount = 0;
+
+  // Zero-alloc VFX + persistent ground decal + dynamic point light scratch buffers
+  private vfxInstanceBuffer: GPUBuffer;
+  private vfxCap = 1024;
+  private vfxScratch = new Float32Array(1024 * VFX_STRIDE_FLOATS);
+  private vfxCount = 0;
+
+  private decalInstanceBuffer: GPUBuffer;
+  private decalCap = 256;
+  private decalScratch = new Float32Array(256 * VFX_STRIDE_FLOATS);
+  private decalCount = 0;
+
+  private readonly pointLightsPosRad = new Float32Array(MAX_POINT_LIGHTS * 4);
+  private readonly pointLightsColInt = new Float32Array(MAX_POINT_LIGHTS * 4);
+  private pointLightCount = 0;
+
+  // Zero-alloc overlay line vertex scratch
+  private overlayVertexBuffer: GPUBuffer;
+  private overlayCapVerts = 4096;
+  private overlayScratch = new Float32Array(4096 * OVERLAY_VERTEX_FLOATS);
+  private overlayFloatCount = 0;
+  private overlayVertCount = 0;
+
+  // Frustum & camera state for culling + LOD distance bucketing
+  private readonly lastViewProj = new Float32Array(16);
+  private readonly lastCameraEye = new Float32Array(3);
+  private hasCamera = false;
+  private readonly cullFrustumPlanes = new Float32Array(24);
+  private readonly renderFrustumPlanes = new Float32Array(24);
+
+  // Per-frame stats for Wave 2 profiler HUD
+  private readonly frameStats: FrameRenderStats = {
+    drawCalls: 0,
+    visibleUnits: 0,
+    culledUnits: 0,
+    visibleChunks: 0,
+    particles: 0,
+    decals: 0,
+  };
+
+  private depthTexture: GPUTexture | null = null;
+  private width = 1;
+  private height = 1;
+
+  private gridMode: GridMode = 0;
+  private losOverlayEnabled = false;
+  private orderOverlayEnabled = true;
+  private waterEnabled = true;
+  private waterLevel = -1.8;
+
+  private cellSize = 2.0;
+  private minHeight = 0.0;
+  private maxHeight = 16.0;
+  private originX = 0.0;
+  private originZ = 0.0;
+  private fieldWidthWorld = 128.0;
+  private fieldDepthWorld = 128.0;
+  private fogStart = 140.0;
+  private fogEnd = 380.0;
+
+  private constructor(
+    canvas: HTMLCanvasElement,
+    context: GPUCanvasContext,
+    device: GPUDevice,
+    uniformBuffer: GPUBuffer,
+    shadowFrameBindGroup: GPUBindGroup,
+    frameBgl: GPUBindGroupLayout,
+    auxBindGroupLayout: GPUBindGroupLayout,
+    unitMatBindGroupLayout: GPUBindGroupLayout,
+    postBindGroupLayout: GPUBindGroupLayout,
+    shadowTexture: GPUTexture,
+    shadowSampler: GPUSampler,
+    linearSampler: GPUSampler,
+    pipelines: {
+      shadowTerrain: GPURenderPipeline;
+      shadowObstacle: GPURenderPipeline;
+      shadowUnit: GPURenderPipeline;
+      skybox: GPURenderPipeline;
+      terrain: GPURenderPipeline;
+      decal: GPURenderPipeline;
+      unit: GPURenderPipeline;
+      obstacle: GPURenderPipeline;
+      vfx: GPURenderPipeline;
+      overlay: GPURenderPipeline;
+      bloomExtract: GPURenderPipeline;
+      bloomBlur: GPURenderPipeline;
+      composite: GPURenderPipeline;
+    },
+  ) {
+    this.canvas = canvas;
+    this.context = context;
+    this.device = device;
+    this.uniformBuffer = uniformBuffer;
+    this.shadowFrameBindGroup = shadowFrameBindGroup;
+    this.frameBgl = frameBgl;
+    this.auxBindGroupLayout = auxBindGroupLayout;
+    this.unitMatBindGroupLayout = unitMatBindGroupLayout;
+    this.postBindGroupLayout = postBindGroupLayout;
+    this.shadowTexture = shadowTexture;
+    this.shadowSampler = shadowSampler;
+    this.linearSampler = linearSampler;
+
+    this.shadowTerrainPipeline = pipelines.shadowTerrain;
+    this.shadowObstaclePipeline = pipelines.shadowObstacle;
+    this.shadowUnitPipeline = pipelines.shadowUnit;
+    this.skyboxPipeline = pipelines.skybox;
+    this.terrainPipeline = pipelines.terrain;
+    this.decalPipeline = pipelines.decal;
+    this.unitPipeline = pipelines.unit;
+    this.obstaclePipeline = pipelines.obstacle;
+    this.vfxPipeline = pipelines.vfx;
+    this.overlayPipeline = pipelines.overlay;
+    this.bloomExtractPipeline = pipelines.bloomExtract;
+    this.bloomBlurPipeline = pipelines.bloomBlur;
+    this.compositePipeline = pipelines.composite;
+
+    this.postUniformExtract = this.createUniformBuffer('Post Extract UB', POST_UNIFORM_SIZE);
+    this.postUniformBlurH = this.createUniformBuffer('Post BlurH UB', POST_UNIFORM_SIZE);
+    this.postUniformBlurV = this.createUniformBuffer('Post BlurV UB', POST_UNIFORM_SIZE);
+    this.postUniformComposite = this.createUniformBuffer('Post Composite UB', POST_UNIFORM_SIZE);
+
+    // 1x1 default PBR fallback textures (white albedo, flat normal, default MR G=rough/B=metal, black emissive)
+    this.whiteTexture = this.createSolid1x1Texture('Default White Albedo', 'rgba8unorm-srgb', [255, 255, 255, 255]);
+    this.defaultNormalTexture = this.createSolid1x1Texture('Default Flat Normal', 'rgba8unorm', [128, 128, 255, 255]);
+    this.defaultMrTexture = this.createSolid1x1Texture('Default MetallicRoughness', 'rgba8unorm', [255, 140, 40, 255]);
+    this.defaultEmissiveTexture = this.createSolid1x1Texture('Default Black Emissive', 'rgba8unorm-srgb', [0, 0, 0, 255]);
+    this.defaultUnitMatBindGroup = this.createUnitMatBindGroup(
+      this.whiteTexture,
+      this.defaultNormalTexture,
+      this.defaultMrTexture,
+      this.defaultEmissiveTexture,
+    );
+
+    this.losTexture = this.createR8Texture('LOS Overlay Texture', 2, 2, 0);
+    this.losBindGroup = this.createAuxBindGroup(this.losTexture);
+
+    this.fowTexture = this.createR8Texture('Fog of War Texture', 2, 2, 255);
+    this.frameBindGroup = this.createFrameBindGroup();
+
+    // Built-in 3-tier LOD procedural kitbash meshes (codes 0..4)
+    for (let code = 0; code <= 4; code++) {
+      this.registerUnitLodSet(code, buildUnitLodSet(code));
+    }
+
+    const cube = buildUnitCubeMesh();
+    this.cubeVertexBuffer = this.createVertexBuffer('Obstacle Cube VB', cube.vertices);
+    this.cubeIndexBuffer = this.createIndexBuffer16('Obstacle Cube IB', cube.indices);
+    this.cubeIndexCount = cube.indices.length;
+
+    const quadVerts = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
+    this.vfxQuadBuffer = this.createVertexBuffer('VFX Quad VB', quadVerts);
+
+    this.unitInstanceBuffer = device.createBuffer({
+      label: 'Unit Instance Buffer',
+      size: this.unitInstanceCap * GPU_UNIT_INSTANCE_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.obstacleInstanceBuffer = device.createBuffer({
+      label: 'Obstacle Instance Buffer',
+      size: this.obstacleCap * OBSTACLE_STRIDE_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.vfxInstanceBuffer = device.createBuffer({
+      label: 'VFX Instance Buffer',
+      size: this.vfxCap * VFX_STRIDE_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.decalInstanceBuffer = device.createBuffer({
+      label: 'Decal Instance Buffer',
+      size: this.decalCap * VFX_STRIDE_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.overlayVertexBuffer = device.createBuffer({
+      label: 'Overlay Vertex Buffer',
+      size: this.overlayCapVerts * OVERLAY_VERTEX_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+
+    writeTexelSnappedLightViewProj(
+      this.lightViewProj,
+      this.lightViewScratch,
+      this.lightOrthoScratch,
+      0, 4, 0, 96, SUN_DIR,
+    );
+    this.resize();
+  }
+
+  /** Exposes the underlying WebGPU device for external asset loaders (e.g. AssetManager). */
+  public getDevice(): GPUDevice {
+    return this.device;
+  }
+
+  private createSolid1x1Texture(
+    label: string,
+    format: GPUTextureFormat,
+    rgba: [number, number, number, number],
+  ): GPUTexture {
+    const tex = this.device.createTexture({
+      label,
+      size: { width: 1, height: 1 },
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: tex },
+      new Uint8Array(rgba),
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      { width: 1, height: 1 },
+    );
+    return tex;
+  }
+
+  private createUniformBuffer(label: string, size: number): GPUBuffer {
+    return this.device.createBuffer({
+      label,
+      size,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private createR8Texture(label: string, w: number, h: number, fillByte: number): GPUTexture {
+    const tex = this.device.createTexture({
+      label,
+      size: { width: w, height: h },
+      format: 'r8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const init = new Uint8Array(w * h);
+    init.fill(fillByte);
+    this.device.queue.writeTexture(
+      { texture: tex },
+      init,
+      { bytesPerRow: w, rowsPerImage: h },
+      { width: w, height: h },
+    );
+    return tex;
+  }
+
+  private createFrameBindGroup(): GPUBindGroup {
+    return this.device.createBindGroup({
+      label: 'Frame + Shadow + FOW BG',
+      layout: this.frameBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: this.shadowSampler },
+        { binding: 2, resource: this.shadowTexture.createView() },
+        { binding: 3, resource: this.linearSampler },
+        { binding: 4, resource: this.fowTexture.createView() },
+      ],
+    });
+  }
+
+  private createAuxBindGroup(texture: GPUTexture): GPUBindGroup {
+    return this.device.createBindGroup({
+      label: 'Aux Texture BindGroup',
+      layout: this.auxBindGroupLayout,
+      entries: [
+        { binding: 0, resource: this.linearSampler },
+        { binding: 1, resource: texture.createView() },
+      ],
+    });
+  }
+
+  private createUnitMatBindGroup(
+    albedoTex: GPUTexture,
+    normalTex: GPUTexture,
+    mrTex: GPUTexture,
+    emissiveTex: GPUTexture,
+  ): GPUBindGroup {
+    return this.device.createBindGroup({
+      label: 'Unit PBR Material BindGroup',
+      layout: this.unitMatBindGroupLayout,
+      entries: [
+        { binding: 0, resource: this.linearSampler },
+        { binding: 1, resource: albedoTex.createView() },
+        { binding: 2, resource: normalTex.createView() },
+        { binding: 3, resource: mrTex.createView() },
+        { binding: 4, resource: emissiveTex.createView() },
+      ],
+    });
+  }
+
+  private createVertexBuffer(label: string, data: Float32Array): GPUBuffer {
+    const size = Math.max(4, Math.ceil(data.byteLength / 4) * 4);
+    const buf = this.device.createBuffer({ label, size, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(buf, 0, data.buffer, data.byteOffset, data.byteLength);
+    return buf;
+  }
+
+  private createIndexBuffer16(label: string, data: Uint16Array): GPUBuffer {
+    const size = Math.max(4, Math.ceil(data.byteLength / 4) * 4);
+    const buf = this.device.createBuffer({ label, size, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(buf, 0, data.buffer, data.byteOffset, data.byteLength);
+    return buf;
+  }
+
+  private createIndexBuffer32(label: string, data: Uint32Array): GPUBuffer {
+    const size = Math.max(4, Math.ceil(data.byteLength / 4) * 4);
+    const buf = this.device.createBuffer({ label, size, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(buf, 0, data.buffer, data.byteOffset, data.byteLength);
+    return buf;
+  }
+
+  private uploadLodMesh(label: string, geometry: UnitMeshGeometry): GpuLodMesh {
+    return {
+      vertexBuffer: this.createVertexBuffer(`${label} VB`, geometry.vertices),
+      indexBuffer: this.createIndexBuffer32(`${label} IB`, geometry.indices),
+      indexCount: geometry.indices.length,
+    };
+  }
+
+  private destroyMeshEntry(entry: UnitMeshEntry): void {
+    const seenVb = new Set<GPUBuffer>();
+    const seenIb = new Set<GPUBuffer>();
+    for (const lod of entry.lods) {
+      if (!seenVb.has(lod.vertexBuffer)) {
+        seenVb.add(lod.vertexBuffer);
+        lod.vertexBuffer.destroy();
+      }
+      if (!seenIb.has(lod.indexBuffer)) {
+        seenIb.add(lod.indexBuffer);
+        lod.indexBuffer.destroy();
+      }
+    }
+    entry.albedoTexture?.destroy();
+    entry.normalTexture?.destroy();
+    entry.mrTexture?.destroy();
+    entry.emissiveTexture?.destroy();
+  }
+
+  /** Registers a full 3-tier LOD set for a unit mesh code. */
+  public registerUnitLodSet(
+    meshCode: number,
+    lodSet: UnitLodSet,
+    customTex: GPUTexture | null = null,
+    pbrAsset?: PbrMeshAsset,
+    extraTextures?: PbrExtraTextures,
+  ): void {
+    const prev = this.meshes.get(meshCode);
+    if (prev) this.destroyMeshEntry(prev);
+
+    const lod0 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0);
+    const lod1 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1);
+    const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
+
+    const normalTex = extraTextures?.normalTexture ?? null;
+    const mrTex = extraTextures?.mrTexture ?? null;
+    const emissiveTex = extraTextures?.emissiveTexture ?? null;
+    const hasCustomMat = Boolean(customTex || normalTex || mrTex || emissiveTex);
+    const bindGroup = hasCustomMat
+      ? this.createUnitMatBindGroup(
+          customTex ?? this.whiteTexture,
+          normalTex ?? this.defaultNormalTexture,
+          mrTex ?? this.defaultMrTexture,
+          emissiveTex ?? this.defaultEmissiveTexture,
+        )
+      : this.defaultUnitMatBindGroup;
+
+    const hasAnim = Boolean(pbrAsset && pbrAsset.animations.length > 0);
+    this.meshes.set(meshCode, {
+      lods: [lod0, lod1, lod2],
+      albedoTexture: customTex,
+      normalTexture: normalTex,
+      mrTexture: mrTex,
+      emissiveTexture: emissiveTex,
+      bindGroup,
+      pbrAsset,
+      animClipIndex: 0,
+      skinScratch: hasAnim ? createSkinningScratch(pbrAsset!) : undefined,
+      animVertices: hasAnim ? new Float32Array(pbrAsset!.vertices.length) : undefined,
+    });
+  }
+
+  public registerUnitMesh(meshCode: number, geometry: UnitMeshGeometry, customTex: GPUTexture | null = null): void {
+    const prev = this.meshes.get(meshCode);
+    if (prev) this.destroyMeshEntry(prev);
+
+    const lod0 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, geometry);
+    const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, buildLod2ImpostorMesh());
+    const bindGroup = customTex
+      ? this.createUnitMatBindGroup(
+          customTex,
+          this.defaultNormalTexture,
+          this.defaultMrTexture,
+          this.defaultEmissiveTexture,
+        )
+      : this.defaultUnitMatBindGroup;
+    this.meshes.set(meshCode, {
+      lods: [lod0, lod0, lod2],
+      albedoTexture: customTex,
+      normalTexture: null,
+      mrTexture: null,
+      emissiveTexture: null,
+      bindGroup,
+      animClipIndex: 0,
+    });
+  }
+
+  /** Registers a full glTF 2.0 PBR asset including all 4 embedded PBR maps, material factors, and animation clips. */
+  public async registerPbrAsset(meshCode: number, asset: PbrMeshAsset): Promise<void> {
+    const mat = asset.material;
+    const [albedoTex, normalTex, mrTex, emissiveTex] = await Promise.all([
+      mat.albedoImageBytes
+        ? createGltfGpuTexture(this.device, mat.albedoImageBytes, mat.albedoMimeType, 'rgba8unorm-srgb')
+        : Promise.resolve(null),
+      mat.normalImageBytes
+        ? createGltfGpuTexture(this.device, mat.normalImageBytes, mat.normalMimeType, 'rgba8unorm')
+        : Promise.resolve(null),
+      mat.metallicRoughnessImageBytes
+        ? createGltfGpuTexture(this.device, mat.metallicRoughnessImageBytes, mat.metallicRoughnessMimeType, 'rgba8unorm')
+        : Promise.resolve(null),
+      mat.emissiveImageBytes
+        ? createGltfGpuTexture(this.device, mat.emissiveImageBytes, mat.emissiveMimeType, 'rgba8unorm-srgb')
+        : Promise.resolve(null),
+    ]);
+    const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
+    this.registerUnitLodSet(
+      meshCode,
+      { lod0: baseGeom, lod1: baseGeom, lod2: buildLod2ImpostorMesh() },
+      albedoTex,
+      asset,
+      { normalTexture: normalTex, mrTexture: mrTex, emissiveTexture: emissiveTex },
+    );
+  }
+
+  public static async create(
+    canvas: HTMLCanvasElement,
+    onGpuError?: (message: string) => void,
+  ): Promise<WebGpuRenderer> {
+    if (!('gpu' in navigator) || !navigator.gpu) {
+      throw new Error('WebGPU is not available in this browser (navigator.gpu is undefined).');
+    }
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('Failed to acquire a WebGPU graphics adapter.');
+    const device = await adapter.requestDevice();
+    device.addEventListener('uncapturederror', (event) => {
+      const msg = event.error?.message ?? String(event.error);
+      console.error('[WebGPU uncapturederror]', msg);
+      onGpuError?.(msg);
+    });
+
+    const context = canvas.getContext('webgpu');
+    if (!context) throw new Error('Failed to acquire a WebGPU canvas context.');
+    const swapFormat = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format: swapFormat, alphaMode: 'opaque' });
+
+    const [shaderModule, postModule] = [
+      device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: shaderCode }),
+      device.createShaderModule({ label: 'Bloodfront HDR PostFX WGSL', code: postfxCode }),
+    ];
+    for (const [label, mod] of [
+      ['tactical.wgsl', shaderModule],
+      ['postfx.wgsl', postModule],
+    ] as const) {
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages
+        .filter((m) => m.type === 'error')
+        .map((m) => `${label} L${m.lineNum}:${m.linePos} ${m.message}`);
+      if (errs.length > 0) throw new Error(`WGSL compilation failed:\n${errs.join('\n')}`);
+    }
+
+    const uniformBuffer = device.createBuffer({
+      label: 'Frame Uniforms',
+      size: UNIFORM_BUFFER_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const shadowTexture = device.createTexture({
+      label: 'Directional Shadow Map',
+      size: { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const shadowSampler = device.createSampler({
+      label: 'Shadow Comparison Sampler',
+      compare: 'less-equal',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    });
+    const linearSampler = device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
+    // CRITICAL WebGPU rule: shadow pass bind group is strictly uniform-only (no shadowMap texture!)
+    const shadowFrameBgl = device.createBindGroupLayout({
+      label: 'Shadow Uniform-Only BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+      ],
+    });
+    const shadowFrameBindGroup = device.createBindGroup({
+      label: 'Shadow Uniform-Only BG',
+      layout: shadowFrameBgl,
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+      ],
+    });
+
+    const frameBgl = device.createBindGroupLayout({
+      label: 'Frame + Shadow + FOW BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    const auxBgl = device.createBindGroupLayout({
+      label: 'Aux Texture BGL (Terrain LOS)',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    const unitMatBgl = device.createBindGroupLayout({
+      label: 'Unit PBR Material BGL (Albedo + Normal + MR + Emissive)',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    const postBgl = device.createBindGroupLayout({
+      label: 'PostFX BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl] });
+    const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
+    const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
+    const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
+    const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl] });
+
+    const hdrFormat: GPUTextureFormat = 'rgba16float';
+    const additiveBlend: GPUBlendState = {
+      color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+    const alphaBlend: GPUBlendState = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+    const overlayBlend: GPUBlendState = {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+
+    const terrainVbLayout: GPUVertexBufferLayout = {
+      arrayStride: TERRAIN_VERTEX_FLOATS * 4,
+      stepMode: 'vertex',
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+        { shaderLocation: 2, offset: 24, format: 'float32x2' },
+        { shaderLocation: 3, offset: 32, format: 'float32' },
+      ],
+    };
+    const unitMeshVbLayout: GPUVertexBufferLayout = {
+      arrayStride: UNIT_VERTEX_FLOATS * 4,
+      stepMode: 'vertex',
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+        { shaderLocation: 2, offset: 24, format: 'float32x2' },
+        { shaderLocation: 3, offset: 32, format: 'float32' },
+      ],
+    };
+    const unitInstVbLayout: GPUVertexBufferLayout = {
+      arrayStride: GPU_UNIT_INSTANCE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 4, offset: 0, format: 'float32x4' },
+        { shaderLocation: 5, offset: 16, format: 'float32x4' },
+        { shaderLocation: 6, offset: 32, format: 'float32x4' },
+        { shaderLocation: 7, offset: 48, format: 'float32x4' },
+        { shaderLocation: 8, offset: 64, format: 'float32x4' },
+      ],
+    };
+    const obstacleCubeVb: GPUVertexBufferLayout = {
+      arrayStride: 6 * 4,
+      stepMode: 'vertex',
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+      ],
+    };
+    const obstacleInstVb: GPUVertexBufferLayout = {
+      arrayStride: OBSTACLE_STRIDE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 2, offset: 0, format: 'float32x3' },
+        { shaderLocation: 3, offset: 12, format: 'float32x3' },
+      ],
+    };
+    const vfxBuffers: GPUVertexBufferLayout[] = [
+      { arrayStride: 8, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
+      {
+        arrayStride: VFX_STRIDE_FLOATS * 4,
+        stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 1, offset: 0, format: 'float32x4' },
+          { shaderLocation: 2, offset: 16, format: 'float32x4' },
+          { shaderLocation: 3, offset: 32, format: 'float32x4' },
+        ],
+      },
+    ];
+
+    const [
+      shadowTerrain,
+      shadowObstacle,
+      shadowUnit,
+      skybox,
+      terrain,
+      decal,
+      unit,
+      obstacle,
+      vfx,
+      overlay,
+      bloomExtract,
+      bloomBlur,
+      composite,
+    ] = await Promise.all([
+      device.createRenderPipelineAsync({
+        label: 'Shadow Terrain Pipeline',
+        layout: shadowLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_terrain_vs', buffers: [terrainVbLayout] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Shadow Obstacle Pipeline',
+        layout: shadowLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_obstacle_vs', buffers: [obstacleCubeVb, obstacleInstVb] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Shadow Unit Pipeline',
+        layout: shadowLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_unit_vs', buffers: [unitMeshVbLayout, unitInstVbLayout] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Atmospheric Skybox Pipeline',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'skybox_vs' },
+        fragment: { module: shaderModule, entryPoint: 'skybox_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'PBR Terrain Pipeline',
+        layout: texturedLayout,
+        vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
+        fragment: { module: shaderModule, entryPoint: 'terrain_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Persistent Ground Decal Pipeline',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'decal_vs', buffers: vfxBuffers },
+        fragment: { module: shaderModule, entryPoint: 'decal_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal', depthBias: -2, depthBiasSlopeScale: -1.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'PBR Instanced Unit Pipeline',
+        layout: unitLayout,
+        vertex: { module: shaderModule, entryPoint: 'unit_vs', buffers: [unitMeshVbLayout, unitInstVbLayout] },
+        fragment: { module: shaderModule, entryPoint: 'unit_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'PBR Obstacle Pipeline',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'obstacle_vs', buffers: [obstacleCubeVb, obstacleInstVb] },
+        fragment: { module: shaderModule, entryPoint: 'obstacle_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'HDR VFX Pipeline',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'vfx_vs', buffers: vfxBuffers },
+        fragment: { module: shaderModule, entryPoint: 'vfx_fs', targets: [{ format: hdrFormat, blend: additiveBlend }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Overlay Line Pipeline',
+        layout: sharedLayout,
+        vertex: {
+          module: shaderModule,
+          entryPoint: 'overlay_vs',
+          buffers: [
+            {
+              arrayStride: OVERLAY_VERTEX_FLOATS * 4,
+              stepMode: 'vertex',
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x3' },
+                { shaderLocation: 1, offset: 12, format: 'float32x4' },
+              ],
+            },
+          ],
+        },
+        fragment: { module: shaderModule, entryPoint: 'overlay_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
+        primitive: { topology: 'line-list' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Bloom Extract Pipeline',
+        layout: postLayout,
+        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
+        fragment: { module: postModule, entryPoint: 'bloom_extract_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Bloom Blur Pipeline',
+        layout: postLayout,
+        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
+        fragment: { module: postModule, entryPoint: 'bloom_blur_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'FXAA + ACES Composite Pipeline',
+        layout: postLayout,
+        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
+        fragment: { module: postModule, entryPoint: 'composite_fs', targets: [{ format: swapFormat }] },
+        primitive: { topology: 'triangle-list' },
+      }),
+    ]);
+
+    return new WebGpuRenderer(
+      canvas,
+      context,
+      device,
+      uniformBuffer,
+      shadowFrameBindGroup,
+      frameBgl,
+      auxBgl,
+      unitMatBgl,
+      postBgl,
+      shadowTexture,
+      shadowSampler,
+      linearSampler,
+      {
+        shadowTerrain,
+        shadowObstacle,
+        shadowUnit,
+        skybox,
+        terrain,
+        decal,
+        unit,
+        obstacle,
+        vfx,
+        overlay,
+        bloomExtract,
+        bloomBlur,
+        composite,
+      },
+    );
+  }
+
+  private rebuildRenderTargets(w: number, h: number): void {
+    this.depthTexture?.destroy();
+    this.hdrTexture?.destroy();
+    this.bloomTexA?.destroy();
+    this.bloomTexB?.destroy();
+
+    this.depthTexture = this.device.createTexture({
+      label: 'Depth Texture',
+      size: { width: w, height: h },
+      format: 'depth24plus',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.hdrTexture = this.device.createTexture({
+      label: 'HDR Scene Color',
+      size: { width: w, height: h },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const bw = Math.max(1, Math.floor(w / 2));
+    const bh = Math.max(1, Math.floor(h / 2));
+    this.bloomTexA = this.device.createTexture({
+      label: 'Bloom A',
+      size: { width: bw, height: bh },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.bloomTexB = this.device.createTexture({
+      label: 'Bloom B',
+      size: { width: bw, height: bh },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+
+    const makePostBg = (ub: GPUBuffer, src: GPUTexture, bloom: GPUTexture): GPUBindGroup =>
+      this.device.createBindGroup({
+        layout: this.postBindGroupLayout,
+        entries: [
+          { binding: 0, resource: { buffer: ub } },
+          { binding: 1, resource: this.linearSampler },
+          { binding: 2, resource: src.createView() },
+          { binding: 3, resource: bloom.createView() },
+        ],
+      });
+
+    this.bgExtract = makePostBg(this.postUniformExtract, this.hdrTexture, this.bloomTexB);
+    this.bgBlurH = makePostBg(this.postUniformBlurH, this.bloomTexA, this.bloomTexA);
+    this.bgBlurV = makePostBg(this.postUniformBlurV, this.bloomTexB, this.bloomTexB);
+    this.bgComposite = makePostBg(this.postUniformComposite, this.hdrTexture, this.bloomTexA);
+
+    const bloomTexW = 1 / bw;
+    const bloomTexH = 1 / bh;
+    const fullTexW = 1 / w;
+    const fullTexH = 1 / h;
+    this.device.queue.writeBuffer(this.postUniformExtract, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, 0.58, 1.05, 0.24, 0, 0]));
+    this.device.queue.writeBuffer(this.postUniformBlurH, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, 0.58, 1.05, 0.24, 1.35, 0]));
+    this.device.queue.writeBuffer(this.postUniformBlurV, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, 0.58, 1.05, 0.24, 0, 1.35]));
+    // Composite pass uses full-resolution texel size for crisp FXAA anti-aliasing
+    this.device.queue.writeBuffer(this.postUniformComposite, 0, new Float32Array([fullTexW, fullTexH, 0.92, 0.58, 1.08, 0.24, 0, 0]));
+  }
+
+  public resize(): { width: number; height: number; aspect: number } {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = this.canvas.getBoundingClientRect();
+    const nextW = Math.max(1, Math.round(rect.width * dpr));
+    const nextH = Math.max(1, Math.round(rect.height * dpr));
+
+    if (nextW !== this.width || nextH !== this.height || !this.depthTexture || !this.hdrTexture) {
+      this.width = nextW;
+      this.height = nextH;
+      this.canvas.width = nextW;
+      this.canvas.height = nextH;
+      this.rebuildRenderTargets(nextW, nextH);
+    }
+    return { width: this.width, height: this.height, aspect: this.width / this.height };
+  }
+
+  public setGridMode(mode: GridMode): void {
+    this.gridMode = mode;
+  }
+
+  public setLosOverlayEnabled(enabled: boolean): void {
+    this.losOverlayEnabled = enabled;
+  }
+
+  public setOrderOverlayEnabled(enabled: boolean): void {
+    this.orderOverlayEnabled = enabled;
+  }
+
+  public setFogOfWarEnabled(enabled: boolean): void {
+    this.fogOfWarEnabled = enabled;
+  }
+
+  public setWaterEnabled(enabled: boolean, waterLevel = -1.8): void {
+    this.waterEnabled = enabled;
+    this.waterLevel = waterLevel;
+  }
+
+  /** Optional early camera hook if a caller wants exact same-frame culling before uploadUnitsAndOverlays. */
+  public setCameraForCulling(viewProj: Float32Array, cameraEye: Float32Array): void {
+    this.lastViewProj.set(viewProj);
+    this.lastCameraEye[0] = cameraEye[0] ?? 0;
+    this.lastCameraEye[1] = cameraEye[1] ?? 0;
+    this.lastCameraEye[2] = cameraEye[2] ?? 0;
+    this.hasCamera = true;
+  }
+
+  /** Returns live per-frame render telemetry for the profiler HUD. */
+  public getFrameStats(): FrameRenderStats {
+    return {
+      drawCalls: this.frameStats.drawCalls,
+      visibleUnits: this.frameStats.visibleUnits,
+      culledUnits: this.frameStats.culledUnits,
+      visibleChunks: this.frameStats.visibleChunks,
+      particles: this.frameStats.particles,
+      decals: this.frameStats.decals,
+    };
+  }
+
+  public initTerrainChunks(sim: WasmSim, initialHeights: Float32Array): TerrainStats {
+    for (const chunk of this.terrainChunks) {
+      chunk.vertexBuffer.destroy();
+      chunk.indexBuffer.destroy();
+    }
+    this.terrainChunks = [];
+    this.totalChunksRebuilt = 0;
+
+    this.cellSize = sim.cellSize;
+    this.originX = sim.originX;
+    this.originZ = sim.originZ;
+    this.fieldWidthWorld = sim.worldWidth;
+    this.fieldDepthWorld = sim.worldDepth;
+
+    let minH = Number.POSITIVE_INFINITY;
+    let maxH = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < initialHeights.length; i++) {
+      const h = initialHeights[i] ?? 0;
+      if (h < minH) minH = h;
+      if (h > maxH) maxH = h;
+    }
+    if (!Number.isFinite(minH)) { minH = 0; maxH = 1; }
+    this.minHeight = minH;
+    this.maxHeight = maxH;
+    const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
+    this.fogStart = Math.max(maxSpan * 1.1, 140);
+    this.fogEnd = Math.max(maxSpan * 3.0, 380);
+
+    const centerX = this.originX + this.fieldWidthWorld * 0.5;
+    const centerY = (minH + maxH) * 0.5;
+    const centerZ = this.originZ + this.fieldDepthWorld * 0.5;
+    writeTexelSnappedLightViewProj(
+      this.lightViewProj,
+      this.lightViewScratch,
+      this.lightOrthoScratch,
+      centerX, centerY, centerZ, maxSpan * 0.72, SUN_DIR,
+    );
+
+    if (this.losWidth !== sim.gridWidth || this.losHeight !== sim.gridDepth) {
+      this.losTexture.destroy();
+      this.losWidth = sim.gridWidth;
+      this.losHeight = sim.gridDepth;
+      this.losTexture = this.createR8Texture('LOS Overlay Texture', sim.gridWidth, sim.gridDepth, 0);
+      this.losBindGroup = this.createAuxBindGroup(this.losTexture);
+    }
+
+    if (this.fowWidth !== sim.gridWidth || this.fowHeight !== sim.gridDepth) {
+      this.fowTexture.destroy();
+      this.fowWidth = sim.gridWidth;
+      this.fowHeight = sim.gridDepth;
+      this.fowTexture = this.createR8Texture('Fog of War Texture', sim.gridWidth, sim.gridDepth, 255);
+      this.frameBindGroup = this.createFrameBindGroup();
+    }
+
+    const chunkCount = sim.chunkCount();
+    for (let i = 0; i < chunkCount; i++) {
+      const info = sim.readChunkInfo(i);
+      if (!info) continue;
+      const verts = sim.readChunkVertices(i, info.vertexCount);
+      const indices = buildChunkIndices(info.maxX - info.minX + 1, info.maxZ - info.minZ + 1);
+      const cMinX = this.originX + info.minX * this.cellSize;
+      const cMaxX = this.originX + info.maxX * this.cellSize;
+      const cMinZ = this.originZ + info.minZ * this.cellSize;
+      const cMaxZ = this.originZ + info.maxZ * this.cellSize;
+      let cMinY = minH - 1.0;
+      let cMaxY = maxH + 1.0;
+      if (verts.length >= TERRAIN_VERTEX_FLOATS) {
+        cMinY = Number.POSITIVE_INFINITY;
+        cMaxY = Number.NEGATIVE_INFINITY;
+        for (let v = 1; v < verts.length; v += TERRAIN_VERTEX_FLOATS) {
+          const y = verts[v]!;
+          if (y < cMinY) cMinY = y;
+          if (y > cMaxY) cMaxY = y;
+        }
+        cMinY -= 1.0;
+        cMaxY += 1.0;
+      }
+      this.terrainChunks.push({
+        info,
+        vertexBuffer: this.createVertexBuffer(`Terrain Chunk ${i} VB`, verts),
+        indexBuffer: this.createIndexBuffer32(`Terrain Chunk ${i} IB`, indices),
+        indexCount: indices.length,
+        minX: cMinX,
+        minY: cMinY,
+        minZ: cMinZ,
+        maxX: cMaxX,
+        maxY: cMaxY,
+        maxZ: cMaxZ,
+      });
+      this.totalChunksRebuilt++;
+    }
+
+    this.uploadObstacles(sim.readObstacles());
+    return {
+      centerX,
+      centerY,
+      centerZ,
+      spanX: this.fieldWidthWorld,
+      spanZ: this.fieldDepthWorld,
+      minHeight: minH,
+      maxHeight: maxH,
+      originX: this.originX,
+      originZ: this.originZ,
+    };
+  }
+
+  public syncDirtyTerrainChunks(sim: WasmSim): number {
+    let rebuilt = 0;
+    for (let i = 0; i < this.terrainChunks.length; i++) {
+      const info = sim.readChunkInfo(i);
+      if (!info || !info.dirty) continue;
+      const verts = sim.readChunkVertices(i, info.vertexCount);
+      const gpuChunk = this.terrainChunks[i]!;
+      this.device.queue.writeBuffer(gpuChunk.vertexBuffer, 0, verts.buffer, verts.byteOffset, verts.byteLength);
+      gpuChunk.info = info;
+      let cMinY = Number.POSITIVE_INFINITY;
+      let cMaxY = Number.NEGATIVE_INFINITY;
+      for (let v = 1; v < verts.length; v += TERRAIN_VERTEX_FLOATS) {
+        const y = verts[v]!;
+        if (y < cMinY) cMinY = y;
+        if (y > cMaxY) cMaxY = y;
+      }
+      if (Number.isFinite(cMinY)) {
+        gpuChunk.minY = cMinY - 1.0;
+        gpuChunk.maxY = cMaxY + 1.0;
+      }
+      rebuilt++;
+      this.totalChunksRebuilt++;
+    }
+    return rebuilt;
+  }
+
+  public uploadLosOverlay(bytes: Uint8Array, width: number, height: number): void {
+    if (width !== this.losWidth || height !== this.losHeight) return;
+    this.device.queue.writeTexture(
+      { texture: this.losTexture },
+      bytes as unknown as BufferSource,
+      { bytesPerRow: width, rowsPerImage: height },
+      { width, height },
+    );
+  }
+
+  /** Uploads Fog-of-War shroud bytes (0 = Unexplored, 128 = Explored, 255 = Visible). */
+  public uploadVisionOverlay(bytes: Uint8Array, width: number, height: number): void {
+    if (width <= 0 || height <= 0) return;
+    if (width !== this.fowWidth || height !== this.fowHeight) {
+      this.fowTexture.destroy();
+      this.fowWidth = width;
+      this.fowHeight = height;
+      this.fowTexture = this.createR8Texture('Fog of War Texture', width, height, 255);
+      this.frameBindGroup = this.createFrameBindGroup();
+    }
+    this.device.queue.writeTexture(
+      { texture: this.fowTexture },
+      bytes as unknown as BufferSource,
+      { bytesPerRow: width, rowsPerImage: height },
+      { width, height },
+    );
+  }
+
+  public uploadObstacles(data: Float32Array): void {
+    const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
+    this.obstacleCount = count;
+    if (count <= 0) return;
+    if (count > this.obstacleCap) {
+      this.obstacleCap = Math.max(count * 2, 32);
+      this.obstacleInstanceBuffer.destroy();
+      this.obstacleInstanceBuffer = this.device.createBuffer({
+        label: 'Obstacle Instance Buffer',
+        size: this.obstacleCap * OBSTACLE_STRIDE_FLOATS * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(
+      this.obstacleInstanceBuffer,
+      0,
+      data.buffer,
+      data.byteOffset,
+      count * OBSTACLE_STRIDE_FLOATS * 4,
+    );
+  }
+
+  /**
+   * Zero-allocation unit frustum culling, 3-tier distance LOD bucketing, and overlay upload.
+   * Accepts both the upgraded 20-float unit ABI and legacy 16-float buffers seamlessly.
+   */
+  public uploadUnitsAndOverlays(
+    unitData: Float32Array,
+    unitCount: number,
+    orderLineData: Float32Array,
+    orderLineCount: number,
+    dragOverlay?: DragOverlayState,
+    unitStrideFloats?: number,
+  ): void {
+    this.unitBucketCount = 0;
+    this.overlayFloatCount = 0;
+    let visibleUnits = 0;
+    let culledUnits = 0;
+
+    if (unitCount > 0) {
+      if (unitCount > this.unitInstanceCap) {
+        this.unitInstanceCap = Math.max(unitCount * 2, 256);
+        this.unitInstanceBuffer.destroy();
+        this.unitInstanceBuffer = this.device.createBuffer({
+          label: 'Unit Instance Buffer',
+          size: this.unitInstanceCap * GPU_UNIT_INSTANCE_FLOATS * 4,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        this.sortedUnitScratch = new Float32Array(this.unitInstanceCap * GPU_UNIT_INSTANCE_FLOATS);
+      }
+
+      const inStride = unitStrideFloats
+        ?? (unitData.length >= unitCount * GPU_UNIT_INSTANCE_FLOATS
+          ? GPU_UNIT_INSTANCE_FLOATS
+          : RENDER_UNIT_STRIDE_FLOATS);
+      const hasAnimCols = inStride >= GPU_UNIT_INSTANCE_FLOATS;
+
+      const doCull = this.hasCamera;
+      if (doCull) {
+        extractFrustumPlanes(this.lastViewProj, this.cullFrustumPlanes);
+      }
+      const camX = this.lastCameraEye[0]!;
+      const camY = this.lastCameraEye[1]!;
+      const camZ = this.lastCameraEye[2]!;
+
+      let activeKeyCount = 0;
+
+      for (let i = 0; i < unitCount; i++) {
+        const base = i * inStride;
+        const ux = unitData[base]!;
+        const uy = unitData[base + 1]!;
+        const uz = unitData[base + 2]!;
+        const sx = unitData[base + 4]!;
+        const sy = unitData[base + 5]!;
+        const sz = unitData[base + 6]!;
+
+        if (doCull) {
+          const boundR = Math.max(sx, sy, sz) * 1.45 + 2.5;
+          if (!isSphereInFrustum(this.cullFrustumPlanes, ux, uy + sy * 0.5, uz, boundR)) {
+            culledUnits++;
+            continue;
+          }
+        }
+        visibleUnits++;
+
+        // Distance-based 3-tier LOD selection (<75m -> LOD0, 75..165m -> LOD1, >165m -> LOD2)
+        let lodTier: 0 | 1 | 2 = 0;
+        if (doCull) {
+          const dx = ux - camX;
+          const dy = uy - camY;
+          const dz = uz - camZ;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (distSq > LOD1_MAX_DIST_SQ) lodTier = 2;
+          else if (distSq > LOD0_MAX_DIST_SQ) lodTier = 1;
+        }
+
+        const rawCode = Math.round(unitData[base + 11] ?? 0);
+        const resolvedCode = rawCode >= 0 && rawCode < MAX_MESH_SLOTS && this.meshes.has(rawCode) ? rawCode : 0;
+        const bucketKey = resolvedCode * 3 + lodTier;
+        const list = this.bucketLists[bucketKey]!;
+        if (list.length === 0) {
+          this.activeBucketKeys[activeKeyCount++] = bucketKey;
+        }
+        list.push(i);
+
+        const flags = Math.round(unitData[base + 15] ?? 0);
+        const isSelected = (flags & 1) !== 0;
+        const isHovered = (flags & 2) !== 0;
+        if (isSelected || isHovered) {
+          const ringR = Math.max(sx, sz) * 0.62 + 0.45;
+          if (isSelected) {
+            this.pushGroundRing(ux, uy + 0.18, uz, ringR, 20, 0.35, 1.0, 0.68, 0.92);
+          } else {
+            this.pushGroundRing(ux, uy + 0.18, uz, ringR, 20, 0.88, 0.95, 1.0, 0.62);
+          }
+        }
+      }
+
+      let cursor = 0;
+      const dst = this.sortedUnitScratch;
+      for (let b = 0; b < activeKeyCount; b++) {
+        const key = this.activeBucketKeys[b]!;
+        const list = this.bucketLists[key]!;
+        const count = list.length;
+        const firstInstance = cursor;
+
+        for (let j = 0; j < count; j++) {
+          const srcOff = list[j]! * inStride;
+          const dstOff = cursor * GPU_UNIT_INSTANCE_FLOATS;
+          for (let k = 0; k < 16; k++) {
+            dst[dstOff + k] = unitData[srcOff + k]!;
+          }
+          if (hasAnimCols) {
+            dst[dstOff + 16] = unitData[srcOff + 16]!;
+            dst[dstOff + 17] = unitData[srcOff + 17]!;
+            dst[dstOff + 18] = unitData[srcOff + 18]!;
+            dst[dstOff + 19] = unitData[srcOff + 19]!;
+          } else {
+            dst[dstOff + 16] = unitData[srcOff + 3]!; // turret_yaw defaults to hull_yaw
+            dst[dstOff + 17] = 0; // recoil
+            dst[dstOff + 18] = 0; // vet_level
+            dst[dstOff + 19] = 0; // suppression
+          }
+          cursor++;
+        }
+
+        const drawSlot = this.unitBuckets[this.unitBucketCount++]!;
+        drawSlot.meshCode = Math.floor(key / 3);
+        drawSlot.lodTier = (key % 3) as 0 | 1 | 2;
+        drawSlot.firstInstance = firstInstance;
+        drawSlot.instanceCount = count;
+        list.length = 0;
+      }
+
+      if (cursor > 0) {
+        this.device.queue.writeBuffer(
+          this.unitInstanceBuffer,
+          0,
+          this.sortedUnitScratch.buffer,
+          0,
+          cursor * GPU_UNIT_INSTANCE_FLOATS * 4,
+        );
+      }
+    }
+
+    this.frameStats.visibleUnits = visibleUnits;
+    this.frameStats.culledUnits = culledUnits;
+
+    if (this.orderOverlayEnabled && orderLineCount > 0) {
+      for (let i = 0; i < orderLineCount; i++) {
+        const b = i * OVERLAY_LINE_FLOATS;
+        const r = orderLineData[b + 6]!;
+        const g = orderLineData[b + 7]!;
+        const bl = orderLineData[b + 8]!;
+        const a = orderLineData[b + 9]!;
+        this.pushLine(
+          orderLineData[b]!, orderLineData[b + 1]!, orderLineData[b + 2]!,
+          orderLineData[b + 3]!, orderLineData[b + 4]!, orderLineData[b + 5]!,
+          r, g, bl, a,
+        );
+        this.pushGroundRing(orderLineData[b + 3]!, orderLineData[b + 4]!, orderLineData[b + 5]!, 0.9, 10, r, g, bl, a * 0.8);
+      }
+    }
+
+    if (dragOverlay?.facingStart && dragOverlay.facingEnd) {
+      const s = dragOverlay.facingStart, e = dragOverlay.facingEnd;
+      const cr = dragOverlay.facingAttack ? 1.0 : 0.32;
+      const cg = dragOverlay.facingAttack ? 0.42 : 0.94;
+      const cb = dragOverlay.facingAttack ? 0.22 : 0.68;
+      this.pushGroundRing(s[0], s[1] + 0.25, s[2], 1.6, 16, cr, cg, cb, 0.95);
+      this.pushLine(s[0], s[1] + 0.35, s[2], e[0], e[1] + 0.35, e[2], cr, cg, cb, 0.95);
+      const dx = e[0] - s[0], dz = e[2] - s[2], len = Math.hypot(dx, dz);
+      if (len > 1.2) {
+        const nx = dx / len, nz = dz / len, wing = Math.min(2.6, len * 0.35);
+        this.pushLine(e[0], e[1] + 0.35, e[2], e[0] - (nx * 0.8 + nz * 0.55) * wing, e[1] + 0.35, e[2] - (nz * 0.8 - nx * 0.55) * wing, cr, cg, cb, 0.95);
+        this.pushLine(e[0], e[1] + 0.35, e[2], e[0] - (nx * 0.8 - nz * 0.55) * wing, e[1] + 0.35, e[2] - (nz * 0.8 + nx * 0.55) * wing, cr, cg, cb, 0.95);
+      }
+    }
+
+    if (dragOverlay?.targetReticle) {
+      const p = dragOverlay.targetReticle;
+      const rad = dragOverlay.targetRadius ?? 8.0;
+      const c = dragOverlay.targetColor ?? [1.0, 0.66, 0.24];
+      this.pushGroundRing(p[0], p[1] + 0.35, p[2], rad, 32, c[0], c[1], c[2], 0.95);
+      this.pushGroundRing(p[0], p[1] + 0.35, p[2], rad * 0.32, 16, c[0], c[1], c[2], 0.95);
+      this.pushLine(p[0] - rad * 1.2, p[1] + 0.35, p[2], p[0] + rad * 1.2, p[1] + 0.35, p[2], c[0], c[1], c[2], 0.95);
+      this.pushLine(p[0], p[1] + 0.35, p[2] - rad * 1.2, p[0], p[1] + 0.35, p[2] + rad * 1.2, c[0], c[1], c[2], 0.95);
+      this.pushLine(p[0], p[1] + 0.35, p[2], p[0], p[1] + 45.0, p[2], c[0], c[1], c[2], 0.55);
+    }
+
+    const vertCount = Math.floor(this.overlayFloatCount / OVERLAY_VERTEX_FLOATS);
+    this.overlayVertCount = vertCount;
+    if (vertCount > 0) {
+      if (vertCount > this.overlayCapVerts) {
+        this.overlayCapVerts = Math.max(vertCount * 2, 4096);
+        this.overlayVertexBuffer.destroy();
+        this.overlayVertexBuffer = this.device.createBuffer({
+          label: 'Overlay Vertex Buffer',
+          size: this.overlayCapVerts * OVERLAY_VERTEX_FLOATS * 4,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+      }
+      this.device.queue.writeBuffer(
+        this.overlayVertexBuffer,
+        0,
+        this.overlayScratch.buffer,
+        0,
+        vertCount * OVERLAY_VERTEX_FLOATS * 4,
+      );
+    }
+  }
+
+  /**
+   * Splits incoming VFX stream into additive HDR VFX + alpha-blended persistent ground decals
+   * AND extracts up to 16 dynamic point lights from explosions, muzzle flashes, and orbital beams.
+   */
+  public uploadVfx(data: Float32Array, count: number): void {
+    let vCount = 0;
+    let dCount = 0;
+    let lCount = 0;
+
+    if (count > 0) {
+      if (count > this.vfxCap) {
+        this.vfxCap = Math.max(count * 2, 1024);
+        this.vfxScratch = new Float32Array(this.vfxCap * VFX_STRIDE_FLOATS);
+        this.vfxInstanceBuffer.destroy();
+        this.vfxInstanceBuffer = this.device.createBuffer({
+          label: 'VFX Instance Buffer',
+          size: this.vfxCap * VFX_STRIDE_FLOATS * 4,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+      }
+
+      for (let i = 0; i < count; i++) {
+        const srcOff = i * VFX_STRIDE_FLOATS;
+        const kind = data[srcOff + 11] ?? 0;
+        const kRound = Math.round(kind);
+
+        if (kRound === VFX_KIND_DECAL) {
+          if (dCount >= this.decalCap) {
+            this.decalCap = Math.max(dCount * 2, 256);
+            const nextDecal = new Float32Array(this.decalCap * VFX_STRIDE_FLOATS);
+            nextDecal.set(this.decalScratch);
+            this.decalScratch = nextDecal;
+            this.decalInstanceBuffer.destroy();
+            this.decalInstanceBuffer = this.device.createBuffer({
+              label: 'Decal Instance Buffer',
+              size: this.decalCap * VFX_STRIDE_FLOATS * 4,
+              usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+            });
+          }
+          const dstOff = dCount * VFX_STRIDE_FLOATS;
+          for (let k = 0; k < VFX_STRIDE_FLOATS; k++) {
+            this.decalScratch[dstOff + k] = data[srcOff + k]!;
+          }
+          dCount++;
+        } else {
+          const dstOff = vCount * VFX_STRIDE_FLOATS;
+          for (let k = 0; k < VFX_STRIDE_FLOATS; k++) {
+            this.vfxScratch[dstOff + k] = data[srcOff + k]!;
+          }
+          vCount++;
+
+          // Auto-populate up to 16 dynamic point lights from explosions (2), sky beams (6), and muzzle flashes (1)
+          if (lCount < MAX_POINT_LIGHTS) {
+            const alpha = data[srcOff + 9] ?? 0;
+            const rad = data[srcOff + 10] ?? 1;
+            const isExplosion = kRound === VFX_EXPLOSION && alpha > 0.35;
+            const isSkyBeam = kRound === VFX_SKY_BEAM && alpha > 0.20;
+            const isFlash = kRound === VFX_MUZZLE && alpha > 0.65 && rad >= 0.3;
+            if (isExplosion || isSkyBeam || isFlash) {
+              const lo = lCount * 4;
+              this.pointLightsPosRad[lo] = data[srcOff]!;
+              this.pointLightsPosRad[lo + 1] = data[srcOff + 1]! + (isSkyBeam ? 4.0 : 1.4);
+              this.pointLightsPosRad[lo + 2] = data[srcOff + 2]!;
+              this.pointLightsPosRad[lo + 3] = isSkyBeam ? Math.max(28.0, rad * 8.5) : isExplosion ? Math.max(14.0, rad * 4.5) : 9.0;
+
+              this.pointLightsColInt[lo] = data[srcOff + 6]!;
+              this.pointLightsColInt[lo + 1] = data[srcOff + 7]!;
+              this.pointLightsColInt[lo + 2] = data[srcOff + 8]!;
+              this.pointLightsColInt[lo + 3] = (isSkyBeam ? 18.0 : isExplosion ? 10.5 : 4.2) * alpha;
+              lCount++;
+            }
+          }
+        }
+      }
+    }
+
+    this.vfxCount = vCount;
+    this.decalCount = dCount;
+    this.pointLightCount = lCount;
+    this.frameStats.particles = vCount;
+    this.frameStats.decals = dCount;
+
+    if (vCount > 0) {
+      this.device.queue.writeBuffer(
+        this.vfxInstanceBuffer,
+        0,
+        this.vfxScratch.buffer,
+        0,
+        vCount * VFX_STRIDE_FLOATS * 4,
+      );
+    }
+    if (dCount > 0) {
+      this.device.queue.writeBuffer(
+        this.decalInstanceBuffer,
+        0,
+        this.decalScratch.buffer,
+        0,
+        dCount * VFX_STRIDE_FLOATS * 4,
+      );
+    }
+  }
+
+  private ensureOverlayCapacity(additionalFloats: number): void {
+    const needed = this.overlayFloatCount + additionalFloats;
+    if (needed <= this.overlayScratch.length) return;
+    const nextCapVerts = Math.max(Math.ceil(needed / OVERLAY_VERTEX_FLOATS) * 2, 4096);
+    const next = new Float32Array(nextCapVerts * OVERLAY_VERTEX_FLOATS);
+    next.set(this.overlayScratch);
+    this.overlayScratch = next;
+  }
+
+  private pushLine(
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    r: number, g: number, b: number, a: number,
+  ): void {
+    this.ensureOverlayCapacity(14);
+    const buf = this.overlayScratch;
+    let o = this.overlayFloatCount;
+    buf[o++] = ax; buf[o++] = ay; buf[o++] = az;
+    buf[o++] = r; buf[o++] = g; buf[o++] = b; buf[o++] = a;
+    buf[o++] = bx; buf[o++] = by; buf[o++] = bz;
+    buf[o++] = r; buf[o++] = g; buf[o++] = b; buf[o++] = a;
+    this.overlayFloatCount = o;
+  }
+
+  private pushGroundRing(
+    cx: number, cy: number, cz: number,
+    radius: number, segments: number,
+    r: number, g: number, b: number, a: number,
+  ): void {
+    const step = (Math.PI * 2) / segments;
+    for (let i = 0; i < segments; i++) {
+      const a0 = i * step;
+      const a1 = (i + 1) * step;
+      this.pushLine(
+        cx + Math.cos(a0) * radius, cy, cz + Math.sin(a0) * radius,
+        cx + Math.cos(a1) * radius, cy, cz + Math.sin(a1) * radius,
+        r, g, b, a,
+      );
+    }
+  }
+
+  /** Evaluates active glTF hierarchical TRS & skeletal skinning clips and updates animated mesh vertex buffers. */
+  private updateAnimatedPbrMeshes(timeSec: number): void {
+    for (const entry of this.meshes.values()) {
+      const asset = entry.pbrAsset;
+      if (!asset || asset.animations.length === 0 || !entry.animVertices) {
+        continue;
+      }
+      const clip = asset.animations[entry.animClipIndex % asset.animations.length];
+      if (!clip || clip.tracks.length === 0) continue;
+
+      const out = evaluateSkinnedVertices(asset, timeSec, entry.animVertices, entry.animClipIndex, entry.skinScratch);
+      this.device.queue.writeBuffer(entry.lods[0].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
+      if (entry.lods[1].vertexBuffer !== entry.lods[0].vertexBuffer) {
+        this.device.queue.writeBuffer(entry.lods[1].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
+      }
+    }
+  }
+
+  /** Updates texel-snapped directional shadow frustum around the camera's ground target. */
+  private updateShadowFrustum(invViewProj: Float32Array, cameraEye: Float32Array): void {
+    const camX = cameraEye[0] ?? 0;
+    const camY = cameraEye[1] ?? 40;
+    const camZ = cameraEye[2] ?? 0;
+    const midY = (this.minHeight + this.maxHeight) * 0.5;
+
+    // Unproject NDC (0, 0, 1) to get camera forward ray direction
+    const fx = invViewProj[8]! + invViewProj[12]!;
+    const fy = invViewProj[9]! + invViewProj[13]!;
+    const fz = invViewProj[10]! + invViewProj[14]!;
+    const fw = invViewProj[11]! + invViewProj[15]!;
+    const farX = fx / (fw || 1);
+    const farY = fy / (fw || 1);
+    const farZ = fz / (fw || 1);
+
+    const dx = farX - camX;
+    const dy = farY - camY;
+    const dz = farZ - camZ;
+
+    let targetX = this.originX + this.fieldWidthWorld * 0.5;
+    let targetZ = this.originZ + this.fieldDepthWorld * 0.5;
+    if (Math.abs(dy) > 1e-4) {
+      const t = (midY - camY) / dy;
+      if (t > 0 && t < 1200) {
+        targetX = Math.min(this.originX + this.fieldWidthWorld, Math.max(this.originX, camX + dx * t));
+        targetZ = Math.min(this.originZ + this.fieldDepthWorld, Math.max(this.originZ, camZ + dz * t));
+      }
+    }
+
+    const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
+    const camDist = Math.hypot(targetX - camX, midY - camY, targetZ - camZ);
+    const shadowRadius = Math.min(maxSpan * 0.72, Math.max(44, camDist * 0.88));
+
+    writeTexelSnappedLightViewProj(
+      this.lightViewProj,
+      this.lightViewScratch,
+      this.lightOrthoScratch,
+      targetX, midY, targetZ, shadowRadius, SUN_DIR,
+    );
+  }
+
+  public render(
+    viewProj: Float32Array,
+    invViewProj: Float32Array,
+    cameraEye: Float32Array,
+    timeSec: number,
+  ): void {
+    if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
+    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite) return;
+
+    // Cache camera for next frame's unit culling & LOD bucketing, and extract planes for chunk culling
+    this.lastViewProj.set(viewProj);
+    this.lastCameraEye[0] = cameraEye[0] ?? 0;
+    this.lastCameraEye[1] = cameraEye[1] ?? 0;
+    this.lastCameraEye[2] = cameraEye[2] ?? 0;
+    this.hasCamera = true;
+    extractFrustumPlanes(viewProj, this.renderFrustumPlanes);
+
+    // Update texel-snapped shadow frustum & animated glTF meshes
+    this.updateShadowFrustum(invViewProj, cameraEye);
+    this.updateAnimatedPbrMeshes(timeSec);
+
+    const u = this.uniformData;
+    u.set(viewProj, 0);
+    u.set(this.lightViewProj, 16);
+    u.set(invViewProj, 32);
+    u[48] = this.lastCameraEye[0]!;
+    u[49] = this.lastCameraEye[1]!;
+    u[50] = this.lastCameraEye[2]!;
+    u[51] = 1.0;
+
+    u[52] = SUN_DIR[0];
+    u[53] = SUN_DIR[1];
+    u[54] = SUN_DIR[2];
+    u[55] = 0.0;
+
+    u[56] = this.gridMode;
+    u[57] = this.cellSize;
+    u[58] = this.minHeight;
+    u[59] = this.maxHeight;
+
+    u[60] = this.losOverlayEnabled ? 1.0 : 0.0;
+    u[61] = timeSec;
+    u[62] = this.fogStart;
+    u[63] = this.fogEnd;
+
+    u[64] = this.originX;
+    u[65] = this.originZ;
+    u[66] = this.fieldWidthWorld;
+    u[67] = this.fieldDepthWorld;
+
+    u[68] = 0.85; // shadowStrength
+    u[69] = 0.0011; // shadowBias
+    u[70] = this.fogOfWarEnabled ? 1.0 : 0.0;
+    u[71] = this.pointLightCount;
+
+    u[72] = this.waterLevel;
+    u[73] = this.waterEnabled ? 1.0 : 0.0;
+    u[74] = 0.0;
+    u[75] = 0.0;
+
+    u.set(this.pointLightsPosRad, 76);
+    u.set(this.pointLightsColInt, 140);
+
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
+
+    let drawCalls = 0;
+    let visibleChunks = 0;
+
+    const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + Shadow + Bloom + FXAA Frame' });
+
+    // PASS 1: 2048x2048 Texel-Snapped Directional Shadow Map (uniform-only bind group 0!)
+    const shadowPass = encoder.beginRenderPass({
+      label: 'Directional Shadow Pass',
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: this.shadowTexture.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    });
+    shadowPass.setBindGroup(0, this.shadowFrameBindGroup);
+    if (this.terrainChunks.length > 0) {
+      shadowPass.setPipeline(this.shadowTerrainPipeline);
+      for (let i = 0; i < this.terrainChunks.length; i++) {
+        const chunk = this.terrainChunks[i]!;
+        shadowPass.setVertexBuffer(0, chunk.vertexBuffer);
+        shadowPass.setIndexBuffer(chunk.indexBuffer, 'uint32');
+        shadowPass.drawIndexed(chunk.indexCount);
+        drawCalls++;
+      }
+    }
+    if (this.obstacleCount > 0) {
+      shadowPass.setPipeline(this.shadowObstaclePipeline);
+      shadowPass.setVertexBuffer(0, this.cubeVertexBuffer);
+      shadowPass.setVertexBuffer(1, this.obstacleInstanceBuffer);
+      shadowPass.setIndexBuffer(this.cubeIndexBuffer, 'uint16');
+      shadowPass.drawIndexed(this.cubeIndexCount, this.obstacleCount);
+      drawCalls++;
+    }
+    if (this.unitBucketCount > 0) {
+      shadowPass.setPipeline(this.shadowUnitPipeline);
+      shadowPass.setVertexBuffer(1, this.unitInstanceBuffer);
+      for (let i = 0; i < this.unitBucketCount; i++) {
+        const bucket = this.unitBuckets[i]!;
+        const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
+        if (!entry) continue;
+        const lodMesh = entry.lods[bucket.lodTier];
+        shadowPass.setVertexBuffer(0, lodMesh.vertexBuffer);
+        shadowPass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
+        shadowPass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
+        drawCalls++;
+      }
+    }
+    shadowPass.end();
+
+    // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + LOD Units + Overlays + VFX)
+    const scenePass = encoder.beginRenderPass({
+      label: 'HDR Tactical 3D Pass',
+      colorAttachments: [
+        {
+          view: this.hdrTexture.createView(),
+          clearValue: { r: 0.022, g: 0.042, b: 0.068, a: 1.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: this.depthTexture.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    });
+
+    scenePass.setPipeline(this.skyboxPipeline);
+    scenePass.setBindGroup(0, this.frameBindGroup);
+    scenePass.draw(3);
+    drawCalls++;
+
+    if (this.terrainChunks.length > 0) {
+      scenePass.setPipeline(this.terrainPipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setBindGroup(1, this.losBindGroup);
+      for (let i = 0; i < this.terrainChunks.length; i++) {
+        const chunk = this.terrainChunks[i]!;
+        if (!isAabbInFrustum(this.renderFrustumPlanes, chunk.minX, chunk.minY, chunk.minZ, chunk.maxX, chunk.maxY, chunk.maxZ)) {
+          continue;
+        }
+        scenePass.setVertexBuffer(0, chunk.vertexBuffer);
+        scenePass.setIndexBuffer(chunk.indexBuffer, 'uint32');
+        scenePass.drawIndexed(chunk.indexCount);
+        visibleChunks++;
+        drawCalls++;
+      }
+    }
+
+    if (this.decalCount > 0) {
+      scenePass.setPipeline(this.decalPipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(0, this.vfxQuadBuffer);
+      scenePass.setVertexBuffer(1, this.decalInstanceBuffer);
+      scenePass.draw(6, this.decalCount);
+      drawCalls++;
+    }
+
+    if (this.obstacleCount > 0) {
+      scenePass.setPipeline(this.obstaclePipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(0, this.cubeVertexBuffer);
+      scenePass.setVertexBuffer(1, this.obstacleInstanceBuffer);
+      scenePass.setIndexBuffer(this.cubeIndexBuffer, 'uint16');
+      scenePass.drawIndexed(this.cubeIndexCount, this.obstacleCount);
+      drawCalls++;
+    }
+
+    if (this.unitBucketCount > 0) {
+      scenePass.setPipeline(this.unitPipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(1, this.unitInstanceBuffer);
+      for (let i = 0; i < this.unitBucketCount; i++) {
+        const bucket = this.unitBuckets[i]!;
+        const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
+        if (!entry) continue;
+        const lodMesh = entry.lods[bucket.lodTier];
+        scenePass.setBindGroup(1, entry.bindGroup);
+        scenePass.setVertexBuffer(0, lodMesh.vertexBuffer);
+        scenePass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
+        scenePass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
+        drawCalls++;
+      }
+    }
+
+    if (this.overlayVertCount > 0) {
+      scenePass.setPipeline(this.overlayPipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(0, this.overlayVertexBuffer);
+      scenePass.draw(this.overlayVertCount);
+      drawCalls++;
+    }
+
+    if (this.vfxCount > 0) {
+      scenePass.setPipeline(this.vfxPipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(0, this.vfxQuadBuffer);
+      scenePass.setVertexBuffer(1, this.vfxInstanceBuffer);
+      scenePass.draw(6, this.vfxCount);
+      drawCalls++;
+    }
+    scenePass.end();
+
+    // PASS 3: Bloom Bright Extract (HDR -> BloomA)
+    const extractPass = encoder.beginRenderPass({
+      label: 'Bloom Extract',
+      colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+    });
+    extractPass.setPipeline(this.bloomExtractPipeline);
+    extractPass.setBindGroup(0, this.bgExtract);
+    extractPass.draw(3);
+    extractPass.end();
+
+    // PASS 4: Bloom Horizontal Blur (BloomA -> BloomB)
+    const blurHPass = encoder.beginRenderPass({
+      label: 'Bloom Blur H',
+      colorAttachments: [{ view: this.bloomTexB.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+    });
+    blurHPass.setPipeline(this.bloomBlurPipeline);
+    blurHPass.setBindGroup(0, this.bgBlurH);
+    blurHPass.draw(3);
+    blurHPass.end();
+
+    // PASS 5: Bloom Vertical Blur (BloomB -> BloomA)
+    const blurVPass = encoder.beginRenderPass({
+      label: 'Bloom Blur V',
+      colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+    });
+    blurVPass.setPipeline(this.bloomBlurPipeline);
+    blurVPass.setBindGroup(0, this.bgBlurV);
+    blurVPass.draw(3);
+    blurVPass.end();
+
+    // PASS 6: FXAA + ACES Filmic Tonemap + Bloom Composite -> Swapchain
+    const compPass = encoder.beginRenderPass({
+      label: 'FXAA + ACES Composite',
+      colorAttachments: [
+        {
+          view: this.context.getCurrentTexture().createView(),
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+    });
+    compPass.setPipeline(this.compositePipeline);
+    compPass.setBindGroup(0, this.bgComposite);
+    compPass.draw(3);
+    compPass.end();
+    drawCalls += 4;
+
+    this.frameStats.drawCalls = drawCalls;
+    this.frameStats.visibleChunks = visibleChunks;
+
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  public destroy(): void {
+    for (const chunk of this.terrainChunks) {
+      chunk.vertexBuffer.destroy();
+      chunk.indexBuffer.destroy();
+    }
+    for (const entry of this.meshes.values()) {
+      this.destroyMeshEntry(entry);
+    }
+    this.cubeVertexBuffer.destroy();
+    this.cubeIndexBuffer.destroy();
+    this.vfxQuadBuffer.destroy();
+    this.unitInstanceBuffer.destroy();
+    this.obstacleInstanceBuffer.destroy();
+    this.vfxInstanceBuffer.destroy();
+    this.decalInstanceBuffer.destroy();
+    this.overlayVertexBuffer.destroy();
+    this.whiteTexture.destroy();
+    this.defaultNormalTexture.destroy();
+    this.defaultMrTexture.destroy();
+    this.defaultEmissiveTexture.destroy();
+    this.shadowTexture.destroy();
+    this.losTexture.destroy();
+    this.fowTexture.destroy();
+    this.hdrTexture?.destroy();
+    this.bloomTexA?.destroy();
+    this.bloomTexB?.destroy();
+    this.depthTexture?.destroy();
+    this.uniformBuffer.destroy();
+    this.postUniformExtract.destroy();
+    this.postUniformBlurH.destroy();
+    this.postUniformBlurV.destroy();
+    this.postUniformComposite.destroy();
+    this.device.destroy();
+  }
+}

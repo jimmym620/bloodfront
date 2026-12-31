@@ -1,0 +1,233 @@
+namespace defilade_fixture
+
+// The WebAssembly ABI of this fixture, as `hosts/web` expects it. `bf_create` builds the
+// scenario; every other symbol forwards to the shared host code in `hosts/web/abi`.
+
+@export("bf_create")
+pub fn bf_create(seed: u64) -> u64 { bfweb.adopt(build(seed)) }
+
+@export("bf_destroy")
+pub fn bf_destroy(handle: u64) -> u32 { bfweb.destroy(handle) }
+
+@export("bf_step")
+pub fn bf_step(handle: u64, steps: u32) -> u64 { bfweb.step(handle, steps) }
+
+@export("bf_step_vfx")
+pub fn bf_step_vfx(handle: u64, dt_sec: f32) -> u32 { bfweb.step_vfx(handle, dt_sec) }
+
+@export("bf_tick")
+pub fn bf_tick(handle: u64) -> u64 { bfweb.tick(handle) }
+
+@export("bf_state_hash")
+pub fn bf_state_hash(handle: u64) -> u64 { bfweb.state_hash(handle) }
+
+@export("bf_grid_width")
+pub fn bf_grid_width(handle: u64) -> u32 { bfweb.grid_width(handle) }
+
+@export("bf_grid_depth")
+pub fn bf_grid_depth(handle: u64) -> u32 { bfweb.grid_depth(handle) }
+
+@export("bf_cell_size")
+pub fn bf_cell_size(handle: u64) -> f32 { bfweb.cell_size(handle) }
+
+@export("bf_origin_x")
+pub fn bf_origin_x(handle: u64) -> f32 { bfweb.origin_x(handle) }
+
+@export("bf_origin_z")
+pub fn bf_origin_z(handle: u64) -> f32 { bfweb.origin_z(handle) }
+
+@export("bf_terrain_version")
+pub fn bf_terrain_version(handle: u64) -> u64 { bfweb.terrain_version(handle) }
+
+@export("bf_unit_count")
+pub fn bf_unit_count(handle: u64) -> u32 { bfweb.unit_count(handle) }
+
+@export("bf_write_heights")
+pub fn bf_write_heights(handle: u64, mut out: [f32]) -> u32 { bfweb.write_heights(handle, mut out) }
+
+@export("bf_write_instances")
+pub fn bf_write_instances(handle: u64, mut out: [f32]) -> u32 { bfweb.write_instances(handle, mut out) }
+
+@export("bf_chunk_count")
+pub fn bf_chunk_count(handle: u64) -> u32 { bfweb.chunk_count(handle) }
+
+@export("bf_chunk_info")
+pub fn bf_chunk_info(handle: u64, chunk: u32, mut out: [u32]) -> u32 { bfweb.chunk_info(handle, chunk, mut out) }
+
+@export("bf_write_chunk_vertices")
+pub fn bf_write_chunk_vertices(handle: u64, chunk: u32, mut out: [f32]) -> u32 { bfweb.write_chunk_vertices(handle, chunk, mut out) }
+
+@export("bf_obstacle_count")
+pub fn bf_obstacle_count(handle: u64) -> u32 { bfweb.obstacle_count(handle) }
+
+@export("bf_write_obstacles")
+pub fn bf_write_obstacles(handle: u64, mut out: [f32]) -> u32 { bfweb.write_obstacles(handle, mut out) }
+
+@export("bf_write_render_units")
+pub fn bf_write_render_units(handle: u64, mut out: [f32]) -> u32 { bfweb.write_render_units(handle, mut out) }
+
+@export("bf_vfx_count")
+pub fn bf_vfx_count(handle: u64) -> u32 { bfweb.vfx_count(handle) }
+
+@export("bf_write_vfx")
+pub fn bf_write_vfx(handle: u64, mut out: [f32]) -> u32 { bfweb.write_vfx(handle, mut out) }
+
+@export("bf_order_line_count")
+pub fn bf_order_line_count(handle: u64) -> u32 { bfweb.order_line_count(handle) }
+
+@export("bf_write_order_lines")
+pub fn bf_write_order_lines(handle: u64, mut out: [f32]) -> u32 { bfweb.write_order_lines(handle, mut out) }
+
+@export("bf_write_los_overlay")
+pub fn bf_write_los_overlay(handle: u64, mut out: [u8]) -> u32 { bfweb.write_los_overlay(handle, mut out) }
+
+@export("bf_set_player_faction")
+pub fn bf_set_player_faction(handle: u64, faction: u32) -> u32 { bfweb.set_player_faction(handle, faction) }
+
+@export("bf_pick_unit")
+pub fn bf_pick_unit(handle: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, toggle: u32, same_type: u32) -> u64 {
+    bfweb.pick_unit(handle, ox, oy, oz, dx, dy, dz, toggle, same_type)
+}
+
+@export("bf_hover_unit")
+pub fn bf_hover_unit(handle: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> u64 {
+    bfweb.hover_unit(handle, ox, oy, oz, dx, dy, dz)
+}
+
+@export("bf_select_box")
+pub fn bf_select_box(handle: u64, vp: [f32], min_x: f32, min_y: f32, max_x: f32, max_y: f32, additive: u32) -> u32 {
+    bfweb.select_box(handle, vp, min_x, min_y, max_x, max_y, additive)
+}
+
+@export("bf_control_group")
+pub fn bf_control_group(handle: u64, group: u32, assign: u32, additive: u32) -> u32 {
+    bfweb.control_group(handle, group, assign, additive)
+}
+
+@export("bf_selection_center")
+pub fn bf_selection_center(handle: u64, mut out: [f32]) -> u32 { bfweb.selection_center(handle, mut out) }
+
+@export("bf_order_move")
+pub fn bf_order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    bfweb.order_move(handle, x, z, attack, has_facing, yaw)
+}
+
+@export("bf_order_focus")
+pub fn bf_order_focus(handle: u64, target_raw: u64) -> u32 { bfweb.order_focus(handle, target_raw) }
+
+@export("bf_order_facing")
+pub fn bf_order_facing(handle: u64, yaw: f32) -> u32 { bfweb.order_facing(handle, yaw) }
+
+@export("bf_order_stop")
+pub fn bf_order_stop(handle: u64) -> u32 { bfweb.order_stop(handle) }
+
+@export("bf_call_support")
+pub fn bf_call_support(handle: u64, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
+    bfweb.call_support(handle, asset, slot, x, z)
+}
+
+@export("bf_hud_json_len")
+pub fn bf_hud_json_len(handle: u64) -> u32 { bfweb.hud_json_len(handle) }
+
+@export("bf_write_hud_json")
+pub fn bf_write_hud_json(handle: u64, mut out: [u8]) -> u32 { bfweb.write_hud_json(handle, mut out) }
+
+@export("bf_audio_sample_rate")
+pub fn bf_audio_sample_rate() -> u32 { bfweb.audio_sample_rate() }
+
+@export("bf_audio_sfx_count")
+pub fn bf_audio_sfx_count() -> u32 { bfweb.audio_sfx_count() }
+
+@export("bf_audio_sfx_len")
+pub fn bf_audio_sfx_len(handle: u64, kind: u32) -> u32 { bfweb.audio_sfx_len(handle, kind) }
+
+@export("bf_write_audio_sfx")
+pub fn bf_write_audio_sfx(handle: u64, kind: u32, mut out: [f32]) -> u32 { bfweb.write_audio_sfx(handle, kind, mut out) }
+
+@export("bf_audio_cue_count")
+pub fn bf_audio_cue_count(handle: u64) -> u32 { bfweb.audio_cue_count(handle) }
+
+@export("bf_drain_audio_cues")
+pub fn bf_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 { bfweb.drain_audio_cues(handle, mut out) }
+
+@export("bf_set_param")
+pub fn bf_set_param(handle: u64, kv_utf8: [u8]) -> u32 { bfweb.set_param(handle, kv_utf8) }
+
+@export("bf_step_fast")
+pub fn bf_step_fast(handle: u64, steps: u32) -> u64 { bfweb.step_fast(handle, steps) }
+
+@export("bf_write_vision_overlay")
+pub fn bf_write_vision_overlay(handle: u64, mut out: [u8]) -> u32 { bfweb.write_vision_overlay(handle, mut out) }
+
+@export("bf_set_fog_of_war")
+pub fn bf_set_fog_of_war(handle: u64, enabled: u32) -> u32 { bfweb.set_fog_of_war(handle, enabled) }
+
+@export("bf_custom_mesh_count")
+pub fn bf_custom_mesh_count(handle: u64) -> u32 { bfweb.custom_mesh_count(handle) }
+
+@export("bf_write_custom_mesh_uri")
+pub fn bf_write_custom_mesh_uri(handle: u64, index: u32, mut out: [u8]) -> u32 { bfweb.write_custom_mesh_uri(handle, index, mut out) }
+
+@export("bf_place_structure")
+pub fn bf_place_structure(handle: u64, def_id: u32, x: f32, z: f32) -> u32 { bfweb.place_structure(handle, def_id, x, z) }
+
+@export("bf_queue_train")
+pub fn bf_queue_train(handle: u64, structure: u32, recipe: u32) -> u32 { bfweb.queue_train(handle, structure, recipe) }
+
+@export("bf_start_research")
+pub fn bf_start_research(handle: u64, tech: u32) -> u32 { bfweb.start_research(handle, tech) }
+
+@export("bf_set_stance")
+pub fn bf_set_stance(handle: u64, stance: u32) -> u32 { bfweb.set_stance(handle, stance) }
+
+@export("bf_save_snapshot_len")
+pub fn bf_save_snapshot_len(handle: u64) -> u32 { bfweb.save_snapshot_len(handle) }
+
+@export("bf_write_snapshot")
+pub fn bf_write_snapshot(handle: u64, mut out: [u8]) -> u32 { bfweb.write_snapshot(handle, mut out) }
+
+@export("bf_load_snapshot")
+pub fn bf_load_snapshot(handle: u64, bytes: [u8]) -> u32 { bfweb.load_snapshot(handle, bytes) }
+
+@export("bf_selected_count")
+pub fn bf_selected_count(handle: u64) -> u32 { bfweb.selected_count(handle) }
+
+@export("bf_write_selected_ids")
+pub fn bf_write_selected_ids(handle: u64, mut out: [u64]) -> u32 { bfweb.write_selected_ids(handle, mut out) }
+
+@export("bf_order_move_units")
+pub fn bf_order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    bfweb.order_move_units(handle, units, x, z, attack, has_facing, yaw)
+}
+
+@export("bf_order_focus_units")
+pub fn bf_order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
+    bfweb.order_focus_units(handle, units, target_raw)
+}
+
+@export("bf_order_facing_units")
+pub fn bf_order_facing_units(handle: u64, units: [u64], yaw: f32) -> u32 { bfweb.order_facing_units(handle, units, yaw) }
+
+@export("bf_order_stop_units")
+pub fn bf_order_stop_units(handle: u64, units: [u64]) -> u32 { bfweb.order_stop_units(handle, units) }
+
+@export("bf_set_stance_units")
+pub fn bf_set_stance_units(handle: u64, units: [u64], stance: u32) -> u32 { bfweb.set_stance_units(handle, units, stance) }
+
+@export("bf_call_support_for")
+pub fn bf_call_support_for(handle: u64, faction: u32, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
+    bfweb.call_support_for(handle, faction, asset, slot, x, z)
+}
+
+@export("bf_place_structure_for")
+pub fn bf_place_structure_for(handle: u64, faction: u32, def_id: u32, x: f32, z: f32) -> u32 {
+    bfweb.place_structure_for(handle, faction, def_id, x, z)
+}
+
+@export("bf_queue_train_for")
+pub fn bf_queue_train_for(handle: u64, faction: u32, structure: u32, recipe: u32) -> u32 {
+    bfweb.queue_train_for(handle, faction, structure, recipe)
+}
+
+@export("bf_start_research_for")
+pub fn bf_start_research_for(handle: u64, faction: u32, tech: u32) -> u32 { bfweb.start_research_for(handle, faction, tech) }

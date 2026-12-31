@@ -1,0 +1,100 @@
+namespace bfground
+
+/// Cost of a cell no route reaches.
+pub const UNREACHABLE: u32 = std.u32.MAX
+
+/// Cheapest travel cost from every cell to one goal cell. Any number of units heading for
+/// the same goal share one field and just walk downhill in cost.
+pub struct FlowField {
+    pub goal: u64
+    /// `Terrain.nav_version` the field was built for.
+    pub nav_version: u64
+    pub cost: Vec<u32>
+}
+
+priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+
+priv fn neighbour(t: Terrain, cell: u64, n: u64) -> Option<u64> {
+    let x = (cell % t.width).to_i64() + NEIGHBOURS[n].0
+    let z = (cell / t.width).to_i64() + NEIGHBOURS[n].1
+    if x < 0 || z < 0 || x >= t.width.to_i64() || z >= t.depth.to_i64() {
+        .None
+    } else {
+        .Some(z.to_u64() * t.width + x.to_u64())
+    }
+}
+
+/// Dijkstra outward from the goal cell over the 8-connected grid. Equal-cost ties resolve
+/// by cell index, so the same terrain always yields the same field.
+/// A closed goal cell leaves the field unreachable (`Battle` snaps movement goals to
+/// `Terrain.nearest_open` before requesting a field).
+pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
+    let goal_cell = t.index_at(goal)
+    let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
+    // The heap pops its largest key, so keys hold the inverted cost above the cell index.
+    let open: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    if t.cost[goal_cell] != 0 {
+        cost[goal_cell] = 0
+        open.push((UNREACHABLE.to_u64() << 32) | goal_cell)
+    }
+    while open.pop() is .Some(key) {
+        let cell = key & 0xffff_ffff
+        let here = UNREACHABLE - (key >> 32).to_u32()
+        if here == cost[cell] {
+            for n in 0u64..8 {
+                if neighbour(t, cell, n) is .Some(from) {
+                    // Units travel from the neighbour into this cell.
+                    if t.step_cost(from, cell) is .Some(step) {
+                        let total = here + step
+                        if total < cost[from] {
+                            cost[from] = total
+                            open.push(((UNREACHABLE - total).to_u64() << 32) | from)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FlowField { goal: goal_cell, nav_version: t.nav_version, cost }
+}
+
+pub fn FlowField.reachable(f: FlowField, t: Terrain, from: bfcore.Vec2) -> bool {
+    f.cost[t.index_at(from)] != UNREACHABLE
+}
+
+/// The neighbouring cell to walk to next from `cell`, or `.None` at the goal or where no
+/// route exists.
+pub fn FlowField.next_cell(f: FlowField, t: Terrain, cell: u64) -> Option<u64> {
+    if f.cost[cell] == UNREACHABLE || cell == f.goal { return .None }
+    let best: Option<u64> = .None
+    let best_cost = f.cost[cell]
+    for n in 0u64..8 {
+        if neighbour(t, cell, n) is .Some(to) {
+            if f.cost[to] < best_cost && t.step_cost(cell, to).is_some() {
+                best = .Some(to)
+                best_cost = f.cost[to]
+            }
+        }
+    }
+    best
+}
+
+/// True when a unit can walk the straight line between two points: every cell the line
+/// passes through is open and no step along it is too steep.
+pub fn Terrain.walkable_line(t: Terrain, from: bfcore.Vec2, to: bfcore.Vec2) -> bool {
+    let steps = std.num.max(1u64, (from.dist(to) / (t.cell * 0.5)).ceil().to_u64())
+    loop (i: u64 = 1, cell: u64 = t.index_at(from)) {
+        if i > steps { break true }
+        let next = t.index_at(from.add(to.sub(from).scale(i.to_f32() / steps.to_f32())))
+        if next != cell && t.step_cost(cell, next).is_none() { break false }
+        continue(i + 1, next)
+    }
+}
+
+/// Unit ground direction to travel from `from`, or `.None` at the goal cell or where no
+/// route exists.
+pub fn FlowField.direction(f: FlowField, t: Terrain, from: bfcore.Vec2) -> Option<bfcore.Vec2> {
+    let next = f.next_cell(t, t.index_at(from))?
+    let d = t.cell_center(next).sub(from).normalized()
+    if d.len_sq() > 0.0 { .Some(d) } else { .None }
+}

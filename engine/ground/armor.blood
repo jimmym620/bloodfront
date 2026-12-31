@@ -1,0 +1,38 @@
+namespace bfground
+
+/// Which armor arc a hit lands on.
+@derive(Copy, Eq, Show)
+pub enum Facing { Front, Side, Rear, Top }
+
+/// Resolves the arc from the target's hull yaw and the shell's direction of travel. A shell
+/// descending steeper than 45 degrees strikes the top; otherwise the 90-degree arcs ahead
+/// and astern are front and rear, and the rest is side.
+pub fn facing_hit(target_yaw: f32, travel: bfcore.Vec3) -> Facing {
+    let flat = travel.ground()
+    if 0.0 - travel.y > flat.len() { return .Top }
+    let from = bfcore.yaw_of(flat.scale(-1.0))
+    let off = bfcore.wrap_angle(from - target_yaw).abs()
+    if off <= std.f32.PI * 0.25 {
+        .Front
+    } else if off >= std.f32.PI * 0.75 {
+        .Rear
+    } else {
+        .Side
+    }
+}
+
+pub fn thickness(armor: bfsim.ArmorDef, facing: Facing) -> f32 {
+    match facing {
+        .Front => armor.front,
+        .Side => armor.side,
+        .Rear => armor.rear,
+        .Top => armor.top,
+    }
+}
+
+/// Damage that gets through: all of it when penetration matches the plate, none at half
+/// the plate or less, and a straight ramp in between.
+pub fn penetrating_damage(damage: f32, penetration: f32, plate: f32) -> f32 {
+    let ratio = if plate > 0.0 { penetration / plate } else { 1.0 }
+    damage * std.f32.clamp((ratio - 0.5) * 2.0, 0.0, 1.0)
+}

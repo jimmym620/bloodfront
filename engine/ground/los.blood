@@ -1,0 +1,84 @@
+namespace bfground
+
+/// How far below the ground a ray may graze before it counts as blocked.
+const GRAZE: f32 = 0.02
+
+priv fn Terrain.below_ground(t: Terrain, p: bfcore.Vec3) -> bool {
+    p.y < t.height_at(p.x, p.z) - GRAZE
+}
+
+/// First sample past `v` in the direction of travel, as a fraction of the segment, plus the
+/// fraction between two successive grid lines.
+priv fn dda_axis(start: f32, delta: f32) -> (f32, f32) {
+    if delta > 0.0000001 {
+        ((start.floor() + 1.0 - start) / delta, 1.0 / delta)
+    } else if delta < -0.0000001 {
+        ((start.ceil() - 1.0 - start) / delta, -1.0 / delta)
+    } else {
+        (std.f32.INFINITY, std.f32.INFINITY)
+    }
+}
+
+/// Where the segment `a -> b` first goes under the heightfield, as a fraction in `[0, 1]`.
+/// Walks the grid lines the segment crosses (2D DDA) and compares the ray height against
+/// the ground at each crossing, then bisects to place the hit.
+pub fn Terrain.ground_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
+    if t.below_ground(a) { return .Some(0.0) }
+    let gx = (a.x - t.origin.x) / t.cell
+    let gz = (a.z - t.origin.y) / t.cell
+    let x = dda_axis(gx, (b.x - a.x) / t.cell)
+    let z = dda_axis(gz, (b.z - a.z) / t.cell)
+    let blocked_at = loop (next_x: f32 = x.0, next_z: f32 = z.0, clear: f32 = 0.0, steps: u64 = 0) {
+        let at = std.f32.min(std.f32.min(next_x, next_z), 1.0)
+        if t.below_ground(a.lerp(b, at)) { break (clear, at) }
+        if at >= 1.0 || steps > 100000 { break (1.0, 1.0) }
+        if next_x <= next_z {
+            continue(next_x + x.1, next_z, at, steps + 1)
+        } else {
+            continue(next_x, next_z + z.1, at, steps + 1)
+        }
+    }
+    if blocked_at.0 >= 1.0 { return .None }
+    let hit = loop (lo: f32 = blocked_at.0, hi: f32 = blocked_at.1, i: u64 = 0) {
+        if i == 8 { break hi }
+        let mid = (lo + hi) * 0.5
+        if t.below_ground(a.lerp(b, mid)) { continue(lo, mid, i + 1) } else { continue(mid, hi, i + 1) }
+    }
+    .Some(hit)
+}
+
+/// Where the segment first meets the ground or a rigid obstacle.
+pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
+    let best = t.ground_hit(a, b)
+    for o in t.obstacles {
+        if o.bounds.segment_hit(a, b) is .Some(at) {
+            if at < (best ?? 2.0) { best = .Some(at) }
+        }
+    }
+    best
+}
+
+/// True when nothing stands between the two points.
+pub fn Terrain.sight_clear(t: Terrain, from: bfcore.Vec3, to: bfcore.Vec3) -> bool {
+    t.first_hit(from, to).is_none()
+}
+
+/// How much of a target a viewer can see.
+@derive(Copy, Eq, Show)
+pub enum Exposure {
+    /// Nothing shows: no sightline even to the top of the target.
+    Hidden
+    /// Hull-down (defilade): the turret or head shows over cover, the hull does not.
+    HullDown
+    /// The hull is in plain view.
+    Exposed
+}
+
+/// Classifies a target standing on the ground at `target`, seen from `eye`. The hull aim
+/// point is `hull_height` above the ground and the top of the target `eye_height` above it.
+pub fn Terrain.exposure(t: Terrain, eye: bfcore.Vec3, target: bfcore.Vec3, hull_height: f32, eye_height: f32) -> Exposure {
+    let top = bfcore.Vec3 { x: target.x, y: target.y + eye_height, z: target.z }
+    if !t.sight_clear(eye, top) { return .Hidden }
+    let hull = bfcore.Vec3 { x: target.x, y: target.y + hull_height, z: target.z }
+    if t.sight_clear(eye, hull) { .Exposed } else { .HullDown }
+}

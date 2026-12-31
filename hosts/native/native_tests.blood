@@ -1,0 +1,69 @@
+namespace bfnative
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+priv fn sample_battle() -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let arm = r.add_armor("plate", bfsim.ArmorDef { front: 100.0, side: 50.0, rear: 25.0, top: 20.0 })
+    let gun = r.add_weapon("gun", bfsim.WeaponDef {
+        trajectory: .Direct, range: 60.0, min_range: 0.0, muzzle_speed: 200.0, cooldown_ticks: 30
+        damage: 50.0, penetration: 80.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let a0 = r.add_archetype("armor", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 200.0, speed: 5.0, reverse_speed: 2.0, turn_rate: 1.5, radius: 2.0
+        hull_height: 1.0, eye_height: 2.4, size: v3(4.0, 2.8, 6.0), sight_range: 70.0
+        armor: arm, weapon: .Some(gun)
+    })
+    let f0 = r.add_faction("alpha", bfsim.FactionDef { alliance: 0 })
+    let f1 = r.add_faction("beta", bfsim.FactionDef { alliance: 1 })
+    let t = bfground.Terrain.flat(24, 24, 2.0, v2(-23.0, -23.0), 0.0)
+    t.add_obstacle(bfcore.Aabb { min: v3(-2.0, 0.0, -2.0), max: v3(2.0, 3.0, 2.0) })
+    let b = bfground.Battle.new(move r, move t, bforbital.OrbitalTheater.new(), 4, 1.0 / 30.0, bfground.Config.default())
+    let _ = b.spawn(a0, f0, v2(-10.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(a0, f1, v2(10.0, 0.0), -1.57, bfsim.NO_SQUAD)
+    b
+}
+
+test "headless capture renders all 4 AOV PNGs deterministically and picks exact unit pixels" {
+    let b = sample_battle()
+    let vis = bfrender.VisualRegistry.default_for(b.registry)
+    let cam = CameraSpec.parse("overview", b.terrain, 160, 96)?
+    let f1 = capture_frame(b, vis, cam)
+    let f2 = capture_frame(b, vis, cam)
+    assert f1.framing.ok && f1.framing.distinct_units_visible == 2
+    assert f1.framing.terrain_pixels > 1000 && f1.framing.unit_pixels > 20
+
+    let png1 = image.png.encode(f1.albedo)?
+    let png2 = image.png.encode(f2.albedo)?
+    assert png1.len() > 200
+    let diff = bfqa.diff_png_bytes(png1, png2, 0u8)?
+    assert diff.passed && diff.mismatched_pixels == 0
+
+    // Find a pixel belonging to a unit and verify exact pixel pick!
+    let found_px: Option<(u32, u32)> = .None
+    for py in 0u32..f1.height {
+        for px in 0u32..f1.width {
+            if f1.hit_kinds[py.to_u64() * f1.width.to_u64() + px.to_u64()] == HIT_UNIT {
+                found_px = .Some((px, py))
+                break
+            }
+        }
+        if found_px.is_some() { break }
+    }
+    let .Some(hit_xy) = found_px else { assert false; return }
+    let picked = f1.pick(b, hit_xy.0, hit_xy.1)
+    assert picked.hit_kind == "unit" && picked.entity_raw != 0 && picked.archetype == "armor"
+
+    let inspected = inspect_entity(b, picked.entity_raw)
+    assert inspected.alive && inspected.archetype == "armor" && inspected.armor_front == 100.0
+}
+
+test "camera spec parses presets and explicit eye@target coordinates" {
+    let t = bfground.Terrain.flat(16, 16, 2.0, v2(0.0, 0.0), 0.0)
+    let c1 = CameraSpec.parse("top", t, 128, 128)?
+    assert c1.eye.y > c1.target.y + 20.0
+    let c2 = CameraSpec.parse("10,20,30@0,2,0:50", t, 320, 200)?
+    assert c2.eye.x == 10.0 && c2.target.y == 2.0 && c2.fov_deg == 50.0
+}

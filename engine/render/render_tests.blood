@@ -1,0 +1,144 @@
+namespace bfrender
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+priv fn test_battle() -> bfground.Battle {
+    let reg = bfsim.Registry.new()
+    let arm = reg.add_armor("plate", bfsim.ArmorDef { front: 80.0, side: 40.0, rear: 20.0, top: 15.0 })
+    let gun = reg.add_weapon("gun", bfsim.WeaponDef {
+        trajectory: .Direct, range: 60.0, min_range: 0.0, muzzle_speed: 180.0, cooldown_ticks: 20
+        damage: 60.0, penetration: 90.0, blast_radius: 4.0, crater_radius: 3.0, crater_depth: 1.5
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let a0 = reg.add_archetype("mover", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 200.0, speed: 5.0, reverse_speed: 2.5, turn_rate: 1.5, radius: 1.5
+        hull_height: 1.0, eye_height: 2.2, size: v3(3.0, 2.2, 5.0), sight_range: 70.0
+        armor: arm, weapon: .Some(gun)
+    })
+    let f0 = reg.add_faction("alpha", bfsim.FactionDef { alliance: 0 })
+    let f1 = reg.add_faction("beta", bfsim.FactionDef { alliance: 1 })
+    let t = bfground.Terrain.flat(36, 28, 2.0, v2(-35.0, -27.0), 0.0)
+    // Add a ridge down x = 0 so defilade LOS produces Hidden, HullDown, and Exposed cells.
+    for iz in 0..t.depth {
+        for ix in 0..t.width {
+            let x = t.world_x(ix)
+            let d = x.abs() / 10.0
+            if d < 1.0 {
+                let h = 4.0 * (1.0 - d * d)
+                t.set_height(ix, iz, h)
+            }
+        }
+    }
+    t.add_obstacle(bfcore.Aabb { min: v3(-2.0, 0.0, -2.0), max: v3(2.0, 3.0, 2.0) })
+    let _ = t.take_dirty()
+    let b = bfground.Battle.new(move reg, move t, bforbital.OrbitalTheater.new(), 11, 1.0 / 30.0, bfground.Config.default())
+    b.record_events = true
+    let u0 = b.spawn(a0, f0, v2(-14.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(a0, f1, v2(14.0, 0.0), -1.57, bfsim.NO_SQUAD)
+    b.command(0, .Move { unit: u0, to: v2(-8.0, 4.0) })
+    b
+}
+
+test "chunk grid partitions rectangular terrain and only dirties crater-touched chunks" {
+    let b = test_battle()
+    let vis = VisualRegistry.default_for(b.registry)
+    let rs = RenderState.new(b, move vis)
+    // 35 quads along X -> 3 chunks (16, 16, 3); 27 quads along Z -> 2 chunks (16, 11).
+    assert rs.chunks.chunks_x == 3 && rs.chunks.chunks_z == 2 && rs.chunks.chunks.len() == 6
+    assert rs.chunks.dirty_count() == 6
+    for i in 0..rs.chunks.chunks.len() {
+        let info = rs.chunks.chunks[i]
+        let verts = Vec.filled(info.vertex_count() * TERRAIN_VERTEX_FLOATS, 0.0f32)
+        let written = rs.chunks.write_chunk_vertices(b.terrain, i, mut verts)
+        assert written == info.vertex_count() * TERRAIN_VERTEX_FLOATS
+        assert info.vertex_bytes_aligned() % gpu.WEBGPU_COPY_ALIGN == 0
+        rs.chunks.clear_dirty(i)
+    }
+    assert rs.chunks.dirty_count() == 0
+    // Crater in top-left corner only dirties 1 chunk.
+    let _ = b.terrain.crater(v2(-30.0, -22.0), 3.0, 1.5)
+    let touched = rs.chunks.sync_terrain(mut b.terrain)
+    assert touched == 1 && rs.chunks.dirty_count() == 1
+    // Rebuilding the dirtied chunk records positive crater scorch.
+    let info0 = rs.chunks.chunks[0]
+    let verts0 = Vec.filled(info0.vertex_count() * TERRAIN_VERTEX_FLOATS, 0.0f32)
+    let _ = rs.chunks.write_chunk_vertices(b.terrain, 0, mut verts0)
+    let max_scorch: f32 = 0.0
+    for k in 0..info0.vertex_count() {
+        max_scorch = std.f32.max(max_scorch, verts0[k * TERRAIN_VERTEX_FLOATS + 8])
+    }
+    assert max_scorch > 0.2
+}
+
+test "render state packs instances, obstacles, order lines, VFX emitters, and LOS overlay" {
+    let b = test_battle()
+    let vis = VisualRegistry.default_for(b.registry)
+    let custom = vis.add_custom_mesh("/meshes/custom.glb")
+    assert custom.code() == 16u32
+    let rs = RenderState.new(b, move vis)
+    b.run(40)
+    let evs = b.take_events()
+    rs.advance(mut b, evs, 0.05)
+
+    let inst = Vec.filled(b.world.live_count() * UNIT_INSTANCE_FLOATS, 0.0f32)
+    let sel: [u64; 1] = [0]
+    let uw = rs.write_unit_instances(b, sel, 1, mut inst)
+    assert uw == b.world.live_count()
+    assert (inst[15].to_u32() & FLAG_SELECTED) != 0
+
+    let obs = Vec.filled(b.terrain.obstacles.len() * OBSTACLE_FLOATS, 0.0f32)
+    assert write_obstacles(b.terrain, mut obs) == 1
+
+    let vfx_n = rs.vfx_count(b)
+    let vfx = Vec.filled(std.num.max(1u64, vfx_n) * VFX_FLOATS, 0.0f32)
+    let vw = rs.write_vfx(b, mut vfx)
+    assert vw == vfx_n
+
+    let lines_n = order_line_count(b)
+    let lines = Vec.filled(std.num.max(1u64, lines_n) * OVERLAY_LINE_FLOATS, 0.0f32)
+    let lw = write_order_lines(b, mut lines)
+    assert lw == lines_n
+
+    let los = Vec.filled(b.terrain.width * b.terrain.depth, 0u8)
+    let cells = write_los_overlay(b, 0, mut los)
+    assert cells == b.terrain.width * b.terrain.depth
+    let saw_exposed = false
+    let saw_hidden = false
+    for v in los {
+        if v == 255u8 { saw_exposed = true }
+        if v == 0u8 { saw_hidden = true }
+    }
+    assert saw_exposed && saw_hidden
+}
+
+test "vfx emitter lifetimes always stay finite and bounded under tape-driven events" (seed: u64, mut t: std.Tape) {
+    let reg = bfsim.Registry.new()
+    let _ = reg.add_faction("a", bfsim.FactionDef { alliance: 0 })
+    let _ = reg.add_faction("b", bfsim.FactionDef { alliance: 1 })
+    let terr = bfground.Terrain.flat(8, 8, 2.0, v2(0.0, 0.0), 0.0)
+    let b = bfground.Battle.new(move reg, move terr, bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, bfground.Config.default())
+    let rs = RenderState.new(b, VisualRegistry.default_for(b.registry))
+    let evs: Vec<bfground.Event> = []
+    for _ in 0..t.pick(12) {
+        let p = v3(t.pick(14).to_f32(), 0.0, t.pick(14).to_f32())
+        let k = t.pick(5)
+        if k == 0 {
+            evs.push(.Fired { from: p, dir: v3(0.0, 0.0, 1.0), faction: t.pick(2).to_u32(), arcing: false, heavy: true })
+        } else if k == 1 {
+            evs.push(.Impact { at: p, normal: v3(0.0, 1.0, 0.0), faction: 0, blast_radius: 5.0, hit_unit: true, deflected: false })
+        } else if k == 2 {
+            evs.push(.Impact { at: p, normal: v3(0.0, 1.0, 0.0), faction: 0, blast_radius: 0.0, hit_unit: true, deflected: true })
+        } else if k == 3 {
+            evs.push(.OrbitalStrike { at: p, faction: 0, altitude: 120.0 })
+        } else {
+            evs.push(.PodLanded { at: p, faction: 1, count: 3 })
+        }
+    }
+    rs.advance(mut b, evs, 0.1)
+    assert rs.emitters.len() <= rs.max_emitters
+    for _ in 0..25 {
+        rs.advance(mut b, [], 0.1)
+    }
+    assert rs.emitters.len() == 0
+}

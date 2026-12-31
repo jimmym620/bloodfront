@@ -14,10 +14,13 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Baseline checks (Advin runner)
+  verify:
+    name: Bloodfront CI (Advin runner)
     runs-on: [self-hosted, linux, x64, advin]
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
+      BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
     steps:
       - uses: actions/checkout@v4
 
@@ -25,17 +28,80 @@ jobs:
         run: |
           echo "Runner: $(hostname) ($(whoami))"
           uname -a
-          node -v
           python3 --version
 
-      - name: Run repository checks
+      - name: Check module DAG and purity gate
+        run: ./scripts/dag.sh
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Read pinned Blood version
+        id: blood
+        run: echo "version=$(tr -d '[:space:]' < scripts/BLOOD_VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood archive
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blood-dist
+          key: blood-${{ steps.blood.outputs.version }}-linux-x86_64
+
+      - name: Download Blood
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.blood.outputs.version }}
         run: |
-          test -f AGENTS.md
-          test -f ARCHITECTURE.md
-          test -f PLAN.md
-          test -f README.md
-          if [ -x scripts/ci.sh ]; then
-            scripts/ci.sh
-          else
-            echo "Phase 0 baseline OK (no scripts/ci.sh yet)"
+          mkdir -p ~/blood-dist
+          cd ~/blood-dist
+          base="${BLOOD_DOWNLOAD_URL:-$BLOOD_REPO_URL/v$VERSION}"
+          curl -fsSL --retry 3 -O "$base/blood-$VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -O "$base/SHA256SUMS.txt"
+          curl -fsSL --retry 3 -o install.sh "$BLOOD_INSTALLER_URL/v$VERSION/tools/install/install.sh"
+
+      - name: Install Blood
+        env:
+          VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          sh ~/blood-dist/install.sh --version "$VERSION" \
+            --archive ~/blood-dist/blood-"$VERSION"-linux-x86_64.tar.gz \
+            --checksums ~/blood-dist/SHA256SUMS.txt
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure clang and wasm-ld
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+            if [ "$(id -u)" -eq 0 ]; then
+              apt-get update && apt-get install -y --no-install-recommends clang lld
+            elif command -v sudo >/dev/null 2>&1; then
+              sudo -n apt-get update && sudo -n apt-get install -y --no-install-recommends clang lld
+            fi
           fi
+
+      - name: Check toolchain
+        run: ./scripts/setup.sh
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood test
+        run: blood test
+
+      - name: Verify defilade_fixture
+        run: ./bloodfront verify examples/defilade_fixture --json
+
+      - name: Verify skirmish_demo
+        run: ./bloodfront verify examples/skirmish_demo --json
+
+      - name: Build and smoke-test WASM
+        run: ./scripts/build-wasm.sh examples/skirmish_demo
+
+      - name: Test and build hosts/web
+        working-directory: hosts/web
+        run: |
+          bun install --frozen-lockfile
+          bun test
+          bun run build

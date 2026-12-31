@@ -1,0 +1,335 @@
+namespace bfground
+
+// Phase 7 verification suite: SpatialGrid at scale, Fog of War + spotter rule,
+// independent turrets + recoil + stances, built-in deterministic SkirmishAi,
+// structure targeting, and exact binary Save/Load snapshot round-trip parity.
+
+priv fn p7_v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn p7_v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+priv fn p7_registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let plate = r.add_armor("plate", bfsim.ArmorDef { front: 80.0, side: 40.0, rear: 20.0, top: 15.0 })
+    let cloth = r.add_armor("cloth", bfsim.ArmorDef { front: 2.0, side: 2.0, rear: 2.0, top: 2.0 })
+    let gun = r.add_weapon("gun", bfsim.WeaponDef {
+        trajectory: .Direct, range: 60.0, min_range: 0.0, muzzle_speed: 200.0, cooldown_ticks: 20
+        damage: 40.0, penetration: 90.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.005, orbit_damage: 0.0
+    })
+    let mortar = r.add_weapon("mortar", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 95.0, min_range: 15.0, muzzle_speed: 45.0, cooldown_ticks: 25
+        damage: 45.0, penetration: 30.0, blast_radius: 4.0, crater_radius: 2.0, crater_depth: 1.0
+        dispersion: 0.01, orbit_damage: 0.0
+    })
+    let _ = r.add_archetype("tank", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 200.0, speed: 6.0, reverse_speed: 2.5, turn_rate: 1.5, radius: 1.5
+        hull_height: 1.0, eye_height: 2.2, size: p7_v3(3.0, 2.2, 4.8), sight_range: 32.0
+        armor: plate, weapon: .Some(gun)
+    })
+    let _ = r.add_archetype("artillery", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 80.0, speed: 2.0, reverse_speed: 0.0, turn_rate: 4.0, radius: 1.0
+        hull_height: 0.9, eye_height: 1.8, size: p7_v3(1.5, 1.8, 1.5), sight_range: 20.0
+        armor: cloth, weapon: .Some(mortar)
+    })
+    let _ = r.add_archetype("scout", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 40.0, speed: 5.5, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.5
+        hull_height: 0.8, eye_height: 1.6, size: p7_v3(0.8, 1.6, 0.8), sight_range: 36.0
+        armor: cloth, weapon: .None
+    })
+    let _ = r.add_faction("alpha", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("beta", bfsim.FactionDef { alliance: 1 })
+    r
+}
+
+test "fog of war hides distant enemies and requires an allied spotter for arcing fire" {
+    let cfg = Config.default()
+    cfg.fog_of_war = true
+    let t = Terrain.flat(48, 48, 2.0, p7_v2(-47.0, -47.0), 0.0)
+    let b = Battle.new(p7_registry(), move t, bforbital.OrbitalTheater.new(), 5, 1.0 / 30.0, cfg)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 1 }, bfsim.FactionId { index: 0 }, p7_v2(-35.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 1 }, p7_v2(30.0, 0.0), -1.57, bfsim.NO_SQUAD)
+    // Enemy is 65m away: inside mortar range (95m), outside artillery sight (20m) -> 0 shots!
+    b.run(40)
+    assert b.stats.shots == 0
+    assert b.vision.state_at(b.terrain, 0, p7_v2(30.0, 0.0)) == VIS_UNEXPLORED
+
+    // Spawn an allied scout near the enemy (target is unarmed scout so spotter stays alive)
+    // Wait: enemy is slot 1 (tank); place scout at (-2, 0) where dist=32m (inside scout 36m sight, outside instant kill)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 2 }, bfsim.FactionId { index: 0 }, p7_v2(-2.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    b.world.stance[1] = bfsim.Stance.HoldFire
+    b.run(40)
+    assert b.vision.is_visible(b.terrain, 0, p7_v2(30.0, 0.0))
+    assert b.stats.shots > 0
+}
+
+test "independent turret tracks side targets with recoil and HoldFire suppresses autonomous fire" {
+    let t = Terrain.flat(32, 32, 2.0, p7_v2(-31.0, -31.0), 0.0)
+    let b = Battle.new(p7_registry(), move t, bforbital.OrbitalTheater.new(), 7, 1.0 / 30.0, Config.default())
+    // Tank faces +Z (yaw = 0), enemy stands directly to its right (+X, yaw = PI/2).
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, p7_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 2 }, bfsim.FactionId { index: 1 }, p7_v2(20.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    // HoldFire prevents firing.
+    b.world.stance[0] = bfsim.Stance.HoldFire
+    b.run(25)
+    assert b.stats.shots == 0
+    // Switching back to Aggressive fires & rotates turret_yaw independently of hull yaw!
+    b.world.stance[0] = bfsim.Stance.Aggressive
+    b.run(10)
+    assert b.stats.shots >= 1
+    assert b.world.yaw[0].abs() < 0.05
+    assert (b.world.turret_yaw[0] - std.f32.PI * 0.5).abs() < 0.1
+    assert b.world.recoil[0] > 0.0
+}
+
+test "built-in deterministic SkirmishAi researches tech, trains units, captures points, and attacks" {
+    let t = Terrain.flat(36, 36, 2.0, p7_v2(-35.0, -35.0), 0.0)
+    let b = Battle.new(p7_registry(), move t, bforbital.OrbitalTheater.new(), 9, 1.0 / 30.0, Config.default())
+    let gold = b.rts.add_resource("gold", 300.0, 2000.0)
+    let tech = b.rts.add_tech(bfsim.TechDef {
+        name: "optics"
+        costs: [bfsim.ResourceCost { resource: gold.index, amount: 50.0 }]
+        research_ticks: 10, prereq: .None
+        damage_mult: 1.2, armor_mult: 1.0, speed_mult: 1.0, income_mult: 1.0
+    })
+    let factory = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "factory", max_health: 400.0, build_ticks: 1, radius: 3.0, supply_grant: 10
+        costs: []
+        recipes: [
+            bfsim.TrainRecipe {
+                archetype: bfsim.ArchetypeId { index: 0 }
+                costs: [bfsim.ResourceCost { resource: gold.index, amount: 60.0 }]
+                train_ticks: 12, supply_cost: 2, prereq_tech: .None
+            }
+        ]
+        prereq_tech: .None
+    })
+    let _ = b.rts.place_structure(0, factory, p7_v2(-24.0, 0.0), true)
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: p7_v2(0.0, 0.0), radius: 6.0, owner: .None, progress: 0.0
+        capturing_faction: .None, capture_rate_per_sec: 1.0, resource: gold.index, income_per_sec: 15.0, vp_per_sec: 2.0
+    })
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, p7_v2(-18.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 1 }, p7_v2(26.0, 0.0), -1.57, bfsim.NO_SQUAD)
+
+    let ai = SkirmishAi.new(SkirmishAiConfig.default(0), p7_v2(-24.0, 0.0))
+    for _ in 0..180 {
+        let _ = ai.think(mut b)
+        b.step()
+    }
+    assert b.rts.has_tech(0, tech)
+    assert b.alive(0) >= 2
+    assert b.rts.capture_points[0].owner == .Some(0u32)
+}
+
+test "binary save_snapshot and load_snapshot reproduce exact state_hash and future continuation" {
+    let t = Terrain.flat(24, 24, 2.0, p7_v2(-23.0, -23.0), 0.0)
+    let b = Battle.new(p7_registry(), move t, bforbital.OrbitalTheater.new(), 42, 1.0 / 30.0, Config.default())
+    let a0 = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, p7_v2(-16.0, -4.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 1 }, p7_v2(16.0, 4.0), -1.57, bfsim.NO_SQUAD)
+    b.command(5, .AttackMove { unit: a0, to: p7_v2(12.0, 0.0) })
+    b.run(45)
+
+    let bytes = b.save_snapshot()
+    let restored = Battle.load_snapshot(bytes, p7_registry(), bforbital.OrbitalTheater.new())?
+    assert restored.state_hash() == b.state_hash()
+
+    // Continue both for 120 ticks and verify byte-identical deterministic continuation!
+    b.run(120)
+    restored.run(120)
+    assert restored.state_hash() == b.state_hash()
+}
+
+/// The caller-defined economy of `p7_war`: gold and ore, two techs, one factory.
+priv fn p7_rts() -> bfsim.RtsState {
+    let r = bfsim.RtsState.new(2)
+    let gold = r.add_resource("gold", 500.0, 2000.0)
+    let ore = r.add_resource("ore", 80.0, 0.0)
+    let quick = r.add_tech(bfsim.TechDef {
+        name: "optics", costs: [], research_ticks: 10, prereq: .None
+        damage_mult: 1.2, armor_mult: 1.0, speed_mult: 1.0, income_mult: 1.0
+    })
+    let _ = r.add_tech(bfsim.TechDef {
+        name: "plating", costs: [bfsim.ResourceCost { resource: ore.index, amount: 30.0 }]
+        research_ticks: 150, prereq: .Some(quick)
+        damage_mult: 1.0, armor_mult: 1.3, speed_mult: 1.1, income_mult: 1.5
+    })
+    let _ = r.add_structure_def(bfsim.StructureDef {
+        name: "factory", max_health: 400.0, build_ticks: 90, radius: 3.0, supply_grant: 10
+        costs: [bfsim.ResourceCost { resource: gold.index, amount: 50.0 }]
+        recipes: [
+            bfsim.TrainRecipe {
+                archetype: bfsim.ArchetypeId { index: 0 }
+                costs: [bfsim.ResourceCost { resource: gold.index, amount: 60.0 }]
+                train_ticks: 36, supply_cost: 2, prereq_tech: .None
+            }
+        ]
+        prereq_tech: .None
+    })
+    r
+}
+
+priv fn p7_theater() -> bforbital.OrbitalTheater {
+    let t = bforbital.OrbitalTheater.new()
+    let strike = t.add_support(bforbital.SupportDef {
+        payload: .Strike {
+            damage: 200.0, penetration: 200.0, blast_radius: 6.0, crater_radius: 4.0, crater_depth: 2.0
+            altitude: 200.0, fall_speed: 100.0
+        }
+        delay_ticks: 40, cooldown_ticks: 300, min_dominance: 0.0
+    })
+    let pod = t.add_support(bforbital.SupportDef {
+        payload: .DropPod { archetype: 2, count: 3, altitude: 150.0, fall_speed: 60.0 }
+        delay_ticks: 1, cooldown_ticks: 300, min_dominance: 0.0
+    })
+    let _ = t.add_asset(0, 500.0, 1.0, [strike, pod])
+    t
+}
+
+/// A foggy battle stopped on the tick a tank leaves the factory, with everything a save has to
+/// carry in motion at once.
+priv fn p7_war() -> Battle {
+    let cfg = Config.default()
+    cfg.fog_of_war = true
+    let b = Battle.new(p7_registry(), Terrain.flat(40, 40, 2.0, p7_v2(-39.0, -39.0), 0.0), p7_theater(), 77, 1.0 / 30.0, cfg)
+    b.rts = p7_rts()
+    let factory = bfsim.StructureDefId { index: 0 }
+    let _ = b.rts.place_structure(0, factory, p7_v2(-24.0, 0.0), true)
+    let _ = b.rts.place_structure(1, factory, p7_v2(28.0, 20.0), true)
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: p7_v2(-14.0, -20.0), radius: 5.0, owner: .None, progress: 0.0
+        capturing_faction: .None, capture_rate_per_sec: 0.2, resource: 0, income_per_sec: 15.0, vp_per_sec: 2.0
+    })
+    let _ = b.rts.add_resource_node(bfsim.ResourceNode {
+        pos: p7_v2(-14.0, -20.0), radius: 6.0, resource: 1, remaining: 40.0, harvest_per_sec: 4.0
+    })
+    let scout = bfsim.ArchetypeId { index: 2 }
+    let tank = bfsim.ArchetypeId { index: 0 }
+    let alpha = bfsim.FactionId { index: 0 }
+    let beta = bfsim.FactionId { index: 1 }
+    // Slots 1 and 2 are vacated and slot 2 taken again, so the save holds a used handle, an
+    // empty slot and a reuse order.
+    let _ = b.spawn(scout, alpha, p7_v2(-14.0, -20.0), 0.0, bfsim.NO_SQUAD)
+    let gone = b.spawn(scout, alpha, p7_v2(-30.0, 30.0), 0.0, bfsim.NO_SQUAD)
+    let reused = b.spawn(scout, alpha, p7_v2(-30.0, 34.0), 0.0, bfsim.NO_SQUAD)
+    let squad = b.world.new_squad()
+    let _ = b.spawn(tank, alpha, p7_v2(-10.0, 4.0), 1.57, squad)
+    let _ = b.spawn(tank, alpha, p7_v2(-10.0, 9.0), 1.57, squad)
+    let guard = b.spawn(tank, beta, p7_v2(14.0, 5.0), -1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(tank, beta, p7_v2(16.0, 10.0), -1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 1 }, alpha, p7_v2(-20.0, 5.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.world.despawn(gone)
+    let _ = b.world.despawn(reused)
+    let _ = b.spawn(scout, beta, p7_v2(20.0, -4.0), 0.0, bfsim.NO_SQUAD)
+    b.command(0, .StartResearch { faction: 0, tech: 0 })
+    b.command(0, .SetStance { unit: guard, stance: .Defensive })
+    b.command(0, .QueueTrain { faction: 0, structure: 0, recipe: 0 })
+    b.command(1, .QueueTrain { faction: 0, structure: 0, recipe: 0 })
+    b.command(12, .StartResearch { faction: 0, tech: 1 })
+    b.command(14, .PlaceStructure { faction: 1, def_id: 0, at: p7_v2(30.0, -20.0) })
+    b.command(14, .SetRally { faction: 0, structure: 0, to: p7_v2(-20.0, 14.0) })
+    b.command(20, .CallSupport { faction: 0, asset: 0, slot: 0, at: p7_v2(16.0, 6.0) })
+    b.command(30, .CallSupport { faction: 0, asset: 0, slot: 1, at: p7_v2(-4.0, 20.0) })
+    // Still to come when the battle is saved.
+    b.command(90, .AttackMove { unit: b.world.id_at(3), to: p7_v2(26.0, 18.0) })
+    let before = b.stats.commands
+    while b.world.supply_cost[1] == 0 && b.world.tick < 80 { b.step() }
+    assert b.stats.commands == before + 9 && b.stats.rejected == 0
+    b
+}
+
+test "a snapshot taken mid-war restores economy, orbit, handles and pending orders exactly" {
+    let b = p7_war()
+    // Everything this test is about really is under way.
+    assert b.rts.has_tech(0, bfsim.TechId { index: 0 }) && b.rts.economies[0].active_tech == .Some(1u32)
+    assert b.rts.structures[0].queue.len() == 1 && b.rts.structures[2].build_remaining > 0
+    assert b.rts.capture_points[0].progress > 0.0 && b.rts.capture_points[0].progress < 1.0
+    assert b.rts.resource_nodes[0].remaining < 40.0 && b.rts.economies[0].supply_used == 4
+    assert b.theater.pending_count() == 1 && b.theater.assets[0].slots[0].ready_tick > b.world.tick
+    // The freshly trained tank took over the vacated slot and has a rally order still to run.
+    assert b.world.supply_cost[1] == 2 && b.world.id_at(1).generation == 1 && b.world.id_at(2).generation == 1
+    assert b.world.order[1] == bfsim.Order.Idle
+    // A mortar shell with a shooter to credit, and a pod, are both in the air.
+    assert b.shots.any() { s => s.shooter != NO_SHOOTER } && b.shots.any() { s => s.cargo is .Pod { .. } }
+    let _ = b.world.despawn(b.world.id_at(0))
+    b.world.xp[3] = 120
+    assert b.world.capacity() == b.world.live_count() + 1
+
+    let bytes = b.save_snapshot()
+    let restored = Battle.load_snapshot_with_rts(bytes, p7_registry(), p7_theater(), p7_rts())?
+    assert restored.state_hash() == b.state_hash() && restored.stats == b.stats
+    assert restored.save_snapshot() == bytes
+    for i in 0..b.world.capacity() { assert restored.world.id_at(i) == b.world.id_at(i) }
+    assert restored.world.next_squad_id() == b.world.next_squad_id()
+
+    for _ in 0..200 {
+        b.step()
+        restored.step()
+        assert restored.state_hash() == b.state_hash()
+    }
+    assert restored.stats == b.stats && b.stats.strikes == 1 && b.stats.pod_units == 3
+    assert b.rts.has_tech(0, bfsim.TechId { index: 1 }) && restored.save_snapshot() == b.save_snapshot()
+}
+
+test "damaged snapshots and mismatched definitions are refused" {
+    let b = p7_war()
+    let bytes = b.save_snapshot()
+    // The definitions it was built with have to be supplied: nothing is dropped in silence.
+    assert (try Battle.load_snapshot(bytes, p7_registry(), p7_theater())).is_err()
+    assert (try Battle.load_snapshot_with_rts(bytes, p7_registry(), bforbital.OrbitalTheater.new(), p7_rts())).is_err()
+    let cut: u64 = 0
+    while cut < bytes.len() {
+        assert (try Battle.load_snapshot_with_rts(bytes.view_of()[0..cut], p7_registry(), p7_theater(), p7_rts())).is_err()
+        cut += 97
+    }
+    let long = bytes.clone()
+    long.push(0)
+    assert (try Battle.load_snapshot_with_rts(long, p7_registry(), p7_theater(), p7_rts())).is_err()
+    let old = bytes.clone()
+    old[0] = 0x31
+    assert (try Battle.load_snapshot_with_rts(old, p7_registry(), p7_theater(), p7_rts())).is_err()
+}
+
+/// Ticks 0..`ticks` of one unit of `archetype` at the origin facing a hostile factory 30 m east.
+priv fn p7_siege(archetype: u32, fog: bool, stance: bfsim.Stance, ticks: u64) -> Battle {
+    let cfg = Config.default()
+    cfg.fog_of_war = fog
+    let b = Battle.new(p7_registry(), Terrain.flat(40, 40, 2.0, p7_v2(-39.0, -39.0), 0.0), p7_theater(), 3, 1.0 / 30.0, cfg)
+    b.rts = p7_rts()
+    let _ = b.rts.place_structure(1, bfsim.StructureDefId { index: 0 }, p7_v2(30.0, 0.0), true)
+    let _ = b.rts.place_structure(0, bfsim.StructureDefId { index: 0 }, p7_v2(10.0, 20.0), true)
+    let _ = b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: 0 }, p7_v2(0.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    b.world.stance[0] = stance
+    b.run(ticks)
+    b
+}
+
+test "units with no hostile unit to shoot engage hostile structures they can see" {
+    let direct = p7_siege(0, false, .Aggressive, 60)
+    assert direct.stats.shots > 1 && direct.rts.structures[0].health < 400.0
+    assert direct.rts.structures[1].health == 400.0
+    let lobbed = p7_siege(1, false, .Aggressive, 400)
+    assert lobbed.stats.shots > 1 && lobbed.rts.structures[0].health < 400.0
+    // Indirect fire needs a spotter, and a unit holding fire leaves buildings alone too.
+    assert p7_siege(1, true, .Aggressive, 60).stats.shots == 0
+    assert p7_siege(0, false, .HoldFire, 60).stats.shots == 0
+
+    // A hostile unit in reach comes first, even when the structure is nearer.
+    let b = p7_siege(0, false, .Aggressive, 0)
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 1 }, p7_v2(0.0, -31.5), 0.0, bfsim.NO_SQUAD)
+    b.world.stance[1] = .HoldFire
+    b.run(30)
+    assert b.stats.shots > 0 && b.world.health[1] < 200.0 && b.rts.structures[0].health == 400.0
+}
+
+test "spatial grid scales cleanly with 240 units on a single map" {
+    let t = Terrain.flat(48, 48, 2.0, p7_v2(-47.0, -47.0), 0.0)
+    let b = Battle.new(p7_registry(), move t, bforbital.OrbitalTheater.new(), 99, 1.0 / 30.0, Config.default())
+    for k in 0u64..120 {
+        let row = (k / 12).to_f32()
+        let col = (k % 12).to_f32()
+        let _ = b.spawn(bfsim.ArchetypeId { index: 2 }, bfsim.FactionId { index: 0 }, p7_v2(-36.0 + col * 2.0, -18.0 + row * 2.0), 1.57, bfsim.NO_SQUAD)
+        let _ = b.spawn(bfsim.ArchetypeId { index: 2 }, bfsim.FactionId { index: 1 }, p7_v2(14.0 + col * 2.0, -18.0 + row * 2.0), -1.57, bfsim.NO_SQUAD)
+    }
+    b.run(20)
+    assert b.world.live_count() == 240
+}

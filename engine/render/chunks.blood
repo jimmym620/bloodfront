@@ -1,0 +1,178 @@
+namespace bfrender
+
+// Chunked terrain mesh partitioning for local crater dirty-rebuilds.
+// Works for arbitrary rectangular `width x depth` heightfields and aligns buffer sizes to
+// `gpu.WEBGPU_COPY_ALIGN` (4 bytes) so web and native WebGPU hosts share identical layouts.
+
+/// Quads per chunk along each axis (up to `CHUNK_CELLS + 1` vertices per side).
+pub const CHUNK_CELLS: u64 = 16
+
+/// Floats per terrain vertex: `[px, py, pz, nx, ny, nz, gx, gz, scorch]`.
+pub const TERRAIN_VERTEX_FLOATS: u64 = 9
+pub const TERRAIN_VERTEX_BYTES: u64 = TERRAIN_VERTEX_FLOATS * 4
+
+@derive(Copy, Eq, Show)
+pub struct ChunkInfo {
+    pub chunk_x: u64
+    pub chunk_z: u64
+    /// Inclusive sample range covered by this chunk (`min..=max`).
+    pub min_x: u64
+    pub min_z: u64
+    pub max_x: u64
+    pub max_z: u64
+    pub version: u64
+    pub dirty: bool
+}
+
+pub fn ChunkInfo.vertex_count(c: ChunkInfo) -> u64 {
+    (c.max_x - c.min_x + 1) * (c.max_z - c.min_z + 1)
+}
+
+pub fn ChunkInfo.index_count(c: ChunkInfo) -> u64 {
+    (c.max_x - c.min_x) * (c.max_z - c.min_z) * 6
+}
+
+pub fn ChunkInfo.vertex_bytes_aligned(c: ChunkInfo) -> u64 {
+    gpu.align_up_u64(c.vertex_count() * TERRAIN_VERTEX_BYTES, gpu.WEBGPU_COPY_ALIGN) ?? (c.vertex_count() * TERRAIN_VERTEX_BYTES)
+}
+
+pub struct ChunkGrid {
+    pub width: u64
+    pub depth: u64
+    pub chunks_x: u64
+    pub chunks_z: u64
+    pub chunks: Vec<ChunkInfo>
+    /// Baseline heightfield captured at level creation so crater scorch/depth delta can be rendered.
+    pub initial_heights: Vec<f32>
+}
+
+priv fn ceil_div(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a + b - 1) / b }
+}
+
+pub fn ChunkGrid.new(terrain: bfground.Terrain) -> ChunkGrid {
+    let quads_x = terrain.width - 1
+    let quads_z = terrain.depth - 1
+    let chunks_x = std.num.max(1u64, ceil_div(quads_x, CHUNK_CELLS))
+    let chunks_z = std.num.max(1u64, ceil_div(quads_z, CHUNK_CELLS))
+    let chunks: Vec<ChunkInfo> = []
+    for cz in 0..chunks_z {
+        let min_z = cz * CHUNK_CELLS
+        let max_z = std.num.min(quads_z, min_z + CHUNK_CELLS)
+        for cx in 0..chunks_x {
+            let min_x = cx * CHUNK_CELLS
+            let max_x = std.num.min(quads_x, min_x + CHUNK_CELLS)
+            chunks.push(ChunkInfo {
+                chunk_x: cx
+                chunk_z: cz
+                min_x
+                min_z
+                max_x
+                max_z
+                version: 1
+                dirty: true
+            })
+        }
+    }
+    let initial: Vec<f32> = Vec.with_capacity(terrain.heights.len())
+    for h in terrain.heights {
+        initial.push(h)
+    }
+    ChunkGrid {
+        width: terrain.width
+        depth: terrain.depth
+        chunks_x
+        chunks_z
+        chunks
+        initial_heights: initial
+    }
+}
+
+/// Marks every chunk overlapping `rect` (expanded by 1 sample for seamless border normals)
+/// as dirty and increments its version. Returns how many chunks were dirtied.
+pub fn ChunkGrid.mark_dirty_rect(mut g: ChunkGrid, rect: bfground.CellRect) -> u64 {
+    let lo_x = if rect.min_x > 0 { rect.min_x - 1 } else { 0 }
+    let lo_z = if rect.min_z > 0 { rect.min_z - 1 } else { 0 }
+    let hi_x = std.num.min(g.width - 1, rect.max_x + 1)
+    let hi_z = std.num.min(g.depth - 1, rect.max_z + 1)
+    let touched: u64 = 0
+    for i in 0..g.chunks.len() {
+        let c = g.chunks[i]
+        let overlaps = c.max_x >= lo_x && c.min_x <= hi_x && c.max_z >= lo_z && c.min_z <= hi_z
+        if overlaps {
+            g.chunks[i].dirty = true
+            g.chunks[i].version += 1
+            touched += 1
+        }
+    }
+    touched
+}
+
+/// Pulls the pending dirty rectangle from `terrain` and marks affected chunks.
+pub fn ChunkGrid.sync_terrain(mut g: ChunkGrid, mut terrain: bfground.Terrain) -> u64 {
+    if terrain.take_dirty() is .Some(rect) {
+        g.mark_dirty_rect(rect)
+    } else {
+        0
+    }
+}
+
+pub fn ChunkGrid.dirty_count(g: ChunkGrid) -> u64 {
+    let n: u64 = 0
+    for c in g.chunks {
+        if c.dirty { n += 1 }
+    }
+    n
+}
+
+pub fn ChunkGrid.clear_dirty(mut g: ChunkGrid, chunk_index: u64) {
+    if chunk_index < g.chunks.len() {
+        g.chunks[chunk_index].dirty = false
+    }
+}
+
+priv fn sample_height(terrain: bfground.Terrain, ix: i64, iz: i64) -> f32 {
+    let cx = std.num.clamp(ix, 0i64, (terrain.width - 1).to_i64()).to_u64()
+    let cz = std.num.clamp(iz, 0i64, (terrain.depth - 1).to_i64()).to_u64()
+    terrain.heights[cz * terrain.width + cx]
+}
+
+/// Builds tightly packed vertex data `[px, py, pz, nx, ny, nz, gx, gz, scorch]` for chunk
+/// `chunk_index` directly into `out`. Returns floats written, or 0 if `out` is too small.
+pub fn ChunkGrid.write_chunk_vertices(g: ChunkGrid, terrain: bfground.Terrain, chunk_index: u64, mut out: [f32]) -> u64 {
+    if chunk_index >= g.chunks.len() { return 0 }
+    let c = g.chunks[chunk_index]
+    let needed = c.vertex_count() * TERRAIN_VERTEX_FLOATS
+    if out.len() < needed { return 0 }
+    let at: u64 = 0
+    for iz in c.min_z..=c.max_z {
+        let wz = terrain.world_z(iz)
+        let step_z = (if iz == 0 || iz == terrain.depth - 1 { 1.0 } else { 2.0 }) * terrain.cell
+        for ix in c.min_x..=c.max_x {
+            let wx = terrain.world_x(ix)
+            let idx = iz * terrain.width + ix
+            let wy = terrain.heights[idx]
+            let h_l = sample_height(terrain, ix.to_i64() - 1, iz.to_i64())
+            let h_r = sample_height(terrain, ix.to_i64() + 1, iz.to_i64())
+            let h_d = sample_height(terrain, ix.to_i64(), iz.to_i64() - 1)
+            let h_u = sample_height(terrain, ix.to_i64(), iz.to_i64() + 1)
+            let step_x = (if ix == 0 || ix == terrain.width - 1 { 1.0 } else { 2.0 }) * terrain.cell
+            let dhdx = (h_r - h_l) / step_x
+            let dhdz = (h_u - h_d) / step_z
+            let n = bfcore.Vec3 { x: 0.0 - dhdx, y: 1.0, z: 0.0 - dhdz }.normalized()
+            let drop = if idx < g.initial_heights.len() { std.f32.max(0.0, g.initial_heights[idx] - wy) } else { 0.0 }
+            let scorch = std.f32.clamp(drop * 0.45, 0.0, 1.0)
+            out[at] = wx
+            out[at + 1] = wy
+            out[at + 2] = wz
+            out[at + 3] = n.x
+            out[at + 4] = n.y
+            out[at + 5] = n.z
+            out[at + 6] = ix.to_f32()
+            out[at + 7] = iz.to_f32()
+            out[at + 8] = scorch
+            at += TERRAIN_VERTEX_FLOATS
+        }
+    }
+    at
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bforbital"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+    ]
+}

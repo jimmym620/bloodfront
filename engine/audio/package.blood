@@ -1,0 +1,13 @@
+Package {
+    name: "bfaudio"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+        Dep { name: "bfsim", caps: [] }
+        Dep { name: "bforbital", caps: [] }
+        Dep { name: "bfground", caps: [] }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "audio.sfx", source: .Blood }
+    ]
+}

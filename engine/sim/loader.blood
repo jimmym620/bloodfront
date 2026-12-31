@@ -1,0 +1,405 @@
+namespace bfsim
+
+// Reads caller-written JSON into a `Registry` and the definitions of an `RtsState`, so games
+// change their data without recompiling. Entries refer to each other by name. Both loaders
+// ignore top-level sections they do not know, so one document can hold everything.
+//
+//   { "armors":     [{ "name", "front", "side", "rear", "top" }],
+//     "weapons":    [{ "name", "trajectory": "direct" | "arcing", "range", "muzzle_speed",
+//                      "cooldown_ticks", "damage", "penetration", and optionally "min_range",
+//                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage" }],
+//     "archetypes": [{ "name", "locomotion": "foot" | "vehicle", "max_health", "speed", "turn_rate",
+//                      "radius", "hull_height", "eye_height", "size": [width, height, length],
+//                      "sight_range", "armor": name, and optionally "reverse_speed", "weapon": name }],
+//     "factions":   [{ "name", "alliance" }],
+//     "resources":  [{ "name", and optionally "starting", "max_storage" }],
+//     "techs":      [{ "name", "research_ticks", and optionally "costs": { resource: amount },
+//                      "prereq": tech, "damage_mult", "armor_mult", "speed_mult", "income_mult" }],
+//     "structures": [{ "name", "max_health", "build_ticks", "radius", and optionally "supply_grant",
+//                      "costs", "prereq_tech", "recipes": [{ "archetype": name or index,
+//                      "train_ticks", and optionally "costs", "supply_cost", "prereq_tech" }] }] }
+
+/// Where in the document loading stopped (`weapons[2].range`), and why.
+@derive(Eq, Show)
+pub struct LoadError {
+    pub path: str
+    pub reason: str
+}
+
+priv fn parse_object(text: str) -> std.json.Doc fails { LoadError } {
+    let doc = std.json.Doc.parse(text) catch {
+        e => fail LoadError { path: "", reason: e.format() }
+    }
+    if !doc.root().is_object() { fail LoadError { path: "", reason: "expected an object" } }
+    doc
+}
+
+/// The array under `key`, or `.None` when the key is absent.
+priv fn section(n: std.json.DocNode, key: str, path: str) -> Option<std.json.DocNode> from { n } fails { LoadError } {
+    let .Some(list) = n.get(key) else { return .None }
+    if !list.is_array() { fail LoadError { path: "$path$key", reason: "expected an array" } }
+    .Some(list)
+}
+
+/// Refuses entries that are not objects or have a key outside `known`, so a misspelt optional
+/// field is reported instead of ignored.
+priv fn check_entry(n: std.json.DocNode, path: str, known: [str]) fails { LoadError } {
+    if !n.is_object() { fail LoadError { path: path.clone(), reason: "expected an object" } }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        let found = false
+        for k in known {
+            if k == key { found = true }
+        }
+        if !found { fail LoadError { path: "$path.$key", reason: "unknown field" } }
+    }
+}
+
+priv fn required(n: std.json.DocNode, key: str, path: str) -> std.json.DocNode from { n } fails { LoadError } {
+    let .Some(v) = n.get(key) else { fail LoadError { path: "$path.$key", reason: "missing" } }
+    v
+}
+
+priv fn to_number(v: std.json.DocNode, path: str) -> f32 fails { LoadError } {
+    let x = (v.as_f64() ?? std.f64.NAN).to_f32()
+    if !x.is_finite() { fail LoadError { path: path.clone(), reason: "expected a finite number" } }
+    x
+}
+
+priv fn to_count(v: std.json.DocNode, path: str) -> u32 fails { LoadError } {
+    let x = v.as_u64() ?? std.u64.MAX
+    if x > std.u32.MAX.to_u64() { fail LoadError { path: path.clone(), reason: "expected a whole number from 0 to 4294967295" } }
+    x.to_u32()
+}
+
+priv fn to_text(v: std.json.DocNode, path: str) -> str fails { LoadError } {
+    let .Some(s) = v.as_str() else { fail LoadError { path: path.clone(), reason: "expected a string" } }
+    s
+}
+
+priv fn number(n: std.json.DocNode, key: str, path: str) -> f32 fails { LoadError } {
+    to_number(required(n, key, path)?, "$path.$key")?
+}
+
+priv fn number_or(n: std.json.DocNode, key: str, path: str, fallback: f32) -> f32 fails { LoadError } {
+    let .Some(v) = n.get(key) else { return fallback }
+    to_number(v, "$path.$key")?
+}
+
+priv fn count(n: std.json.DocNode, key: str, path: str) -> u32 fails { LoadError } {
+    to_count(required(n, key, path)?, "$path.$key")?
+}
+
+priv fn count_or(n: std.json.DocNode, key: str, path: str, fallback: u32) -> u32 fails { LoadError } {
+    let .Some(v) = n.get(key) else { return fallback }
+    to_count(v, "$path.$key")?
+}
+
+priv fn text_of(n: std.json.DocNode, key: str, path: str) -> str fails { LoadError } {
+    to_text(required(n, key, path)?, "$path.$key")?
+}
+
+priv fn position_of(names: Vec<str>, name: str) -> Option<u32> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// The entry's own name, which no earlier entry of its kind may use.
+priv fn new_name(n: std.json.DocNode, path: str, taken: Vec<str>) -> str fails { LoadError } {
+    let name = text_of(n, "name", path)?
+    if name.is_empty() { fail LoadError { path: "$path.name", reason: "must not be empty" } }
+    if position_of(taken, name).is_some() { fail LoadError { path: "$path.name", reason: "`$name` is already defined" } }
+    name
+}
+
+/// Resolves the name under `key` to its index. `.None` when the key is absent or null.
+priv fn reference(n: std.json.DocNode, key: str, path: str, names: Vec<str>) -> Option<u32> fails { LoadError } {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() { return .None }
+    let name = to_text(v, "$path.$key")?
+    let found = position_of(names, name)
+    if found.is_none() { fail LoadError { path: "$path.$key", reason: "`$name` is not defined" } }
+    found
+}
+
+priv fn bad_choice(path: str, key: str, allowed: str) -> LoadError {
+    LoadError { path: "$path.$key", reason: "expected $allowed" }
+}
+
+priv fn read_armor(n: std.json.DocNode, path: str) -> ArmorDef fails { LoadError } {
+    check_entry(n, path, ["name", "front", "side", "rear", "top"])?
+    ArmorDef {
+        front: number(n, "front", path)?
+        side: number(n, "side", path)?
+        rear: number(n, "rear", path)?
+        top: number(n, "top", path)?
+    }
+}
+
+priv fn read_weapon(n: std.json.DocNode, path: str) -> WeaponDef fails { LoadError } {
+    check_entry(n, path, [
+        "name", "trajectory", "range", "min_range", "muzzle_speed", "cooldown_ticks", "damage", "penetration"
+        "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage"
+    ])?
+    WeaponDef {
+        trajectory: match text_of(n, "trajectory", path)? {
+            "direct" => Trajectory.Direct,
+            "arcing" => Trajectory.Arcing,
+            _ => fail bad_choice(path, "trajectory", "\"direct\" or \"arcing\""),
+        }
+        range: number(n, "range", path)?
+        min_range: number_or(n, "min_range", path, 0.0)?
+        muzzle_speed: number(n, "muzzle_speed", path)?
+        cooldown_ticks: count(n, "cooldown_ticks", path)?
+        damage: number(n, "damage", path)?
+        penetration: number(n, "penetration", path)?
+        blast_radius: number_or(n, "blast_radius", path, 0.0)?
+        crater_radius: number_or(n, "crater_radius", path, 0.0)?
+        crater_depth: number_or(n, "crater_depth", path, 0.0)?
+        dispersion: number_or(n, "dispersion", path, 0.0)?
+        orbit_damage: number_or(n, "orbit_damage", path, 0.0)?
+    }
+}
+
+priv fn read_size(n: std.json.DocNode, path: str) -> bfcore.Vec3 fails { LoadError } {
+    let v = required(n, "size", path)?
+    let at = "$path.size"
+    if v.is_array() && v.len() == 3 {
+        if v.at(0) is .Some(x) && v.at(1) is .Some(y) && v.at(2) is .Some(z) {
+            return bfcore.Vec3 { x: to_number(x, at)?, y: to_number(y, at)?, z: to_number(z, at)? }
+        }
+    }
+    fail LoadError { path: at, reason: "expected [width, height, length]" }
+}
+
+priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> ArchetypeDef fails { LoadError } {
+    check_entry(n, path, [
+        "name", "locomotion", "max_health", "speed", "reverse_speed", "turn_rate", "radius", "hull_height"
+        "eye_height", "size", "sight_range", "armor", "weapon"
+    ])?
+    let .Some(armor) = reference(n, "armor", path, r.armor_names)? else {
+        fail LoadError { path: "$path.armor", reason: "missing" }
+    }
+    let weapon: Option<WeaponId> = .None
+    if reference(n, "weapon", path, r.weapon_names)? is .Some(w) { weapon = .Some(WeaponId { index: w }) }
+    ArchetypeDef {
+        locomotion: match text_of(n, "locomotion", path)? {
+            "foot" => Locomotion.Foot,
+            "vehicle" => Locomotion.Vehicle,
+            _ => fail bad_choice(path, "locomotion", "\"foot\" or \"vehicle\""),
+        }
+        max_health: number(n, "max_health", path)?
+        speed: number(n, "speed", path)?
+        reverse_speed: number_or(n, "reverse_speed", path, 0.0)?
+        turn_rate: number(n, "turn_rate", path)?
+        radius: number(n, "radius", path)?
+        hull_height: number(n, "hull_height", path)?
+        eye_height: number(n, "eye_height", path)?
+        size: read_size(n, path)?
+        sight_range: number(n, "sight_range", path)?
+        armor: ArmorId { index: armor }
+        weapon
+    }
+}
+
+/// Builds a registry from the `armors`, `weapons`, `archetypes` and `factions` sections; an
+/// absent section is empty. Ids follow the order in the document. Fails on malformed JSON,
+/// missing or unknown fields, unknown or repeated names, and anything `Registry.problems` finds.
+pub fn load_registry_json(text: str) -> Registry fails { LoadError } {
+    let doc = parse_object(text)?
+    let root = doc.root()
+    let r = Registry.new()
+    if section(root, "armors", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let path = "armors[${r.armors.len()}]"
+            let def = read_armor(n, path)?
+            let _ = r.add_armor(new_name(n, path, r.armor_names)?, def)
+        }
+    }
+    if section(root, "weapons", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let path = "weapons[${r.weapons.len()}]"
+            let def = read_weapon(n, path)?
+            let _ = r.add_weapon(new_name(n, path, r.weapon_names)?, def)
+        }
+    }
+    if section(root, "archetypes", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let path = "archetypes[${r.archetypes.len()}]"
+            let def = read_archetype(n, path, r)?
+            let _ = r.add_archetype(new_name(n, path, r.archetype_names)?, def)
+        }
+    }
+    if section(root, "factions", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let path = "factions[${r.factions.len()}]"
+            check_entry(n, path, ["name", "alliance"])?
+            let def = FactionDef { alliance: count(n, "alliance", path)? }
+            let _ = r.add_faction(new_name(n, path, r.faction_names)?, def)
+        }
+    }
+    let problems = r.problems()
+    if problems.len() > 0 { fail LoadError { path: "", reason: problems[0].clone() } }
+    r
+}
+
+priv fn amount(v: f32, path: str) -> f32 fails { LoadError } {
+    if v < 0.0 { fail LoadError { path: path.clone(), reason: "must not be negative" } }
+    v
+}
+
+/// The optional `costs` object: resource name to amount.
+priv fn read_costs(n: std.json.DocNode, path: str, resources: Vec<str>) -> Vec<ResourceCost> fails { LoadError } {
+    let out: Vec<ResourceCost> = []
+    let .Some(costs) = n.get("costs") else { return out }
+    if !costs.is_object() { fail LoadError { path: "$path.costs", reason: "expected an object" } }
+    let it = costs.fields()
+    while it.next(costs) is .Some(f) {
+        let name = f.key_str()
+        let at = "$path.costs.$name"
+        let .Some(resource) = position_of(resources, name) else {
+            fail LoadError { path: at, reason: "`$name` is not defined" }
+        }
+        out.push(ResourceCost { resource, amount: amount(number(costs, name, "$path.costs")?, at)? })
+    }
+    out
+}
+
+priv fn read_tech_ref(n: std.json.DocNode, key: str, path: str, techs: Vec<str>) -> Option<TechId> fails { LoadError } {
+    if reference(n, key, path, techs)? is .Some(t) { .Some(TechId { index: t }) } else { .None }
+}
+
+priv fn read_tech(n: std.json.DocNode, path: str, resources: Vec<str>, techs: Vec<str>) -> TechDef fails { LoadError } {
+    check_entry(n, path, [
+        "name", "costs", "research_ticks", "prereq", "damage_mult", "armor_mult", "speed_mult", "income_mult"
+    ])?
+    TechDef {
+        name: new_name(n, path, techs)?
+        costs: read_costs(n, path, resources)?
+        research_ticks: count(n, "research_ticks", path)?
+        prereq: read_tech_ref(n, "prereq", path, techs)?
+        damage_mult: amount(number_or(n, "damage_mult", path, 1.0)?, "$path.damage_mult")?
+        armor_mult: amount(number_or(n, "armor_mult", path, 1.0)?, "$path.armor_mult")?
+        speed_mult: amount(number_or(n, "speed_mult", path, 1.0)?, "$path.speed_mult")?
+        income_mult: amount(number_or(n, "income_mult", path, 1.0)?, "$path.income_mult")?
+    }
+}
+
+/// Names in the document's own `archetypes` section, in id order.
+priv fn archetype_names(root: std.json.DocNode) -> Vec<str> fails { LoadError } {
+    let out: Vec<str> = []
+    if section(root, "archetypes", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            out.push(text_of(n, "name", "archetypes[${out.len()}]")?)
+        }
+    }
+    out
+}
+
+priv fn read_recipe(n: std.json.DocNode, path: str, archetypes: Vec<str>, resources: Vec<str>, techs: Vec<str>) -> TrainRecipe fails { LoadError } {
+    check_entry(n, path, ["archetype", "costs", "train_ticks", "supply_cost", "prereq_tech"])?
+    let unit = required(n, "archetype", path)?
+    let index = if unit.is_str() {
+        reference(n, "archetype", path, archetypes)? ?? 0
+    } else {
+        to_count(unit, "$path.archetype")?
+    }
+    TrainRecipe {
+        archetype: ArchetypeId { index }
+        costs: read_costs(n, path, resources)?
+        train_ticks: count(n, "train_ticks", path)?
+        supply_cost: count_or(n, "supply_cost", path, 0)?
+        prereq_tech: read_tech_ref(n, "prereq_tech", path, techs)?
+    }
+}
+
+priv fn read_structure_def(
+    n: std.json.DocNode,
+    path: str,
+    taken: Vec<str>,
+    archetypes: Vec<str>,
+    resources: Vec<str>,
+    techs: Vec<str>,
+) -> StructureDef fails { LoadError } {
+    check_entry(n, path, [
+        "name", "max_health", "build_ticks", "radius", "supply_grant", "costs", "recipes", "prereq_tech"
+    ])?
+    let recipes: Vec<TrainRecipe> = []
+    if section(n, "recipes", "$path.")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            recipes.push(read_recipe(e, "$path.recipes[${recipes.len()}]", archetypes, resources, techs)?)
+        }
+    }
+    let max_health = number(n, "max_health", path)?
+    if max_health <= 0.0 { fail LoadError { path: "$path.max_health", reason: "must be positive" } }
+    StructureDef {
+        name: new_name(n, path, taken)?
+        max_health
+        build_ticks: count(n, "build_ticks", path)?
+        radius: amount(number(n, "radius", path)?, "$path.radius")?
+        supply_grant: count_or(n, "supply_grant", path, 0)?
+        costs: read_costs(n, path, resources)?
+        recipes
+        prereq_tech: read_tech_ref(n, "prereq_tech", path, techs)?
+    }
+}
+
+/// Adds the `resources`, `techs` and `structures` sections to `rts`, after whatever it already
+/// defines; entries may refer to those too. A tech's `prereq` must come before it. A recipe
+/// names an archetype from the same document's `archetypes`, or gives an `ArchetypeId` index.
+/// On failure `rts` is unchanged.
+pub fn load_rts_defs_json(mut rts: RtsState, text: str) -> () fails { LoadError } {
+    let doc = parse_object(text)?
+    let root = doc.root()
+    let units = archetype_names(root)?
+
+    let resource_names = [d.name.clone() for d in rts.resource_defs]
+    let resources: Vec<ResourceDef> = []
+    if section(root, "resources", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let path = "resources[${resources.len()}]"
+            check_entry(n, path, ["name", "starting", "max_storage"])?
+            let name = new_name(n, path, resource_names)?
+            resource_names.push(name.clone())
+            let starting = amount(number_or(n, "starting", path, 0.0)?, "$path.starting")?
+            resources.push(ResourceDef { name, starting, max_storage: number_or(n, "max_storage", path, 0.0)? })
+        }
+    }
+
+    let tech_names = [d.name.clone() for d in rts.tech_defs]
+    let techs: Vec<TechDef> = []
+    if section(root, "techs", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let def = read_tech(n, "techs[${techs.len()}]", resource_names, tech_names)?
+            tech_names.push(def.name.clone())
+            techs.push(def)
+        }
+    }
+
+    let structure_names = [d.name.clone() for d in rts.structure_defs]
+    let structures: Vec<StructureDef> = []
+    if section(root, "structures", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let path = "structures[${structures.len()}]"
+            let def = read_structure_def(n, path, structure_names, units, resource_names, tech_names)?
+            structure_names.push(def.name.clone())
+            structures.push(def)
+        }
+    }
+
+    for d in resources { let _ = rts.add_resource(d.name, d.starting, d.max_storage) }
+    for d in move techs { let _ = rts.add_tech(d) }
+    for d in move structures { let _ = rts.add_structure_def(d) }
+}

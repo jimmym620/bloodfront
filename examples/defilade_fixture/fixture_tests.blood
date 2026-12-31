@@ -1,0 +1,173 @@
+namespace defilade_fixture
+
+priv fn eye_over(t: bfground.Terrain, x: f32, z: f32, height: f32) -> bfcore.Vec3 {
+    let g = t.on_ground(v2(x, z))
+    v3(g.x, g.y + height, g.z)
+}
+
+test "the fixture's data is valid and its forces are where the script expects" {
+    let b = build(1)
+    assert b.registry.problems().len() == 0
+    assert bfqa.problems(b).len() == 0
+    assert b.alive(WEST.index) == 11 && b.alive(EAST.index) == 11
+    assert b.world.archetype[0] == TANK.index && b.world.archetype[4] == MORTAR.index
+    assert b.world.archetype[5] == AIR_DEFENSE.index && b.world.archetype[6] == RIFLEMAN.index
+    assert b.world.faction[11] == EAST.index && b.world.archetype[14] == TANK.index
+    assert b.world.squad[6] == b.world.squad[10] && b.world.squad[17] != b.world.squad[6]
+    assert b.log.entries.len() == 14
+    // The rifle squad starts in the rubble, which absorbs half of what hits it.
+    assert b.terrain.cover_at(b.world.ground_position(6)) == 0.5
+    assert b.terrain.cover_at(v2(40.0, 22.0)) == 0.0
+}
+
+test "defilade: tanks behind the west crest are hull-down to the valley and hidden from the far side" {
+    let b = build(1)
+    let tank = b.registry.archetype(TANK.index)
+    for i in 0u64..4 {
+        let dug_in = b.world.position(i)
+        // An attacker on the valley floor or the foot of the far slope sees only the turret.
+        for step in 0u64..6 {
+            let attacker = eye_over(b.terrain, step.to_f32() * 3.0, dug_in.z, tank.eye_height)
+            assert b.terrain.exposure(attacker, dug_in, tank.hull_height, tank.eye_height) == bfground.Exposure.HullDown
+            // The attacker itself stands in the open.
+            let seen = b.terrain.on_ground(attacker.ground())
+            let from_crest = eye_over(b.terrain, dug_in.x, dug_in.z, tank.eye_height)
+            assert b.terrain.exposure(from_crest, seen, tank.hull_height, tank.eye_height) == bfground.Exposure.Exposed
+        }
+        // The east tanks start behind their own ridge: nothing shows either way.
+        assert b.exposure(b.world.id_at(11 + i), b.world.id_at(i)) == Option.Some(bfground.Exposure.Hidden)
+    }
+}
+
+test "flow fields cross both ridges, avoid the bunker and reach every unit" {
+    let b = build(1)
+    let to_west_crest = bfground.FlowField.build(b.terrain, v2(0.0 - RIDGE_X, 0.0))
+    for i in 0..b.world.capacity() {
+        assert to_west_crest.reachable(b.terrain, b.world.ground_position(i))
+    }
+    assert to_west_crest.reachable(b.terrain, v2(HALF, HALF)) && to_west_crest.reachable(b.terrain, v2(0.0 - HALF, 0.0 - HALF))
+    // A route from due east of the bunker bends around it instead of through it.
+    let cell = loop (cell: u64 = b.terrain.index_at(v2(20.0, 0.0)), steps: u64 = 0) {
+        assert b.terrain.cost[cell] != 0 && steps < 200
+        let .Some(next) = to_west_crest.next_cell(b.terrain, cell) else { break cell }
+        continue(next, steps + 1)
+    }
+    assert cell == to_west_crest.goal
+    assert !bfground.FlowField.build(b.terrain, v2(0.0, 0.0)).reachable(b.terrain, v2(20.0, 0.0))
+}
+
+test "1,200 ticks exercise craters, directional armor, flow-field movement and orbital support" {
+    let b = build(1)
+    let flat_before = b.terrain.height_at(50.0, 4.0)
+    b.run(1200)
+    assert bfqa.problems(b).len() == 0
+    let s = b.stats.clone()
+    // Fighting happened, and shells found more than one armor arc.
+    assert s.shots > 50 && s.hits > 20 && s.kills > 10
+    assert s.hits_front > 0 && s.hits_side > 0 && s.hits_top > 0
+    assert s.hits == s.hits_front + s.hits_side + s.hits_rear + s.hits_top
+    // Mortars and rods dug the ground; the west rod left its crater on the east mortar.
+    assert s.craters >= 5 && b.terrain.height_at(50.0, 4.0) < flat_before - 3.0
+    assert b.world.index_of(bfcore.EntityId { index: 15, generation: 0 }).is_none()
+    // Orbit: both rods fell, both pods landed, and the contested call was refused.
+    assert s.strikes == 2 && s.pods == 2 && s.pod_units == 10
+    assert s.commands == 13 && s.rejected == 1
+    // Air defense drove the west ship off at half health and shot the east ship down.
+    assert s.orbit_hits > 10
+    let west_ship = b.theater.assets[WEST_SHIP.to_u64()].health
+    assert west_ship > 0.0 && west_ship <= 300.0
+    assert b.theater.assets[EAST_SHIP.to_u64()].health == 0.0
+    // The east tanks crossed their ridge on the flow field: any still alive are in the valley.
+    for i in 11u64..15 {
+        if b.world.index_of(bfcore.EntityId { index: i.to_u32(), generation: 0 }) is .Some(slot) {
+            assert b.world.pos_x[slot] < RIDGE_X
+        }
+    }
+}
+
+test "the contested rod is refused until the west ship is driven off" {
+    let b = build(1)
+    b.run(301)
+    assert b.stats.rejected == 1 && b.stats.strikes == 1
+    assert b.theater.dominance(EAST.index, b.world.tick) < 0.55
+    b.run(500)
+    assert !b.theater.on_station(WEST_SHIP, b.world.tick)
+    assert b.theater.dominance(EAST.index, b.world.tick) == 1.0
+    assert b.stats.rejected == 1 && b.theater.pending_count() == 1
+    b.run(100)
+    assert b.stats.strikes == 2 && b.stats.rejected == 1
+}
+
+test "the reversing tank backs off the crest with its front still toward the enemy" {
+    let b = build(1)
+    b.run(220)
+    let tank = bfcore.EntityId { index: 3, generation: 0 }
+    assert b.world.index_of(tank) == Option.Some(3u64)
+    let yaw = b.world.yaw[3]
+    b.run(120)
+    assert b.world.index_of(tank) == Option.Some(3u64)
+    assert b.world.pos_x[3] < -38.0 && b.world.order[3] == bfsim.Order.Idle
+    assert bfcore.wrap_angle(b.world.yaw[3] - yaw).abs() < 0.05
+}
+
+test "replays are byte-identical and seeds differ" {
+    let v = bfqa.verify(NAME, 1, 1200, 50) { seed => build(seed) }
+    assert v.ok && v.failures.len() == 0 && v.checkpoints == 24 && v.ticks == 1200
+    let a = build(3)
+    let b = build(4)
+    a.run(1200)
+    b.run(1200)
+    assert a.state_hash() != b.state_hash()
+    assert bfqa.metrics(NAME, 3, a).state_hash == bfqa.hash_hex(a.state_hash())
+}
+
+priv fn pick(mut r: bfcore.Rng, n: u64) -> u64 { r.next_u64() % n }
+
+priv fn drawn_command(mut t: bfcore.Rng, b: bfground.Battle) -> bfsim.Command {
+    // Mostly real units, sometimes a stale or made-up handle.
+    let unit = if pick(mut t, 8) == 0 {
+        bfcore.EntityId.from_raw(t.next_u64())
+    } else {
+        bfcore.EntityId { index: pick(mut t, 24).to_u32(), generation: pick(mut t, 2).to_u32() }
+    }
+    let at = v2(pick(mut t, 160).to_f32() - 80.0, pick(mut t, 160).to_f32() - 80.0)
+    let kind = pick(mut t, 7)
+    if kind == 0 {
+        bfsim.Command.Move { unit, to: at }
+    } else if kind == 1 {
+        bfsim.Command.AttackMove { unit, to: at }
+    } else if kind == 2 {
+        bfsim.Command.FocusTarget { unit, target: b.world.id_at(pick(mut t, b.world.capacity())) }
+    } else if kind == 3 {
+        bfsim.Command.SetFacing { unit, yaw: at.x * 0.1 }
+    } else if kind == 4 {
+        bfsim.Command.Stop { unit }
+    } else if kind == 5 {
+        bfsim.Command.Move { unit, to: v2(std.f32.NAN, std.f32.INFINITY) }
+    } else {
+        bfsim.Command.CallSupport { faction: pick(mut t, 3).to_u32(), asset: pick(mut t, 3).to_u32(), slot: pick(mut t, 3).to_u32(), at }
+    }
+}
+
+// The taped version of this property runs on a small battle in engine/ground; here the
+// whole fixture takes 60 extra seeded commands per case.
+test "a storm of extra commands keeps the fixture sound and replays to the same hash" (seed: u64) {
+    let a = build(seed)
+    let b = build(seed)
+    let t = bfcore.Rng.new(seed + 1000)
+    for _ in 0..60 {
+        let tick = pick(mut t, 900)
+        let command = drawn_command(mut t, a)
+        a.command(tick, command)
+        b.command(tick, command)
+    }
+    for _ in 0..12 {
+        a.run(100)
+        b.run(100)
+        assert a.state_hash() == b.state_hash()
+        let problems = bfqa.problems(a)
+        assert problems.len() == 0
+    }
+    assert a.stats == b.stats
+    assert a.stats.commands + a.stats.rejected == a.log.entries.len()
+}

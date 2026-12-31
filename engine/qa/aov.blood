@@ -1,0 +1,201 @@
+namespace bfqa
+
+// Visual QA assertions (framing/coverage, golden-frame PNG diff) and the self-describing
+// engine catalog (`bloodfront catalog [query]`).
+
+@derive(std.Json)
+pub struct FramingReport {
+    pub width: u32
+    pub height: u32
+    pub terrain_pixels: u64
+    pub obstacle_pixels: u64
+    pub unit_pixels: u64
+    pub sky_pixels: u64
+    pub unit_coverage_pct: f64
+    pub terrain_coverage_pct: f64
+    pub distinct_units_visible: u64
+    pub ok: bool
+    pub notes: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct GoldenDiff {
+    pub width: u32
+    pub height: u32
+    pub tolerance: u8
+    pub exact_pixels: u64
+    pub mismatched_pixels: u64
+    pub max_delta: u8
+    pub passed: bool
+}
+
+/// Compares two PNG byte buffers with a per-channel tolerance using Blood's `image.diff`.
+pub fn diff_png_bytes(expected_png: [u8], actual_png: [u8], tolerance: u8) -> GoldenDiff fails { image.Error } {
+    let caps = image.Caps.default()
+    let exp = image.decode(expected_png, caps)?
+    let act = image.decode(actual_png, caps)?
+    let rep = image.diff(exp, act, image.DiffOptions.within(tolerance))?
+    GoldenDiff {
+        width: rep.w
+        height: rep.h
+        tolerance: rep.tolerance
+        exact_pixels: rep.exact
+        mismatched_pixels: rep.mismatched
+        max_delta: rep.max_delta
+        passed: rep.passed()
+    }
+}
+
+/// Asserts reasonable tactical framing: terrain visible, at least one unit visible, and
+/// unit screen coverage within `[min_unit_pct, max_unit_pct]`.
+pub fn check_framing(
+    width: u32,
+    height: u32,
+    terrain_pixels: u64,
+    obstacle_pixels: u64,
+    unit_pixels: u64,
+    sky_pixels: u64,
+    distinct_units_visible: u64,
+) -> FramingReport {
+    let total = std.num.max(1u64, width.to_u64() * height.to_u64()).to_f64()
+    let unit_pct = (unit_pixels.to_f64() / total) * 100.0
+    let terrain_pct = (terrain_pixels.to_f64() / total) * 100.0
+    let notes: Vec<str> = []
+    if terrain_pct < 15.0 { notes.push("terrain covers less than 15% of frame") }
+    if distinct_units_visible == 0 { notes.push("no live units visible in frame") }
+    if unit_pct < 0.05 { notes.push("unit silhouette coverage below 0.05%") }
+    FramingReport {
+        width
+        height
+        terrain_pixels
+        obstacle_pixels
+        unit_pixels
+        sky_pixels
+        unit_coverage_pct: unit_pct
+        terrain_coverage_pct: terrain_pct
+        distinct_units_visible
+        ok: notes.len() == 0
+        notes
+    }
+}
+
+// ============================================================================
+// Self-Describing Engine Catalog (`bloodfront catalog [query]`)
+// ============================================================================
+
+@derive(std.Json)
+pub struct CatalogCommand {
+    pub name: str
+    pub usage: str
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct CatalogModule {
+    pub package: str
+    pub path: str
+    pub layer: str
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct CatalogEntry {
+    pub kind: str
+    pub name: str
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct EngineCatalog {
+    pub engine: str
+    pub toolchain: str
+    pub query: str
+    pub modules: Vec<CatalogModule>
+    pub commands: Vec<CatalogCommand>
+    pub params: Vec<ParamSpec>
+    pub aovs: Vec<CatalogEntry>
+    pub schemas: Vec<CatalogEntry>
+}
+
+priv fn matches_query(q: str, a: str, b: str) -> bool {
+    if q.is_empty() { return true }
+    let ql = std.text.ascii_lower_str(q)
+    std.text.ascii_lower_str(a).contains(ql) || std.text.ascii_lower_str(b).contains(ql)
+}
+
+/// Builds the structured, query-filterable engine catalog JSON payload.
+pub fn build_catalog(query: str) -> EngineCatalog {
+    let all_modules: Vec<CatalogModule> = [
+        CatalogModule { package: "bfcore", path: "engine/core", layer: "pure-sim", summary: "Deterministic Vec2/Vec3/Aabb/Mat4/Quat math, splitmix64 RNG, FNV-1a hash, generational EntityId slots, SceneGraph/Prefabs/Tags, EventBus/Triggers, StateMachine, BehaviorTree" }
+        CatalogModule { package: "bfsim", path: "engine/sim", layer: "pure-sim", summary: "SoA World (turret_yaw/recoil/stances/XP/suppression), caller-supplied Registry, JSON scenario loader, RtsState (resources/buildings/queues/capture points/tech tree), typed CommandLog" }
+        CatalogModule { package: "bforbital", path: "engine/orbital", layer: "pure-sim", summary: "OrbitalTheater contract: orbiting assets, dominance share, strike & drop-pod support slots, ground-to-orbit return fire, binary snapshot codecs" }
+        CatalogModule { package: "bfground", path: "engine/ground", layer: "pure-sim", summary: "Heightfield terrain + craters + obstacles, DDA LOS & hull-down Exposure, SpatialGrid, VisionMap Fog of War, shared flow fields, ballistics, directional armor, SkirmishAi, BFS2 save/load, Battle loop" }
+        CatalogModule { package: "bfspace", path: "engine/space", layer: "pure-sim", summary: "2.5D/3D space fleet combat: capital ships, 4-arc directional shields, destructible hardpoints, finite hangars, SpaceCommandLog, live OrbitalTheater sync" }
+        CatalogModule { package: "bfgalaxy", path: "engine/galaxy", layer: "pure-sim", summary: "Strategic 4X star-lane graph, planets, BuildCatalog economy, fleets, DiplomacyMatrix, EmpireResearch, upkeep, GalaxyAi, StrategicCommandLog" }
+        CatalogModule { package: "bfrender", path: "engine/render", layer: "pure-view", summary: "VisualRegistry (custom .glb URIs), 16x16 ChunkGrid dirty rebuilds, 20-float turret/recoil RenderState buffers, FoW vision overlay, VFX emitters, PBR/shadow/HDR/FXAA WGSL" }
+        CatalogModule { package: "bfui", path: "engine/ui", layer: "pure-view", summary: "SelectionState (ray pick, NDC box select, control groups, drag-facing commands) and JSON HudSnapshot" }
+        CatalogModule { package: "bfaudio", path: "engine/audio", layer: "pure-view", summary: "11 procedural stereo SFX clips over pkg/audio + audio.sfx and spatial equal-power AudioMixer" }
+        CatalogModule { package: "bfqa", path: "engine/qa", layer: "qa", summary: "Invariants, telemetry metrics, replay verification, --set ParamOverride registry, golden PNG diff, framing checks, engine catalog" }
+        CatalogModule { package: "bfnative", path: "hosts/native", layer: "host", summary: "Deterministic headless 3D AOV rasterizer (albedo, id, depth, los PNGs) and exact pixel picking" }
+        CatalogModule { package: "bfweb", path: "hosts/web/abi", layer: "host", summary: "Shared WebAssembly HostSession ABI for hosts/web browser WebGPU & WebAudio runtime" }
+        CatalogModule { package: "bfcli", path: "tools/cli", layer: "tools", summary: "JSON CLI subcommands: sim, verify, capture, pick, inspect, catalog" }
+    ]
+
+    let all_commands: Vec<CatalogCommand> = [
+        CatalogCommand { name: "sim", usage: "bloodfront sim <target> [--ticks N] [--seed S] [--set k=v] [--metrics json]", summary: "Run headless simulation and emit telemetry JSON + canonical state hash" }
+        CatalogCommand { name: "verify", usage: "bloodfront verify <target> [--ticks N] [--seed S] [--every N] [--set k=v] [--json]", summary: "Verify deterministic replay from encoded command log, invariants, and blood test suite" }
+        CatalogCommand { name: "capture", usage: "bloodfront capture <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] [--aov albedo,id,depth,los] [--out DIR] [--golden DIR] [--set k=v] [--json]", summary: "Render deterministic headless AOV PNGs + framing report + optional golden-frame diff" }
+        CatalogCommand { name: "pick", usage: "bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v] [--json]", summary: "Exact pixel pick returning entity ID, archetype, faction, world coords, cover %, exposure, depth" }
+        CatalogCommand { name: "inspect", usage: "bloodfront inspect <target> [--tick T] [--seed S] --entity RAW_ID [--set k=v] [--json]", summary: "Inspect one entity's full combat, armor, order, cover, and exposure state" }
+        CatalogCommand { name: "catalog", usage: "bloodfront catalog [query]", summary: "Dump structured JSON catalog of engine modules, CLI commands, tunable parameters, AOVs, and schemas" }
+        CatalogCommand { name: "bench", usage: "bloodfront bench <target> [--units 500,1000,5000] [--ticks N] [--fog]", summary: "Run mass-unit simulation scale benchmark reporting elapsed_ms, ms_per_tick, and state_hash as JSON" }
+    ]
+
+    let all_aovs: Vec<CatalogEntry> = [
+        CatalogEntry { kind: "aov", name: "albedo", summary: "Shaded 3D tactical view (elevation palette, rock strata, crater scorch, units, obstacles, shots)" }
+        CatalogEntry { kind: "aov", name: "id", summary: "Color-coded per-entity segmentation mask paired with exact 64-bit EntityId buffer" }
+        CatalogEntry { kind: "aov", name: "depth", summary: "Linearized camera-to-surface depth buffer for silhouette and occlusion verification" }
+        CatalogEntry { kind: "aov", name: "los", summary: "Defilade visibility heatmap (Hidden=slate, HullDown=amber, Exposed=emerald)" }
+    ]
+
+    let all_schemas: Vec<CatalogEntry> = [
+        CatalogEntry { kind: "schema", name: "ArchetypeDef", summary: "locomotion, max_health, speed, reverse_speed, turn_rate, radius, hull_height, eye_height, size, sight_range, armor, weapon" }
+        CatalogEntry { kind: "schema", name: "WeaponDef", summary: "trajectory (Direct|Arcing), range, min_range, muzzle_speed, cooldown_ticks, damage, penetration, blast_radius, crater_radius, crater_depth, dispersion, orbit_damage" }
+        CatalogEntry { kind: "schema", name: "ArmorDef", summary: "front, side, rear, top armor plate thickness values" }
+        CatalogEntry { kind: "schema", name: "SupportDef", summary: "payload (Strike|DropPod), delay_ticks, cooldown_ticks, min_dominance" }
+        CatalogEntry { kind: "schema", name: "Command", summary: "Move | AttackMove | FocusTarget | SetFacing | Stop | CallSupport" }
+        CatalogEntry { kind: "schema", name: "VisualRegistry", summary: "ArchetypeStyle (MeshKind: TrackedArmor|SquadTrooper|ArtilleryCarrier|Emplacement|ScoutVehicle|Custom) and FactionStyle RGB palettes" }
+    ]
+
+    let modules: Vec<CatalogModule> = []
+    for m in all_modules {
+        if matches_query(query, m.package, m.summary) { modules.push(m.clone()) }
+    }
+    let commands: Vec<CatalogCommand> = []
+    for c in all_commands {
+        if matches_query(query, c.name, c.summary) { commands.push(c.clone()) }
+    }
+    let params: Vec<ParamSpec> = []
+    for p in builtin_param_specs() {
+        if matches_query(query, p.key, p.description) { params.push(p.clone()) }
+    }
+    let aovs: Vec<CatalogEntry> = []
+    for a in all_aovs {
+        if matches_query(query, a.name, a.summary) { aovs.push(a.clone()) }
+    }
+    let schemas: Vec<CatalogEntry> = []
+    for s in all_schemas {
+        if matches_query(query, s.name, s.summary) { schemas.push(s.clone()) }
+    }
+
+    EngineCatalog {
+        engine: "bloodfront"
+        toolchain: "0.0.28"
+        query: query.clone()
+        modules
+        commands
+        params
+        aovs
+        schemas
+    }
+}

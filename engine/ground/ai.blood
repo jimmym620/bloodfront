@@ -1,0 +1,233 @@
+namespace bfground
+
+// General-purpose built-in deterministic RTS Skirmish AI.
+// Zero hardcoded game content or LLM dependencies: operates purely on generic `Battle` +
+// `RtsState` primitives (structures, recipes, tech tree, capture points, and combat units).
+
+@derive(Copy)
+pub struct SkirmishAiConfig {
+    pub faction: u32
+    /// Ticks between AI decision passes.
+    pub think_interval: u64
+    /// Minimum idle combat units to assemble before launching an attack wave.
+    pub wave_size: u64
+    /// Health fraction below which a damaged unit retreats toward its home base.
+    pub retreat_health_frac: f32
+}
+
+pub fn SkirmishAiConfig.default(faction: u32) -> SkirmishAiConfig {
+    SkirmishAiConfig {
+        faction
+        think_interval: 30
+        wave_size: 3
+        retreat_health_frac: 0.25
+    }
+}
+
+/// What the AI is about: building up, taking ground, or attacking. States of `SkirmishAi.phase`.
+pub const AI_OPENING: u32 = 0
+pub const AI_CONTESTING: u32 = 1
+pub const AI_ASSAULTING: u32 = 2
+
+/// Events of `SkirmishAi.phase`.
+const SEEKS_GROUND: u32 = 0
+const WAVE_READY: u32 = 1
+const WAVE_SPENT: u32 = 2
+
+/// Leaf actions of `SkirmishAi.tree`.
+const DO_RESEARCH: u32 = 0
+const DO_TRAIN: u32 = 1
+const DO_RETREAT: u32 = 2
+const DO_CAPTURE: u32 = 3
+const DO_MUSTER: u32 = 4
+const DO_ATTACK: u32 = 5
+const DO_NOTHING: u32 = 6
+
+pub struct SkirmishAi {
+    pub config: SkirmishAiConfig
+    pub last_think_tick: u64
+    pub home: bfcore.Vec2
+    /// `AI_OPENING`, `AI_CONTESTING` or `AI_ASSAULTING`. Attack waves launch only while assaulting.
+    pub phase: bfcore.StateMachine
+    priv tree: bfcore.BtTree
+    priv memory: bfcore.Blackboard
+}
+
+/// What one decision pass has worked out so far; the tree's leaves share it.
+struct Pass {
+    actions: u64
+    idle: Vec<bfcore.EntityId>
+    enemy: Option<bfcore.Vec2>
+}
+
+pub fn SkirmishAi.new(config: SkirmishAiConfig, home: bfcore.Vec2) -> SkirmishAi {
+    SkirmishAi {
+        config
+        last_think_tick: 0
+        home
+        phase: bfcore.StateMachine.new(AI_OPENING, [
+            bfcore.Transition { from: AI_OPENING, event: SEEKS_GROUND, to: AI_CONTESTING }
+            bfcore.Transition { from: AI_OPENING, event: WAVE_READY, to: AI_ASSAULTING }
+            bfcore.Transition { from: AI_CONTESTING, event: WAVE_READY, to: AI_ASSAULTING }
+            bfcore.Transition { from: AI_ASSAULTING, event: WAVE_SPENT, to: AI_CONTESTING }
+        ])
+        tree: decision_tree()
+        memory: bfcore.Blackboard.new()
+    }
+}
+
+/// Research, train, retreat, capture, attack, in that order. Research, training and capturing
+/// are optional; the pass ends early when no unit is free or no wave is ready.
+priv fn decision_tree() -> bfcore.BtTree {
+    let t = bfcore.BtTree.new()
+    let research = t.add(.Leaf { action_id: DO_RESEARCH })
+    let train = t.add(.Leaf { action_id: DO_TRAIN })
+    let retreat = t.add(.Leaf { action_id: DO_RETREAT })
+    let capture = t.add(.Leaf { action_id: DO_CAPTURE })
+    let muster = t.add(.Leaf { action_id: DO_MUSTER })
+    let attack = t.add(.Leaf { action_id: DO_ATTACK })
+    let skip = t.add(.Leaf { action_id: DO_NOTHING })
+    let maybe_research = t.add(.Selector { children: [research, skip] })
+    let maybe_train = t.add(.Selector { children: [train, skip] })
+    let maybe_capture = t.add(.Selector { children: [capture, skip] })
+    let _ = t.add(.Sequence { children: [maybe_research, maybe_train, retreat, maybe_capture, muster, attack] })
+    t
+}
+
+/// Runs one deterministic AI decision pass if `think_interval` ticks have elapsed.
+/// Call it once per simulation tick.
+/// Acts only by filing commands, so the battle's log replays the AI's choices too. Commands
+/// run on the next step; one that no longer fits by then (money already spent) is rejected.
+/// Returns number of actions issued.
+pub fn SkirmishAi.think(mut ai: SkirmishAi, mut battle: Battle) -> u64 {
+    ai.phase.advance()
+    let tick = battle.world.tick
+    if tick > 0 && tick < ai.last_think_tick + ai.config.think_interval { return 0 }
+    ai.last_think_tick = tick
+    decide(ai.tree, mut ai.memory, mut ai.phase, mut battle, ai.config, ai.home)
+}
+
+/// Runs the decision tree once. Returns number of actions issued.
+priv fn decide(
+    tree: bfcore.BtTree,
+    mut memory: bfcore.Blackboard,
+    mut phase: bfcore.StateMachine,
+    mut battle: Battle,
+    config: SkirmishAiConfig,
+    home: bfcore.Vec2,
+) -> u64 {
+    let pass = Pass { actions: 0, idle: [], enemy: .None }
+    let _ = tree.tick(battle.world.tick, mut memory) { action =>
+        let done = match action {
+            DO_RESEARCH => pass.research(mut battle, config.faction),
+            DO_TRAIN => pass.train(mut battle, config.faction),
+            DO_RETREAT => pass.retreat(mut battle, config, home),
+            DO_CAPTURE => {
+                let sent = pass.capture(mut battle, config.faction, home)
+                if sent { let _ = phase.step(SEEKS_GROUND) }
+                sent
+            },
+            DO_MUSTER => {
+                let ready = pass.muster(battle, config, home)
+                let _ = phase.step(if ready { WAVE_READY } else { WAVE_SPENT })
+                ready
+            },
+            DO_ATTACK => phase.current() == AI_ASSAULTING && pass.attack(mut battle),
+            _ => true,
+        }
+        if done { .Success } else { .Failure }
+    }
+    pass.actions
+}
+
+priv fn Pass.order(mut p: Pass, mut battle: Battle, command: bfsim.Command) {
+    battle.command(battle.world.tick, command)
+    p.actions += 1
+}
+
+/// Starts the first tech that is available and affordable.
+priv fn Pass.research(mut p: Pass, mut battle: Battle, faction: u32) -> bool {
+    for ti in 0..battle.rts.tech_defs.len() {
+        if battle.can_research(faction, ti.to_u32()) {
+            p.order(mut battle, .StartResearch { faction, tech: ti.to_u32() })
+            return true
+        }
+    }
+    false
+}
+
+/// Queues the first possible recipe at every friendly structure with a short queue.
+priv fn Pass.train(mut p: Pass, mut battle: Battle, faction: u32) -> bool {
+    let before = p.actions
+    for si in 0..battle.rts.structures.len() {
+        if !battle.rts.structures[si].alive || battle.rts.structures[si].queue.len() >= 2 { continue }
+        let di = battle.rts.structures[si].def.to_u64()
+        for ri in 0..battle.rts.structure_defs[di].recipes.len() {
+            if battle.can_train(faction, si.to_u32(), ri.to_u32()) {
+                p.order(mut battle, .QueueTrain { faction, structure: si.to_u32(), recipe: ri.to_u32() })
+                break
+            }
+        }
+    }
+    p.actions > before
+}
+
+/// Sends badly damaged units home and lists the idle ones. Fails when none are idle.
+priv fn Pass.retreat(mut p: Pass, mut battle: Battle, config: SkirmishAiConfig, home: bfcore.Vec2) -> bool {
+    for i in 0..battle.world.capacity() {
+        if !battle.world.is_live_at(i) || battle.world.faction[i] != config.faction { continue }
+        let def = battle.registry.archetype(battle.world.archetype[i])
+        if def.speed <= 0.0 { continue }
+        let id = battle.world.id_at(i)
+        let hp_frac = battle.world.health[i] / def.max_health
+        if hp_frac < config.retreat_health_frac && battle.world.ground_position(i).dist(home) > 10.0 {
+            p.order(mut battle, .Move { unit: id, to: home })
+        } else if battle.world.order[i] == bfsim.Order.Idle {
+            p.idle.push(id)
+        }
+    }
+    p.idle.len() > 0
+}
+
+/// Sends one idle unit to the unowned or hostile capture point nearest home. It joins any wave
+/// launched in the same pass, unless it is the only idle unit: then taking the point comes first.
+priv fn Pass.capture(mut p: Pass, mut battle: Battle, faction: u32, home: bfcore.Vec2) -> bool {
+    let target: Option<bfcore.Vec2> = .None
+    let nearest: f32 = 1000000.0
+    for cp in battle.rts.capture_points {
+        let d = cp.pos.dist(home)
+        if cp.owner != .Some(faction) && d < nearest {
+            nearest = d
+            target = .Some(cp.pos)
+        }
+    }
+    let .Some(to) = target else { return false }
+    p.order(mut battle, .AttackMove { unit: p.idle[0], to })
+    if p.idle.len() == 1 { p.idle.clear() }
+    true
+}
+
+/// Whether a full wave is idle and an enemy is known to send it at: the one nearest home.
+priv fn Pass.muster(mut p: Pass, battle: Battle, config: SkirmishAiConfig, home: bfcore.Vec2) -> bool {
+    if p.idle.len() == 0 || p.idle.len() < config.wave_size { return false }
+    let nearest: f32 = 1000000.0
+    for j in 0..battle.world.capacity() {
+        if !battle.world.is_live_at(j) || !battle.registry.hostile(config.faction, battle.world.faction[j]) { continue }
+        let at = battle.world.ground_position(j)
+        let d = at.dist(home)
+        if d < nearest && battle.sees(config.faction, battle.world.faction[j], at) {
+            nearest = d
+            p.enemy = .Some(at)
+        }
+    }
+    p.enemy.is_some()
+}
+
+/// Sends every idle unit at the enemy `muster` found.
+priv fn Pass.attack(mut p: Pass, mut battle: Battle) -> bool {
+    let .Some(to) = p.enemy else { return false }
+    for k in 0..p.idle.len() {
+        p.order(mut battle, .AttackMove { unit: p.idle[k], to })
+    }
+    true
+}

@@ -1,0 +1,278 @@
+namespace bfcore
+
+// Deterministic 3D transforms for cameras, raycasting, and render frames:
+// right-handed coordinates (+X east, +Y up, +Z north), column-major Mat4 matching WGSL,
+// and WebGPU [0, 1] clip-space depth.
+
+/// Unit quaternion `(x, y, z, w)` representing a 3D rotation.
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn Quat.identity() -> Quat { Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+pub fn Quat.norm_sq(q: Quat) -> f32 { q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w }
+
+pub fn Quat.normalized(q: Quat) -> Quat {
+    let l = q.norm_sq().sqrt()
+    if l > 0.000001 {
+        let inv = 1.0 / l
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        Quat.identity()
+    }
+}
+
+pub fn Quat.conjugate(q: Quat) -> Quat {
+    Quat { x: 0.0 - q.x, y: 0.0 - q.y, z: 0.0 - q.z, w: q.w }
+}
+
+/// Rotation by `angle` radians about unit axis `axis`.
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let l = axis.len()
+    if l < 0.000001 { return Quat.identity() }
+    let half = angle * 0.5
+    let s = half.sin() / l
+    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: half.cos() }
+}
+
+/// Rotation about +Y matching `bfcore.forward(yaw)`: yaw 0 faces +Z, positive yaw turns +X.
+pub fn Quat.from_yaw(yaw: f32) -> Quat {
+    let half = yaw * 0.5
+    Quat { x: 0.0, y: half.sin(), z: 0.0, w: half.cos() }
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+/// Spherical linear interpolation between two unit quaternions along the short arc.
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let d = a.dot(b)
+    let target = if d < 0.0 {
+        Quat { x: 0.0 - b.x, y: 0.0 - b.y, z: 0.0 - b.z, w: 0.0 - b.w }
+    } else {
+        b
+    }
+    let cos_theta = std.f32.clamp(d.abs(), 0.0, 1.0)
+    if cos_theta > 0.9995 {
+        return Quat {
+            x: std.f32.lerp(a.x, target.x, t)
+            y: std.f32.lerp(a.y, target.y, t)
+            z: std.f32.lerp(a.z, target.z, t)
+            w: std.f32.lerp(a.w, target.w, t)
+        }.normalized()
+    }
+    let theta = std.f32.acos(cos_theta)
+    let sin_theta = theta.sin()
+    let wa = ((1.0 - t) * theta).sin() / sin_theta
+    let wb = (t * theta).sin() / sin_theta
+    Quat {
+        x: a.x * wa + target.x * wb
+        y: a.y * wa + target.y * wb
+        z: a.z * wa + target.z * wb
+        w: a.w * wa + target.w * wb
+    }.normalized()
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.normalized(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 0.000001 { a.scale(1.0 / l) } else { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+/// Rotates `v` by unit quaternion `q`.
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+
+/// Column-major 4x4 matrix (`m[col * 4 + row]`), matching WGSL `mat4x4<f32>`.
+@derive(Copy, Eq, Show)
+pub struct Mat4 {
+    pub m: [f32; 16]
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0
+            0.0, 1.0, 0.0, 0.0
+            0.0, 0.0, 1.0, 0.0
+            0.0, 0.0, 0.0, 1.0
+        ]
+    }
+}
+
+pub fn Mat4.translation(t: Vec3) -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0
+            0.0, 1.0, 0.0, 0.0
+            0.0, 0.0, 1.0, 0.0
+            t.x, t.y, t.z, 1.0
+        ]
+    }
+}
+
+pub fn Mat4.scale(s: Vec3) -> Mat4 {
+    Mat4 {
+        m: [
+            s.x, 0.0, 0.0, 0.0
+            0.0, s.y, 0.0, 0.0
+            0.0, 0.0, s.z, 0.0
+            0.0, 0.0, 0.0, 1.0
+        ]
+    }
+}
+
+pub fn Quat.to_mat4(q: Quat) -> Mat4 {
+    let u = q.normalized()
+    let xx = u.x * u.x
+    let yy = u.y * u.y
+    let zz = u.z * u.z
+    let xy = u.x * u.y
+    let xz = u.x * u.z
+    let yz = u.y * u.z
+    let wx = u.w * u.x
+    let wy = u.w * u.y
+    let wz = u.w * u.z
+    Mat4 {
+        m: [
+            1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 0.0
+            2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 0.0
+            2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), 0.0
+            0.0, 0.0, 0.0, 1.0
+        ]
+    }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f32; 16] = [0.0; 16]
+    for col in 0u64..4 {
+        let b0 = b.m[col * 4]
+        let b1 = b.m[col * 4 + 1]
+        let b2 = b.m[col * 4 + 2]
+        let b3 = b.m[col * 4 + 3]
+        out[col * 4] = a.m[0] * b0 + a.m[4] * b1 + a.m[8] * b2 + a.m[12] * b3
+        out[col * 4 + 1] = a.m[1] * b0 + a.m[5] * b1 + a.m[9] * b2 + a.m[13] * b3
+        out[col * 4 + 2] = a.m[2] * b0 + a.m[6] * b1 + a.m[10] * b2 + a.m[14] * b3
+        out[col * 4 + 3] = a.m[3] * b0 + a.m[7] * b1 + a.m[11] * b2 + a.m[15] * b3
+    }
+    Mat4 { m: out }
+}
+
+/// Transforms a 3D point `(p, 1)` and performs perspective division when `w != 0`.
+pub fn Mat4.transform_point(mat: Mat4, p: Vec3) -> Vec3 {
+    let x = mat.m[0] * p.x + mat.m[4] * p.y + mat.m[8] * p.z + mat.m[12]
+    let y = mat.m[1] * p.x + mat.m[5] * p.y + mat.m[9] * p.z + mat.m[13]
+    let z = mat.m[2] * p.x + mat.m[6] * p.y + mat.m[10] * p.z + mat.m[14]
+    let w = mat.m[3] * p.x + mat.m[7] * p.y + mat.m[11] * p.z + mat.m[15]
+    if w.abs() > 0.000001 && (w - 1.0).abs() > 0.000001 {
+        let inv = 1.0 / w
+        Vec3 { x: x * inv, y: y * inv, z: z * inv }
+    } else {
+        Vec3 { x, y, z }
+    }
+}
+
+/// Transforms a 3D direction `(v, 0)` (no translation).
+pub fn Mat4.transform_vec(mat: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: mat.m[0] * v.x + mat.m[4] * v.y + mat.m[8] * v.z
+        y: mat.m[1] * v.x + mat.m[5] * v.y + mat.m[9] * v.z
+        z: mat.m[2] * v.x + mat.m[6] * v.y + mat.m[10] * v.z
+    }
+}
+
+/// Right-handed perspective projection mapped to WebGPU NDC Z in `[0, 1]`.
+pub fn Mat4.perspective_zo(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / (fov_y * 0.5).tan()
+    let nf = 1.0 / (near - far)
+    let safe_aspect = std.f32.max(aspect, 0.01)
+    Mat4 {
+        m: [
+            f / safe_aspect, 0.0, 0.0, 0.0
+            0.0, f, 0.0, 0.0
+            0.0, 0.0, far * nf, -1.0
+            0.0, 0.0, near * far * nf, 0.0
+        ]
+    }
+}
+
+/// Right-handed view matrix looking from `eye` toward `target` with `up`.
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let z = eye.sub(target).normalized()
+    let z_axis = if z.len() > 0.0001 { z } else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    let x_raw = up.cross(z_axis)
+    let x_axis = if x_raw.len() > 0.0001 { x_raw.normalized() } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let y_axis = z_axis.cross(x_axis)
+    Mat4 {
+        m: [
+            x_axis.x, y_axis.x, z_axis.x, 0.0
+            x_axis.y, y_axis.y, z_axis.y, 0.0
+            x_axis.z, y_axis.z, z_axis.z, 0.0
+            0.0 - x_axis.dot(eye), 0.0 - y_axis.dot(eye), 0.0 - z_axis.dot(eye), 1.0
+        ]
+    }
+}
+
+/// Inverse of a general 4x4 matrix, or `.None` when singular.
+pub fn Mat4.inverse(mat: Mat4) -> Option<Mat4> {
+    let m = mat.m
+    let inv: [f32; 16] = [0.0; 16]
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+    inv[4] = 0.0 - m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+    inv[12] = 0.0 - m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+
+    inv[1] = 0.0 - m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+    inv[9] = 0.0 - m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+    inv[6] = 0.0 - m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+    inv[14] = 0.0 - m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+
+    inv[3] = 0.0 - m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+    inv[11] = 0.0 - m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if det.abs() < 0.0000001 || !det.is_finite() { return .None }
+    let inv_det = 1.0 / det
+    for i in 0u64..16 {
+        inv[i] = inv[i] * inv_det
+    }
+    .Some(Mat4 { m: inv })
+}
+
+/// Unprojects normalized device coordinates `(ndc_x, ndc_y)` in `[-1, 1]` through
+/// `inv_view_proj` into a world-space ray `(origin, unit_dir)` using WebGPU `[0, 1]` depth.
+pub fn unproject_ray(inv_view_proj: Mat4, ndc_x: f32, ndc_y: f32) -> (Vec3, Vec3) {
+    let near = inv_view_proj.transform_point(Vec3 { x: ndc_x, y: ndc_y, z: 0.0 })
+    let far = inv_view_proj.transform_point(Vec3 { x: ndc_x, y: ndc_y, z: 1.0 })
+    (near, far.sub(near).normalized())
+}

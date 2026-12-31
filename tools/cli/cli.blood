@@ -1,0 +1,543 @@
+namespace bfcli
+
+// The `bloodfront` command line. A game or example links this into its own program and
+// hands over a function that builds its scenario; the `bloodfront` launcher at the repo
+// root builds that program and passes the arguments through.
+
+pub const USAGE: str = """
+usage: bloodfront sim <target> [--ticks N] [--seed S] [--set k=v]... [--metrics json]
+       bloodfront verify <target> [--ticks N] [--seed S] [--every N] [--set k=v]... [--json]
+       bloodfront capture <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] [--aov LIST] [--out DIR] [--golden DIR] [--tolerance N] [--set k=v]... [--json]
+       bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
+       bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
+       bloodfront bench <target> [--units N,N...] [--ticks N] [--seed S] [--fog] [--set k=v]...
+       bloodfront catalog [query]
+
+sim      runs the target's scenario headless and reports telemetry and the state hash
+verify   runs it twice from the encoded command log and fails on drift or broken invariants
+capture  renders deterministic headless AOV PNGs (albedo,id,depth,los) + framing/golden checks
+pick     exact pixel pick at X,Y returning entity ID, archetype, world coords, cover, exposure
+inspect  dumps one entity's full state, armor, weapon, order, cover, and hostile exposure
+bench    times large battles on the target's terrain and unit types; one JSON object per line
+catalog  prints structured JSON of engine modules, CLI commands, tunable --set knobs, and schemas
+"""
+
+@derive(Copy, Eq, Show)
+pub enum Action { Sim, Verify, Capture, Pick, Inspect, Catalog, Bench }
+
+@derive(Show)
+pub struct Options {
+    pub action: Action
+    pub ticks: u64
+    pub seed: u64
+    pub every: u64
+    pub json: bool
+    pub cam: str
+    pub width: u32
+    pub height: u32
+    pub aovs: Vec<str>
+    pub out_dir: str
+    pub golden_dir: str
+    pub tolerance: u8
+    pub pick_x: u32
+    pub pick_y: u32
+    pub has_xy: bool
+    pub entity_id: u64
+    pub has_entity: bool
+    pub query: str
+    /// Battle sizes `bench` runs, one after another.
+    pub units: Vec<u64>
+    pub fog: bool
+    pub params: Vec<bfqa.ParamOverride>
+}
+
+@derive(Show)
+pub struct BadArgs { pub reason: str }
+
+@derive(std.Json)
+pub struct CaptureReport {
+    pub scenario: str
+    pub seed: u64
+    pub tick: u64
+    pub state_hash: str
+    pub cam: str
+    pub width: u32
+    pub height: u32
+    pub elapsed_ms: f64
+    pub files: Vec<str>
+    pub framing: bfqa.FramingReport
+    pub golden_passed: bool
+    pub golden_diffs: Vec<bfqa.GoldenDiff>
+    pub ok: bool
+    pub errors: Vec<str>
+}
+
+/// Most units one `bench` battle may hold.
+pub const MAX_BENCH_UNITS: u64 = 20000
+
+/// One timed battle of `bench`. Field names are the JSON keys.
+@derive(std.Json)
+pub struct BenchReport {
+    pub target: str
+    /// Units at the start; the battle is real, so some die.
+    pub units: u64
+    pub ticks: u64
+    pub fog: bool
+    pub elapsed_ms: f64
+    pub ms_per_tick: f64
+    pub state_hash: str
+}
+
+/// Refills `b` for a benchmark: the scenario's own units, orders, orbit and economy go, and
+/// `units` of its mobile unit types stand in one block per faction, ordered to attack-move
+/// through the next faction's block.
+priv fn bench_battle(b: bfground.Battle, seed: u64, units: u64, fog: bool) -> bfground.Battle {
+    let config = b.config
+    config.fog_of_war = config.fog_of_war || fog
+    let empty_orbit = b.theater.clone()
+    empty_orbit.assets.clear()
+    let out = bfground.Battle.new(b.registry.clone(), b.terrain.clone(), move empty_orbit, seed, b.world.dt, config)
+    let kinds: Vec<u32> = []
+    for i in 0..out.registry.archetypes.len() {
+        if out.registry.archetypes[i].speed > 0.0 { kinds.push(i.to_u32()) }
+    }
+    let sides = out.registry.factions.len()
+    if kinds.len() == 0 || sides == 0 { return out }
+    let origin = out.terrain.origin
+    let span = out.terrain.far_corner().sub(origin)
+    // Each faction gets the middle 80% of its own strip of the field.
+    let strip = span.x / sides.to_f32()
+    let per_side = (units + sides - 1) / sides
+    let cols = std.num.max(1u64, (per_side.to_f32() * strip * 0.8 / span.y).sqrt().ceil().to_u64())
+    let rows = (per_side + cols - 1) / cols
+    for k in 0..units {
+        let side = k % sides
+        let place = k / sides
+        let across = ((place % cols).to_f32() + 0.5) / cols.to_f32()
+        let z = origin.y + span.y * ((place / cols).to_f32() + 0.5) / rows.to_f32()
+        let x = origin.x + strip * (side.to_f32() + 0.1 + 0.8 * across)
+        let at = bfcore.Vec2 { x, y: z }
+        let goal = bfcore.Vec2 { x: origin.x + strip * (((side + 1) % sides).to_f32() + 0.5), y: z }
+        let id = out.spawn(
+            bfsim.ArchetypeId { index: kinds[place % kinds.len()] }
+            bfsim.FactionId { index: side.to_u32() }
+            out.terrain.nearest_open(at) ?? at
+            bfcore.yaw_of(goal.sub(at))
+            bfsim.NO_SQUAD
+        )
+        out.command(0, .AttackMove { unit: id, to: goal })
+    }
+    out
+}
+
+priv fn number(flag: str, value: Option<view str>) -> u64 fails { BadArgs } {
+    let .Some(text) = value else { fail BadArgs { reason: "$flag needs a number" } }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail BadArgs { reason: "$flag: '$text' is not a number" },
+    }
+}
+
+priv fn need_str(flag: str, value: Option<view str>) -> str fails { BadArgs } {
+    let .Some(text) = value else { fail BadArgs { reason: "$flag needs a value" } }
+    text.to_owned()
+}
+
+priv fn parse_pair_u32(flag: str, sep: str, text: str) -> (u32, u32) fails { BadArgs } {
+    let parts = text.split(sep)
+    if parts.len() != 2 { fail BadArgs { reason: "$flag expects A${sep}B, got '$text'" } }
+    let a = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail BadArgs { reason: "$flag: '${parts[0]}' is not a number" },
+    }
+    let b = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail BadArgs { reason: "$flag: '${parts[1]}' is not a number" },
+    }
+    (a.to_u32(), b.to_u32())
+}
+
+/// Parses the arguments after the target: the subcommand, then flags.
+pub fn parse(args: Vec<str>) -> Options fails { BadArgs } {
+    if args.len() == 0 { fail BadArgs { reason: "missing subcommand" } }
+    let action = match args[0] {
+        "sim" => Action.Sim,
+        "verify" => Action.Verify,
+        "capture" => Action.Capture,
+        "pick" => Action.Pick,
+        "inspect" => Action.Inspect,
+        "catalog" => Action.Catalog,
+        "bench" => Action.Bench,
+        _ => fail BadArgs { reason: "unknown subcommand '${args[0]}'" },
+    }
+    let default_ticks: u64 = match action {
+        .Sim | .Verify => 1200,
+        .Bench => 100,
+        .Capture | .Pick | .Inspect | .Catalog => 0,
+    }
+    let o = Options {
+        action
+        ticks: default_ticks
+        seed: 1
+        every: 50
+        json: action == Action.Catalog || action == Action.Bench
+        cam: "overview"
+        width: 640
+        height: 360
+        aovs: ["albedo", "id", "depth", "los"]
+        out_dir: ""
+        golden_dir: ""
+        tolerance: 0u8
+        pick_x: 0
+        pick_y: 0
+        has_xy: false
+        entity_id: 0
+        has_entity: false
+        query: ""
+        units: [500, 1000]
+        fog: false
+        params: []
+    }
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let flag = args[i]
+        if flag == "--ticks" || flag == "--tick" {
+            o.ticks = number(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--seed" {
+            o.seed = number(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--every" {
+            o.every = std.num.max(1u64, number(flag, args.get_view(i + 1))?)
+            continue(i + 2)
+        } else if flag == "--json" {
+            o.json = true
+            continue(i + 1)
+        } else if flag == "--metrics" {
+            if !(i + 1 < args.len() && args[i + 1] == "json") { fail BadArgs { reason: "--metrics supports only 'json'" } }
+            o.json = true
+            continue(i + 2)
+        } else if flag == "--cam" {
+            o.cam = need_str(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--size" {
+            let sz = parse_pair_u32(flag, "x", need_str(flag, args.get_view(i + 1))?)?
+            if sz.0 < 16 || sz.1 < 16 || sz.0 > 2048 || sz.1 > 2048 {
+                fail BadArgs { reason: "--size must be between 16x16 and 2048x2048" }
+            }
+            o.width = sz.0
+            o.height = sz.1
+            continue(i + 2)
+        } else if flag == "--aov" {
+            let list = need_str(flag, args.get_view(i + 1))?.split(",")
+            o.aovs.clear()
+            for item in list {
+                let t = item.trim()
+                if t == "albedo" || t == "id" || t == "depth" || t == "los" {
+                    o.aovs.push(t)
+                } else {
+                    fail BadArgs { reason: "unknown AOV '$t' (expected albedo,id,depth,los)" }
+                }
+            }
+            if o.aovs.len() == 0 { fail BadArgs { reason: "--aov needs at least one layer" } }
+            continue(i + 2)
+        } else if flag == "--out" {
+            o.out_dir = need_str(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--golden" {
+            o.golden_dir = need_str(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--tolerance" {
+            o.tolerance = std.num.min(255u64, number(flag, args.get_view(i + 1))?).to_u8()
+            continue(i + 2)
+        } else if flag == "--xy" {
+            let xy = parse_pair_u32(flag, ",", need_str(flag, args.get_view(i + 1))?)?
+            o.pick_x = xy.0
+            o.pick_y = xy.1
+            o.has_xy = true
+            continue(i + 2)
+        } else if flag == "--entity" {
+            o.entity_id = number(flag, args.get_view(i + 1))?
+            o.has_entity = true
+            continue(i + 2)
+        } else if flag == "--set" {
+            let raw = need_str(flag, args.get_view(i + 1))?
+            let ov = bfqa.parse_override(raw) catch {
+                bfqa.ParamError { reason, .. } => fail BadArgs { reason: "--set: $reason" },
+            }
+            o.params.push(ov)
+            continue(i + 2)
+        } else if flag == "--units" && action == Action.Bench {
+            o.units.clear()
+            for item in need_str(flag, args.get_view(i + 1))?.split(",") {
+                let n = number(flag, .Some(item.trim()))?
+                if n == 0 || n > MAX_BENCH_UNITS { fail BadArgs { reason: "--units must be between 1 and $MAX_BENCH_UNITS" } }
+                o.units.push(n)
+            }
+            continue(i + 2)
+        } else if flag == "--fog" && action == Action.Bench {
+            o.fog = true
+            continue(i + 1)
+        } else if flag == "--query" {
+            o.query = need_str(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if action == Action.Catalog && !flag.starts_with("-") && o.query.is_empty() {
+            o.query = flag.clone()
+            continue(i + 1)
+        } else {
+            fail BadArgs { reason: "unknown flag '$flag'" }
+        }
+    }
+    if action == Action.Pick && !o.has_xy {
+        fail BadArgs { reason: "pick requires --xy X,Y" }
+    }
+    if action == Action.Inspect && !o.has_entity {
+        fail BadArgs { reason: "inspect requires --entity ID" }
+    }
+    if action == Action.Bench && o.ticks == 0 {
+        fail BadArgs { reason: "bench needs --ticks of at least 1" }
+    }
+    o
+}
+
+priv fn sim_text(m: bfqa.Metrics) -> str {
+    let out = "${m.scenario}: ${m.ticks} ticks in ${m.elapsed_ms} ms, seed ${m.seed}, hash ${m.state_hash}\n"
+    for f in m.factions {
+        out.push("  ${f.faction}: ${f.alive} alive, orbital dominance ${f.orbital_dominance}\n")
+    }
+    out.push("  shots ${m.shots}, hits ${m.hits} (front ${m.hits_front}, side ${m.hits_side}, rear ${m.hits_rear}, top ${m.hits_top}), kills ${m.kills}\n")
+    out.push("  craters ${m.craters}, orbital strikes ${m.orbital_strikes}, drop pods ${m.drop_pods} (${m.drop_pod_units} units), orbit hits ${m.orbit_hits}\n")
+    out.push("  commands ${m.commands} applied, ${m.commands_rejected} rejected\n")
+    for p in m.problems {
+        out.push("  PROBLEM: $p\n")
+    }
+    out
+}
+
+priv fn verify_text(v: bfqa.Verdict) -> str {
+    let out = "${v.scenario}: ${if v.ok { "deterministic" } else { "FAILED" }} over ${v.ticks} ticks, ${v.checkpoints} checkpoints, seed ${v.seed}, hash ${v.state_hash}\n"
+    for f in v.failures {
+        out.push("  $f\n")
+    }
+    out
+}
+
+priv fn aov_png(frame: bfnative.CapturedFrame, name: str) -> Vec<u8> fails { image.Error } {
+    if name == "id" { image.png.encode(frame.id_image)? }
+    else if name == "depth" { image.png.encode(frame.depth_image)? }
+    else if name == "los" { image.png.encode(frame.los_image)? }
+    else { image.png.encode(frame.albedo)? }
+}
+
+/// Runs one `bloodfront` subcommand against the scenario `build` makes. Returns the report
+/// text and whether the run was clean.
+pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str, bool) needs { std.sys.Fs } {
+    match o.action {
+        .Catalog => {
+            let cat = bfqa.build_catalog(o.query)
+            (std.json.encode(cat), true)
+        },
+        .Sim => {
+            let b = build(o.seed)
+            let p_err = try bfqa.apply_params(mut b, o.params)
+            if p_err is .Err(e) { return ("bloodfront: --set ${e.key}: ${e.reason}", false) }
+            let start = std.perf.now_ns()
+            b.run(o.ticks)
+            let elapsed = std.perf.now_ns() - start
+            let m = bfqa.metrics(scenario, o.seed, b)
+            m.elapsed_ms = (elapsed / 1000).to_f64() / 1000.0
+            let clean = m.problems.len() == 0
+            let text = if o.json { std.json.encode(m) } else { sim_text(m) }
+            (text, clean)
+        },
+        .Verify => {
+            let param_err: Option<str> = .None
+            let v = bfqa.verify(scenario, o.seed, o.ticks, o.every) { seed =>
+                let b = build(seed)
+                let res = try bfqa.apply_params(mut b, o.params)
+                if res is .Err(e) {
+                    param_err = .Some("--set ${e.key}: ${e.reason}")
+                }
+                b
+            }
+            if param_err is .Some(msg) { return ("bloodfront: $msg", false) }
+            let clean = v.ok
+            let text = if o.json { std.json.encode(v) } else { verify_text(v) }
+            (text, clean)
+        },
+        .Bench => {
+            let base = build(o.seed)
+            let p_err = try bfqa.apply_params(mut base, o.params)
+            if p_err is .Err(e) { return ("bloodfront: --set ${e.key}: ${e.reason}", false) }
+            let text = ""
+            for units in o.units {
+                let b = bench_battle(base, o.seed, units, o.fog)
+                if b.world.live_count() != units { return ("bloodfront: bench needs a faction and a unit type that can move", false) }
+                let start = std.perf.now_ns()
+                b.run(o.ticks)
+                let elapsed_ms = ((std.perf.now_ns() - start) / 1000).to_f64() / 1000.0
+                text.push(std.json.encode(BenchReport {
+                    target: scenario.clone()
+                    units
+                    ticks: o.ticks
+                    fog: b.config.fog_of_war
+                    elapsed_ms
+                    ms_per_tick: elapsed_ms / o.ticks.to_f64()
+                    state_hash: bfqa.hash_hex(b.state_hash())
+                }))
+                text.push("\n")
+            }
+            (text, true)
+        },
+        .Capture => {
+            let b = build(o.seed)
+            let p_res = try bfqa.apply_params(mut b, o.params)
+            if p_res is .Err(e) {
+                return ("bloodfront: --set ${e.key}: ${e.reason}", false)
+            }
+            b.run(o.ticks)
+            let cam = try { bfnative.CameraSpec.parse(o.cam, b.terrain, o.width, o.height)? } catch {
+                bfnative.BadCamera { reason } => return ("bloodfront: --cam: $reason", false),
+            }
+            let start = std.perf.now_ns()
+            let vis = bfrender.VisualRegistry.default_for(b.registry)
+            let frame = bfnative.capture_frame(b, vis, cam)
+            let elapsed = std.perf.now_ns() - start
+
+            let files: Vec<str> = []
+            let diffs: Vec<bfqa.GoldenDiff> = []
+            let errors: Vec<str> = []
+            let golden_ok = true
+
+            if !o.out_dir.is_empty() {
+                let mk = try std.sys.Fs.make_dir_all(o.out_dir)
+                if mk is .Err(e) {
+                    errors.push("mkdir ${o.out_dir}: $e")
+                }
+            }
+
+            for layer in o.aovs {
+                match try aov_png(frame, layer) {
+                    .Ok(png) => {
+                        if !o.out_dir.is_empty() {
+                            let path = std.path.join(o.out_dir, "${layer}.png")
+                            match try std.sys.Fs.write(path, png) {
+                                .Ok(_) => files.push(path),
+                                .Err(e) => errors.push("write $path: $e"),
+                            }
+                        }
+                        if !o.golden_dir.is_empty() {
+                            let gpath = std.path.join(o.golden_dir, "${layer}.png")
+                            match try std.sys.Fs.read(gpath) {
+                                .Ok(expected) => {
+                                    match try bfqa.diff_png_bytes(expected, png, o.tolerance) {
+                                        .Ok(d) => {
+                                            if !d.passed { golden_ok = false }
+                                            diffs.push(d)
+                                        },
+                                        .Err(e) => {
+                                            golden_ok = false
+                                            errors.push("diff $gpath: $e")
+                                        },
+                                    }
+                                },
+                                .Err(e) => {
+                                    golden_ok = false
+                                    errors.push("read golden $gpath: $e")
+                                },
+                            }
+                        }
+                    },
+                    .Err(e) => errors.push("encode $layer png: $e"),
+                }
+            }
+
+            let ok = errors.len() == 0 && frame.framing.ok && golden_ok
+            let rep = CaptureReport {
+                scenario: scenario.clone()
+                seed: o.seed
+                tick: b.world.tick
+                state_hash: bfqa.hash_hex(b.state_hash())
+                cam: o.cam.clone()
+                width: o.width
+                height: o.height
+                elapsed_ms: (elapsed / 1000).to_f64() / 1000.0
+                files
+                framing: frame.framing
+                golden_passed: golden_ok
+                golden_diffs: diffs
+                ok
+                errors
+            }
+            let text = if o.json {
+                std.json.encode(rep)
+            } else {
+                let s = "${rep.scenario} capture tick ${rep.tick} (${rep.width}x${rep.height}) in ${rep.elapsed_ms} ms: ${rep.framing.distinct_units_visible} units visible (${rep.framing.unit_coverage_pct}%), ok=${rep.ok}\n"
+                for f in rep.files { s.push("  wrote $f\n") }
+                for e in rep.errors { s.push("  ERROR: $e\n") }
+                s
+            }
+            (text, ok)
+        },
+        .Pick => {
+            let b = build(o.seed)
+            let p_res = try bfqa.apply_params(mut b, o.params)
+            if p_res is .Err(e) {
+                return ("bloodfront: --set ${e.key}: ${e.reason}", false)
+            }
+            b.run(o.ticks)
+            let cam = try { bfnative.CameraSpec.parse(o.cam, b.terrain, o.width, o.height)? } catch {
+                bfnative.BadCamera { reason } => return ("bloodfront: --cam: $reason", false),
+            }
+            let vis = bfrender.VisualRegistry.default_for(b.registry)
+            let frame = bfnative.capture_frame(b, vis, cam)
+            let res = frame.pick(b, o.pick_x, o.pick_y)
+            let text = if o.json {
+                std.json.encode(res)
+            } else {
+                "pick (${res.x},${res.y}) -> ${res.hit_kind} entity=${res.entity_raw} ${res.archetype} (${res.faction}) world=(${res.world_x},${res.world_y},${res.world_z}) cover=${res.cover_pct}% exposure=${res.exposure}\n"
+            }
+            (text, true)
+        },
+        .Inspect => {
+            let b = build(o.seed)
+            let p_res = try bfqa.apply_params(mut b, o.params)
+            if p_res is .Err(e) {
+                return ("bloodfront: --set ${e.key}: ${e.reason}", false)
+            }
+            b.run(o.ticks)
+            let info = bfnative.inspect_entity(b, o.entity_id)
+            let text = if o.json {
+                std.json.encode(info)
+            } else {
+                "entity ${info.entity_raw} alive=${info.alive} ${info.archetype} (${info.faction}) hp=${info.health}/${info.max_health} order=${info.order} cover=${info.cover_pct}% exposure=${info.nearest_hostile_exposure}\n"
+            }
+            (text, info.alive)
+        },
+    }
+}
+
+/// Entry point for a program's `main`: parses `args`, runs, prints, and returns the exit
+/// code (0 clean, 1 failed checks, 2 bad usage).
+pub fn run(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let o = try { parse(args)? } catch {
+        BadArgs { reason } => {
+            std.sys.Stdio.eprintln("bloodfront: $reason\n$USAGE")
+            return 2
+        },
+    }
+    let report = execute(o, scenario, build)
+    let line = report.0
+    if !line.ends_with("\n") { line.push("\n") }
+    std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if report.1 { 0 } else { 1 }
+}
+
+test "bench takes a list of battle sizes and refuses nonsense" {
+    let plain = parse(["bench"])?
+    assert plain.action == Action.Bench && plain.ticks == 100 && plain.units == [500, 1000] && !plain.fog && plain.json
+    let set = parse(["bench", "--units", "20, 40", "--ticks", "5", "--fog"])?
+    assert set.units == [20, 40] && set.ticks == 5 && set.fog
+    assert (try parse(["bench", "--units", "0"])).is_err() && (try parse(["bench", "--units", "5,x"])).is_err()
+    assert (try parse(["bench", "--units", "20001"])).is_err() && (try parse(["bench", "--ticks", "0"])).is_err()
+    assert (try parse(["sim", "--fog"])).is_err() && (try parse(["sim", "--units", "5"])).is_err()
+}

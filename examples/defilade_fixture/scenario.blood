@@ -1,0 +1,202 @@
+namespace defilade_fixture
+
+// A small two-ridge battle that exercises every Phase 1 engine feature at once. It is a
+// test fixture, not a game: the units, weapons and factions below exist only to drive the
+// engine, and everything is handed to it through the public registries.
+
+pub const NAME: str = "defilade_fixture"
+pub const DT: f32 = 1.0 / 30.0
+
+/// Samples per side, metres per sample, and the world coordinate of the last sample: the
+/// field spans `-HALF..HALF` on both axes.
+pub const GRID: u64 = 64
+pub const CELL: f32 = 2.0
+pub const HALF: f32 = 63.0
+
+/// Distance from the valley centre line (`x = 0`) to each ridge crest.
+pub const RIDGE_X: f32 = 30.0
+const RIDGE_HALF_WIDTH: f32 = 19.0
+const RIDGE_HEIGHT: f32 = 11.3
+/// Saddle passes cut both ridges at `z = -SADDLE_Z` and `z = +SADDLE_Z`.
+const SADDLE_Z: f32 = 22.0
+const SADDLE_HALF_WIDTH: f32 = 11.0
+const SADDLE_DEPTH: f32 = 0.55
+
+pub const WEST: bfsim.FactionId = bfsim.FactionId { index: 0 }
+pub const EAST: bfsim.FactionId = bfsim.FactionId { index: 1 }
+
+/// Archetype ids in registration order.
+pub const TANK: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 0 }
+pub const RIFLEMAN: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 1 }
+pub const MORTAR: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 2 }
+pub const AIR_DEFENSE: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 3 }
+
+/// Support slots every ship carries, in order.
+pub const SLOT_ROD: u32 = 0
+pub const SLOT_POD: u32 = 1
+pub const WEST_SHIP: u32 = 0
+pub const EAST_SHIP: u32 = 1
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+pub fn registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let heavy = r.add_armor("heavy plate", bfsim.ArmorDef { front: 120.0, side: 60.0, rear: 30.0, top: 20.0 })
+    let light = r.add_armor("light plate", bfsim.ArmorDef { front: 14.0, side: 10.0, rear: 8.0, top: 6.0 })
+    let kit = r.add_armor("field kit", bfsim.ArmorDef { front: 2.0, side: 2.0, rear: 2.0, top: 2.0 })
+    let cannon = r.add_weapon("cannon", bfsim.WeaponDef {
+        trajectory: .Direct, range: 75.0, min_range: 0.0, muzzle_speed: 220.0, cooldown_ticks: 75
+        damage: 90.0, penetration: 100.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.012, orbit_damage: 0.0
+    })
+    let rifle = r.add_weapon("rifle", bfsim.WeaponDef {
+        trajectory: .Direct, range: 40.0, min_range: 0.0, muzzle_speed: 300.0, cooldown_ticks: 20
+        damage: 6.0, penetration: 4.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.02, orbit_damage: 0.0
+    })
+    let tube = r.add_weapon("mortar tube", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 90.0, min_range: 15.0, muzzle_speed: 38.0, cooldown_ticks: 120
+        damage: 70.0, penetration: 25.0, blast_radius: 6.0, crater_radius: 3.5, crater_depth: 1.2
+        dispersion: 0.015, orbit_damage: 0.0
+    })
+    let ion = r.add_weapon("ion battery", bfsim.WeaponDef {
+        trajectory: .Direct, range: 1.0, min_range: 0.0, muzzle_speed: 1.0, cooldown_ticks: 90
+        damage: 0.0, penetration: 0.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 40.0
+    })
+    let _ = r.add_archetype("tank", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 240.0, speed: 5.0, reverse_speed: 2.5, turn_rate: 1.2, radius: 1.8
+        hull_height: 1.0, eye_height: 2.4, size: v3(3.2, 2.4, 5.6), sight_range: 90.0
+        armor: heavy, weapon: .Some(cannon)
+    })
+    let _ = r.add_archetype("rifleman", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 30.0, speed: 3.0, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.5
+        hull_height: 0.9, eye_height: 1.7, size: v3(0.8, 1.8, 0.8), sight_range: 60.0
+        armor: kit, weapon: .Some(rifle)
+    })
+    let _ = r.add_archetype("mortar carrier", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 120.0, speed: 4.0, reverse_speed: 2.0, turn_rate: 1.0, radius: 1.6
+        hull_height: 0.9, eye_height: 2.0, size: v3(2.8, 2.0, 4.6), sight_range: 60.0
+        armor: light, weapon: .Some(tube)
+    })
+    let _ = r.add_archetype("air defense", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 150.0, speed: 0.0, reverse_speed: 0.0, turn_rate: 0.0, radius: 2.0
+        hull_height: 1.2, eye_height: 3.0, size: v3(3.6, 3.0, 3.6), sight_range: 0.0
+        armor: light, weapon: .Some(ion)
+    })
+    let _ = r.add_faction("west", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("east", bfsim.FactionDef { alliance: 1 })
+    r
+}
+
+/// Smooth compact bump: 1 at `d = 0`, 0 once `|d| >= half_width`.
+priv fn bump(d: f32, half_width: f32) -> f32 {
+    let q = d / half_width
+    let t = std.f32.max(0.0, 1.0 - q * q)
+    t * t
+}
+
+/// Two ridges running north-south either side of a flat valley, each cut by two saddle
+/// passes, with a bunker and a patch of rubble (cover) in the valley.
+pub fn terrain() -> bfground.Terrain {
+    let t = bfground.Terrain.flat(GRID, GRID, CELL, v2(0.0 - HALF, 0.0 - HALF), 0.0)
+    for iz in 0..GRID {
+        let z = t.world_z(iz)
+        let saddle = bump(z - SADDLE_Z, SADDLE_HALF_WIDTH) + bump(z + SADDLE_Z, SADDLE_HALF_WIDTH)
+        let crest = RIDGE_HEIGHT * (1.0 - SADDLE_DEPTH * saddle)
+        for ix in 0..GRID {
+            let x = t.world_x(ix)
+            t.set_height(ix, iz, crest * bump(x.abs() - RIDGE_X, RIDGE_HALF_WIDTH))
+            if x.abs() <= 8.0 && z >= 8.0 && z <= 16.0 { t.set_cover(ix, iz, 50) }
+        }
+    }
+    // Steeper than the ridge slopes, so the ridges can be crossed but deep craters cannot.
+    t.max_climb = 2.6
+    t.add_obstacle(bfcore.Aabb { min: v3(-4.0, 0.0, -5.0), max: v3(4.0, 4.0, 5.0) })
+    let _ = t.take_dirty()
+    t
+}
+
+pub fn theater() -> bforbital.OrbitalTheater {
+    let t = bforbital.OrbitalTheater.new()
+    let rod = t.add_support(bforbital.SupportDef {
+        payload: .Strike {
+            damage: 400.0, penetration: 300.0, blast_radius: 9.0, crater_radius: 7.0, crater_depth: 4.0
+            altitude: 500.0, fall_speed: 250.0
+        }
+        delay_ticks: 60, cooldown_ticks: 600, min_dominance: 0.55
+    })
+    let pod = t.add_support(bforbital.SupportDef {
+        payload: .DropPod { archetype: RIFLEMAN.index, count: 5, altitude: 400.0, fall_speed: 90.0 }
+        delay_ticks: 30, cooldown_ticks: 400, min_dominance: 0.0
+    })
+    // West holds two thirds of the orbit until its ship is driven off.
+    let west = t.add_asset(WEST.index, 600.0, 2.0, [rod, pod])
+    let _ = t.add_asset(EAST.index, 400.0, 1.0, [rod, pod])
+    t.set_withdrawal(west, 0.5, 450)
+    t
+}
+
+priv fn support(tick: u64, faction: bfsim.FactionId, asset: u32, slot: u32, x: f32, z: f32, mut b: bfground.Battle) {
+    b.command(tick, .CallSupport { faction: faction.index, asset, slot, at: v2(x, z) })
+}
+
+/// Builds the battle with its whole command script filed. `seed` only drives shot
+/// dispersion: the map, forces and orders are the same for every seed.
+///
+/// Slots, in spawn order: 0-3 west tanks (hull-down behind the west crest), 4 west mortar,
+/// 5 west air defense, 6-10 west rifle squad (in the rubble), 11-14 east tanks, 15 east
+/// mortar, 16 east air defense, 17-21 east rifle squad.
+pub fn build(seed: u64) -> bfground.Battle {
+    let b = bfground.Battle.new(registry(), terrain(), theater(), seed, DT, bfground.Config.default())
+    let east_facing = std.f32.PI * 0.5
+    let west_facing = 0.0 - std.f32.PI * 0.5
+    // Lanes clear of the saddle passes, where the crests stand at full height.
+    let lanes: [f32; 4] = [-42.0, -8.0, 8.0, 42.0]
+
+    let west_tanks: Vec<bfcore.EntityId> = []
+    for z in lanes {
+        west_tanks.push(b.spawn(TANK, WEST, v2(-33.0, z), east_facing, bfsim.NO_SQUAD))
+    }
+    let _ = b.spawn(MORTAR, WEST, v2(-48.0, 0.0), east_facing, bfsim.NO_SQUAD)
+    let _ = b.spawn(AIR_DEFENSE, WEST, v2(-54.0, -20.0), east_facing, bfsim.NO_SQUAD)
+    let west_squad = b.world.new_squad()
+    for k in 0u32..5 {
+        let at = v2(-4.0, 12.0).add(bfground.formation_offset(k, 5, 2.0))
+        let _ = b.spawn(RIFLEMAN, WEST, at, east_facing, west_squad)
+    }
+
+    let east_tanks: Vec<bfcore.EntityId> = []
+    for z in lanes {
+        east_tanks.push(b.spawn(TANK, EAST, v2(44.0, z * 0.8), west_facing, bfsim.NO_SQUAD))
+    }
+    let _ = b.spawn(MORTAR, EAST, v2(50.0, 4.0), west_facing, bfsim.NO_SQUAD)
+    let _ = b.spawn(AIR_DEFENSE, EAST, v2(54.0, 20.0), west_facing, bfsim.NO_SQUAD)
+    let east_squad = b.world.new_squad()
+    let east_leader = b.spawn(RIFLEMAN, EAST, v2(40.0, 22.0), west_facing, east_squad)
+    for k in 1u32..5 {
+        let at = v2(40.0, 22.0).add(bfground.formation_offset(k, 5, 2.0))
+        let _ = b.spawn(RIFLEMAN, EAST, at, west_facing, east_squad)
+    }
+
+    // East attacks over its ridge into the valley; West fights hull-down from its own crest.
+    for k in 0u64..4 {
+        b.command(20 + k * 10, .AttackMove { unit: east_tanks[k], to: v2(-12.0, lanes[k] * 0.8) })
+    }
+    b.command(40, .AttackMove { unit: east_leader, to: v2(8.0, 14.0) })
+    // West spends its orbital superiority: a rod on the east mortar, a pod into the valley.
+    support(60, WEST, WEST_SHIP, SLOT_ROD, 50.0, 4.0, mut b)
+    support(90, WEST, WEST_SHIP, SLOT_POD, -14.0, -16.0, mut b)
+    // East asks for a rod while it holds a third of the orbit: refused as contested.
+    support(300, EAST, EAST_SHIP, SLOT_ROD, -33.0, 8.0, mut b)
+    b.command(200, .FocusTarget { unit: west_tanks[1], target: east_tanks[1] })
+    // One west tank backs off its crest in reverse, front still toward the enemy.
+    b.command(220, .Move { unit: west_tanks[3], to: v2(-40.0, 42.0) })
+    b.command(260, .SetFacing { unit: west_tanks[0], yaw: east_facing + 0.4 })
+    b.command(280, .Stop { unit: west_tanks[1] })
+    // By now East's air defense has driven the west ship off: the same call goes through.
+    support(800, EAST, EAST_SHIP, SLOT_ROD, -33.0, 8.0, mut b)
+    support(804, EAST, EAST_SHIP, SLOT_POD, -20.0, 22.0, mut b)
+    b
+}

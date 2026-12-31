@@ -1,0 +1,113 @@
+namespace bforbital
+
+priv fn strike() -> Payload {
+    .Strike {
+        damage: 300.0, penetration: 200.0, blast_radius: 8.0, crater_radius: 6.0, crater_depth: 2.0
+        altitude: 400.0, fall_speed: 300.0
+    }
+}
+
+/// Faction 0 holds two thirds of the orbit, faction 1 one third.
+priv fn contested() -> OrbitalTheater {
+    let t = OrbitalTheater.new()
+    let rod = t.add_support(SupportDef { payload: strike(), delay_ticks: 20, cooldown_ticks: 100, min_dominance: 0.5 })
+    let pod = t.add_support(SupportDef {
+        payload: .DropPod { archetype: 2, count: 3, altitude: 300.0, fall_speed: 60.0 }
+        delay_ticks: 5, cooldown_ticks: 50, min_dominance: 0.0
+    })
+    let _ = t.add_asset(0, 1000.0, 2.0, [rod, pod])
+    let _ = t.add_asset(1, 500.0, 1.0, [rod, pod])
+    t
+}
+
+priv const TARGET: bfcore.Vec2 = bfcore.Vec2 { x: 10.0, y: -4.0 }
+
+test "dominance is the share of strength on station" {
+    let t = contested()
+    assert (t.dominance(0, 0) - 2.0 / 3.0).abs() < 0.0001
+    assert (t.dominance(1, 0) - 1.0 / 3.0).abs() < 0.0001
+    assert t.dominance(7, 0) == 0.0
+    assert OrbitalTheater.new().dominance(0, 0) == 0.0
+}
+
+test "calls are delayed, cooled down and gated by dominance" {
+    let t = contested()
+    assert t.request(1, 1, 0, TARGET, 0) == Option.Some(Refusal.Contested)
+    assert t.request(1, 0, 0, TARGET, 0) == Option.Some(Refusal.Unknown)
+    assert t.request(0, 0, 9, TARGET, 0) == Option.Some(Refusal.Unknown)
+    assert t.request(0, 0, 0, bfcore.Vec2 { x: std.f32.NAN, y: 0.0 }, 0) == Option.Some(Refusal.BadTarget)
+    assert t.request(0, 0, 0, TARGET, 10).is_none()
+    assert t.request(0, 0, 0, TARGET, 11) == Option.Some(Refusal.Cooldown)
+    assert t.request(1, 1, 1, TARGET, 12).is_none()
+
+    let out: Vec<Release> = []
+    t.step(16, mut out)
+    assert out.len() == 0 && t.pending_count() == 2
+    t.step(17, mut out)
+    assert out.len() == 1 && out[0].faction == 1 && out[0].at == TARGET
+    assert out[0].payload == Payload.DropPod { archetype: 2, count: 3, altitude: 300.0, fall_speed: 60.0 }
+    t.step(30, mut out)
+    assert out.len() == 2 && out[1].payload == strike() && t.pending_count() == 0
+    assert t.request(0, 0, 0, TARGET, 109) == Option.Some(Refusal.Cooldown)
+    assert t.request(0, 0, 0, TARGET, 110).is_none()
+}
+
+test "return fire drives assets off, shifts dominance and can destroy them" {
+    let t = contested()
+    t.set_withdrawal(0, 0.5, 200)
+    assert t.return_fire(0, 400.0, 5) == ReturnFire.Damaged
+    assert t.return_fire(0, 200.0, 6) == ReturnFire.Withdrew
+    assert !t.on_station(0, 100) && t.on_station(0, 206)
+    assert t.return_fire(0, 50.0, 7) == ReturnFire.Missed
+    assert t.dominance(1, 100) == 1.0 && t.dominance(0, 100) == 0.0
+    assert t.request(0, 0, 0, TARGET, 100) == Option.Some(Refusal.Withdrawn)
+    // With the rival gone, faction 1 now holds enough of the orbit for its strike.
+    assert t.request(1, 1, 0, TARGET, 100).is_none()
+    assert t.return_fire(1, 0.0, 100) == ReturnFire.Missed
+    assert t.return_fire(1, 9999.0, 100) == ReturnFire.Destroyed
+    assert t.assets[1].health == 0.0 && !t.on_station(1, 100)
+    assert t.request(1, 1, 1, TARGET, 300) == Option.Some(Refusal.Destroyed)
+    assert (t.first_target(300) { f => f == 0 } ?? 9) == 0
+    assert t.first_target(300) { f => f == 1 }.is_none()
+    // The strike accepted before the asset died still arrives.
+    let out: Vec<Release> = []
+    t.step(120, mut out)
+    assert out.len() == 1
+}
+
+test "hash tracks health, cooldowns and pending payloads" {
+    let a = contested()
+    let b = contested()
+    assert a.hash(bfcore.FNV_OFFSET) == b.hash(bfcore.FNV_OFFSET)
+    assert a.request(0, 0, 0, TARGET, 3).is_none()
+    assert a.hash(bfcore.FNV_OFFSET) != b.hash(bfcore.FNV_OFFSET)
+    assert b.request(0, 0, 0, TARGET, 3).is_none()
+    assert a.hash(bfcore.FNV_OFFSET) == b.hash(bfcore.FNV_OFFSET)
+    assert b.return_fire(1, 1.0, 4) == ReturnFire.Damaged
+    assert a.hash(bfcore.FNV_OFFSET) != b.hash(bfcore.FNV_OFFSET)
+}
+
+test "any call sequence keeps the theater consistent" (seed: u64, mut t: std.Tape) {
+    let th = contested()
+    th.set_withdrawal(1, 0.4, 30)
+    let out: Vec<Release> = []
+    let accepted: u64 = 0
+    for tick in 0u64..300 {
+        let roll = t.pick(8)
+        if roll == 0 {
+            if th.request(t.pick(3).to_u32(), t.pick(3).to_u32(), t.pick(3).to_u32(), TARGET, tick).is_none() {
+                accepted += 1
+            }
+        } else if roll == 1 {
+            let _ = th.return_fire(t.pick(3).to_u32(), t.pick(120).to_f32(), tick)
+        }
+        th.step(tick, mut out)
+        let share = th.dominance(0, tick) + th.dominance(1, tick)
+        assert share == 0.0 || (share - 1.0).abs() < 0.0001
+        for a in th.assets {
+            assert a.health >= 0.0 && a.health <= a.max_health
+        }
+    }
+    th.step(1000, mut out)
+    assert out.len() == accepted && th.pending_count() == 0
+}

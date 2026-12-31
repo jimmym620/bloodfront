@@ -1,0 +1,1141 @@
+namespace bfground
+
+/// Tuning that belongs to the battle rather than to any unit.
+@derive(Copy)
+pub struct Config {
+    /// Metres per second squared.
+    pub gravity: f32
+    /// Metres between neighbours in a squad formation.
+    pub formation_spacing: f32
+    /// Ticks a unit that found nothing to shoot waits before looking again.
+    pub acquire_ticks: u32
+    /// A vehicle backs up to a goal behind it when the goal is no further than this.
+    pub reverse_range: f32
+    /// Within this distance of its goal a unit heads straight for it when the line is
+    /// walkable, instead of following the flow field from cell to cell.
+    pub direct_range: f32
+    /// A shell still in flight after this many ticks (65535 at most) is dropped.
+    pub max_shot_ticks: u32
+    /// Flow fields kept for reuse; the oldest is replaced first.
+    pub flow_cache: u64
+    /// When true, enforces per-alliance Fog of War & spotter vision for indirect fire.
+    pub fog_of_war: bool
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        gravity: 9.81
+        formation_spacing: 2.5
+        acquire_ticks: 6
+        reverse_range: 12.0
+        direct_range: 12.0
+        max_shot_ticks: 1800
+        flow_cache: 256
+        fog_of_war: false
+    }
+}
+
+@derive(Copy)
+pub enum Cargo {
+    /// Does damage where it lands.
+    Shell
+    /// Lands `count` units of `archetype` where it comes down.
+    Pod { archetype: u16, count: u16 }
+}
+
+/// A pod's cargo packed for flight; values past `u16` are held at its maximum.
+priv fn Cargo.pod(archetype: u32, count: u32) -> Cargo {
+    Cargo.Pod {
+        archetype: std.num.min(archetype, std.u16.MAX.to_u32()).to_u16()
+        count: std.num.min(count, std.u16.MAX.to_u32()).to_u16()
+    }
+}
+
+/// Something in flight. Copied every tick, so it is kept to 64 bytes.
+@derive(Copy)
+pub struct Shot {
+    pub pos: bfcore.Vec3
+    pub vel: bfcore.Vec3
+    pub faction: u32
+    pub damage: f32
+    pub penetration: f32
+    pub blast_radius: f32
+    pub crater_radius: f32
+    pub crater_depth: f32
+    pub cargo: Cargo
+    /// Ticks in flight.
+    pub age: u16
+    /// Unit that fired it and earns the experience; `NO_SHOOTER` for off-map support.
+    pub shooter: bfcore.EntityId = NO_SHOOTER
+}
+
+/// Shooter of a shot no unit on the field fired. Never names a live entity.
+pub const NO_SHOOTER: bfcore.EntityId = bfcore.EntityId { index: std.u32.MAX, generation: std.u32.MAX }
+
+/// Experience a unit earns for each hit on a hostile, and on top of that for the kill.
+pub const XP_HIT: u32 = 10
+pub const XP_KILL: u32 = 50
+
+/// Suppression from a direct hit, and from a blast at its centre (it fades with distance).
+priv const SUPPRESS_HIT: f32 = 0.22
+priv const SUPPRESS_BLAST: f32 = 0.18
+/// Share of its speed a fully suppressed unit on foot loses.
+priv const SUPPRESSED_SLOWDOWN: f32 = 0.55
+/// Extra reload time, as a share of the weapon's own, at full suppression.
+priv const SUPPRESSED_RELOAD: f32 = 0.5
+
+/// How far a unit in `Defensive` stance strays from its anchor before it turns back.
+pub const DEFENSIVE_LEASH: f32 = 16.0
+
+/// Ticks between Fog of War refreshes.
+pub const VISION_INTERVAL: u64 = 4
+
+/// Height of the solid part of a structure, derived from its footprint. Shells strike this
+/// volume and renderers draw it.
+pub fn structure_height(radius: f32) -> f32 { std.f32.clamp(radius * 1.2, 2.5, 8.0) }
+
+/// Running totals since the battle began.
+@derive(Eq, Show)
+pub struct Stats {
+    pub shots: u64
+    /// Shells that struck a unit directly.
+    pub hits: u64
+    pub hits_front: u64
+    pub hits_side: u64
+    pub hits_rear: u64
+    pub hits_top: u64
+    pub kills: u64
+    pub craters: u64
+    pub strikes: u64
+    pub pods: u64
+    pub pod_units: u64
+    /// Ground-to-orbit shots, and how many of them found an asset on station.
+    pub orbit_shots: u64
+    pub orbit_hits: u64
+    pub commands: u64
+    /// Commands that named a dead unit, a bad value or an unavailable support.
+    pub rejected: u64
+}
+
+/// Observational event emitted during `Battle.step()` when `record_events` is enabled.
+/// Drives VFX emitters and procedural audio without affecting simulation state or hashes.
+@derive(Copy, Show)
+pub enum Event {
+    Fired { from: bfcore.Vec3, dir: bfcore.Vec3, faction: u32, arcing: bool, heavy: bool }
+    Impact { at: bfcore.Vec3, normal: bfcore.Vec3, faction: u32, blast_radius: f32, hit_unit: bool, deflected: bool }
+    Crater { at: bfcore.Vec3, radius: f32, depth: f32 }
+    Killed { at: bfcore.Vec3, faction: u32, vehicle: bool }
+    OrbitalStrike { at: bfcore.Vec3, faction: u32, altitude: f32 }
+    DropPod { at: bfcore.Vec3, faction: u32, altitude: f32 }
+    PodLanded { at: bfcore.Vec3, faction: u32, count: u32 }
+    OrbitFire { from: bfcore.Vec3, faction: u32, hit: bool }
+}
+
+/// A ground battle: caller-supplied definitions, the entity world, the terrain it is fought
+/// on and the orbital theater above it. `step` is the only thing that advances it.
+pub struct Battle {
+    pub registry: bfsim.Registry
+    pub world: bfsim.World
+    pub terrain: Terrain
+    pub theater: bforbital.OrbitalTheater
+    pub rts: bfsim.RtsState
+    pub vision: VisionMap
+    pub spatial: SpatialGrid
+    pub log: bfsim.CommandLog
+    pub config: Config
+    pub shots: Vec<Shot>
+    pub stats: Stats
+    /// When true, `step` appends observational `Event` records to `events` for VFX/audio hosts.
+    pub record_events: bool
+    pub events: Vec<Event>
+    /// Per slot: the unit is busy shooting until this tick.
+    priv engaged_until: Vec<u64>
+    priv flows: Vec<FlowField>
+    priv flow_next: u64
+    priv releases: Vec<bforbital.Release>
+    priv query_scratch: Vec<u64>
+    /// Largest unit radius in the registry: how far from its cell a unit can still be struck.
+    priv max_radius: f32
+}
+
+pub fn Battle.new(
+    move registry: bfsim.Registry,
+    move terrain: Terrain,
+    move theater: bforbital.OrbitalTheater,
+    seed: u64,
+    dt: f32,
+    config: Config,
+) -> Battle {
+    let rts = bfsim.RtsState.new(registry.factions.len())
+    let vision = VisionMap.new(terrain, registry)
+    let spatial = SpatialGrid.new(terrain, 8.0)
+    Battle {
+        registry
+        world: bfsim.World.new(seed, dt)
+        terrain
+        theater
+        rts
+        vision
+        spatial
+        log: bfsim.CommandLog.new()
+        config
+        shots: []
+        stats: Stats {
+            shots: 0, hits: 0, hits_front: 0, hits_side: 0, hits_rear: 0, hits_top: 0, kills: 0, craters: 0
+            strikes: 0, pods: 0, pod_units: 0, orbit_shots: 0, orbit_hits: 0, commands: 0, rejected: 0
+        }
+        record_events: false
+        events: []
+        engaged_until: []
+        flows: []
+        flow_next: 0
+        releases: []
+        query_scratch: []
+        max_radius: 0.0
+    }
+}
+
+priv fn Battle.emit(mut b: Battle, event: Event) {
+    if b.record_events { b.events.push(event) }
+}
+
+/// Drains recorded observational events into a new `Vec`.
+pub fn Battle.take_events(mut b: Battle) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for e in b.events {
+        out.push(e)
+    }
+    b.events.clear()
+    out
+}
+
+/// Places a unit on the ground at `at` (snapped onto the field).
+pub fn Battle.spawn(
+    mut b: Battle,
+    archetype: bfsim.ArchetypeId,
+    faction: bfsim.FactionId,
+    at: bfcore.Vec2,
+    yaw: f32,
+    squad: u32,
+) -> bfcore.EntityId {
+    let pos = b.terrain.on_ground(b.terrain.clamp(at))
+    let id = b.world.spawn(b.registry, bfsim.Spawn { archetype, faction, pos, yaw, squad })
+    while b.engaged_until.len() < b.world.capacity() {
+        b.engaged_until.push(0)
+    }
+    b.engaged_until[id.index.to_u64()] = 0
+    id
+}
+
+/// Files a command to run at `tick`. A tick already played means "now": the command is
+/// stamped with the current tick, so the log stays a faithful replay.
+pub fn Battle.command(mut b: Battle, tick: u64, command: bfsim.Command) {
+    b.log.push(std.num.max(tick, b.world.tick), command)
+}
+
+/// Live units of one faction.
+pub fn Battle.alive(b: Battle, faction: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) && b.world.faction[i] == faction { n += 1 }
+    }
+    n
+}
+
+/// Whether `viewer` knows of something of faction `owner` standing at `at`. Always true
+/// without Fog of War, for the viewer's own alliance, and for a `viewer` that is no faction
+/// (a spectator).
+pub fn Battle.sees(b: Battle, viewer: u32, owner: u32, at: bfcore.Vec2) -> bool {
+    let count = b.registry.factions.len()
+    if !b.config.fog_of_war || viewer.to_u64() >= count { return true }
+    if owner.to_u64() < count && !b.registry.hostile(viewer, owner) { return true }
+    b.vision.is_visible(b.terrain, b.registry.factions[viewer.to_u64()].alliance, at)
+}
+
+/// Recomputes Fog of War now instead of at the next `VISION_INTERVAL` tick.
+pub fn Battle.refresh_vision(mut b: Battle) {
+    b.vision.refresh(b.terrain, b.registry, b.world, b.rts)
+}
+
+/// Whether a `PlaceStructure` command would be accepted as things stand.
+pub fn Battle.can_place_structure(b: Battle, faction: u32, def_id: u32, at: bfcore.Vec2) -> bool {
+    if !(at.x.is_finite() && at.y.is_finite()) || def_id.to_u64() >= b.rts.structure_defs.len() { return false }
+    let def = b.rts.structure_defs[def_id.to_u64()]
+    b.has_prereq(faction, def.prereq_tech) && b.rts.can_afford(faction, def.costs)
+}
+
+/// Whether a `QueueTrain` command would be accepted as things stand.
+pub fn Battle.can_train(b: Battle, faction: u32, structure: u32, recipe: u32) -> bool {
+    let si = structure.to_u64()
+    let fi = faction.to_u64()
+    if si >= b.rts.structures.len() || fi >= b.rts.economies.len() { return false }
+    let s = b.rts.structures[si]
+    if !s.alive || s.faction != faction || s.build_remaining > 0 { return false }
+    if recipe.to_u64() >= b.rts.structure_defs[s.def.to_u64()].recipes.len() { return false }
+    let r = b.rts.structure_defs[s.def.to_u64()].recipes[recipe.to_u64()]
+    b.has_prereq(faction, r.prereq_tech)
+        && b.rts.economies[fi].supply_used + r.supply_cost <= b.rts.economies[fi].supply_cap
+        && b.rts.can_afford(faction, r.costs)
+}
+
+/// Whether a `StartResearch` command would be accepted as things stand.
+pub fn Battle.can_research(b: Battle, faction: u32, tech: u32) -> bool {
+    let fi = faction.to_u64()
+    let ti = tech.to_u64()
+    if fi >= b.rts.economies.len() || ti >= b.rts.tech_defs.len() { return false }
+    if b.rts.economies[fi].techs_done[ti] || b.rts.economies[fi].active_tech.is_some() { return false }
+    b.has_prereq(faction, b.rts.tech_defs[ti].prereq) && b.rts.can_afford(faction, b.rts.tech_defs[ti].costs)
+}
+
+priv fn Battle.has_prereq(b: Battle, faction: u32, prereq: Option<bfsim.TechId>) -> bool {
+    match prereq {
+        .Some(tech) => b.rts.has_tech(faction, tech),
+        .None => true,
+    }
+}
+
+/// Number of cached flow fields currently held by the battle (for performance assertions).
+pub fn Battle.flow_count(b: Battle) -> u64 { b.flows.len() }
+
+priv fn raised(p: bfcore.Vec3, by: f32) -> bfcore.Vec3 { bfcore.Vec3 { x: p.x, y: p.y + by, z: p.z } }
+
+/// How much of `target` the unit `viewer` can see from its eye height.
+pub fn Battle.exposure(b: Battle, viewer: bfcore.EntityId, target: bfcore.EntityId) -> Option<Exposure> {
+    let i = b.world.index_of(viewer)?
+    let j = b.world.index_of(target)?
+    let eye = raised(b.world.position(i), b.registry.archetype(b.world.archetype[i]).eye_height)
+    let seen = b.registry.archetype(b.world.archetype[j])
+    .Some(b.terrain.exposure(eye, b.world.position(j), seen.hull_height, seen.eye_height))
+}
+
+priv fn march(to: bfcore.Vec2, attack: bool) -> bfsim.Order {
+    if attack { bfsim.Order.AttackMove { to } } else { bfsim.Order.Move { to } }
+}
+
+/// Orders a unit to a point. A unit in a squad takes its whole squad along: each member
+/// gets its own formation slot around the point, with the formation facing the way the
+/// squad travels (or `facing_override` when dragged). Blocked destinations snap to the
+/// nearest open cell so units never freeze trying to enter a solid obstacle.
+priv fn Battle.order_group(
+    mut b: Battle,
+    unit: bfcore.EntityId,
+    to: bfcore.Vec2,
+    attack: bool,
+    facing_override: Option<f32>,
+) -> bool {
+    if !(to.x.is_finite() && to.y.is_finite()) { return false }
+    if facing_override is .Some(y) {
+        if !y.is_finite() { return false }
+    }
+    let .Some(i) = b.world.index_of(unit) else { return false }
+    let goal = b.terrain.nearest_open(to) ?? b.terrain.clamp(to)
+    let wrapped_facing: Option<f32> = match facing_override {
+        .Some(y) => .Some(bfcore.wrap_angle(y)),
+        .None => .None,
+    }
+    let squad = b.world.squad[i]
+    if squad == bfsim.NO_SQUAD {
+        b.world.order[i] = march(goal, attack)
+        b.world.arrive_facing[i] = wrapped_facing
+        return true
+    }
+    let members = b.world.squad_members(squad)
+    let centre = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    let slots: u32 = 1
+    for m in members {
+        centre = centre.add(b.world.ground_position(m))
+        slots = std.num.max(slots, b.world.squad_slot[m] + 1)
+    }
+    let heading = wrapped_facing ?? bfcore.yaw_of(goal.sub(centre.scale(1.0 / members.len().to_f32())))
+    for m in members {
+        let offset = formation_offset(b.world.squad_slot[m], slots, b.config.formation_spacing).rotated(heading)
+        let raw_spot = b.terrain.clamp(goal.add(offset))
+        let spot = b.terrain.nearest_open(raw_spot) ?? goal
+        b.world.order[m] = march(spot, attack)
+        b.world.arrive_facing[m] = wrapped_facing
+    }
+    true
+}
+
+/// Makes the unit's current position the one its `Defensive` leash is measured from.
+priv fn Battle.anchor_here(mut b: Battle, i: u64) {
+    b.world.leash_anchor[i] = b.world.ground_position(i)
+}
+
+priv fn Battle.apply_commands(mut b: Battle) {
+    let tick = b.world.tick
+    while b.log.next_due(tick) is .Some(command) {
+        let ok = match command {
+            .CallSupport { faction, asset, slot, at } => {
+                at.x.is_finite() && at.y.is_finite() && b.theater.request(faction, asset, slot, b.terrain.clamp(at), tick).is_none()
+            },
+            .Move { unit, to } => b.order_group(unit, to, false, .None),
+            .AttackMove { unit, to } => b.order_group(unit, to, true, .None),
+            .MoveFacing { unit, to, yaw, attack } => b.order_group(unit, to, attack, .Some(yaw)),
+            .FocusTarget { .. } => b.world.apply(command),
+            // Told to hold here: this is the spot a defensive unit now keeps to.
+            .SetFacing { unit, .. } | .Stop { unit } | .SetStance { unit, .. } => {
+                let applied = b.world.apply(command)
+                if applied { b.anchor_here(unit.index.to_u64()) }
+                applied
+            },
+            .PlaceStructure { faction, def_id, at } => {
+                at.x.is_finite() && at.y.is_finite()
+                    && b.rts.place_structure(faction, bfsim.StructureDefId { index: def_id }, b.terrain.clamp(at), false).is_some()
+            },
+            .QueueTrain { faction, structure, recipe } => b.rts.queue_train(faction, structure, recipe),
+            .StartResearch { faction, tech } => b.rts.start_research(faction, bfsim.TechId { index: tech }),
+            .SetRally { faction, structure, to } => {
+                to.x.is_finite() && to.y.is_finite() && b.rts.set_rally(faction, structure, b.terrain.clamp(to))
+            },
+        }
+        if ok { b.stats.commands += 1 } else { b.stats.rejected += 1 }
+    }
+}
+
+/// Turns payloads the theater releases this tick into things falling on the battlefield.
+priv fn Battle.receive_support(mut b: Battle) {
+    b.releases.clear()
+    b.theater.step(b.world.tick, mut b.releases)
+    for k in 0..b.releases.len() {
+        let r = b.releases[k]
+        let ground = b.terrain.on_ground(r.at)
+        match r.payload {
+            .Strike { damage, penetration, blast_radius, crater_radius, crater_depth, altitude, fall_speed } => {
+                b.shots.push(Shot {
+                    pos: raised(ground, altitude)
+                    vel: bfcore.Vec3 { x: 0.0, y: 0.0 - fall_speed, z: 0.0 }
+                    faction: r.faction, damage, penetration, blast_radius, crater_radius, crater_depth
+                    cargo: .Shell, age: 0
+                })
+                b.stats.strikes += 1
+                b.emit(.OrbitalStrike { at: ground, faction: r.faction, altitude })
+            },
+            .DropPod { archetype, count, altitude, fall_speed } => {
+                b.shots.push(Shot {
+                    pos: raised(ground, altitude)
+                    vel: bfcore.Vec3 { x: 0.0, y: 0.0 - fall_speed, z: 0.0 }
+                    faction: r.faction, damage: 0.0, penetration: 0.0, blast_radius: 0.0, crater_radius: 0.0
+                    crater_depth: 0.0, cargo: Cargo.pod(archetype, count), age: 0
+                })
+                b.stats.pods += 1
+                b.emit(.DropPod { at: ground, faction: r.faction, altitude })
+            },
+        }
+    }
+}
+
+/// Where to aim at unit `j` from `muzzle`, or `.None` when it cannot be engaged: out of
+/// range, or (for direct fire) out of sight. A hull-down target is aimed at just below its
+/// top, the only part that shows.
+priv fn Battle.aim_point(b: Battle, shooter_faction: u32, j: u64, weapon: bfsim.WeaponDef, muzzle: bfcore.Vec3, sight: f32) -> Option<bfcore.Vec3> {
+    let target = b.world.position(j)
+    let distance = target.ground().dist(muzzle.ground())
+    if distance > weapon.range || distance < weapon.min_range { return .None }
+    let seen = b.registry.archetype(b.world.archetype[j])
+    if weapon.trajectory == bfsim.Trajectory.Arcing {
+        if b.config.fog_of_war && shooter_faction.to_u64() < b.registry.factions.len() {
+            let alliance = b.registry.factions[shooter_faction.to_u64()].alliance
+            if !b.vision.is_visible(b.terrain, alliance, target.ground()) { return .None }
+        }
+        return .Some(raised(target, seen.hull_height))
+    }
+    if distance > sight { return .None }
+    match b.terrain.exposure(muzzle, target, seen.hull_height, seen.eye_height) {
+        .Hidden => .None,
+        .Exposed => .Some(raised(target, seen.hull_height)),
+        .HullDown => .Some(raised(target, seen.eye_height - 0.15 * (seen.eye_height - seen.hull_height))),
+    }
+}
+
+/// Sightlines tried per look for a target, nearest valid-range candidate first.
+const ACQUIRE_TRIES: u64 = 32
+
+/// A focused unit engages only its focus. Units in `HoldFire` stance never fire autonomously.
+/// Anyone else takes the nearest hostile within weapon range (and sight range for direct fire)
+/// that it can actually engage, or failing that the nearest hostile structure. Searches the
+/// spatial grid in widening rings, so a unit in contact only ever looks at its neighbourhood.
+priv fn Battle.pick_target(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, weapon: bfsim.WeaponDef, muzzle: bfcore.Vec3) -> Option<bfcore.Vec3> {
+    let faction = b.world.faction[i]
+    match b.world.order[i] {
+        .Focus { target } => {
+            let j = b.world.index_of(target)?
+            if !b.registry.hostile(faction, b.world.faction[j]) { return .None }
+            return b.aim_point(faction, j, weapon, muzzle, def.sight_range)
+        },
+        .Idle | .Move { .. } | .AttackMove { .. } | .Face { .. } => {
+            if b.world.stance[i] == bfsim.Stance.HoldFire { return .None }
+        },
+    }
+    let here = muzzle.ground()
+    let max_d = if weapon.trajectory == bfsim.Trajectory.Arcing { weapon.range } else { std.f32.min(weapon.range, def.sight_range) }
+    let tries: u64 = 0
+    // Everything within `inner` has been tried already.
+    let inner: f32 = -1.0
+    let ring = std.f32.min(max_d, std.f32.max(b.spatial.cell_size, weapon.min_range + b.spatial.cell_size))
+    while true {
+        b.spatial.query_box(here, ring, mut b.query_scratch)
+        let kept: u64 = 0
+        for q in 0..b.query_scratch.len() {
+            let j = b.query_scratch[q]
+            if !b.registry.hostile(faction, b.world.faction[j]) { continue }
+            let d = b.world.ground_position(j).dist(here)
+            if d > inner && d >= weapon.min_range && d <= ring {
+                b.query_scratch[kept] = j
+                kept += 1
+            }
+        }
+        // Nearest first; equal distances go to the lower slot.
+        while kept > 0 {
+            if tries == ACQUIRE_TRIES { return b.pick_structure(faction, def, weapon, muzzle) }
+            let at: u64 = 0
+            let best_distance = b.world.ground_position(b.query_scratch[0]).dist(here)
+            for q in 1..kept {
+                let j = b.query_scratch[q]
+                let d = b.world.ground_position(j).dist(here)
+                if d < best_distance || (d == best_distance && j < b.query_scratch[at]) {
+                    at = q
+                    best_distance = d
+                }
+            }
+            let best = b.query_scratch[at]
+            if b.aim_point(faction, best, weapon, muzzle, def.sight_range) is .Some(aim) { return .Some(aim) }
+            tries += 1
+            kept -= 1
+            b.query_scratch[at] = b.query_scratch[kept]
+        }
+        if ring >= max_d { return b.pick_structure(faction, def, weapon, muzzle) }
+        inner = ring
+        ring = std.f32.min(max_d, ring * 2.0)
+    }
+    .None
+}
+
+/// Aim point on the nearest live hostile structure the weapon can engage. Range is measured
+/// to its centre; equal distances go to the lower index.
+priv fn Battle.pick_structure(b: Battle, faction: u32, def: bfsim.ArchetypeDef, weapon: bfsim.WeaponDef, muzzle: bfcore.Vec3) -> Option<bfcore.Vec3> {
+    let arcing = weapon.trajectory == bfsim.Trajectory.Arcing
+    let reach = if arcing { weapon.range } else { std.f32.min(weapon.range, def.sight_range) }
+    let best: Option<bfcore.Vec3> = .None
+    let nearest = std.f32.MAX
+    for s in b.rts.structures {
+        if !s.alive || !b.registry.hostile(faction, s.faction) { continue }
+        let distance = s.pos.dist(muzzle.ground())
+        if distance > reach || distance < weapon.min_range || distance >= nearest { continue }
+        if arcing && !b.sees(faction, s.faction, s.pos) { continue }
+        let height = structure_height(b.rts.structure_defs[s.def.to_u64()].radius)
+        let base = b.terrain.on_ground(s.pos)
+        let aim = if arcing {
+            raised(base, height)
+        } else {
+            match b.terrain.exposure(muzzle, base, height * 0.5, height) {
+                .Hidden => continue,
+                .Exposed => raised(base, height * 0.5),
+                .HullDown => raised(base, height * 0.85),
+            }
+        }
+        best = .Some(aim)
+        nearest = distance
+    }
+    best
+}
+
+priv fn Battle.fire_unit(mut b: Battle, i: u64) {
+    // Decay visual recoil & suppression every tick.
+    if b.world.recoil[i] > 0.0 {
+        b.world.recoil[i] = std.f32.max(0.0, b.world.recoil[i] - b.world.dt * 4.0)
+    }
+    if b.world.suppression[i] > 0.0 {
+        b.world.suppression[i] = std.f32.max(0.0, b.world.suppression[i] - b.world.dt * 0.25)
+    }
+    if b.world.cooldown[i] > 0 {
+        b.world.cooldown[i] -= 1
+        return
+    }
+    let def = b.registry.archetype(b.world.archetype[i])
+    let .Some(weapon_id) = def.weapon else {
+        b.world.turret_yaw[i] = bfcore.turn_toward(b.world.turret_yaw[i], b.world.yaw[i], def.turn_rate * b.world.dt)
+        return
+    }
+    let weapon = b.registry.weapon(weapon_id)
+    let faction = b.world.faction[i]
+    let tick = b.world.tick
+    b.world.cooldown[i] = b.config.acquire_ticks
+    if weapon.orbit_damage > 0.0 {
+        // Ground-to-orbit weapons engage whatever hostile asset is on station.
+        let .Some(asset) = b.theater.first_target(tick) { f => b.registry.hostile(f, faction) } else { return }
+        b.stats.orbit_shots += 1
+        let hit = b.theater.return_fire(asset, weapon.orbit_damage, tick) != bforbital.ReturnFire.Missed
+        if hit { b.stats.orbit_hits += 1 }
+        b.emit(.OrbitFire { from: raised(b.world.position(i), def.eye_height), faction, hit })
+        b.world.recoil[i] = 1.0
+        b.world.cooldown[i] = weapon.cooldown_ticks
+        return
+    }
+    let muzzle = raised(b.world.position(i), def.eye_height)
+    let .Some(aim) = b.pick_target(i, def, weapon, muzzle) else {
+        b.world.turret_yaw[i] = bfcore.turn_toward(b.world.turret_yaw[i], b.world.yaw[i], std.f32.max(1.5, def.turn_rate) * b.world.dt)
+        return
+    }
+    let high = weapon.trajectory == bfsim.Trajectory.Arcing
+    let .Some(vel) = launch_velocity(muzzle, aim, weapon.muzzle_speed, b.config.gravity, high) else { return }
+    let yaw_error = b.world.rng.range_f32(0.0 - weapon.dispersion, weapon.dispersion)
+    let pitch_error = b.world.rng.range_f32(0.0 - weapon.dispersion, weapon.dispersion)
+    let shot_vel = deflect(vel, yaw_error, pitch_error)
+    // Independently aim turret azimuth & trigger barrel recoil.
+    b.world.turret_yaw[i] = bfcore.yaw_of(aim.ground().sub(muzzle.ground()))
+    b.world.recoil[i] = 1.0
+    let tech_mult = b.rts.modifiers(faction).damage_mult
+    let vet_mult = 1.0 + b.world.veterancy_level(i).to_f32() * 0.08
+    b.shots.push(Shot {
+        pos: muzzle
+        vel: shot_vel
+        faction
+        damage: weapon.damage * tech_mult * vet_mult
+        penetration: weapon.penetration * tech_mult
+        blast_radius: weapon.blast_radius
+        crater_radius: weapon.crater_radius
+        crater_depth: weapon.crater_depth
+        cargo: .Shell
+        age: 0
+        shooter: b.world.id_at(i)
+    })
+    b.stats.shots += 1
+    b.emit(.Fired { from: muzzle, dir: shot_vel.normalized(), faction, arcing: high, heavy: weapon.damage >= 40.0 })
+    let reload = (weapon.cooldown_ticks.to_f32() * (1.0 + SUPPRESSED_RELOAD * b.world.suppression[i])).to_u32()
+    b.world.cooldown[i] = reload
+    b.engaged_until[i] = tick + reload.to_u64() + b.config.acquire_ticks.to_u64() + 1
+}
+
+/// Coarse 4-cell flow-field goal bucket so all members of a formation share one Dijkstra
+/// field while marching across the map, switching to exact local steering within `direct_range`.
+priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2) -> bfcore.Vec2 {
+    let c = b.terrain.cell_at(goal)
+    let bx = std.num.min((c.0 / 4) * 4 + 2, b.terrain.width - 1)
+    let bz = std.num.min((c.1 / 4) * 4 + 2, b.terrain.depth - 1)
+    let idx = b.terrain.index(bx, bz)
+    if b.terrain.cost[idx] != 0 {
+        let center = b.terrain.cell_center(idx)
+        if b.terrain.walkable_line(center, goal) {
+            return center
+        }
+    }
+    goal
+}
+
+/// Index into `flows` of an up-to-date field for `goal`, building or refreshing as needed.
+priv fn Battle.flow_index(mut b: Battle, goal: bfcore.Vec2) -> u64 {
+    let cell = b.terrain.index_at(goal)
+    for k in 0..b.flows.len() {
+        if b.flows[k].goal == cell {
+            if b.flows[k].nav_version != b.terrain.nav_version { b.flows[k] = FlowField.build(b.terrain, goal) }
+            return k
+        }
+    }
+    if b.flows.len() < std.num.max(1u64, b.config.flow_cache) {
+        b.flows.push(FlowField.build(b.terrain, goal))
+        return b.flows.len() - 1
+    }
+    let k = b.flow_next % b.flows.len()
+    b.flow_next += 1
+    b.flows[k] = FlowField.build(b.terrain, goal)
+    k
+}
+
+@derive(Copy, Eq)
+priv enum Advance {
+    Moving
+    Arrived
+    Blocked
+}
+
+/// Moves unit `i` one tick toward `goal` along the shared flow field.
+priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32) -> Advance {
+    let pos = b.world.ground_position(i)
+    let distance = pos.dist(goal)
+    if distance <= arrive { return .Arrived }
+    if def.speed <= 0.0 { return .Blocked }
+    let here = b.terrain.index_at(pos)
+    // If a crater closed the goal cell after the order was issued, snap to the nearest open cell.
+    let eff_goal = if b.terrain.cost[b.terrain.index_at(goal)] != 0 {
+        goal
+    } else {
+        b.terrain.nearest_open(goal) ?? goal
+    }
+    let eff_dist = pos.dist(eff_goal)
+    if eff_dist <= arrive { return .Arrived }
+    let dir = if here == b.terrain.index_at(eff_goal) || (eff_dist <= b.config.direct_range && b.terrain.walkable_line(pos, eff_goal)) {
+        eff_goal.sub(pos).normalized()
+    } else {
+        let bucket = b.shared_flow_goal(eff_goal)
+        let field = b.flow_index(bucket)
+        if b.flows[field].direction(b.terrain, pos) is .Some(d) {
+            d
+        } else if here == b.flows[field].goal {
+            // Reached the shared bucket center; now route directly to the exact goal cell.
+            let exact = b.flow_index(eff_goal)
+            if b.flows[exact].direction(b.terrain, pos) is .Some(d2) {
+                d2
+            } else if b.terrain.walkable_line(pos, eff_goal) {
+                eff_goal.sub(pos).normalized()
+            } else {
+                return .Arrived
+            }
+        } else {
+            // Unreachable goal (e.g. walled-off island): stop instead of freezing forever.
+            return .Blocked
+        }
+    }
+    let on_foot = def.locomotion == bfsim.Locomotion.Foot
+    let pinned = if on_foot { 1.0 - SUPPRESSED_SLOWDOWN * b.world.suppression[i] } else { 1.0 }
+    let pace = b.rts.modifiers(b.world.faction[i]).speed_mult * pinned
+    let paced = bfsim.ArchetypeDef { speed: def.speed * pace, reverse_speed: def.reverse_speed * pace, ..def }
+    let moved = if on_foot {
+        step_foot(pos, b.world.yaw[i], dir, paced, b.world.dt)
+    } else {
+        step_vehicle(pos, b.world.yaw[i], dir, distance, b.config.reverse_range, paced, b.world.dt)
+    }
+    b.world.yaw[i] = moved.yaw
+    let next = b.terrain.clamp(moved.pos)
+    // Never drive into a closed cell; a unit already inside one may drive out.
+    if b.terrain.cost[b.terrain.index_at(next)] != 0 || b.terrain.cost[here] == 0 {
+        b.world.pos_x[i] = next.x
+        b.world.pos_z[i] = next.y
+    }
+    .Moving
+}
+
+priv fn Battle.finish_march(mut b: Battle, i: u64, res: Advance) {
+    if res == Advance.Moving { return }
+    // Also when blocked: a defensive unit that cannot get back must not keep trying.
+    b.anchor_here(i)
+    match res {
+        .Moving => (),
+        .Arrived => {
+            if b.world.arrive_facing[i] is .Some(yaw) {
+                b.world.arrive_facing[i] = .None
+                b.world.order[i] = bfsim.Order.Face { yaw }
+            } else {
+                b.world.order[i] = bfsim.Order.Idle
+            }
+        },
+        .Blocked => {
+            b.world.arrive_facing[i] = .None
+            b.world.order[i] = bfsim.Order.Idle
+        },
+    }
+}
+
+/// Sends a `Defensive` unit that is idle or attack-moving back to its anchor once it is past
+/// the leash. An explicit `Move` or `Focus` is obeyed at any distance.
+priv fn Battle.enforce_leash(mut b: Battle, i: u64, def: bfsim.ArchetypeDef) {
+    if b.world.stance[i] != bfsim.Stance.Defensive || def.speed <= 0.0 { return }
+    match b.world.order[i] {
+        .Idle | .AttackMove { .. } => {
+            let anchor = b.world.leash_anchor[i]
+            if b.world.ground_position(i).dist(anchor) > DEFENSIVE_LEASH {
+                b.world.order[i] = bfsim.Order.Move { to: anchor }
+                b.world.arrive_facing[i] = .None
+            }
+        },
+        .Move { .. } | .Focus { .. } | .Face { .. } => (),
+    }
+}
+
+priv fn Battle.move_unit(mut b: Battle, i: u64) {
+    let def = b.registry.archetype(b.world.archetype[i])
+    b.enforce_leash(i, def)
+    let free = b.engaged_until[i] <= b.world.tick
+    let arrive = std.f32.max(0.75, def.radius * 0.5)
+    match b.world.order[i] {
+        .Idle => (),
+        .Face { yaw } => {
+            b.world.yaw[i] = bfcore.turn_toward(b.world.yaw[i], yaw, def.turn_rate * b.world.dt)
+            if b.world.yaw[i] == yaw { b.world.order[i] = bfsim.Order.Idle }
+        },
+        .Move { to } => {
+            let res = b.advance(i, def, to, arrive)
+            b.finish_march(i, res)
+        },
+        .AttackMove { to } => {
+            // Halt to fight while there is something to shoot at.
+            if free {
+                let res = b.advance(i, def, to, arrive)
+                b.finish_march(i, res)
+            }
+        },
+        .Focus { target } => {
+            if b.world.index_of(target) is .Some(j) {
+                // Close in until the target can be engaged, then hold and fire.
+                if free {
+                    let reach = def.radius + b.registry.archetype(b.world.archetype[j]).radius + 1.0
+                    let _ = b.advance(i, def, b.world.ground_position(j), reach)
+                }
+            } else {
+                b.world.order[i] = bfsim.Order.Idle
+            }
+        },
+    }
+}
+
+priv fn Battle.try_nudge(mut b: Battle, i: u64, dx: f32, dz: f32) {
+    let here = b.terrain.index_at(b.world.ground_position(i))
+    let cand = b.terrain.clamp(bfcore.Vec2 { x: b.world.pos_x[i] + dx, y: b.world.pos_z[i] + dz })
+    if b.terrain.cost[b.terrain.index_at(cand)] != 0 || b.terrain.cost[here] == 0 {
+        b.world.pos_x[i] = cand.x
+        b.world.pos_z[i] = cand.y
+    }
+}
+
+/// Pushes overlapping units apart using `SpatialGrid` for O(N) scaling at 5,000+ units,
+/// without ever shoving a unit into a closed obstacle cell.
+/// Exact zero-gap overlaps break ties deterministically by unit slot index.
+priv fn Battle.separate(mut b: Battle) {
+    let n = b.world.capacity()
+    for i in 0..n {
+        if !b.world.is_live_at(i) { continue }
+        let a = b.registry.archetype(b.world.archetype[i])
+        let pi = b.world.ground_position(i)
+        // The grid dates from the start of the tick; the margin covers movement since then.
+        let search_r = a.radius + b.max_radius + 2.0
+        b.spatial.query_box(pi, search_r, mut b.query_scratch)
+        for q in 0..b.query_scratch.len() {
+            let j = b.query_scratch[q]
+            if j <= i || !b.world.is_live_at(j) { continue }
+            let c = b.registry.archetype(b.world.archetype[j])
+            let apart = b.world.ground_position(j).sub(b.world.ground_position(i))
+            let gap = apart.len()
+            let room = a.radius + c.radius
+            if gap < room {
+                let push = if gap > 0.0001 {
+                    apart.scale((room - gap) * 0.25 / gap)
+                } else {
+                    let angle = (((i * 7 + j * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
+                    bfcore.Vec2 { x: angle.cos() * room * 0.25, y: angle.sin() * room * 0.25 }
+                }
+                if a.speed > 0.0 {
+                    b.try_nudge(i, 0.0 - push.x, 0.0 - push.y)
+                }
+                if c.speed > 0.0 {
+                    b.try_nudge(j, push.x, push.y)
+                }
+            }
+        }
+    }
+}
+
+/// Puts every unit back on the field and on the ground under it (craters may have moved it).
+priv fn Battle.ground_units(mut b: Battle) {
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) {
+            let p = b.terrain.clamp(b.world.ground_position(i))
+            b.world.pos_x[i] = p.x
+            b.world.pos_z[i] = p.y
+            b.world.pos_y[i] = b.terrain.height_at(p.x, p.y)
+        }
+    }
+}
+
+/// Applies a hit to unit `j`: the arc it lands on, what gets through the plate, and (for
+/// units on foot) what the cell's cover absorbs. `suppression` is what it adds in the open.
+/// The shooter, if still alive, earns experience. Returns `(facing, deflected)`.
+priv fn Battle.damage(
+    mut b: Battle,
+    j: u64,
+    damage: f32,
+    penetration: f32,
+    travel: bfcore.Vec3,
+    suppression: f32,
+    shooter: bfcore.EntityId,
+) -> (Facing, bool) {
+    let def = b.registry.archetype(b.world.archetype[j])
+    let facing = facing_hit(b.world.yaw[j], travel)
+    let owner = b.world.faction[j]
+    let plate = thickness(b.registry.armor(def.armor), facing) * b.rts.modifiers(owner).armor_mult
+    let through = penetrating_damage(damage, penetration, plate)
+    let deflected = penetration < plate * 0.75
+    let open = if def.locomotion == bfsim.Locomotion.Foot {
+        1.0 - b.terrain.cover_at(b.world.ground_position(j))
+    } else {
+        1.0
+    }
+    b.world.health[j] = b.world.health[j] - through * open
+    b.world.suppression[j] = std.f32.min(1.0, b.world.suppression[j] + suppression * open)
+    b.award_xp(shooter, XP_HIT)
+    if b.world.health[j] <= 0.0 {
+        let pos = b.world.position(j)
+        let supply = b.world.supply_cost[j]
+        if b.world.despawn(b.world.id_at(j)) {
+            b.stats.kills += 1
+            b.rts.reclaim_supply(owner, supply)
+            b.award_xp(shooter, XP_KILL)
+            b.emit(.Killed { at: pos, faction: owner, vehicle: def.locomotion == bfsim.Locomotion.Vehicle })
+        }
+    }
+    (facing, deflected)
+}
+
+priv fn Battle.award_xp(mut b: Battle, shooter: bfcore.EntityId, amount: u32) {
+    if b.world.index_of(shooter) is .Some(i) { b.world.xp[i] += amount }
+}
+
+/// Damages structure `si`. Structures have no armor arcs, so all of it counts.
+priv fn Battle.hit_structure(mut b: Battle, si: u64, damage: f32) {
+    if b.rts.damage_structure(si, damage) {
+        let faction = b.rts.structures[si].faction
+        b.emit(.Killed { at: b.terrain.on_ground(b.rts.structures[si].pos), faction, vehicle: true })
+    }
+}
+
+/// Distance from `p` to the nearest point of structure `si`'s solid volume.
+priv fn Battle.structure_distance(b: Battle, si: u64, p: bfcore.Vec3) -> f32 {
+    let s = b.rts.structures[si]
+    let radius = b.rts.structure_defs[s.def.to_u64()].radius
+    let base = b.terrain.on_ground(s.pos)
+    let flat = std.f32.max(0.0, p.ground().dist(s.pos) - radius)
+    let rise = std.f32.max(0.0, std.f32.max(base.y - p.y, p.y - base.y - structure_height(radius)))
+    (flat * flat + rise * rise).sqrt()
+}
+
+priv fn Battle.land_pod(mut b: Battle, faction: u32, archetype: u32, count: u32, at: bfcore.Vec2) {
+    if archetype.to_u64() >= b.registry.archetypes.len() || faction.to_u64() >= b.registry.factions.len() { return }
+    let squad = if count > 1 { b.world.new_squad() } else { bfsim.NO_SQUAD }
+    for k in 0u32..count {
+        let spot = at.add(formation_offset(k, count, b.config.formation_spacing))
+        let _ = b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, spot, 0.0, squad)
+    }
+    b.stats.pod_units += count.to_u64()
+}
+
+/// What a shot ran into. Units and structures are given by index.
+@derive(Copy, Eq)
+priv enum Struck {
+    Nothing
+    Unit { slot: u64 }
+    Building { index: u64 }
+}
+
+/// Resolves a shot that came down at `at` travelling along `travel`. Blast and direct hits
+/// only harm factions hostile to the one that fired.
+priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore.Vec3, struck: Struck) {
+    match shot.cargo {
+        .Pod { archetype, count } => {
+            b.land_pod(shot.faction, archetype.to_u32(), count.to_u32(), at.ground())
+            b.emit(.PodLanded { at, faction: shot.faction, count: count.to_u32() })
+            return
+        },
+        .Shell => (),
+    }
+    let deflected = false
+    match struck {
+        .Nothing => (),
+        .Unit { slot } => {
+            b.stats.hits += 1
+            let res = b.damage(slot, shot.damage, shot.penetration, travel, SUPPRESS_HIT, shot.shooter)
+            deflected = res.1
+            match res.0 {
+                .Front => b.stats.hits_front += 1,
+                .Side => b.stats.hits_side += 1,
+                .Rear => b.stats.hits_rear += 1,
+                .Top => b.stats.hits_top += 1,
+            }
+        },
+        .Building { index } => b.hit_structure(index, shot.damage),
+    }
+    b.emit(.Impact {
+        at
+        normal: bfcore.Vec3 { x: 0.0 - travel.x, y: 0.0 - travel.y, z: 0.0 - travel.z }.normalized()
+        faction: shot.faction
+        blast_radius: shot.blast_radius
+        hit_unit: struck != Struck.Nothing
+        deflected
+    })
+    if shot.blast_radius > 0.0 {
+        b.spatial.query_box(at.ground(), shot.blast_radius + 4.0, mut b.query_scratch)
+        for q in 0..b.query_scratch.len() {
+            let j = b.query_scratch[q]
+            if struck != (Struck.Unit { slot: j }) && b.world.is_live_at(j) && b.registry.hostile(shot.faction, b.world.faction[j]) {
+                let centre = raised(b.world.position(j), b.registry.archetype(b.world.archetype[j]).hull_height)
+                let away = centre.sub(at)
+                let fade = 1.0 - away.len() / shot.blast_radius
+                if fade > 0.0 {
+                    let _ = b.damage(j, shot.damage * fade, shot.penetration * fade, away, SUPPRESS_BLAST * fade, shot.shooter)
+                }
+            }
+        }
+        for si in 0..b.rts.structures.len() {
+            if struck != (Struck.Building { index: si }) && b.rts.structures[si].alive
+                && b.registry.hostile(shot.faction, b.rts.structures[si].faction)
+            {
+                let fade = 1.0 - b.structure_distance(si, at) / shot.blast_radius
+                if fade > 0.0 { b.hit_structure(si, shot.damage * fade) }
+            }
+        }
+    }
+    // A burst digs only if its crater reaches the ground: not when it goes off high on an obstacle.
+    let reaches_ground = at.y < b.terrain.height_at(at.x, at.z) + shot.crater_radius
+    if shot.crater_radius > 0.0 && reaches_ground && b.terrain.contains(at.ground()) {
+        if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth) > 0 {
+            b.stats.craters += 1
+            b.emit(.Crater { at, radius: shot.crater_radius, depth: shot.crater_depth })
+        }
+    }
+}
+
+/// Flies one shot for a tick. Returns it while it is still in the air.
+priv fn Battle.fly_shot(mut b: Battle, shot: Shot) -> Option<Shot> {
+    let step = fly(shot.pos, shot.vel, b.config.gravity, b.world.dt)
+    let nearest: f32 = b.terrain.first_hit(shot.pos, step.0) ?? 2.0
+    let struck = Struck.Nothing
+    match shot.cargo {
+        .Shell => {
+            b.spatial.query_segment(shot.pos.ground(), step.0.ground(), b.max_radius, mut b.query_scratch)
+            let first = std.u64.MAX
+            for q in 0..b.query_scratch.len() {
+                let j = b.query_scratch[q]
+                if b.world.is_live_at(j) && b.registry.hostile(shot.faction, b.world.faction[j]) {
+                    let def = b.registry.archetype(b.world.archetype[j])
+                    if cylinder_hit(shot.pos, step.0, b.world.position(j), def.radius, def.eye_height) is .Some(at) {
+                        // Struck at the same instant: the lower slot, whatever cell it is in.
+                        if at < nearest || (at == nearest && first != std.u64.MAX && j < first) {
+                            nearest = at
+                            first = j
+                            struck = .Unit { slot: j }
+                        }
+                    }
+                }
+            }
+            for si in 0..b.rts.structures.len() {
+                let s = b.rts.structures[si]
+                if s.alive && b.registry.hostile(shot.faction, s.faction) {
+                    let radius = b.rts.structure_defs[s.def.to_u64()].radius
+                    if cylinder_hit(shot.pos, step.0, b.terrain.on_ground(s.pos), radius, structure_height(radius)) is .Some(at) {
+                        if at < nearest {
+                            nearest = at
+                            struck = .Building { index: si }
+                        }
+                    }
+                }
+            }
+        },
+        .Pod { .. } => (),
+    }
+    if nearest > 1.0 {
+        if shot.age.to_u32() >= std.num.min(b.config.max_shot_ticks, std.u16.MAX.to_u32()) || !step.0.is_finite() { return .None }
+        return .Some(Shot { pos: step.0, vel: step.1, age: shot.age + 1, ..shot })
+    }
+    b.impact(shot, shot.pos.lerp(step.0, nearest), step.1, struck)
+    .None
+}
+
+priv fn Battle.fly_shots(mut b: Battle) {
+    let kept: u64 = 0
+    for s in 0..b.shots.len() {
+        if b.fly_shot(b.shots[s]) is .Some(next) {
+            b.shots[kept] = next
+            kept += 1
+        }
+    }
+    b.shots.truncate(kept)
+}
+
+/// Supply cost of each unit `step_production` is about to finish, in the order it reports them.
+/// The recipe is gone from the queue afterwards, and one archetype may have several recipes.
+priv fn Battle.finishing_supply(b: Battle) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in b.rts.structures {
+        if s.alive && s.build_remaining == 0 && s.queue.len() > 0 && s.queue[0].remaining_ticks <= 1 {
+            out.push(b.rts.structure_defs[s.def.to_u64()].recipes[s.queue[0].recipe_idx.to_u64()].supply_cost)
+        }
+    }
+    out
+}
+
+/// Capture points and resource nodes, each looking only at the grid cells it covers.
+priv fn step_territory(mut rts: bfsim.RtsState, world: bfsim.World, grid: SpatialGrid) {
+    rts.step_territory_and_harvest_with(world, world.dt) { centre, radius =>
+        let near: Vec<u64> = []
+        grid.query_box(centre, radius, mut near)
+        near
+    }
+}
+
+/// Advances the battle by one fixed tick: due commands, RTS production/economy, vision,
+/// orbital releases, fire control, movement, spatial separation, then everything in flight.
+/// Units end every tick standing on the ground.
+pub fn Battle.step(mut b: Battle) {
+    b.apply_commands()
+    // Advance generic RTS production queues, research, capture points & resource harvesting.
+    let supply = b.finishing_supply()
+    let trained = b.rts.step_production()
+    for k in 0..trained.len() {
+        let tr = trained[k]
+        let id = b.spawn(tr.archetype, bfsim.FactionId { index: tr.faction }, tr.at, 0.0, bfsim.NO_SQUAD)
+        b.world.supply_cost[id.index.to_u64()] = supply[k]
+        if tr.rally.dist(tr.at) > 1.0 {
+            b.command(b.world.tick, .AttackMove { unit: id, to: tr.rally })
+        }
+    }
+    // Nobody moves, arrives or dies between here and fire control, so this one rebuild serves both.
+    b.spatial.rebuild(b.world)
+    step_territory(mut b.rts, b.world, b.spatial)
+    if b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0 { b.refresh_vision() }
+    b.receive_support()
+    b.max_radius = 0.0
+    for a in b.registry.archetypes {
+        b.max_radius = std.f32.max(b.max_radius, a.radius)
+    }
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { b.fire_unit(i) }
+    }
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { b.move_unit(i) }
+    }
+    b.separate()
+    // Shells are tested against where units stand now.
+    if b.shots.len() > 0 { b.spatial.rebuild(b.world) }
+    b.fly_shots()
+    b.ground_units()
+    b.world.tick += 1
+}
+
+pub fn Battle.run(mut b: Battle, ticks: u64) {
+    for _ in 0..ticks {
+        b.step()
+    }
+}
+
+/// Canonical hash of everything that decides the battle's future: entities, RNG, theater,
+/// terrain, RTS economy/tech/territory, fog of war, config, and every field of shots in flight.
+/// Two runs with equal hashes at every tick are the same run.
+pub fn Battle.state_hash(b: Battle) -> u64 {
+    let h = b.terrain.hash(b.theater.hash(b.world.hash(bfcore.FNV_OFFSET)))
+    h = b.rts.hash(h)
+    if b.config.fog_of_war {
+        h = b.vision.hash(h)
+    }
+    h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.gravity), b.config.formation_spacing)
+    h = bfcore.mix_u64(h, b.config.acquire_ticks.to_u64())
+    h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.reverse_range), b.config.direct_range)
+    h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.max_shot_ticks.to_u64()), b.config.flow_cache)
+    h = bfcore.mix_u64(h, if b.config.fog_of_war { 1u64 } else { 0u64 })
+    h = bfcore.mix_u64(h, b.shots.len())
+    for s in b.shots {
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, s.pos.x), s.pos.y), s.pos.z)
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, s.vel.x), s.vel.y), s.vel.z)
+        h = bfcore.mix_u64(bfcore.mix_u64(h, s.faction.to_u64()), s.age.to_u64())
+        h = bfcore.mix_u64(h, s.shooter.raw())
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, s.damage), s.penetration), s.blast_radius)
+        h = bfcore.mix_f32(bfcore.mix_f32(h, s.crater_radius), s.crater_depth)
+        match s.cargo {
+            .Shell => { h = bfcore.mix_u64(h, 0) },
+            .Pod { archetype, count } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 1), archetype.to_u64()), count.to_u64())
+            },
+        }
+    }
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { h = bfcore.mix_u64(h, b.engaged_until[i]) }
+    }
+    h
+}

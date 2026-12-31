@@ -1,0 +1,5 @@
+Package {
+    name: "bfcore"
+    caps: []
+    test_caps: []
+}

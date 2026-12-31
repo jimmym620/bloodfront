@@ -1,0 +1,918 @@
+namespace bfweb
+
+// The browser (and generic interactive host) view of a battle.
+// A `HostSession` lives in `std.hot` behind an opaque `u64` handle and composes:
+//   - `bfground.Battle` (deterministic simulation with observational event recording)
+//   - `bfrender.RenderState` (chunked terrain dirtiness, visual styles, VFX emitters)
+//   - `bfui.SelectionState` + `AbilityMeta` (RTS selection, control groups, HUD JSON)
+//   - `bfaudio.AudioMixer` + lazily synthesized `audio.Buffer` procedural SFX bank
+//
+// Blood 0.0.28 exports only the `@export`s of the package being built, so the WebAssembly
+// symbols themselves (`bf_create`, `bf_step`, ...) are one-line wrappers in the game or
+// example compiled to `.wasm`; see `examples/skirmish_demo/web.blood`.
+
+/// Legacy 8-float unit stride written by `write_instances`.
+pub const INSTANCE_STRIDE: u64 = 8
+
+/// Rich 20-float unit stride written by `write_render_units`.
+pub const RENDER_UNIT_STRIDE: u64 = bfrender.UNIT_INSTANCE_FLOATS
+
+pub struct HostSession {
+    pub battle: bfground.Battle
+    pub render: bfrender.RenderState
+    pub selection: bfui.SelectionState
+    pub ability_metas: Vec<bfui.AbilityMeta>
+    pub audio: bfaudio.AudioMixer
+    priv hud_bytes: Vec<u8>
+    priv snapshot_bytes: Vec<u8>
+    priv sfx_bank: Vec<Option<audio.Buffer>>
+    priv scratch_f32: Vec<f32>
+    priv scratch_u8: Vec<u8>
+}
+
+priv fn make_session(
+    move battle: bfground.Battle,
+    move visuals: bfrender.VisualRegistry,
+    move ability_metas: Vec<bfui.AbilityMeta>,
+    player_faction: u32,
+) -> HostSession {
+    battle.record_events = true
+    let render = bfrender.RenderState.new(battle, move visuals)
+    let bank: Vec<Option<audio.Buffer>> = []
+    for _ in 0u32..bfaudio.SFX_COUNT {
+        bank.push(.None)
+    }
+    HostSession {
+        battle
+        render
+        selection: bfui.SelectionState.new(player_faction)
+        ability_metas
+        audio: bfaudio.AudioMixer.new(0xbf_a0d1_0001u64)
+        hud_bytes: []
+        snapshot_bytes: []
+        sfx_bank: bank
+        scratch_f32: []
+        scratch_u8: []
+    }
+}
+
+priv fn ensure_f32(mut v: Vec<f32>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0.0)
+        }
+    }
+}
+
+priv fn ensure_u8(mut v: Vec<u8>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0u8)
+        }
+    }
+}
+
+/// Hands a battle to the host with automatically derived visual defaults.
+pub fn adopt(move battle: bfground.Battle) -> u64 {
+    let vis = bfrender.VisualRegistry.default_for(battle.registry)
+    adopt_styled(move battle, move vis, [], 0u32)
+}
+
+/// Hands a battle with custom visual styles, ability metadata, and starting player faction.
+pub fn adopt_styled(
+    move battle: bfground.Battle,
+    move visuals: bfrender.VisualRegistry,
+    move ability_metas: Vec<bfui.AbilityMeta>,
+    player_faction: u32,
+) -> u64 {
+    let session = make_session(move battle, move visuals, move ability_metas, player_faction)
+    match std.hot.try_box_new(move session) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+pub fn destroy(handle: u64) -> u32 {
+    if std.hot.try_box_drop<HostSession>(handle) { 1 } else { 0 }
+}
+
+/// Runs `steps` ticks and feeds what happened to VFX, audio and selection.
+priv fn HostSession.play(mut s: HostSession, steps: u32) {
+    let count = steps.to_u64()
+    s.battle.run(count)
+    let evs = s.battle.take_events()
+    s.render.advance(mut s.battle, evs, s.battle.world.dt * count.to_f32())
+    s.audio.ingest_events(evs)
+    s.selection.prune(s.battle.world)
+}
+
+/// The faction the player gives orders for: their own, or faction 0 in spectator mode.
+priv fn HostSession.commanding_faction(s: HostSession) -> u32 {
+    if s.selection.player_faction == bfui.SPECTATOR { 0u32 } else { s.selection.player_faction }
+}
+
+/// Files a `faction` order for the current tick, with an order chirp when the player hears it.
+/// In spectator mode, and for the player's own faction, that is always.
+priv fn HostSession.order(mut s: HostSession, faction: u32, command: bfsim.Command, gain: f32) {
+    let _ = s.order_all([command], .UiOrder, gain, s.hears(faction))
+}
+
+/// Whether the player hears an order given to `faction`: their own, or anyone's as a spectator.
+/// Lockstep peers also file each other's orders here, and those must not give the enemy away.
+priv fn HostSession.hears(s: HostSession, faction: u32) -> bool {
+    s.selection.player_faction == bfui.SPECTATOR || s.selection.player_faction == faction
+}
+
+/// Files `commands` for the current tick, with one `cue` when any of them is `heard`.
+priv fn HostSession.order_all(mut s: HostSession, commands: [bfsim.Command], cue: bfaudio.SfxKind, gain: f32, heard: bool) -> u32 {
+    let tick = s.battle.world.tick
+    for command in commands {
+        s.battle.command(tick, command)
+    }
+    if heard && commands.len() > 0 { s.audio.trigger_ui(cue, gain) }
+    commands.len().to_u32()
+}
+
+/// The live units among raw handles `units`, each once and in the given order, as a selection
+/// that may command any faction. The same handles give the same orders on every lockstep peer,
+/// whoever plays there and whatever they have selected.
+priv fn HostSession.explicit_units(s: HostSession, units: [u64]) -> bfui.SelectionState {
+    let chosen = bfui.SelectionState.new(bfui.SPECTATOR)
+    let taken: Vec<bool> = Vec.filled(s.battle.world.capacity(), false)
+    for raw in units {
+        let id = bfcore.EntityId.from_raw(raw)
+        if s.battle.world.index_of(id) is .Some(slot) {
+            if !taken[slot] {
+                taken[slot] = true
+                chosen.selected.push(id)
+            }
+        }
+    }
+    chosen
+}
+
+priv fn HostSession.hears_any(s: HostSession, chosen: bfui.SelectionState) -> bool {
+    for id in chosen.selected {
+        if s.battle.world.index_of(id) is .Some(slot) {
+            if s.hears(s.battle.world.faction[slot]) { return true }
+        }
+    }
+    false
+}
+
+/// `step` for the browser's frame loop: the same ticks, but returns the new tick number
+/// instead of hashing the whole battle.
+pub fn step_fast(handle: u64, steps: u32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        s.play(steps)
+        s.battle.world.tick
+    } ?? 0
+}
+
+/// Advances `steps` ticks, pipes combat events into VFX & procedural audio, prunes dead
+/// selections, and returns the canonical simulation state hash.
+pub fn step(handle: u64, steps: u32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        s.play(steps)
+        s.battle.state_hash()
+    } ?? 0
+}
+
+/// Advances render VFX emitter lifetimes without advancing simulation ticks.
+pub fn step_vfx(handle: u64, dt_sec: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if dt_sec > 0.0 && dt_sec.is_finite() {
+            s.render.advance(mut s.battle, [], dt_sec)
+        }
+        s.render.vfx_count(s.battle).to_u32()
+    } ?? 0
+}
+
+pub fn tick(handle: u64) -> u64 {
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.battle.world.tick } ?? 0
+}
+
+pub fn state_hash(handle: u64) -> u64 {
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.battle.state_hash() } ?? 0
+}
+
+pub fn grid_width(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.terrain.width.to_u32() } ?? 0
+}
+
+pub fn grid_depth(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.terrain.depth.to_u32() } ?? 0
+}
+
+pub fn cell_size(handle: u64) -> f32 {
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.cell } ?? 0.0
+}
+
+pub fn origin_x(handle: u64) -> f32 {
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.origin.x } ?? 0.0
+}
+
+pub fn origin_z(handle: u64) -> f32 {
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.origin.y } ?? 0.0
+}
+
+pub fn terrain_version(handle: u64) -> u64 {
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.battle.terrain.version } ?? 0
+}
+
+pub fn unit_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.world.live_count().to_u32() } ?? 0
+}
+
+/// Writes the full heightmap row-major (`z * width + x`).
+pub fn write_heights(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let count = s.battle.terrain.heights.len()
+        if out.len() < count {
+            0u32
+        } else {
+            for i in 0..count {
+                out[i] = s.battle.terrain.heights[i]
+            }
+            count.to_u32()
+        }
+    } ?? 0
+}
+
+/// Legacy 8-float instance writer kept for backwards compatibility with Phase 1 tests.
+pub fn write_instances(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let b = s.battle
+        if out.len() < b.world.live_count() * INSTANCE_STRIDE {
+            0u32
+        } else {
+            let written: u64 = 0
+            for i in 0..b.world.capacity() {
+                if b.world.is_live_at(i) {
+                    let def = b.registry.archetype(b.world.archetype[i])
+                    let on_foot: u32 = if def.locomotion == bfsim.Locomotion.Foot { 1 } else { 0 }
+                    let at = written * INSTANCE_STRIDE
+                    out[at] = b.world.pos_x[i]
+                    out[at + 1] = b.world.pos_y[i]
+                    out[at + 2] = b.world.pos_z[i]
+                    out[at + 3] = b.world.yaw[i]
+                    out[at + 4] = def.size.x
+                    out[at + 5] = def.size.y
+                    out[at + 6] = def.size.z
+                    out[at + 7] = (b.world.faction[i] * 2 + on_foot).to_f32()
+                    written += 1
+                }
+            }
+            written.to_u32()
+        }
+    } ?? 0
+}
+
+// ============================================================================
+// Phase 2: Chunked Terrain, Rich RenderFrame, VFX, Obstacles & Debug Overlays
+// ============================================================================
+
+pub fn chunk_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.chunks.chunks.len().to_u32() } ?? 0
+}
+
+/// Writes 7 `u32` fields for `chunk`:
+/// `[min_x, min_z, max_x, max_z, dirty (0|1), vertex_count, index_count]`.
+pub fn chunk_info(handle: u64, chunk: u32, mut out: [u32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let idx = chunk.to_u64()
+        if idx >= s.render.chunks.chunks.len() || out.len() < 7 {
+            0u32
+        } else {
+            let c = s.render.chunks.chunks[idx]
+            out[0] = c.min_x.to_u32()
+            out[1] = c.min_z.to_u32()
+            out[2] = c.max_x.to_u32()
+            out[3] = c.max_z.to_u32()
+            out[4] = if c.dirty { 1u32 } else { 0u32 }
+            out[5] = c.vertex_count().to_u32()
+            out[6] = c.index_count().to_u32()
+            7u32
+        }
+    } ?? 0
+}
+
+/// Writes 9-float chunk vertices (`[px, py, pz, nx, ny, nz, gx, gz, scorch]`) and marks chunk clean.
+pub fn write_chunk_vertices(handle: u64, chunk: u32, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let idx = chunk.to_u64()
+        if idx >= s.render.chunks.chunks.len() { return 0u32 }
+        let need = s.render.chunks.chunks[idx].vertex_count() * bfrender.TERRAIN_VERTEX_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let written = s.render.chunks.write_chunk_vertices(s.battle.terrain, idx, mut s.scratch_f32)
+        if written > 0 {
+            for k in 0..written {
+                out[k] = s.scratch_f32[k]
+            }
+            s.render.chunks.clear_dirty(idx)
+        }
+        written.to_u32()
+    } ?? 0
+}
+
+priv fn HostSession.box_count(s: HostSession) -> u64 {
+    s.battle.terrain.obstacles.len() + bfrender.structure_count(s.battle, s.selection.player_faction)
+}
+
+/// Boxes `write_obstacles` will write: terrain obstacles, then the structures the player sees.
+/// Changes during play as structures are built, destroyed, or lost in the Fog of War.
+pub fn obstacle_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.box_count().to_u32() } ?? 0
+}
+
+pub fn write_obstacles(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if out.len() < s.box_count() * bfrender.OBSTACLE_FLOATS { return 0u32 }
+        let fixed = s.battle.terrain.obstacles.len() * bfrender.OBSTACLE_FLOATS
+        ensure_f32(mut s.scratch_f32, s.box_count() * bfrender.OBSTACLE_FLOATS)
+        let _ = bfrender.write_obstacles(s.battle.terrain, mut s.scratch_f32)
+        for k in 0..fixed {
+            out[k] = s.scratch_f32[k]
+        }
+        let built = bfrender.write_structures(s.battle, s.selection.player_faction, mut s.scratch_f32)
+        for k in 0..(built * bfrender.OBSTACLE_FLOATS) {
+            out[fixed + k] = s.scratch_f32[k]
+        }
+        (s.battle.terrain.obstacles.len() + built).to_u32()
+    } ?? 0
+}
+
+/// Writes `RENDER_UNIT_STRIDE` floats per unit the player sees (hostiles hidden by the Fog of
+/// War are left out, so this can be fewer than `unit_count`). `out` needs room for every unit.
+pub fn write_render_units(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.battle.world.live_count() * bfrender.UNIT_INSTANCE_FLOATS
+        if out.len() < need { return 0u32 }
+        let sel = s.selection.selected_slots(s.battle.world)
+        let hov = s.selection.hovered_slot(s.battle.world)
+        ensure_f32(mut s.scratch_f32, need)
+        let count = s.render.write_unit_instances_for_faction(s.battle, sel, hov, s.selection.player_faction, mut s.scratch_f32)
+        for k in 0..(count * bfrender.UNIT_INSTANCE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+pub fn vfx_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.vfx_count(s.battle).to_u32() } ?? 0
+}
+
+pub fn write_vfx(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.render.vfx_count(s.battle) * bfrender.VFX_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let count = s.render.write_vfx(s.battle, mut s.scratch_f32)
+        for k in 0..(count * bfrender.VFX_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+pub fn order_line_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => bfrender.order_line_count(s.battle).to_u32() } ?? 0
+}
+
+pub fn write_order_lines(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = bfrender.order_line_count(s.battle) * bfrender.OVERLAY_LINE_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let count = bfrender.write_order_lines_for_faction(s.battle, s.selection.player_faction, mut s.scratch_f32)
+        for k in 0..(count * bfrender.OVERLAY_LINE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+/// Writes `width * depth` LOS/defilade overlay bytes for the primary selected unit (or first live unit).
+pub fn write_los_overlay(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.battle.terrain.width * s.battle.terrain.depth
+        if out.len() < need { return 0u32 }
+        ensure_u8(mut s.scratch_u8, need)
+        let sel = s.selection.selected_slots(s.battle.world)
+        let viewer: u64 = if sel.len() > 0 {
+            sel[0]
+        } else {
+            let found = std.u64.MAX
+            for i in 0..s.battle.world.capacity() {
+                if s.battle.world.is_live_at(i) {
+                    found = i
+                    break
+                }
+            }
+            found
+        }
+        let count = bfrender.write_los_overlay(s.battle, viewer, mut s.scratch_u8)
+        for k in 0..count {
+            out[k] = s.scratch_u8[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+/// Writes `width * depth` Fog of War bytes for the player's alliance: `0` unexplored, `128`
+/// explored, `255` visible. All `255` when Fog of War is off or the player is a spectator.
+pub fn write_vision_overlay(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.battle.terrain.width * s.battle.terrain.depth
+        if out.len() < need { return 0u32 }
+        ensure_u8(mut s.scratch_u8, need)
+        let count = bfrender.write_vision_overlay(s.battle, s.selection.player_faction, mut s.scratch_u8)
+        for k in 0..count {
+            out[k] = s.scratch_u8[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+/// Turns Fog of War on (`enabled != 0`) or off. This is battle configuration, not a command:
+/// it is not in the replay log, so lockstep peers must all make the same call on the same tick.
+pub fn set_fog_of_war(handle: u64, enabled: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.battle.config.fog_of_war = enabled != 0
+        if enabled != 0 { s.battle.refresh_vision() }
+        1u32
+    } ?? 0
+}
+
+pub fn custom_mesh_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.visuals.custom_mesh_uris.len().to_u32() } ?? 0
+}
+
+/// Writes the UTF-8 URI of custom mesh `index` (mesh kind `16 + index`). Returns its byte
+/// length, or 0 for an unknown index or a buffer that is too small.
+pub fn write_custom_mesh_uri(handle: u64, index: u32, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let .Some(uri) = s.render.visuals.custom_mesh_uri(index) else { return 0u32 }
+        let n = uri.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = uri.byte(i)
+        }
+        n.to_u32()
+    } ?? 0
+}
+
+// ============================================================================
+// Phase 2: RTS Controls, Selection, Control Groups, Orders & Tactical HUD
+// ============================================================================
+
+pub fn set_player_faction(handle: u64, faction: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.selection.player_faction = faction
+        s.selection.clear()
+        1u32
+    } ?? 0
+}
+
+/// Ray-picks a unit along `(origin, dir)`. Updates selection and returns the picked entity raw ID (or 0).
+pub fn pick_unit(
+    handle: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    toggle: u32,
+    same_type: u32,
+) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        let origin = bfcore.Vec3 { x: ox, y: oy, z: oz }
+        let dir = bfcore.Vec3 { x: dx, y: dy, z: dz }
+        match bfui.pick_unit_ray_for_faction(s.battle, origin, dir, 600.0, s.selection.player_faction) {
+            .Some(id) => {
+                if same_type != 0 {
+                    s.selection.select_same_archetype(s.battle.world, id)
+                } else {
+                    s.selection.select_unit(s.battle.world, id, if toggle != 0 { .Toggle } else { .Replace }, true)
+                }
+                s.audio.trigger_ui(.UiSelect, 0.55)
+                id.raw()
+            },
+            .None => {
+                if toggle == 0 { s.selection.clear() }
+                0u64
+            },
+        }
+    } ?? 0
+}
+
+/// Updates the hovered entity along a world ray; returns hovered entity raw ID (or 0).
+pub fn hover_unit(handle: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        let origin = bfcore.Vec3 { x: ox, y: oy, z: oz }
+        let dir = bfcore.Vec3 { x: dx, y: dy, z: dz }
+        match bfui.pick_unit_ray_for_faction(s.battle, origin, dir, 600.0, s.selection.player_faction) {
+            .Some(id) => {
+                s.selection.hovered = id
+                id.raw()
+            },
+            .None => {
+                s.selection.hovered = bfcore.EntityId.none()
+                0u64
+            },
+        }
+    } ?? 0
+}
+
+/// Box-selects units using a 16-float column-major `viewProj` matrix and NDC bounds.
+pub fn select_box(
+    handle: u64,
+    vp: [f32],
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    additive: u32,
+) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if vp.len() < 16 { return 0u32 }
+        let m: [f32; 16] = [0.0; 16]
+        for i in 0u64..16 {
+            m[i] = vp[i]
+        }
+        let n = s.selection.select_screen_box(s.battle, bfcore.Mat4 { m }, min_x, min_y, max_x, max_y, additive != 0)
+        if n > 0 { s.audio.trigger_ui(.UiSelect, 0.55) }
+        n.to_u32()
+    } ?? 0
+}
+
+/// Assigns (`assign != 0`) or recalls (`assign == 0`) control group `group` (`0..9`).
+pub fn control_group(handle: u64, group: u32, assign: u32, additive: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if assign != 0 {
+            s.selection.assign_group(group.to_u64())
+            s.audio.trigger_ui(.UiSelect, 0.5)
+            s.selection.selected.len().to_u32()
+        } else {
+            let n = s.selection.recall_group(s.battle.world, group.to_u64(), additive != 0)
+            if n > 0 { s.audio.trigger_ui(.UiSelect, 0.55) }
+            n.to_u32()
+        }
+    } ?? 0
+}
+
+/// Writes `[x, y, z]` of the current selection's world centroid into `out`. Returns 1 if non-empty.
+pub fn selection_center(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        if out.len() < 3 { return 0u32 }
+        match s.selection.centroid(s.battle.world) {
+            .Some(c) => {
+                out[0] = c.x
+                out[1] = c.y
+                out[2] = c.z
+                1u32
+            },
+            .None => 0u32,
+        }
+    } ?? 0
+}
+
+/// Number of units selected.
+pub fn selected_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.selection.selected.len().to_u32() } ?? 0
+}
+
+/// Writes the raw handles of the selected units, for the `*_units` orders below. Returns how
+/// many, or 0 when `out` is too small for all of them.
+pub fn write_selected_ids(handle: u64, mut out: [u64]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.selection.selected.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.selection.selected[i].raw()
+        }
+        n.to_u32()
+    } ?? 0
+}
+
+priv fn optional_yaw(has_facing: u32, yaw: f32) -> Option<f32> {
+    if has_facing != 0 && yaw.is_finite() { .Some(yaw) } else { .None }
+}
+
+priv fn stance_commands(chosen: bfui.SelectionState, battle: bfground.Battle, stance: bfsim.Stance) -> Vec<bfsim.Command> {
+    let out: Vec<bfsim.Command> = []
+    for id in chosen.selected {
+        if battle.world.index_of(id) is .Some(slot) {
+            if chosen.player_faction == bfui.SPECTATOR || battle.world.faction[slot] == chosen.player_faction {
+                out.push(.SetStance { unit: id, stance })
+            }
+        }
+    }
+    out
+}
+
+/// Issues `Move` or `AttackMove` commands for the current selection. Returns commands filed.
+pub fn order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = s.selection.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
+        s.order_all(cmds, .UiOrder, 0.62, true)
+    } ?? 0
+}
+
+pub fn order_focus(handle: u64, target_raw: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = s.selection.build_focus_commands(s.battle, bfcore.EntityId.from_raw(target_raw))
+        s.order_all(cmds, .UiOrder, 0.65, true)
+    } ?? 0
+}
+
+pub fn order_facing(handle: u64, yaw: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = s.selection.build_facing_commands(s.battle, yaw)
+        s.order_all(cmds, .UiOrder, 0.58, true)
+    } ?? 0
+}
+
+pub fn order_stop(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = s.selection.build_stop_commands(s.battle)
+        s.order_all(cmds, .UiSelect, 0.52, true)
+    } ?? 0
+}
+
+/// Sets the stance of every selected unit the player commands: 0 aggressive, 1 defensive,
+/// 2 hold fire. Returns units ordered.
+pub fn set_stance(handle: u64, stance: u32) -> u32 {
+    let .Some(wanted) = stance_from(stance) else { return 0u32 }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = stance_commands(s.selection, s.battle, wanted)
+        s.order_all(cmds, .UiOrder, 0.58, true)
+    } ?? 0
+}
+
+priv fn stance_from(stance: u32) -> Option<bfsim.Stance> {
+    if stance <= 2 { bfsim.Stance.from_tag(stance.to_u8()) } else { .None }
+}
+
+/// Calls an orbital support slot for the active player faction (or faction 0 in spectator mode).
+/// Validates availability immediately so the HUD never reports a false dispatch.
+pub fn call_support(handle: u64, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
+    commander(handle) { faction => call_support_for(handle, faction, asset, slot, x, z) }
+}
+
+/// Orders structure `def_id` built at a ground point for the player's faction. Returns 0
+/// without filing anything when it is unaffordable, locked, or no such definition.
+pub fn place_structure(handle: u64, def_id: u32, x: f32, z: f32) -> u32 {
+    commander(handle) { faction => place_structure_for(handle, faction, def_id, x, z) }
+}
+
+/// Queues recipe `recipe` at structure `structure` (its HUD `index`). Returns 0 when refused.
+pub fn queue_train(handle: u64, structure: u32, recipe: u32) -> u32 {
+    commander(handle) { faction => queue_train_for(handle, faction, structure, recipe) }
+}
+
+/// Starts researching `tech` for the player's faction. Returns 0 when refused.
+pub fn start_research(handle: u64, tech: u32) -> u32 {
+    commander(handle) { faction => start_research_for(handle, faction, tech) }
+}
+
+/// Runs `order` with the faction the player commands, or returns 0 for a dead handle.
+priv fn commander(handle: u64, order: u32 -> u32) -> u32 {
+    let faction = std.hot.try_with_box<HostSession, u32>(handle) { s => s.commanding_faction() }
+    match faction {
+        .Some(f) => order(f),
+        .None => 0u32,
+    }
+}
+
+// ============================================================================
+// Explicit orders for lockstep: units and factions are named by the caller, and nothing here
+// reads the local player or selection, so peers that make the same calls on the same tick stay
+// identical. They trust the caller: checking that a peer may give an order is the netcode's job.
+// ============================================================================
+
+/// `order_move` for the units with raw handles `units`. Dead handles and repeats are skipped.
+pub fn order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let chosen = s.explicit_units(units)
+        let cmds = chosen.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
+        s.order_all(cmds, .UiOrder, 0.62, s.hears_any(chosen))
+    } ?? 0
+}
+
+pub fn order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let chosen = s.explicit_units(units)
+        let cmds = chosen.build_focus_commands(s.battle, bfcore.EntityId.from_raw(target_raw))
+        s.order_all(cmds, .UiOrder, 0.65, s.hears_any(chosen))
+    } ?? 0
+}
+
+pub fn order_facing_units(handle: u64, units: [u64], yaw: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let chosen = s.explicit_units(units)
+        let cmds = chosen.build_facing_commands(s.battle, yaw)
+        s.order_all(cmds, .UiOrder, 0.58, s.hears_any(chosen))
+    } ?? 0
+}
+
+pub fn order_stop_units(handle: u64, units: [u64]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let chosen = s.explicit_units(units)
+        let cmds = chosen.build_stop_commands(s.battle)
+        s.order_all(cmds, .UiSelect, 0.52, s.hears_any(chosen))
+    } ?? 0
+}
+
+pub fn set_stance_units(handle: u64, units: [u64], stance: u32) -> u32 {
+    let .Some(wanted) = stance_from(stance) else { return 0u32 }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let chosen = s.explicit_units(units)
+        let cmds = stance_commands(chosen, s.battle, wanted)
+        s.order_all(cmds, .UiOrder, 0.58, s.hears_any(chosen))
+    } ?? 0
+}
+
+pub fn call_support_for(handle: u64, faction: u32, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let at = s.battle.terrain.clamp(bfcore.Vec2 { x, y: z })
+        if s.battle.theater.can_request(faction, asset, slot, at, s.battle.world.tick).is_some() { return 0u32 }
+        s.order(faction, .CallSupport { faction, asset, slot, at }, 0.72)
+        1u32
+    } ?? 0
+}
+
+pub fn place_structure_for(handle: u64, faction: u32, def_id: u32, x: f32, z: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let at = bfcore.Vec2 { x, y: z }
+        if !s.battle.can_place_structure(faction, def_id, at) { return 0u32 }
+        s.order(faction, .PlaceStructure { faction, def_id, at }, 0.65)
+        1u32
+    } ?? 0
+}
+
+pub fn queue_train_for(handle: u64, faction: u32, structure: u32, recipe: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !s.battle.can_train(faction, structure, recipe) { return 0u32 }
+        s.order(faction, .QueueTrain { faction, structure, recipe }, 0.65)
+        1u32
+    } ?? 0
+}
+
+pub fn start_research_for(handle: u64, faction: u32, tech: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !s.battle.can_research(faction, tech) { return 0u32 }
+        s.order(faction, .StartResearch { faction, tech }, 0.65)
+        1u32
+    } ?? 0
+}
+
+/// Saves the battle into the session and returns the save's byte length.
+pub fn save_snapshot_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.snapshot_bytes = s.battle.save_snapshot()
+        s.snapshot_bytes.len().to_u32()
+    } ?? 0
+}
+
+/// Copies the bytes of the last `save_snapshot_len` into `out`.
+pub fn write_snapshot(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.snapshot_bytes.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.snapshot_bytes[i]
+        }
+        n.to_u32()
+    } ?? 0
+}
+
+/// Restores a `BFS2` binary snapshot into the running session. Returns 1 on success, 0 on error.
+pub fn load_snapshot(handle: u64, bytes: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let r = try bfground.Battle.load_snapshot_with_rts(
+            bytes
+            s.battle.registry.clone()
+            s.battle.theater.clone()
+            s.battle.rts.clone()
+        )
+        if r is .Ok(restored) {
+            restored.record_events = true
+            s.battle = move restored
+            s.render.chunks = bfrender.ChunkGrid.new(s.battle.terrain)
+            s.render.emitters.clear()
+            s.selection.clear()
+            1u32
+        } else {
+            0u32
+        }
+    } ?? 0
+}
+
+/// Refreshes the cached HUD JSON snapshot and returns its byte length.
+pub fn hud_json_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let json = bfui.hud_snapshot_json(s.battle, s.selection, s.ability_metas)
+        s.hud_bytes = std.bytes.of_str(json)
+        s.hud_bytes.len().to_u32()
+    } ?? 0
+}
+
+/// Copies the cached HUD JSON bytes into `out`.
+pub fn write_hud_json(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.hud_bytes.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.hud_bytes[i]
+        }
+        n.to_u32()
+    } ?? 0
+}
+
+// ============================================================================
+// Phase 2: Procedural Audio Bank & Spatial Cue Stream
+// ============================================================================
+
+pub fn audio_sample_rate() -> u32 { bfaudio.SAMPLE_RATE }
+pub fn audio_sfx_count() -> u32 { bfaudio.SFX_COUNT }
+
+priv fn HostSession.ensure_sfx(mut s: HostSession, kind: u32) -> bool {
+    let idx = kind.to_u64()
+    if idx >= s.sfx_bank.len() { return false }
+    if s.sfx_bank[idx].is_none() {
+        let .Some(k) = bfaudio.SfxKind.from_index(kind) else { return false }
+        s.sfx_bank[idx] = .Some(bfaudio.synthesize(k))
+    }
+    true
+}
+
+/// Returns the number of interleaved stereo `f32` samples for procedural clip `kind`.
+pub fn audio_sfx_len(handle: u64, kind: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !s.ensure_sfx(kind) { return 0u32 }
+        match s.sfx_bank[kind.to_u64()] {
+            .Some(buf) => buf.samples.len().to_u32(),
+            .None => 0u32,
+        }
+    } ?? 0
+}
+
+/// Writes interleaved stereo `f32` PCM samples for procedural clip `kind` into `out`.
+pub fn write_audio_sfx(handle: u64, kind: u32, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !s.ensure_sfx(kind) { return 0u32 }
+        match s.sfx_bank[kind.to_u64()] {
+            .Some(buf) => {
+                let n = buf.samples.len()
+                if out.len() < n {
+                    0u32
+                } else {
+                    for i in 0..n {
+                        out[i] = buf.samples[i]
+                    }
+                    n.to_u32()
+                }
+            },
+            .None => 0u32,
+        }
+    } ?? 0
+}
+
+pub fn audio_cue_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.audio.cues.len().to_u32() } ?? 0
+}
+
+pub fn drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cap_cues = out.len() / bfaudio.AUDIO_CUE_FLOATS
+        let need = std.num.min(s.audio.cues.len(), cap_cues) * bfaudio.AUDIO_CUE_FLOATS
+        ensure_f32(mut s.scratch_f32, need)
+        let count = s.audio.drain_cues(mut s.scratch_f32)
+        let copy_n = std.num.min(count, cap_cues)
+        for k in 0..(copy_n * bfaudio.AUDIO_CUE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        copy_n.to_u32()
+    } ?? 0
+}
+
+/// Applies a UTF-8 `"key=value"` typed parameter override live in the running session.
+/// Returns 1 on success, 0 on unknown key or parse error.
+pub fn set_param(handle: u64, kv_utf8: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(kv_utf8) catch {
+        std.Malformed { .. } => return 0u32,
+    }
+    let ov = bfqa.parse_override(text) catch {
+        bfqa.ParamError { .. } => return 0u32,
+    }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let r = try bfqa.apply_param(mut s.battle, ov)
+        if r.is_ok() { 1u32 } else { 0u32 }
+    } ?? 0
+}

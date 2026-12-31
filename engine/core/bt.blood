@@ -1,0 +1,145 @@
+namespace bfcore
+
+@derive(Copy, Eq, Show)
+pub enum BtStatus { Running, Success, Failure }
+
+/// One behavior tree node. Children are indices returned by `BtTree.add`.
+pub enum BtNode {
+    /// Runs children in order until one does not fail.
+    Selector { children: Vec<u32> }
+    /// Runs children in order until one does not succeed.
+    Sequence { children: Vec<u32> }
+    /// Swaps success and failure.
+    Inverter { child: u32 }
+    /// Fails for `ticks` ticks after its child finishes.
+    Cooldown { child: u32, ticks: u32 }
+    /// Asks the caller to run action `action_id`.
+    Leaf { action_id: u32 }
+}
+
+/// An immutable tree many agents can share: everything an agent remembers is in its `Blackboard`.
+pub struct BtTree {
+    priv nodes: Vec<BtNode>
+}
+
+/// One agent's memory for one tree, plus values the caller stores by key.
+pub struct Blackboard {
+    /// Per node: the child a selector or sequence resumes at.
+    priv resume: Vec<u64>
+    /// Per node: the first tick a cooldown runs again.
+    priv ready_tick: Vec<u64>
+    /// Caller values sorted by key, so equal contents hash equally.
+    priv keys: Vec<u32>
+    priv values: Vec<u64>
+}
+
+pub fn BtTree.new() -> BtTree { BtTree { nodes: [] } }
+
+/// Adds a node and returns its index. Children go in before their parent, and the last node
+/// added is the root. A reference to a node not added yet always evaluates to `Failure`.
+pub fn BtTree.add(mut t: BtTree, move node: BtNode) -> u32 {
+    t.nodes.push(node)
+    (t.nodes.len() - 1).to_u32()
+}
+
+pub fn Blackboard.new() -> Blackboard { Blackboard { resume: [], ready_tick: [], keys: [], values: [] } }
+
+/// Index of the first key not below `key`.
+priv fn Blackboard.seek(bb: Blackboard, key: u32) -> u64 {
+    for i in 0..bb.keys.len() {
+        if bb.keys[i] >= key { return i }
+    }
+    bb.keys.len()
+}
+
+pub fn Blackboard.set(mut bb: Blackboard, key: u32, value: u64) {
+    let at = bb.seek(key)
+    if at < bb.keys.len() && bb.keys[at] == key {
+        bb.values[at] = value
+        return
+    }
+    bb.keys.push(key)
+    bb.values.push(value)
+    loop (i: u64 = bb.keys.len() - 1) {
+        if i == at { break }
+        bb.keys.swap(i - 1, i)
+        bb.values.swap(i - 1, i)
+        continue(i - 1)
+    }
+}
+
+pub fn Blackboard.get(bb: Blackboard, key: u32) -> Option<u64> {
+    let at = bb.seek(key)
+    if at < bb.keys.len() && bb.keys[at] == key { .Some(bb.values[at]) } else { .None }
+}
+
+/// Folds the agent's tree progress, cooldowns and stored values into `seed`.
+pub fn Blackboard.hash(bb: Blackboard, seed: u64) -> u64 {
+    let h = mix_u64(seed, bb.resume.len())
+    for i in 0..bb.resume.len() {
+        h = mix_u64(mix_u64(h, bb.resume[i]), bb.ready_tick[i])
+    }
+    h = mix_u64(h, bb.keys.len())
+    for i in 0..bb.keys.len() {
+        h = mix_u64(mix_u64(h, bb.keys[i].to_u64()), bb.values[i])
+    }
+    h
+}
+
+/// Runs the tree once for the agent `bb` belongs to. `eval_leaf` performs an action by id and
+/// says how it went. A running selector or sequence resumes at the child that was running.
+/// An empty tree fails.
+pub fn BtTree.tick(t: BtTree, tick: u64, mut bb: Blackboard, eval_leaf: u32 -> BtStatus) -> BtStatus {
+    while bb.resume.len() < t.nodes.len() {
+        bb.resume.push(0)
+        bb.ready_tick.push(0)
+    }
+    if t.nodes.len() == 0 { return .Failure }
+    t.eval(t.nodes.len() - 1, tick, mut bb, eval_leaf)
+}
+
+/// Evaluates `child` of node `parent`; only earlier nodes count, so evaluation always ends.
+priv fn BtTree.eval_child(t: BtTree, parent: u64, child: u32, tick: u64, mut bb: Blackboard, eval_leaf: u32 -> BtStatus) -> BtStatus {
+    if child.to_u64() >= parent { return .Failure }
+    t.eval(child.to_u64(), tick, mut bb, eval_leaf)
+}
+
+priv fn BtTree.eval(t: BtTree, at: u64, tick: u64, mut bb: Blackboard, eval_leaf: u32 -> BtStatus) -> BtStatus {
+    match t.nodes[at] {
+        .Selector { children } => t.eval_list(at, children, .Failure, tick, mut bb, eval_leaf),
+        .Sequence { children } => t.eval_list(at, children, .Success, tick, mut bb, eval_leaf),
+        .Inverter { child } => match t.eval_child(at, child, tick, mut bb, eval_leaf) {
+            .Running => .Running,
+            .Success => .Failure,
+            .Failure => .Success,
+        },
+        .Cooldown { child, ticks } => {
+            if tick < bb.ready_tick[at] { return .Failure }
+            let status = t.eval_child(at, child, tick, mut bb, eval_leaf)
+            if status != BtStatus.Running { bb.ready_tick[at] = tick + ticks.to_u64() }
+            status
+        },
+        .Leaf { action_id } => eval_leaf(action_id),
+    }
+}
+
+/// Runs children while they return `pass`; the first other result is the list's result.
+priv fn BtTree.eval_list(
+    t: BtTree,
+    at: u64,
+    children: [u32],
+    pass: BtStatus,
+    tick: u64,
+    mut bb: Blackboard,
+    eval_leaf: u32 -> BtStatus,
+) -> BtStatus {
+    for i in bb.resume[at]..children.len() {
+        let status = t.eval_child(at, children[i], tick, mut bb, eval_leaf)
+        if status != pass {
+            bb.resume[at] = if status == BtStatus.Running { i } else { 0 }
+            return status
+        }
+    }
+    bb.resume[at] = 0
+    pass
+}

@@ -1,0 +1,69 @@
+namespace bfground
+
+/// Launch velocity that carries a shell from `from` to `to` at `speed` under `gravity`.
+/// `high` picks the lobbed (arcing) solution over the flat one. `.None` when the target is
+/// beyond what the speed can reach.
+pub fn launch_velocity(from: bfcore.Vec3, to: bfcore.Vec3, speed: f32, gravity: f32, high: bool) -> Option<bfcore.Vec3> {
+    let flat = to.sub(from).ground()
+    let d = flat.len()
+    let h = to.y - from.y
+    if d < 0.001 {
+        // Straight up or down: no arc to solve.
+        return .Some(bfcore.Vec3 { x: 0.0, y: if h >= 0.0 { speed } else { 0.0 - speed }, z: 0.0 })
+    }
+    let v2 = speed * speed
+    let root = v2 * v2 - gravity * (gravity * d * d + 2.0 * h * v2)
+    if root < 0.0 || gravity <= 0.0 { return .None }
+    let tan = if high { (v2 + root.sqrt()) / (gravity * d) } else { (v2 - root.sqrt()) / (gravity * d) }
+    let cos = 1.0 / (1.0 + tan * tan).sqrt()
+    let dir = flat.scale(1.0 / d)
+    .Some(bfcore.Vec3 { x: dir.x * speed * cos, y: speed * cos * tan, z: dir.y * speed * cos })
+}
+
+/// Turns a velocity by small yaw and pitch errors (radians), keeping its speed.
+pub fn deflect(v: bfcore.Vec3, yaw_error: f32, pitch_error: f32) -> bfcore.Vec3 {
+    let speed = v.len()
+    if speed < 0.000001 { return v }
+    let limit = std.f32.PI * 0.5
+    let pitch = std.f32.clamp(std.f32.asin(std.f32.clamp(v.y / speed, -1.0, 1.0)) + pitch_error, 0.0 - limit, limit)
+    let yaw = bfcore.yaw_of(v.ground()) + yaw_error
+    let flat = speed * pitch.cos()
+    bfcore.Vec3 { x: yaw.sin() * flat, y: speed * pitch.sin(), z: yaw.cos() * flat }
+}
+
+/// One tick of free flight: gravity changes the velocity first, then the shell moves.
+/// Returns the new position and velocity.
+pub fn fly(pos: bfcore.Vec3, vel: bfcore.Vec3, gravity: f32, dt: f32) -> (bfcore.Vec3, bfcore.Vec3) {
+    let v = bfcore.Vec3 { x: vel.x, y: vel.y - gravity * dt, z: vel.z }
+    (pos.add(v.scale(dt)), v)
+}
+
+/// Where the segment `a -> b` first enters an upright cylinder standing on `base` (its
+/// bottom centre), as a fraction in `[0, 1]`.
+pub fn cylinder_hit(a: bfcore.Vec3, b: bfcore.Vec3, base: bfcore.Vec3, radius: f32, height: f32) -> Option<f32> {
+    let d = b.sub(a).ground()
+    let f = a.sub(base).ground()
+    let qa = d.len_sq()
+    let span: (f32, f32) = if qa < 0.00000001 {
+        if f.len_sq() > radius * radius { return .None }
+        (0.0, 1.0)
+    } else {
+        let qb = 2.0 * f.dot(d)
+        let root = qb * qb - 4.0 * qa * (f.len_sq() - radius * radius)
+        if root < 0.0 { return .None }
+        (std.f32.max(0.0, (0.0 - qb - root.sqrt()) / (2.0 * qa)), std.f32.min(1.0, (root.sqrt() - qb) / (2.0 * qa)))
+    }
+    if span.0 > span.1 { return .None }
+    // Inside the cylinder's footprint the segment runs between these two heights.
+    let y_in = a.y + (b.y - a.y) * span.0
+    let y_out = a.y + (b.y - a.y) * span.1
+    let top = base.y + height
+    if std.f32.max(y_in, y_out) < base.y || std.f32.min(y_in, y_out) > top { return .None }
+    if y_in >= base.y && y_in <= top {
+        .Some(span.0)
+    } else {
+        // It comes in through the roof or the floor part-way along.
+        let edge = if y_in > top { top } else { base.y }
+        .Some(span.0 + (edge - y_in) / (y_out - y_in) * (span.1 - span.0))
+    }
+}

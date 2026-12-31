@@ -1,0 +1,1005 @@
+export interface BloodWasmExports {
+  memory: WebAssembly.Memory;
+  __wasm_call_ctors?: () => void;
+  blood_alloc: (bytes: number, align: number) => number;
+  blood_free: (ptr: number, bytes: number) => void;
+  bf_create: (seed: bigint) => bigint;
+  bf_destroy: (handle: bigint) => number;
+  bf_step: (handle: bigint, steps: number) => bigint;
+  bf_step_fast?: (handle: bigint, steps: number) => bigint;
+  bf_step_vfx: (handle: bigint, dtSec: number) => number;
+  bf_tick: (handle: bigint) => bigint;
+  bf_state_hash: (handle: bigint) => bigint;
+  bf_grid_width: (handle: bigint) => number;
+  bf_grid_depth: (handle: bigint) => number;
+  bf_cell_size: (handle: bigint) => number;
+  bf_origin_x: (handle: bigint) => number;
+  bf_origin_z: (handle: bigint) => number;
+  bf_terrain_version: (handle: bigint) => bigint;
+  bf_unit_count: (handle: bigint) => number;
+  bf_write_heights: (handle: bigint, ptr: number, len: number) => number;
+  bf_write_instances: (handle: bigint, ptr: number, len: number) => number;
+  // Phase 2 render / chunk / VFX / overlays
+  bf_chunk_count: (handle: bigint) => number;
+  bf_chunk_info: (handle: bigint, chunk: number, ptr: number, len: number) => number;
+  bf_write_chunk_vertices: (handle: bigint, chunk: number, ptr: number, len: number) => number;
+  bf_obstacle_count: (handle: bigint) => number;
+  bf_write_obstacles: (handle: bigint, ptr: number, len: number) => number;
+  bf_write_render_units: (handle: bigint, ptr: number, len: number) => number;
+  bf_vfx_count: (handle: bigint) => number;
+  bf_write_vfx: (handle: bigint, ptr: number, len: number) => number;
+  bf_order_line_count: (handle: bigint) => number;
+  bf_write_order_lines: (handle: bigint, ptr: number, len: number) => number;
+  bf_write_los_overlay: (handle: bigint, ptr: number, len: number) => number;
+  // Wave 2 FoW, custom meshes, RTS commands & binary snapshots (optional for older WASMs)
+  bf_write_vision_overlay?: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_fog_of_war?: (handle: bigint, enabled: number) => number;
+  bf_custom_mesh_count?: (handle: bigint) => number;
+  bf_write_custom_mesh_uri?: (handle: bigint, index: number, ptr: number, len: number) => number;
+  bf_place_structure?: (handle: bigint, defId: number, x: number, z: number) => number;
+  bf_queue_train?: (handle: bigint, structure: number, recipe: number) => number;
+  bf_start_research?: (handle: bigint, tech: number) => number;
+  bf_set_stance?: (handle: bigint, stance: number) => number;
+  bf_save_snapshot_len?: (handle: bigint) => number;
+  bf_write_snapshot?: (handle: bigint, ptr: number, len: number) => number;
+  bf_load_snapshot?: (handle: bigint, ptr: number, len: number) => number;
+  // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
+  bf_selected_count?: (handle: bigint) => number;
+  bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
+  bf_order_move_units?: (
+    handle: bigint,
+    ptr: number,
+    len: number,
+    x: number,
+    z: number,
+    attack: number,
+    hasFacing: number,
+    yaw: number,
+  ) => number;
+  bf_order_focus_units?: (handle: bigint, ptr: number, len: number, targetRaw: bigint) => number;
+  bf_order_facing_units?: (handle: bigint, ptr: number, len: number, yaw: number) => number;
+  bf_order_stop_units?: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_stance_units?: (handle: bigint, ptr: number, len: number, stance: number) => number;
+  bf_call_support_for?: (
+    handle: bigint,
+    faction: number,
+    asset: number,
+    slot: number,
+    x: number,
+    z: number,
+  ) => number;
+  bf_place_structure_for?: (handle: bigint, faction: number, defId: number, x: number, z: number) => number;
+  bf_queue_train_for?: (handle: bigint, faction: number, structure: number, recipe: number) => number;
+  bf_start_research_for?: (handle: bigint, faction: number, tech: number) => number;
+  // Phase 2 controls / selection / HUD
+  bf_set_player_faction: (handle: bigint, faction: number) => number;
+  bf_pick_unit: (
+    handle: bigint,
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    toggle: number,
+    sameType: number,
+  ) => bigint;
+  bf_hover_unit: (
+    handle: bigint,
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+  ) => bigint;
+  bf_select_box: (
+    handle: bigint,
+    vpPtr: number,
+    vpLen: number,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+    additive: number,
+  ) => number;
+  bf_control_group: (handle: bigint, group: number, assign: number, additive: number) => number;
+  bf_selection_center: (handle: bigint, ptr: number, len: number) => number;
+  bf_order_move: (
+    handle: bigint,
+    x: number,
+    z: number,
+    attack: number,
+    hasFacing: number,
+    yaw: number,
+  ) => number;
+  bf_order_focus: (handle: bigint, targetRaw: bigint) => number;
+  bf_order_facing: (handle: bigint, yaw: number) => number;
+  bf_order_stop: (handle: bigint) => number;
+  bf_call_support: (handle: bigint, asset: number, slot: number, x: number, z: number) => number;
+  bf_hud_json_len: (handle: bigint) => number;
+  bf_write_hud_json: (handle: bigint, ptr: number, len: number) => number;
+  // Phase 2 procedural audio
+  bf_audio_sample_rate: () => number;
+  bf_audio_sfx_count: () => number;
+  bf_audio_sfx_len: (handle: bigint, kind: number) => number;
+  bf_write_audio_sfx: (handle: bigint, kind: number, ptr: number, len: number) => number;
+  bf_audio_cue_count: (handle: bigint) => number;
+  bf_drain_audio_cues: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_param?: (handle: bigint, ptr: number, len: number) => number;
+}
+
+/** 20-float (5 x vec4) unit instance layout including turret_yaw, recoil, vet_level, suppression. */
+export const RENDER_UNIT_STRIDE_FLOATS = 20;
+export const TERRAIN_VERTEX_FLOATS = 9;
+export const OBSTACLE_STRIDE_FLOATS = 8;
+export const VFX_STRIDE_FLOATS = 12;
+export const OVERLAY_LINE_FLOATS = 10;
+export const AUDIO_CUE_FLOATS = 6;
+export const SPECTATOR_FACTION = 0xffff_ffff;
+
+export interface ChunkInfo {
+  index: number;
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+  dirty: boolean;
+  vertexCount: number;
+  indexCount: number;
+}
+
+export interface SelectedUnitCard {
+  entity_raw: number;
+  archetype: string;
+  faction: string;
+  faction_index: number;
+  health: number;
+  max_health: number;
+  armor_front: number;
+  armor_side: number;
+  armor_rear: number;
+  armor_top: number;
+  weapon: string;
+  cooldown_remaining: number;
+  cooldown_total: number;
+  order: string;
+  cover_pct: number;
+  on_foot: boolean;
+}
+
+export interface AbilitySlotHud {
+  asset: number;
+  slot: number;
+  label: string;
+  hotkey: string;
+  payload_kind: 'strike' | 'drop_pod' | string;
+  ready: boolean;
+  cooldown_remaining: number;
+  cooldown_total: number;
+  min_dominance: number;
+  dominance_ok: boolean;
+  asset_status: 'on_station' | 'withdrawn' | 'destroyed' | string;
+  asset_health: number;
+  asset_max_health: number;
+}
+
+export interface FactionHud {
+  index: number;
+  name: string;
+  alive: number;
+  orbital_dominance: number;
+}
+
+export interface MinimapBlip {
+  nx: number;
+  nz: number;
+  faction: number;
+  selected: boolean;
+  on_foot: boolean;
+}
+
+export interface ResourceHud {
+  index: number;
+  name: string;
+  amount: number;
+  /** 0 when storage is unlimited. */
+  max_storage: number;
+}
+
+export interface StructureHud {
+  index: number;
+  def: number;
+  name: string;
+  faction: number;
+  nx: number;
+  nz: number;
+  health: number;
+  max_health: number;
+  build_remaining: number;
+  build_total: number;
+  queue_len: number;
+  train_remaining: number;
+}
+
+export interface CapturePointHud {
+  index: number;
+  nx: number;
+  nz: number;
+  radius: number;
+  owner: number | null;
+  capturing_faction: number | null;
+  progress: number;
+}
+
+export interface TechHud {
+  index: number;
+  name: string;
+  done: boolean;
+  active: boolean;
+  available: boolean;
+  remaining_ticks: number;
+  research_ticks: number;
+}
+
+export interface RtsHud {
+  resources: ResourceHud[];
+  supply_used: number;
+  supply_cap: number;
+  victory_points: number;
+  vp_target: number;
+  structures: StructureHud[];
+  capture_points: CapturePointHud[];
+  techs: TechHud[];
+  fog_of_war: boolean;
+}
+
+export interface HudSnapshot {
+  tick: number;
+  player_faction: number;
+  selected_count: number;
+  primary: SelectedUnitCard | null;
+  factions: FactionHud[];
+  abilities: AbilitySlotHud[];
+  blips: MinimapBlip[];
+  control_groups: number[];
+  rts?: RtsHud;
+}
+
+const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
+const EMPTY_F32 = new Float32Array(0);
+
+const REQUIRED_EXPORTS = [
+  'memory',
+  'blood_alloc',
+  'blood_free',
+  'bf_create',
+  'bf_destroy',
+  'bf_step',
+  'bf_step_vfx',
+  'bf_tick',
+  'bf_state_hash',
+  'bf_grid_width',
+  'bf_grid_depth',
+  'bf_cell_size',
+  'bf_origin_x',
+  'bf_origin_z',
+  'bf_terrain_version',
+  'bf_unit_count',
+  'bf_write_heights',
+  'bf_chunk_count',
+  'bf_chunk_info',
+  'bf_write_chunk_vertices',
+  'bf_obstacle_count',
+  'bf_write_obstacles',
+  'bf_write_render_units',
+  'bf_vfx_count',
+  'bf_write_vfx',
+  'bf_order_line_count',
+  'bf_write_order_lines',
+  'bf_write_los_overlay',
+  'bf_set_player_faction',
+  'bf_pick_unit',
+  'bf_hover_unit',
+  'bf_select_box',
+  'bf_control_group',
+  'bf_selection_center',
+  'bf_order_move',
+  'bf_order_focus',
+  'bf_order_facing',
+  'bf_order_stop',
+  'bf_call_support',
+  'bf_hud_json_len',
+  'bf_write_hud_json',
+  'bf_audio_sample_rate',
+  'bf_audio_sfx_count',
+  'bf_audio_sfx_len',
+  'bf_write_audio_sfx',
+  'bf_audio_cue_count',
+  'bf_drain_audio_cues',
+] as const;
+
+export function formatStateHash(hash: bigint): string {
+  return BigInt.asUintN(64, hash).toString(16).padStart(16, '0').toUpperCase();
+}
+
+interface ScratchBuf {
+  ptr: number;
+  bytes: number;
+}
+
+function growF32(current: Float32Array<ArrayBuffer>, needed: number): Float32Array<ArrayBuffer> {
+  if (current.length >= needed) return current;
+  const next = Math.max(needed, Math.max(256, current.length * 2));
+  return new Float32Array(next);
+}
+
+function growU8(current: Uint8Array<ArrayBuffer>, needed: number): Uint8Array<ArrayBuffer> {
+  if (current.length >= needed) return current;
+  const next = Math.max(needed, Math.max(256, current.length * 2));
+  return new Uint8Array(next);
+}
+
+export class WasmSim {
+  private readonly exports: BloodWasmExports;
+  private handle: bigint;
+  private seed: bigint;
+
+  public readonly gridWidth: number;
+  public readonly gridDepth: number;
+  public readonly cellSize: number;
+  public readonly originX: number;
+  public readonly originZ: number;
+  public readonly worldWidth: number;
+  public readonly worldDepth: number;
+
+  // WASM-side linear memory scratch arenas
+  private readonly scratchF32: ScratchBuf = { ptr: 0, bytes: 0 };
+  private readonly scratchU32: ScratchBuf = { ptr: 0, bytes: 0 };
+  private readonly scratchU64: ScratchBuf = { ptr: 0, bytes: 0 };
+  private readonly scratchU8: ScratchBuf = { ptr: 0, bytes: 0 };
+  private readonly matBuf: ScratchBuf = { ptr: 0, bytes: 0 };
+
+  // Zero-GC JS-side reusable scratch buffers (returned as `.subarray(0, len)` views)
+  private unitScratch = new Float32Array(256 * RENDER_UNIT_STRIDE_FLOATS);
+  private vfxScratch = new Float32Array(512 * VFX_STRIDE_FLOATS);
+  private orderScratch = new Float32Array(128 * OVERLAY_LINE_FLOATS);
+  private obstacleScratch = new Float32Array(64 * OBSTACLE_STRIDE_FLOATS);
+  private audioCueScratch = new Float32Array(64 * AUDIO_CUE_FLOATS);
+  private visionScratch = new Uint8Array(0);
+  private losScratch = new Uint8Array(0);
+
+  private readonly unitResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+  private readonly vfxResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+  private readonly orderResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+  private readonly audioCueResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+
+  private readonly decoder = new TextDecoder();
+  private readonly encoder = new TextEncoder();
+
+  private constructor(exports: BloodWasmExports, seed: bigint) {
+    this.exports = exports;
+    this.seed = seed;
+    this.handle = this.exports.bf_create(seed);
+    if (this.handle === 0n) {
+      throw new Error(`bf_create(${seed.toString()}) returned null handle (0).`);
+    }
+
+    this.gridWidth = this.exports.bf_grid_width(this.handle);
+    this.gridDepth = this.exports.bf_grid_depth(this.handle);
+    if (this.gridWidth < 2 || this.gridDepth < 2) {
+      throw new Error(`Invalid heightfield dimensions ${this.gridWidth} x ${this.gridDepth}.`);
+    }
+    this.cellSize = this.exports.bf_cell_size(this.handle);
+    this.originX = this.exports.bf_origin_x(this.handle);
+    this.originZ = this.exports.bf_origin_z(this.handle);
+    this.worldWidth = (this.gridWidth - 1) * this.cellSize;
+    this.worldDepth = (this.gridDepth - 1) * this.cellSize;
+
+    this.visionScratch = new Uint8Array(this.gridWidth * this.gridDepth);
+    this.visionScratch.fill(255);
+    this.losScratch = new Uint8Array(this.gridWidth * this.gridDepth);
+
+    this.ensureScratch(this.matBuf, 16 * 4);
+    this.ensureScratch(this.scratchU32, 16 * 4);
+  }
+
+  public static async load(url = '/bloodfront_sim.wasm', seed = 0x51a7_c0de_2026n): Promise<WasmSim> {
+    let response: Response;
+    try {
+      response = await fetch(url, { cache: 'no-store' });
+    } catch (err) {
+      throw new Error(`Network error fetching ${url}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch ${url} (HTTP ${response.status} ${response.statusText}). ` +
+          `Run ./scripts/build-wasm.sh to build hosts/web/public/bloodfront_sim.wasm.`,
+      );
+    }
+
+    const bytes = await response.arrayBuffer();
+    const header = new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength));
+    if (
+      header.length < 4 ||
+      header[0] !== WASM_MAGIC[0] ||
+      header[1] !== WASM_MAGIC[1] ||
+      header[2] !== WASM_MAGIC[2] ||
+      header[3] !== WASM_MAGIC[3]
+    ) {
+      throw new Error(`${url} is not a valid WebAssembly binary (missing \\0asm header).`);
+    }
+
+    const instantiated = await WebAssembly.instantiate(bytes, {});
+    const rawExports = instantiated.instance.exports;
+
+    for (const key of REQUIRED_EXPORTS) {
+      if (!(key in rawExports)) {
+        throw new Error(`WASM module at ${url} is missing required export "${key}".`);
+      }
+    }
+
+    const exports = rawExports as unknown as BloodWasmExports;
+    if (typeof exports.__wasm_call_ctors === 'function') {
+      exports.__wasm_call_ctors();
+    }
+    return new WasmSim(exports, seed);
+  }
+
+  private ensureScratch(buf: ScratchBuf, minBytes: number): number {
+    const aligned = Math.max(64, Math.ceil(minBytes / 16) * 16);
+    if (buf.ptr !== 0 && buf.bytes >= aligned) return buf.ptr;
+    if (buf.ptr !== 0) {
+      this.exports.blood_free(buf.ptr, buf.bytes);
+    }
+    const nextBytes = Math.max(aligned, buf.bytes * 2);
+    const ptr = this.exports.blood_alloc(nextBytes, 16) >>> 0;
+    if (ptr === 0) {
+      throw new Error(`blood_alloc(${nextBytes}, 16) failed.`);
+    }
+    buf.ptr = ptr;
+    buf.bytes = nextBytes;
+    return ptr;
+  }
+
+  public step(steps = 1): bigint {
+    return BigInt.asUintN(64, this.exports.bf_step(this.handle, steps));
+  }
+
+  /** Fast single-player step that skips per-tick full state hashing when `bf_step_fast` is exported. */
+  public stepFast(steps = 1): bigint {
+    if (typeof this.exports.bf_step_fast === 'function') {
+      return BigInt.asUintN(64, this.exports.bf_step_fast(this.handle, steps));
+    }
+    return this.step(steps);
+  }
+
+  public stepVfx(dtSec: number): number {
+    return this.exports.bf_step_vfx(this.handle, dtSec);
+  }
+
+  public tick(): bigint {
+    return BigInt.asUintN(64, this.exports.bf_tick(this.handle));
+  }
+
+  public stateHash(): bigint {
+    return BigInt.asUintN(64, this.exports.bf_state_hash(this.handle));
+  }
+
+  public terrainVersion(): bigint {
+    return BigInt.asUintN(64, this.exports.bf_terrain_version(this.handle));
+  }
+
+  public unitCount(): number {
+    return this.exports.bf_unit_count(this.handle);
+  }
+
+  public obstacleCount(): number {
+    return this.exports.bf_obstacle_count(this.handle);
+  }
+
+  public reset(newSeed?: bigint): void {
+    const targetSeed = newSeed ?? this.seed;
+    if (this.handle !== 0n) {
+      this.exports.bf_destroy(this.handle);
+      this.handle = 0n;
+    }
+    this.seed = targetSeed;
+    this.handle = this.exports.bf_create(targetSeed);
+    if (this.handle === 0n) {
+      throw new Error(`bf_create(${targetSeed.toString()}) failed during reset.`);
+    }
+  }
+
+  public readHeights(): Float32Array {
+    const count = this.gridWidth * this.gridDepth;
+    const ptr = this.ensureScratch(this.scratchF32, count * 4);
+    const written = this.exports.bf_write_heights(this.handle, ptr, count);
+    const copy = new Float32Array(count);
+    copy.set(new Float32Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
+    return copy;
+  }
+
+  public chunkCount(): number {
+    return this.exports.bf_chunk_count(this.handle);
+  }
+
+  public readChunkInfo(chunkIndex: number): ChunkInfo | null {
+    const ptr = this.ensureScratch(this.scratchU32, 7 * 4);
+    if (this.exports.bf_chunk_info(this.handle, chunkIndex, ptr, 7) !== 7) return null;
+    const u = new Uint32Array(this.exports.memory.buffer, ptr, 7);
+    return {
+      index: chunkIndex,
+      minX: u[0]!,
+      minZ: u[1]!,
+      maxX: u[2]!,
+      maxZ: u[3]!,
+      dirty: u[4]! !== 0,
+      vertexCount: u[5]!,
+      indexCount: u[6]!,
+    };
+  }
+
+  public readChunkVertices(chunkIndex: number, vertexCount: number): Float32Array {
+    const floats = vertexCount * TERRAIN_VERTEX_FLOATS;
+    const ptr = this.ensureScratch(this.scratchF32, floats * 4);
+    const written = this.exports.bf_write_chunk_vertices(this.handle, chunkIndex, ptr, floats);
+    const copy = new Float32Array(written);
+    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written));
+    return copy;
+  }
+
+  public readObstacles(): Float32Array {
+    const count = this.exports.bf_obstacle_count(this.handle);
+    if (count <= 0) return EMPTY_F32;
+    const floats = count * OBSTACLE_STRIDE_FLOATS;
+    const ptr = this.ensureScratch(this.scratchF32, floats * 4);
+    const written = this.exports.bf_write_obstacles(this.handle, ptr, floats);
+    const outFloats = written * OBSTACLE_STRIDE_FLOATS;
+    this.obstacleScratch = growF32(this.obstacleScratch, outFloats);
+    this.obstacleScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    return this.obstacleScratch.subarray(0, outFloats);
+  }
+
+  public readRenderUnits(): { data: Float32Array; count: number } {
+    const count = this.exports.bf_unit_count(this.handle);
+    if (count <= 0) {
+      this.unitResult.data = EMPTY_F32;
+      this.unitResult.count = 0;
+      return this.unitResult;
+    }
+    const floats = count * RENDER_UNIT_STRIDE_FLOATS;
+    const ptr = this.ensureScratch(this.scratchF32, floats * 4);
+    const written = this.exports.bf_write_render_units(this.handle, ptr, floats);
+    const outFloats = written * RENDER_UNIT_STRIDE_FLOATS;
+    this.unitScratch = growF32(this.unitScratch, outFloats);
+    this.unitScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.unitResult.data = this.unitScratch.subarray(0, outFloats);
+    this.unitResult.count = written;
+    return this.unitResult;
+  }
+
+  public readVfx(): { data: Float32Array; count: number } {
+    const count = this.exports.bf_vfx_count(this.handle);
+    if (count <= 0) {
+      this.vfxResult.data = EMPTY_F32;
+      this.vfxResult.count = 0;
+      return this.vfxResult;
+    }
+    const floats = count * VFX_STRIDE_FLOATS;
+    const ptr = this.ensureScratch(this.scratchF32, floats * 4);
+    const written = this.exports.bf_write_vfx(this.handle, ptr, floats);
+    const outFloats = written * VFX_STRIDE_FLOATS;
+    this.vfxScratch = growF32(this.vfxScratch, outFloats);
+    this.vfxScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.vfxResult.data = this.vfxScratch.subarray(0, outFloats);
+    this.vfxResult.count = written;
+    return this.vfxResult;
+  }
+
+  public readOrderLines(): { data: Float32Array; count: number } {
+    const count = this.exports.bf_order_line_count(this.handle);
+    if (count <= 0) {
+      this.orderResult.data = EMPTY_F32;
+      this.orderResult.count = 0;
+      return this.orderResult;
+    }
+    const floats = count * OVERLAY_LINE_FLOATS;
+    const ptr = this.ensureScratch(this.scratchF32, floats * 4);
+    const written = this.exports.bf_write_order_lines(this.handle, ptr, floats);
+    const outFloats = written * OVERLAY_LINE_FLOATS;
+    this.orderScratch = growF32(this.orderScratch, outFloats);
+    this.orderScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.orderResult.data = this.orderScratch.subarray(0, outFloats);
+    this.orderResult.count = written;
+    return this.orderResult;
+  }
+
+  public readLosOverlay(): Uint8Array {
+    const count = this.gridWidth * this.gridDepth;
+    const ptr = this.ensureScratch(this.scratchU8, count);
+    const written = this.exports.bf_write_los_overlay(this.handle, ptr, count);
+    this.losScratch = growU8(this.losScratch, count);
+    this.losScratch.set(new Uint8Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
+    return this.losScratch.subarray(0, count);
+  }
+
+  /** Reads Fog-of-War vision bytes (`0` unexplored, `128` explored, `255` visible). */
+  public readVisionOverlay(): Uint8Array {
+    const count = this.gridWidth * this.gridDepth;
+    this.visionScratch = growU8(this.visionScratch, count);
+    const view = this.visionScratch.subarray(0, count);
+    if (typeof this.exports.bf_write_vision_overlay !== 'function') {
+      view.fill(255);
+      return view;
+    }
+    const ptr = this.ensureScratch(this.scratchU8, count);
+    const written = this.exports.bf_write_vision_overlay(this.handle, ptr, count);
+    if (written > 0) {
+      view.set(new Uint8Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
+    } else {
+      view.fill(255);
+    }
+    return view;
+  }
+
+  /** Enables or disables Fog of War in the running battle session. */
+  public setFogOfWar(enabled: boolean): boolean {
+    return (this.exports.bf_set_fog_of_war?.(this.handle, enabled ? 1 : 0) ?? 0) !== 0;
+  }
+
+  /** Reads custom `.glb` mesh URIs registered by the scenario (mesh codes `16 + index`). */
+  public readCustomMeshUris(): string[] {
+    const count = this.exports.bf_custom_mesh_count?.(this.handle) ?? 0;
+    if (count <= 0 || typeof this.exports.bf_write_custom_mesh_uri !== 'function') return [];
+    const uris: string[] = [];
+    const cap = 1024;
+    const ptr = this.ensureScratch(this.scratchU8, cap);
+    for (let i = 0; i < count; i++) {
+      const n = this.exports.bf_write_custom_mesh_uri(this.handle, i, ptr, cap);
+      if (n > 0) {
+        uris.push(this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, n)));
+      }
+    }
+    return uris;
+  }
+
+  private writeEntityIdsScratch(ids: readonly bigint[]): { ptr: number; len: number } {
+    if (ids.length === 0) return { ptr: 0, len: 0 };
+    const ptr = this.ensureScratch(this.scratchU64, ids.length * 8);
+    const view = new BigUint64Array(this.exports.memory.buffer, ptr, ids.length);
+    for (let i = 0; i < ids.length; i++) {
+      view[i] = BigInt.asUintN(64, ids[i]!);
+    }
+    return { ptr, len: ids.length };
+  }
+
+  public readSelectedIds(): bigint[] {
+    if (
+      typeof this.exports.bf_selected_count !== 'function' ||
+      typeof this.exports.bf_write_selected_ids !== 'function'
+    ) {
+      return [];
+    }
+    const count = this.exports.bf_selected_count(this.handle);
+    if (count <= 0) return [];
+    const ptr = this.ensureScratch(this.scratchU64, count * 8);
+    const written = this.exports.bf_write_selected_ids(this.handle, ptr, count);
+    if (written <= 0) return [];
+    const view = new BigUint64Array(this.exports.memory.buffer, ptr, Math.min(count, written));
+    const out: bigint[] = new Array(view.length);
+    for (let i = 0; i < view.length; i++) {
+      out[i] = BigInt.asUintN(64, view[i]!);
+    }
+    return out;
+  }
+
+  public orderMoveUnits(
+    ids: readonly bigint[],
+    x: number,
+    z: number,
+    attack: boolean,
+    facingYaw?: number,
+  ): number {
+    if (typeof this.exports.bf_order_move_units !== 'function') {
+      return this.orderMove(x, z, attack, facingYaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    const hasFacing = typeof facingYaw === 'number' && Number.isFinite(facingYaw);
+    return this.exports.bf_order_move_units(
+      this.handle,
+      ptr,
+      len,
+      x,
+      z,
+      attack ? 1 : 0,
+      hasFacing ? 1 : 0,
+      hasFacing ? facingYaw! : 0,
+    );
+  }
+
+  public orderFocusUnits(ids: readonly bigint[], targetRaw: bigint): number {
+    if (typeof this.exports.bf_order_focus_units !== 'function') {
+      return this.orderFocus(targetRaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_focus_units(this.handle, ptr, len, targetRaw);
+  }
+
+  public orderFacingUnits(ids: readonly bigint[], yaw: number): number {
+    if (typeof this.exports.bf_order_facing_units !== 'function') {
+      return this.orderFacing(yaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_facing_units(this.handle, ptr, len, yaw);
+  }
+
+  public orderStopUnits(ids: readonly bigint[]): number {
+    if (typeof this.exports.bf_order_stop_units !== 'function') {
+      return this.orderStop();
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_stop_units(this.handle, ptr, len);
+  }
+
+  public setStanceUnits(ids: readonly bigint[], stance: number): number {
+    if (typeof this.exports.bf_set_stance_units !== 'function') {
+      return this.setStance(stance);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_set_stance_units(this.handle, ptr, len, stance >>> 0);
+  }
+
+  public callSupportFor(faction: number, asset: number, slot: number, x: number, z: number): number {
+    if (typeof this.exports.bf_call_support_for !== 'function') {
+      return this.callSupport(asset, slot, x, z);
+    }
+    return this.exports.bf_call_support_for(
+      this.handle,
+      faction >>> 0,
+      asset >>> 0,
+      slot >>> 0,
+      x,
+      z,
+    );
+  }
+
+  public placeStructureFor(faction: number, defId: number, x: number, z: number): number {
+    if (typeof this.exports.bf_place_structure_for !== 'function') {
+      return this.placeStructure(defId, x, z);
+    }
+    return this.exports.bf_place_structure_for(this.handle, faction >>> 0, defId >>> 0, x, z);
+  }
+
+  public queueTrainFor(faction: number, structure: number, recipe: number): number {
+    if (typeof this.exports.bf_queue_train_for !== 'function') {
+      return this.queueTrain(structure, recipe);
+    }
+    return this.exports.bf_queue_train_for(this.handle, faction >>> 0, structure >>> 0, recipe >>> 0);
+  }
+
+  public startResearchFor(faction: number, tech: number): number {
+    if (typeof this.exports.bf_start_research_for !== 'function') {
+      return this.startResearch(tech);
+    }
+    return this.exports.bf_start_research_for(this.handle, faction >>> 0, tech >>> 0);
+  }
+
+  public placeStructure(defId: number, x: number, z: number): number {
+    return this.exports.bf_place_structure?.(this.handle, defId >>> 0, x, z) ?? 0;
+  }
+
+  public queueTrain(structure: number, recipe: number): number {
+    return this.exports.bf_queue_train?.(this.handle, structure >>> 0, recipe >>> 0) ?? 0;
+  }
+
+  public startResearch(tech: number): number {
+    return this.exports.bf_start_research?.(this.handle, tech >>> 0) ?? 0;
+  }
+
+  public setStance(stance: number): number {
+    return this.exports.bf_set_stance?.(this.handle, stance >>> 0) ?? 0;
+  }
+
+  /** Exports a deterministic binary battle snapshot, or `null` if not supported by this WASM. */
+  public saveSnapshot(): Uint8Array | null {
+    if (
+      typeof this.exports.bf_save_snapshot_len !== 'function' ||
+      typeof this.exports.bf_write_snapshot !== 'function'
+    ) {
+      return null;
+    }
+    const len = this.exports.bf_save_snapshot_len(this.handle);
+    if (len <= 0) return null;
+    const ptr = this.ensureScratch(this.scratchU8, len);
+    const written = this.exports.bf_write_snapshot(this.handle, ptr, len);
+    if (written <= 0) return null;
+    const out = new Uint8Array(written);
+    out.set(new Uint8Array(this.exports.memory.buffer, ptr, written));
+    return out;
+  }
+
+  /** Restores a `BFS2` binary battle snapshot into the running session. */
+  public loadSnapshot(bytes: Uint8Array): boolean {
+    if (typeof this.exports.bf_load_snapshot !== 'function' || bytes.length === 0) return false;
+    const ptr = this.ensureScratch(this.scratchU8, bytes.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return this.exports.bf_load_snapshot(this.handle, ptr, bytes.length) !== 0;
+  }
+
+  public setPlayerFaction(faction: number): void {
+    this.exports.bf_set_player_faction(this.handle, faction >>> 0);
+  }
+
+  public pickUnit(
+    origin: [number, number, number],
+    dir: [number, number, number],
+    toggle: boolean,
+    sameType: boolean,
+  ): bigint {
+    return BigInt.asUintN(
+      64,
+      this.exports.bf_pick_unit(
+        this.handle,
+        origin[0],
+        origin[1],
+        origin[2],
+        dir[0],
+        dir[1],
+        dir[2],
+        toggle ? 1 : 0,
+        sameType ? 1 : 0,
+      ),
+    );
+  }
+
+  public hoverUnit(origin: [number, number, number], dir: [number, number, number]): bigint {
+    return BigInt.asUintN(
+      64,
+      this.exports.bf_hover_unit(
+        this.handle,
+        origin[0],
+        origin[1],
+        origin[2],
+        dir[0],
+        dir[1],
+        dir[2],
+      ),
+    );
+  }
+
+  public selectBox(
+    viewProj: Float32Array,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+    additive: boolean,
+  ): number {
+    const ptr = this.ensureScratch(this.matBuf, 16 * 4);
+    new Float32Array(this.exports.memory.buffer, ptr, 16).set(viewProj);
+    return this.exports.bf_select_box(
+      this.handle,
+      ptr,
+      16,
+      minX,
+      minY,
+      maxX,
+      maxY,
+      additive ? 1 : 0,
+    );
+  }
+
+  public controlGroup(group: number, assign: boolean, additive: boolean): number {
+    return this.exports.bf_control_group(this.handle, group, assign ? 1 : 0, additive ? 1 : 0);
+  }
+
+  public selectionCenter(): [number, number, number] | null {
+    const ptr = this.ensureScratch(this.scratchF32, 3 * 4);
+    if (this.exports.bf_selection_center(this.handle, ptr, 3) === 0) return null;
+    const v = new Float32Array(this.exports.memory.buffer, ptr, 3);
+    return [v[0]!, v[1]!, v[2]!];
+  }
+
+  public orderMove(x: number, z: number, attack: boolean, facingYaw?: number): number {
+    const hasFacing = typeof facingYaw === 'number' && Number.isFinite(facingYaw);
+    return this.exports.bf_order_move(
+      this.handle,
+      x,
+      z,
+      attack ? 1 : 0,
+      hasFacing ? 1 : 0,
+      hasFacing ? facingYaw! : 0,
+    );
+  }
+
+  public orderFocus(targetRaw: bigint): number {
+    return this.exports.bf_order_focus(this.handle, targetRaw);
+  }
+
+  public orderFacing(yaw: number): number {
+    return this.exports.bf_order_facing(this.handle, yaw);
+  }
+
+  public orderStop(): number {
+    return this.exports.bf_order_stop(this.handle);
+  }
+
+  public callSupport(asset: number, slot: number, x: number, z: number): number {
+    return this.exports.bf_call_support(this.handle, asset, slot, x, z);
+  }
+
+  public readHudSnapshot(): HudSnapshot | null {
+    const len = this.exports.bf_hud_json_len(this.handle);
+    if (len <= 0) return null;
+    const ptr = this.ensureScratch(this.scratchU8, len);
+    const written = this.exports.bf_write_hud_json(this.handle, ptr, len);
+    if (written <= 0) return null;
+    const text = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, written));
+    return JSON.parse(text) as HudSnapshot;
+  }
+
+  public audioSampleRate(): number {
+    return this.exports.bf_audio_sample_rate();
+  }
+
+  public audioSfxCount(): number {
+    return this.exports.bf_audio_sfx_count();
+  }
+
+  public readAudioSfx(kind: number): Float32Array {
+    const len = this.exports.bf_audio_sfx_len(this.handle, kind);
+    if (len <= 0) return EMPTY_F32;
+    const ptr = this.ensureScratch(this.scratchF32, len * 4);
+    const written = this.exports.bf_write_audio_sfx(this.handle, kind, ptr, len);
+    const copy = new Float32Array(written);
+    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written));
+    return copy;
+  }
+
+  public drainAudioCues(): { data: Float32Array; count: number } {
+    const count = this.exports.bf_audio_cue_count(this.handle);
+    if (count <= 0) {
+      this.audioCueResult.data = EMPTY_F32;
+      this.audioCueResult.count = 0;
+      return this.audioCueResult;
+    }
+    const floats = count * AUDIO_CUE_FLOATS;
+    const ptr = this.ensureScratch(this.scratchF32, floats * 4);
+    const written = this.exports.bf_drain_audio_cues(this.handle, ptr, floats);
+    const outFloats = written * AUDIO_CUE_FLOATS;
+    this.audioCueScratch = growF32(this.audioCueScratch, outFloats);
+    this.audioCueScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.audioCueResult.data = this.audioCueScratch.subarray(0, outFloats);
+    this.audioCueResult.count = written;
+    return this.audioCueResult;
+  }
+
+  public setParam(kv: string): boolean {
+    if (typeof this.exports.bf_set_param !== 'function') return false;
+    const bytes = this.encoder.encode(kv);
+    const ptr = this.ensureScratch(this.scratchU8, bytes.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return this.exports.bf_set_param(this.handle, ptr, bytes.length) === 1;
+  }
+
+  public destroy(): void {
+    for (const buf of [this.scratchF32, this.scratchU32, this.scratchU64, this.scratchU8, this.matBuf]) {
+      if (buf.ptr !== 0) {
+        this.exports.blood_free(buf.ptr, buf.bytes);
+        buf.ptr = 0;
+        buf.bytes = 0;
+      }
+    }
+    if (this.handle !== 0n) {
+      this.exports.bf_destroy(this.handle);
+      this.handle = 0n;
+    }
+  }
+}

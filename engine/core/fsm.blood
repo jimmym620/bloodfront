@@ -1,0 +1,48 @@
+namespace bfcore
+
+/// Moves the machine from `from` to `to` when `event` arrives.
+@derive(Copy, Eq, Show)
+pub struct Transition {
+    pub from: u32
+    pub event: u32
+    pub to: u32
+}
+
+/// Table-driven state machine. States and events are numbers the caller gives meaning to.
+pub struct StateMachine {
+    priv transitions: Vec<Transition>
+    priv state: u32
+    priv ticks: u64
+}
+
+/// When two transitions share a `from` and `event`, the earlier one wins.
+pub fn StateMachine.new(initial: u32, move transitions: Vec<Transition>) -> StateMachine {
+    StateMachine { transitions, state: initial, ticks: 0 }
+}
+
+pub fn StateMachine.current(m: StateMachine) -> u32 { m.state }
+
+/// Ticks counted by `advance` since the current state was entered.
+pub fn StateMachine.ticks_in_state(m: StateMachine) -> u64 { m.ticks }
+
+/// Counts one tick spent in the current state. Call it once per simulation tick.
+pub fn StateMachine.advance(mut m: StateMachine) { m.ticks += 1 }
+
+/// Feeds one event. Returns false, changing nothing, when the current state ignores it.
+/// A transition back to the same state restarts `ticks_in_state`.
+pub fn StateMachine.step(mut m: StateMachine, event: u32) -> bool {
+    for i in 0..m.transitions.len() {
+        let t = m.transitions[i]
+        if t.from == m.state && t.event == event {
+            m.state = t.to
+            m.ticks = 0
+            return true
+        }
+    }
+    false
+}
+
+/// Folds the current state and its age into `seed`.
+pub fn StateMachine.hash(m: StateMachine, seed: u64) -> u64 {
+    mix_u64(mix_u64(seed, m.state.to_u64()), m.ticks)
+}

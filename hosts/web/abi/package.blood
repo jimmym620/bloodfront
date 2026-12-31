@@ -1,0 +1,16 @@
+Package {
+    name: "bfweb"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+        Dep { name: "bfsim", caps: [] }
+        Dep { name: "bforbital", caps: [] }
+        Dep { name: "bfground", caps: [] }
+        Dep { name: "bfrender", caps: [] }
+        Dep { name: "bfui", caps: [] }
+        Dep { name: "bfaudio", caps: [] }
+        Dep { name: "bfqa", caps: [] }
+        Dep { name: "audio", source: .Blood }
+    ]
+}

@@ -1,0 +1,599 @@
+namespace bfnative
+
+// Deterministic headless 3D AOV rasterizer in pure Blood (`albedo`, `id`, `depth`, `los`),
+// matching the coordinate system, elevation palette, crater scorch, silhouette boxes, and
+// LOS/defilade heatmap of `engine/render/shaders/tactical.wgsl`.
+// Zero OS/GPU driver dependencies -> pixel-for-pixel reproducible across macOS, Linux, CI.
+
+pub const HIT_SKY: u8 = 0u8
+pub const HIT_TERRAIN: u8 = 1u8
+pub const HIT_OBSTACLE: u8 = 2u8
+pub const HIT_UNIT: u8 = 3u8
+
+pub struct CapturedFrame {
+    pub width: u32
+    pub height: u32
+    pub albedo: image.Image
+    pub id_image: image.Image
+    pub depth_image: image.Image
+    pub los_image: image.Image
+    pub entity_ids: Vec<u64>
+    pub hit_kinds: Vec<u8>
+    pub depth_z: Vec<f32>
+    pub world_pos: Vec<bfcore.Vec3>
+    pub framing: bfqa.FramingReport
+}
+
+@derive(std.Json)
+pub struct PickResult {
+    pub x: u32
+    pub y: u32
+    pub hit_kind: str
+    pub entity_raw: u64
+    pub archetype: str
+    pub faction: str
+    pub world_x: f64
+    pub world_y: f64
+    pub world_z: f64
+    pub depth: f64
+    pub health: f64
+    pub max_health: f64
+    pub cover_pct: u32
+    pub exposure: str
+}
+
+@derive(std.Json)
+pub struct EntityInspect {
+    pub entity_raw: u64
+    pub alive: bool
+    pub archetype: str
+    pub faction: str
+    pub pos_x: f64
+    pub pos_y: f64
+    pub pos_z: f64
+    pub yaw: f64
+    pub health: f64
+    pub max_health: f64
+    pub armor_front: f64
+    pub armor_side: f64
+    pub armor_rear: f64
+    pub armor_top: f64
+    pub weapon: str
+    pub cooldown: u32
+    pub order: str
+    pub squad: u32
+    pub cover_pct: u32
+    pub nearest_hostile_exposure: str
+}
+
+priv fn u8_clamp(v: f32) -> u8 {
+    std.f32.clamp(v * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}
+
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - e0) / std.f32.max(0.0001, e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn mix_rgb(a: bfrender.Rgb, b: bfrender.Rgb, t: f32) -> bfrender.Rgb {
+    bfrender.Rgb {
+        r: std.f32.lerp(a.r, b.r, t)
+        g: std.f32.lerp(a.g, b.g, t)
+        b: std.f32.lerp(a.b, b.b, t)
+    }
+}
+
+priv fn elevation_albedo(h_norm: f32, slope: f32, scorch: f32) -> bfrender.Rgb {
+    let c_valley = bfrender.Rgb.new(0.115, 0.155, 0.195)
+    let c_low = bfrender.Rgb.new(0.195, 0.240, 0.245)
+    let c_mid = bfrender.Rgb.new(0.305, 0.340, 0.268)
+    let c_ridge = bfrender.Rgb.new(0.485, 0.460, 0.362)
+    let c_crest = bfrender.Rgb.new(0.655, 0.618, 0.505)
+    let c_cliff = bfrender.Rgb.new(0.165, 0.185, 0.215)
+    let c_crater = bfrender.Rgb.new(0.085, 0.075, 0.070)
+    let col = mix_rgb(c_valley, c_low, smoothstep(0.0, 0.24, h_norm))
+    col = mix_rgb(col, c_mid, smoothstep(0.22, 0.52, h_norm))
+    col = mix_rgb(col, c_ridge, smoothstep(0.48, 0.78, h_norm))
+    col = mix_rgb(col, c_crest, smoothstep(0.75, 1.0, h_norm))
+    col = mix_rgb(col, c_cliff, smoothstep(0.18, 0.44, slope) * 0.78)
+    mix_rgb(col, c_crater, std.f32.clamp(scorch, 0.0, 1.0) * 0.85)
+}
+
+priv fn id_color(entity_raw: u64) -> (u8, u8, u8) {
+    if entity_raw == 0 { return (0u8, 0u8, 0u8) }
+    let h = bfcore.mix_u64(bfcore.FNV_OFFSET, entity_raw)
+    let r = (64 + (h % 191)).to_u8()
+    let g = (64 + ((h / 193) % 191)).to_u8()
+    let b = (64 + ((h / 37249) % 191)).to_u8()
+    (r, g, b)
+}
+
+@derive(Copy)
+priv struct ScreenVert {
+    sx: f32
+    sy: f32
+    sz: f32
+    world: bfcore.Vec3
+    valid: bool
+}
+
+priv fn project(vp: bfcore.Mat4, p: bfcore.Vec3, w: f32, h: f32) -> ScreenVert {
+    let cx = vp.m[0] * p.x + vp.m[4] * p.y + vp.m[8] * p.z + vp.m[12]
+    let cy = vp.m[1] * p.x + vp.m[5] * p.y + vp.m[9] * p.z + vp.m[13]
+    let cz = vp.m[2] * p.x + vp.m[6] * p.y + vp.m[10] * p.z + vp.m[14]
+    let cw = vp.m[3] * p.x + vp.m[7] * p.y + vp.m[11] * p.z + vp.m[15]
+    if cw <= 0.1 {
+        return ScreenVert { sx: 0.0, sy: 0.0, sz: 2.0, world: p, valid: false }
+    }
+    let inv_w = 1.0 / cw
+    let ndc_x = cx * inv_w
+    let ndc_y = cy * inv_w
+    let ndc_z = cz * inv_w
+    ScreenVert {
+        sx: (ndc_x * 0.5 + 0.5) * w
+        sy: (0.5 - ndc_y * 0.5) * h
+        sz: ndc_z
+        world: p
+        valid: ndc_z >= 0.0 && ndc_z <= 1.0
+    }
+}
+
+priv fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+priv struct RasterTarget {
+    w: u32
+    h: u32
+    albedo: Vec<u8>
+    los_rgb: Vec<u8>
+    depth: Vec<f32>
+    entity_ids: Vec<u64>
+    hit_kinds: Vec<u8>
+    world_pos: Vec<bfcore.Vec3>
+}
+
+priv fn RasterTarget.new(w: u32, h: u32) -> RasterTarget {
+    let n = w.to_u64() * h.to_u64()
+    let albedo = Vec.filled(n * 4, 255u8)
+    let los_rgb = Vec.filled(n * 4, 255u8)
+    for i in 0..n {
+        albedo[i * 4] = 11u8
+        albedo[i * 4 + 1] = 17u8
+        albedo[i * 4 + 2] = 24u8
+        albedo[i * 4 + 3] = 255u8
+        los_rgb[i * 4] = 11u8
+        los_rgb[i * 4 + 1] = 17u8
+        los_rgb[i * 4 + 2] = 24u8
+        los_rgb[i * 4 + 3] = 255u8
+    }
+    RasterTarget {
+        w
+        h
+        albedo
+        los_rgb
+        depth: Vec.filled(n, 2.0f32)
+        entity_ids: Vec.filled(n, 0u64)
+        hit_kinds: Vec.filled(n, HIT_SKY)
+        world_pos: Vec.filled(n, bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+}
+
+priv fn RasterTarget.draw_tri(
+    mut rt: RasterTarget,
+    v0: ScreenVert,
+    v1: ScreenVert,
+    v2: ScreenVert,
+    col: bfrender.Rgb,
+    los_col: bfrender.Rgb,
+    entity_raw: u64,
+    hit_kind: u8,
+) {
+    if !(v0.valid && v1.valid && v2.valid) { return }
+    let area = edge(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy)
+    if area.abs() < 0.001 { return }
+    let inv_area = 1.0 / area
+    let wf = rt.w.to_f32()
+    let hf = rt.h.to_f32()
+    let min_x = std.f32.max(0.0, std.f32.min(v0.sx, std.f32.min(v1.sx, v2.sx)).floor()).to_u64()
+    let max_x = std.f32.min(wf - 1.0, std.f32.max(v0.sx, std.f32.max(v1.sx, v2.sx)).ceil()).to_u64()
+    let min_y = std.f32.max(0.0, std.f32.min(v0.sy, std.f32.min(v1.sy, v2.sy)).floor()).to_u64()
+    let max_y = std.f32.min(hf - 1.0, std.f32.max(v0.sy, std.f32.max(v1.sy, v2.sy)).ceil()).to_u64()
+    if min_x > max_x || min_y > max_y { return }
+
+    let r8 = u8_clamp(col.r)
+    let g8 = u8_clamp(col.g)
+    let b8 = u8_clamp(col.b)
+    let lr8 = u8_clamp(los_col.r)
+    let lg8 = u8_clamp(los_col.g)
+    let lb8 = u8_clamp(los_col.b)
+    let wu = rt.w.to_u64()
+
+    for py in min_y..=max_y {
+        let fy = py.to_f32() + 0.5
+        for px in min_x..=max_x {
+            let fx = px.to_f32() + 0.5
+            let w0 = edge(v1.sx, v1.sy, v2.sx, v2.sy, fx, fy) * inv_area
+            let w1 = edge(v2.sx, v2.sy, v0.sx, v0.sy, fx, fy) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = v0.sz * w0 + v1.sz * w1 + v2.sz * w2
+                let idx = py * wu + px
+                if z >= 0.0 && z < rt.depth[idx] {
+                    rt.depth[idx] = z
+                    rt.entity_ids[idx] = entity_raw
+                    rt.hit_kinds[idx] = hit_kind
+                    rt.world_pos[idx] = bfcore.Vec3 {
+                        x: v0.world.x * w0 + v1.world.x * w1 + v2.world.x * w2
+                        y: v0.world.y * w0 + v1.world.y * w1 + v2.world.y * w2
+                        z: v0.world.z * w0 + v1.world.z * w1 + v2.world.z * w2
+                    }
+                    let p4 = idx * 4
+                    rt.albedo[p4] = r8
+                    rt.albedo[p4 + 1] = g8
+                    rt.albedo[p4 + 2] = b8
+                    rt.los_rgb[p4] = lr8
+                    rt.los_rgb[p4 + 1] = lg8
+                    rt.los_rgb[p4 + 2] = lb8
+                }
+            }
+        }
+    }
+}
+
+priv fn shade_surface(albedo: bfrender.Rgb, n: bfcore.Vec3, sun: bfcore.Vec3) -> bfrender.Rgb {
+    let ndl = std.f32.max(0.0, n.dot(sun))
+    let hemi = n.y * 0.5 + 0.5
+    let amb_r = std.f32.lerp(0.08, 0.25, hemi) * 0.65
+    let amb_g = std.f32.lerp(0.10, 0.39, hemi) * 0.65
+    let amb_b = std.f32.lerp(0.12, 0.54, hemi) * 0.65
+    bfrender.Rgb {
+        r: std.f32.clamp(albedo.r * (amb_r + 1.0 * ndl * 0.95), 0.0, 1.0)
+        g: std.f32.clamp(albedo.g * (amb_g + 0.945 * ndl * 0.95), 0.0, 1.0)
+        b: std.f32.clamp(albedo.b * (amb_b + 0.855 * ndl * 0.95), 0.0, 1.0)
+    }
+}
+
+/// Draws an oriented 3D box (`center`, `half_extents`, `yaw`) into `rt`.
+priv fn draw_oriented_box(
+    mut rt: RasterTarget,
+    vp: bfcore.Mat4,
+    sun: bfcore.Vec3,
+    center: bfcore.Vec3,
+    half: bfcore.Vec3,
+    yaw: f32,
+    albedo: bfrender.Rgb,
+    entity_raw: u64,
+    hit_kind: u8,
+) {
+    let c = yaw.cos()
+    let s = yaw.sin()
+    let wf = rt.w.to_f32()
+    let hf = rt.h.to_f32()
+    let corners: Vec<ScreenVert> = Vec.with_capacity(8)
+    for k in 0u64..8 {
+        let lx = if (k & 1) != 0 { half.x } else { 0.0 - half.x }
+        let ly = if (k & 2) != 0 { half.y } else { 0.0 - half.y }
+        let lz = if (k & 4) != 0 { half.z } else { 0.0 - half.z }
+        let wp = bfcore.Vec3 {
+            x: center.x + lx * c + lz * s
+            y: center.y + ly
+            z: center.z - lx * s + lz * c
+        }
+        corners.push(project(vp, wp, wf, hf))
+    }
+    // 6 box faces (each 2 triangles) with rotated face normals.
+    let face_tris: [u64; 36] = [
+        4, 5, 7, 4, 7, 6, // +Z
+        1, 0, 2, 1, 2, 3, // -Z
+        5, 1, 3, 5, 3, 7, // +X
+        0, 4, 6, 0, 6, 2, // -X
+        6, 7, 3, 6, 3, 2, // +Y
+        0, 1, 5, 0, 5, 4, // -Y
+    ]
+    let face_normals: [bfcore.Vec3; 6] = [
+        bfcore.Vec3 { x: s, y: 0.0, z: c }
+        bfcore.Vec3 { x: 0.0 - s, y: 0.0, z: 0.0 - c }
+        bfcore.Vec3 { x: c, y: 0.0, z: 0.0 - s }
+        bfcore.Vec3 { x: 0.0 - c, y: 0.0, z: s }
+        bfcore.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        bfcore.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    ]
+    for f in 0u64..6 {
+        let lit = shade_surface(albedo, face_normals[f], sun)
+        let base = f * 6
+        rt.draw_tri(corners[face_tris[base]], corners[face_tris[base + 1]], corners[face_tris[base + 2]], lit, lit, entity_raw, hit_kind)
+        rt.draw_tri(corners[face_tris[base + 3]], corners[face_tris[base + 4]], corners[face_tris[base + 5]], lit, lit, entity_raw, hit_kind)
+    }
+}
+
+priv fn contains_u64(xs: [u64], v: u64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+/// Captures `albedo`, `id`, `depth`, and `los` AOV buffers and exact pixel pick tables
+/// for `battle` from camera `cam`.
+pub fn capture_frame(battle: bfground.Battle, visuals: bfrender.VisualRegistry, cam: CameraSpec) -> CapturedFrame {
+    let vp = cam.view_proj()
+    let sun = bfcore.Vec3 { x: 0.56, y: 0.72, z: 0.41 }.normalized()
+    let rt = RasterTarget.new(cam.width, cam.height)
+    let wf = cam.width.to_f32()
+    let hf = cam.height.to_f32()
+
+    // Compute LOS overlay from the first live unit for the `los` AOV.
+    let t = battle.terrain
+    let viewer: u64 = 0
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            viewer = i
+            break
+        }
+    }
+    let los_grid = Vec.filled(t.width * t.depth, 0u8)
+    let _ = bfrender.write_los_overlay(battle, viewer, mut los_grid)
+
+    let min_h: f32 = 1000000.0
+    let max_h: f32 = -1000000.0
+    for h in t.heights {
+        if h < min_h { min_h = h }
+        if h > max_h { max_h = h }
+    }
+    let h_span = std.f32.max(0.01, max_h - min_h)
+
+    // Pre-project terrain grid vertices.
+    let grid_n = t.width * t.depth
+    let proj_verts: Vec<ScreenVert> = Vec.with_capacity(grid_n)
+    for iz in 0..t.depth {
+        let wz = t.world_z(iz)
+        for ix in 0..t.width {
+            let wx = t.world_x(ix)
+            let wy = t.heights[iz * t.width + ix]
+            proj_verts.push(project(vp, bfcore.Vec3 { x: wx, y: wy, z: wz }, wf, hf))
+        }
+    }
+
+    // 1. Rasterize terrain quads.
+    for iz in 0..(t.depth - 1) {
+        for ix in 0..(t.width - 1) {
+            let i00 = iz * t.width + ix
+            let i10 = i00 + 1
+            let i01 = i00 + t.width
+            let i11 = i01 + 1
+            let h00 = t.heights[i00]
+            let h10 = t.heights[i10]
+            let h01 = t.heights[i01]
+            let h11 = t.heights[i11]
+            let h_avg = (h00 + h10 + h01 + h11) * 0.25
+            let dhdx = ((h10 - h00) + (h11 - h01)) * 0.5 / t.cell
+            let dhdz = ((h01 - h00) + (h11 - h10)) * 0.5 / t.cell
+            let n = bfcore.Vec3 { x: 0.0 - dhdx, y: 1.0, z: 0.0 - dhdz }.normalized()
+            let h_norm = std.f32.clamp((h_avg - min_h) / h_span, 0.0, 1.0)
+            let slope = 1.0 - std.f32.clamp(n.y, 0.0, 1.0)
+            let scorch = if h_avg < -0.15 { std.f32.clamp((0.0 - h_avg) * 0.4, 0.0, 1.0) } else { 0.0 }
+            let lit = shade_surface(elevation_albedo(h_norm, slope, scorch), n, sun)
+            let los_v = los_grid[i00]
+            let los_tint = if los_v > 200u8 {
+                mix_rgb(lit, bfrender.Rgb.new(0.18, 0.82, 0.54), 0.36)
+            } else if los_v > 60u8 {
+                mix_rgb(lit, bfrender.Rgb.new(0.96, 0.68, 0.18), 0.46)
+            } else {
+                mix_rgb(lit, bfrender.Rgb.new(0.08, 0.11, 0.18), 0.42)
+            }
+            rt.draw_tri(proj_verts[i00], proj_verts[i01], proj_verts[i10], lit, los_tint, 0u64, HIT_TERRAIN)
+            rt.draw_tri(proj_verts[i10], proj_verts[i01], proj_verts[i11], lit, los_tint, 0u64, HIT_TERRAIN)
+        }
+    }
+
+    // 2. Rasterize rigid obstacles.
+    for obs in t.obstacles {
+        let b = obs.bounds
+        let center = bfcore.Vec3 { x: (b.min.x + b.max.x) * 0.5, y: (b.min.y + b.max.y) * 0.5, z: (b.min.z + b.max.z) * 0.5 }
+        let half = bfcore.Vec3 { x: (b.max.x - b.min.x) * 0.5, y: (b.max.y - b.min.y) * 0.5, z: (b.max.z - b.min.z) * 0.5 }
+        draw_oriented_box(mut rt, vp, sun, center, half, 0.0, bfrender.Rgb.new(0.30, 0.33, 0.36), 0u64, HIT_OBSTACLE)
+    }
+
+    // 3. Rasterize live units (hull + upper turret/head box) writing exact EntityId.raw().
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            let def = battle.registry.archetype(battle.world.archetype[i])
+            let f_style = visuals.faction_style(battle.world.faction[i])
+            let raw = battle.world.id_at(i).raw()
+            let pos = battle.world.position(i)
+            let yaw = battle.world.yaw[i]
+            let hull_h = def.size.y * 0.55
+            let hull_c = bfcore.Vec3 { x: pos.x, y: pos.y + hull_h * 0.5, z: pos.z }
+            let hull_half = bfcore.Vec3 { x: def.size.x * 0.48, y: hull_h * 0.5, z: def.size.z * 0.48 }
+            draw_oriented_box(mut rt, vp, sun, hull_c, hull_half, yaw, f_style.primary, raw, HIT_UNIT)
+
+            let top_h = def.size.y * 0.45
+            let top_c = bfcore.Vec3 { x: pos.x, y: pos.y + hull_h + top_h * 0.5, z: pos.z }
+            let top_half = bfcore.Vec3 { x: def.size.x * 0.32, y: top_h * 0.5, z: def.size.z * 0.32 }
+            draw_oriented_box(mut rt, vp, sun, top_c, top_half, yaw, f_style.accent, raw, HIT_UNIT)
+        }
+    }
+
+    // Build ID & Depth RGBA8 AOV images and collect framing stats.
+    let n = cam.width.to_u64() * cam.height.to_u64()
+    let id_pixels = Vec.filled(n * 4, 255u8)
+    let depth_pixels = Vec.filled(n * 4, 255u8)
+    let terrain_px: u64 = 0
+    let obs_px: u64 = 0
+    let unit_px: u64 = 0
+    let sky_px: u64 = 0
+    let seen_units: Vec<u64> = []
+
+    for i in 0..n {
+        let hk = rt.hit_kinds[i]
+        let p4 = i * 4
+        if hk == HIT_TERRAIN { terrain_px += 1 }
+        else if hk == HIT_OBSTACLE { obs_px += 1 }
+        else if hk == HIT_UNIT {
+            unit_px += 1
+            let eid = rt.entity_ids[i]
+            if !contains_u64(seen_units, eid) { seen_units.push(eid) }
+        } else {
+            sky_px += 1
+        }
+        let rgb = id_color(rt.entity_ids[i])
+        id_pixels[p4] = rgb.0
+        id_pixels[p4 + 1] = rgb.1
+        id_pixels[p4 + 2] = rgb.2
+        id_pixels[p4 + 3] = 255u8
+
+        let z = rt.depth[i]
+        let d8: u8 = if z >= 1.5 {
+            0u8
+        } else {
+            // Non-linear NDC depth remap so battlefield range pops clearly.
+            let near_vis = std.f32.clamp(1.0 - (z - 0.96) * 25.0, 0.0, 1.0)
+            let lin = std.f32.clamp((1.0 - z) * 0.65 + near_vis * 0.35, 0.0, 1.0)
+            u8_clamp(lin)
+        }
+        depth_pixels[p4] = d8
+        depth_pixels[p4 + 1] = d8
+        depth_pixels[p4 + 2] = d8
+        depth_pixels[p4 + 3] = 255u8
+    }
+
+    let framing = bfqa.check_framing(cam.width, cam.height, terrain_px, obs_px, unit_px, sky_px, seen_units.len())
+
+    CapturedFrame {
+        width: cam.width
+        height: cam.height
+        albedo: image.Image { w: cam.width, h: cam.height, pixels: rt.albedo }
+        id_image: image.Image { w: cam.width, h: cam.height, pixels: id_pixels }
+        depth_image: image.Image { w: cam.width, h: cam.height, pixels: depth_pixels }
+        los_image: image.Image { w: cam.width, h: cam.height, pixels: rt.los_rgb }
+        entity_ids: rt.entity_ids
+        hit_kinds: rt.hit_kinds
+        depth_z: rt.depth
+        world_pos: rt.world_pos
+        framing
+    }
+}
+
+priv fn nearest_hostile_exposure(battle: bfground.Battle, slot: u64) -> str {
+    let my_fac = battle.world.faction[slot]
+    let my_pos = battle.world.ground_position(slot)
+    let best_d: f32 = 1000000.0
+    let best_j: Option<u64> = .None
+    for j in 0..battle.world.capacity() {
+        if battle.world.is_live_at(j) && battle.registry.hostile(my_fac, battle.world.faction[j]) {
+            let d = battle.world.ground_position(j).dist(my_pos)
+            if d < best_d {
+                best_d = d
+                best_j = .Some(j)
+            }
+        }
+    }
+    let .Some(enemy) = best_j else { return "None" }
+    match battle.exposure(battle.world.id_at(enemy), battle.world.id_at(slot)) {
+        .Some(.Hidden) => "Hidden",
+        .Some(.HullDown) => "HullDown",
+        .Some(.Exposed) => "Exposed",
+        .None => "None",
+    }
+}
+
+/// Exact pixel query at `(x, y)` on a captured frame.
+pub fn CapturedFrame.pick(frame: CapturedFrame, battle: bfground.Battle, x: u32, y: u32) -> PickResult {
+    let cx = std.num.min(x, frame.width - 1)
+    let cy = std.num.min(y, frame.height - 1)
+    let idx = cy.to_u64() * frame.width.to_u64() + cx.to_u64()
+    let hk = frame.hit_kinds[idx]
+    let hit_str = if hk == HIT_UNIT { "unit" }
+        else if hk == HIT_OBSTACLE { "obstacle" }
+        else if hk == HIT_TERRAIN { "terrain" }
+        else { "sky" }
+    let wp = frame.world_pos[idx]
+    let eid_raw = frame.entity_ids[idx]
+    let depth = frame.depth_z[idx].to_f64()
+
+    if hk == HIT_UNIT && eid_raw != 0 {
+        if battle.world.index_of(bfcore.EntityId.from_raw(eid_raw)) is .Some(slot) {
+            let def = battle.registry.archetype(battle.world.archetype[slot])
+            let cover = battle.terrain.cover[battle.terrain.index_at(battle.world.ground_position(slot))].to_u32()
+            return PickResult {
+                x: cx, y: cy, hit_kind: hit_str, entity_raw: eid_raw
+                archetype: battle.registry.archetype_names[battle.world.archetype[slot].to_u64()].clone()
+                faction: battle.registry.faction_names[battle.world.faction[slot].to_u64()].clone()
+                world_x: wp.x.to_f64(), world_y: wp.y.to_f64(), world_z: wp.z.to_f64()
+                depth
+                health: battle.world.health[slot].to_f64()
+                max_health: def.max_health.to_f64()
+                cover_pct: cover
+                exposure: nearest_hostile_exposure(battle, slot)
+            }
+        }
+    }
+    let terrain_cover = if hk == HIT_TERRAIN {
+        battle.terrain.cover[battle.terrain.index_at(wp.ground())].to_u32()
+    } else {
+        0u32
+    }
+    PickResult {
+        x: cx, y: cy, hit_kind: hit_str, entity_raw: 0u64
+        archetype: "", faction: ""
+        world_x: wp.x.to_f64(), world_y: wp.y.to_f64(), world_z: wp.z.to_f64()
+        depth, health: 0.0, max_health: 0.0, cover_pct: terrain_cover, exposure: "None"
+    }
+}
+
+priv fn order_str(o: bfsim.Order) -> str {
+    match o {
+        .Idle => "Idle",
+        .Move { .. } => "Move",
+        .AttackMove { .. } => "AttackMove",
+        .Focus { .. } => "Focus",
+        .Face { .. } => "Face",
+    }
+}
+
+/// Full structured entity inspection by raw 64-bit `EntityId` (or slot index if `< capacity`).
+pub fn inspect_entity(battle: bfground.Battle, id_or_slot: u64) -> EntityInspect {
+    let resolved: Option<u64> = if battle.world.index_of(bfcore.EntityId.from_raw(id_or_slot)) is .Some(s) {
+        .Some(s)
+    } else if id_or_slot < battle.world.capacity() && battle.world.is_live_at(id_or_slot) {
+        .Some(id_or_slot)
+    } else {
+        .None
+    }
+    let .Some(slot) = resolved else {
+        return EntityInspect {
+            entity_raw: id_or_slot, alive: false, archetype: "", faction: ""
+            pos_x: 0.0, pos_y: 0.0, pos_z: 0.0, yaw: 0.0
+            health: 0.0, max_health: 0.0, armor_front: 0.0, armor_side: 0.0, armor_rear: 0.0, armor_top: 0.0
+            weapon: "", cooldown: 0, order: "None", squad: bfsim.NO_SQUAD, cover_pct: 0
+            nearest_hostile_exposure: "None"
+        }
+    }
+    let def = battle.registry.archetype(battle.world.archetype[slot])
+    let arm = battle.registry.armor(def.armor)
+    let weap = if def.weapon is .Some(wid) { battle.registry.weapon_names[wid.index.to_u64()].clone() } else { "none" }
+    let cover = battle.terrain.cover[battle.terrain.index_at(battle.world.ground_position(slot))].to_u32()
+    EntityInspect {
+        entity_raw: battle.world.id_at(slot).raw()
+        alive: true
+        archetype: battle.registry.archetype_names[battle.world.archetype[slot].to_u64()].clone()
+        faction: battle.registry.faction_names[battle.world.faction[slot].to_u64()].clone()
+        pos_x: battle.world.pos_x[slot].to_f64()
+        pos_y: battle.world.pos_y[slot].to_f64()
+        pos_z: battle.world.pos_z[slot].to_f64()
+        yaw: battle.world.yaw[slot].to_f64()
+        health: battle.world.health[slot].to_f64()
+        max_health: def.max_health.to_f64()
+        armor_front: arm.front.to_f64()
+        armor_side: arm.side.to_f64()
+        armor_rear: arm.rear.to_f64()
+        armor_top: arm.top.to_f64()
+        weapon: weap
+        cooldown: battle.world.cooldown[slot]
+        order: order_str(battle.world.order[slot])
+        squad: battle.world.squad[slot]
+        cover_pct: cover
+        nearest_hostile_exposure: nearest_hostile_exposure(battle, slot)
+    }
+}

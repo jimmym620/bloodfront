@@ -1,0 +1,117 @@
+namespace bfground
+
+// Per-alliance Fog of War & shared vision grid (`Unexplored` / `Explored` / `Visible`).
+// General-purpose for any RTS/4X game: updates from all allied units' `sight_range`,
+// gates enemy visibility for HUD/renderers, and enforces spotter vision for indirect fire.
+
+pub const VIS_UNEXPLORED: u8 = 0u8
+pub const VIS_EXPLORED: u8 = 1u8
+pub const VIS_VISIBLE: u8 = 2u8
+
+/// Per-alliance visibility grids matching the terrain dimensions (`width * depth`).
+pub struct VisionMap {
+    pub width: u64
+    pub depth: u64
+    pub alliances: u64
+    /// `alliances * width * depth` bytes storing `VIS_UNEXPLORED`, `VIS_EXPLORED`, or `VIS_VISIBLE`.
+    pub cells: Vec<u8>
+}
+
+pub fn VisionMap.new(terrain: Terrain, registry: bfsim.Registry) -> VisionMap {
+    let max_a: u64 = 1
+    for f in registry.factions {
+        max_a = std.num.max(max_a, f.alliance.to_u64() + 1)
+    }
+    VisionMap {
+        width: terrain.width
+        depth: terrain.depth
+        alliances: max_a
+        cells: Vec.filled(max_a * terrain.width * terrain.depth, VIS_UNEXPLORED)
+    }
+}
+
+priv fn VisionMap.plane_offset(v: VisionMap, alliance: u32) -> Option<u64> {
+    let a = alliance.to_u64()
+    if a < v.alliances { .Some(a * v.width * v.depth) } else { .None }
+}
+
+/// Returns visibility state (`VIS_UNEXPLORED`, `VIS_EXPLORED`, or `VIS_VISIBLE`) of cell `(ix, iz)`.
+pub fn VisionMap.state_at_cell(v: VisionMap, alliance: u32, ix: u64, iz: u64) -> u8 {
+    let .Some(base) = v.plane_offset(alliance) else { return VIS_UNEXPLORED }
+    if ix >= v.width || iz >= v.depth { return VIS_UNEXPLORED }
+    v.cells[base + iz * v.width + ix]
+}
+
+/// Returns visibility state of world point `p` for `alliance`.
+pub fn VisionMap.state_at(v: VisionMap, terrain: Terrain, alliance: u32, p: bfcore.Vec2) -> u8 {
+    let c = terrain.cell_at(p)
+    v.state_at_cell(alliance, c.0, c.1)
+}
+
+pub fn VisionMap.is_visible(v: VisionMap, terrain: Terrain, alliance: u32, p: bfcore.Vec2) -> bool {
+    v.state_at(terrain, alliance, p) == VIS_VISIBLE
+}
+
+/// Downgrades all `VIS_VISIBLE` cells to `VIS_EXPLORED` and stamps fresh shared sight circles
+/// for every live unit (and completed structure) belonging to each alliance.
+pub fn VisionMap.refresh(mut v: VisionMap, terrain: Terrain, registry: bfsim.Registry, world: bfsim.World, rts: bfsim.RtsState) {
+    // 1. Decay currently visible cells to explored shroud.
+    for i in 0..v.cells.len() {
+        if v.cells[i] == VIS_VISIBLE {
+            v.cells[i] = VIS_EXPLORED
+        }
+    }
+
+    // 2. Reveal sight circles around live units.
+    for i in 0..world.capacity() {
+        if !world.is_live_at(i) { continue }
+        let fac = world.faction[i]
+        if fac.to_u64() >= registry.factions.len() { continue }
+        let alliance = registry.factions[fac.to_u64()].alliance
+        let def = registry.archetype(world.archetype[i])
+        if def.sight_range <= 0.0 { continue }
+        v.reveal_circle(terrain, alliance, world.ground_position(i), def.sight_range)
+    }
+
+    // 3. Reveal modest base vision around friendly structures.
+    for s in rts.structures {
+        if !s.alive || s.faction.to_u64() >= registry.factions.len() { continue }
+        let alliance = registry.factions[s.faction.to_u64()].alliance
+        let radius = rts.structure_defs[s.def.to_u64()].radius + 22.0
+        v.reveal_circle(terrain, alliance, s.pos, radius)
+    }
+}
+
+priv fn VisionMap.reveal_circle(mut v: VisionMap, terrain: Terrain, alliance: u32, center: bfcore.Vec2, range: f32) {
+    let .Some(base) = v.plane_offset(alliance) else { return }
+    let r2 = range * range
+    let z_span = grid_span(center.y - terrain.origin.y, range, terrain.cell, v.depth)
+    for iz in z_span.0..z_span.1 {
+        let dz = terrain.world_z(iz) - center.y
+        // Each row of a circle is one run of cells, so solve its ends once and fill between.
+        let half = std.f32.max(0.0, r2 - dz * dz).sqrt()
+        let x_span = grid_span(center.x - terrain.origin.x, half, terrain.cell, v.width)
+        let row = base + iz * v.width
+        for ix in x_span.0..x_span.1 {
+            v.cells[row + ix] = VIS_VISIBLE
+        }
+    }
+}
+
+/// Grid points (as a half-open index range within `0..count`) no further than `half` metres
+/// from `centre`, both measured from the grid's first point.
+priv fn grid_span(centre: f32, half: f32, cell: f32, count: u64) -> (u64, u64) {
+    let last = (count - 1).to_f32()
+    let lo = std.f32.max(0.0, ((centre - half) / cell).ceil())
+    let hi = std.f32.min(last, ((centre + half) / cell).floor())
+    if lo <= hi { (lo.to_u64(), hi.to_u64() + 1) } else { (0u64, 0u64) }
+}
+
+/// Folds explored & visible Fog of War state into `seed`.
+pub fn VisionMap.hash(v: VisionMap, seed: u64) -> u64 {
+    let h = bfcore.mix_u64(seed, v.cells.len())
+    for c in v.cells {
+        h = bfcore.mix_u64(h, c.to_u64())
+    }
+    h
+}

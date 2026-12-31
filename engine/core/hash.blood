@@ -1,0 +1,24 @@
+namespace bfcore
+
+/// FNV-1a 64-bit offset basis: the starting value of every state hash.
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+
+/// Folds the eight little-endian bytes of `value` into an FNV-1a hash.
+@overflow(wrap)
+pub fn mix_u64(hash: u64, value: u64) -> u64 {
+    let h = hash
+    for i in 0u64..8 {
+        h = (h ^ ((value >> (i * 8)) & 0xff)) * FNV_PRIME
+    }
+    h
+}
+
+/// Hashes the exact bit pattern, so `0.0` and `-0.0` differ.
+pub fn mix_f32(hash: u64, value: f32) -> u64 {
+    mix_u64(hash, value.to_bits().to_u64())
+}
+
+pub fn mix_bool(hash: u64, value: bool) -> u64 {
+    mix_u64(hash, if value { 1 } else { 0 })
+}
