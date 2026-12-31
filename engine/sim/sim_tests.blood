@@ -1,0 +1,100 @@
+namespace bfsim
+
+priv fn stepped(seed: u64, ticks: u64) -> SimWorld {
+    let w = SimWorld.new(seed)
+    for _ in 0..ticks {
+        w.step()
+    }
+    w
+}
+
+test "same seed replays to identical hash and positions" {
+    let a = stepped(42, 300)
+    let b = stepped(42, 300)
+    assert a.tick == 300
+    assert a.state_hash() == b.state_hash()
+    for i in 0..a.unit_count() {
+        assert a.pos_x[i] == b.pos_x[i]
+        assert a.pos_y[i] == b.pos_y[i]
+        assert a.pos_z[i] == b.pos_z[i]
+        assert a.yaw[i] == b.yaw[i]
+    }
+    assert stepped(43, 300).state_hash() != a.state_hash()
+}
+
+test "ridge crests stand above the valley and saddles lower them" {
+    for seed in 0u64..8 {
+        let w = SimWorld.new(seed)
+        let valley = w.terrain.sample_height(0.0, 0.0)
+        let west = w.terrain.sample_height(0.0 - RIDGE_X, 0.0)
+        let east = w.terrain.sample_height(RIDGE_X, 0.0)
+        assert valley < 1.0
+        assert west > 10.0 && west < 12.5
+        assert east > 10.0 && east < 12.5
+        assert w.terrain.sample_height(RIDGE_X, SADDLE_Z) < east - 4.0
+        assert w.terrain.sample_height(1000.0, -1000.0) == w.terrain.sample_height(WORLD_HALF, 0.0 - WORLD_HALF)
+    }
+}
+
+test "bilinear sampling hits grid samples exactly" {
+    let t = SimWorld.new(5).terrain
+    assert t.heights.len() == GRID_SIZE * GRID_SIZE
+    for iz in 0..GRID_SIZE {
+        for ix in 0..GRID_SIZE {
+            assert t.sample_height(grid_coord(ix), grid_coord(iz)) == t.heights[iz * GRID_SIZE + ix]
+        }
+    }
+}
+
+test "units stay in bounds, grounded and patrolling" {
+    let w = SimWorld.new(1234)
+    assert w.unit_count() == UNIT_COUNT
+    let legs: Vec<u64> = Vec.filled(UNIT_COUNT, 0)
+    for _ in 0..6000 {
+        let before = w.waypoint.clone()
+        let yaw_before = w.yaw.clone()
+        w.step()
+        for i in 0..w.unit_count() {
+            if w.waypoint[i] != before[i] { legs[i] += 1 }
+            assert w.pos_x[i].abs() <= PATROL_LIMIT && w.pos_z[i].abs() <= PATROL_LIMIT
+            assert w.pos_y[i] == w.terrain.sample_height(w.pos_x[i], w.pos_z[i])
+            assert bfcore.wrap_angle(w.yaw[i] - yaw_before[i]).abs() < 0.101
+        }
+    }
+    // 200 simulated seconds: every unit completes at least one whole patrol loop.
+    for i in 0..w.unit_count() {
+        assert legs[i] >= 4
+    }
+}
+
+test "wasm handle lifecycle" {
+    let handle = bf_create(9)
+    assert handle != 0
+    assert bf_grid_size() == 64
+    assert bf_cell_size() == 2.0
+    assert bf_unit_count(handle) == 24
+    let hash = bf_step(handle, 10)
+    assert hash != 0
+    assert bf_state_hash(handle) == hash
+    assert bf_tick(handle) == 10
+    assert hash == stepped(9, 10).state_hash()
+
+    let heights: Vec<f32> = Vec.filled(4096, -1.0)
+    assert bf_write_heights(handle, mut heights.items.slice_mut(0, 4096)) == 4096
+    assert heights[0] >= 0.0 && heights[4095] >= 0.0
+    let instances: Vec<f32> = Vec.filled(24 * INSTANCE_STRIDE, -1.0)
+    assert bf_write_instances(handle, mut instances.items.slice_mut(0, 192)) == 24
+    assert instances[7] == 0.0 && instances[15] == 1.0
+    assert instances[191] == 3.0
+    assert bf_write_heights(handle, mut heights.items.slice_mut(0, 4095)) == 0
+    assert bf_write_instances(handle, mut instances.items.slice_mut(0, 191)) == 0
+
+    assert bf_destroy(handle) == 1
+    assert bf_destroy(handle) == 0
+    assert bf_step(handle, 1) == 0
+    assert bf_tick(handle) == 0
+    assert bf_unit_count(handle) == 0
+    assert bf_state_hash(handle) == 0
+    assert bf_write_heights(handle, mut heights.items.slice_mut(0, 4096)) == 0
+    assert bf_destroy(0) == 0
+}

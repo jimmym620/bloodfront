@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bloodfront // Phase 0 Spike</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="viewport" aria-label="Bloodfront 3D Tactical Viewport"></canvas>
+
+    <div id="hud" class="hud" aria-live="polite">
+      <section class="panel panel-telemetry">
+        <header class="badge-row">
+          <div class="title-badge">
+            <span class="title-accent"></span>
+            <span class="title-text">BLOODFRONT // PHASE 0 SPIKE</span>
+          </div>
+          <span id="status-pill" class="status-pill status-live">
+            <span class="status-dot"></span>
+            <span id="status-label">LIVE</span>
+          </span>
+        </header>
+
+        <dl class="telemetry-grid">
+          <div class="telemetry-cell">
+            <dt>TICK</dt>
+            <dd id="tel-tick">0</dd>
+          </div>
+          <div class="telemetry-cell">
+            <dt>UNITS</dt>
+            <dd id="tel-units">0</dd>
+          </div>
+          <div class="telemetry-cell">
+            <dt>FPS</dt>
+            <dd id="tel-fps">--</dd>
+          </div>
+          <div class="telemetry-cell telemetry-hash">
+            <dt>STATE HASH</dt>
+            <dd id="tel-hash">0000000000000000</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="panel panel-controls" aria-label="Simulation Controls">
+        <button id="btn-play" class="ctrl-btn ctrl-btn-primary" type="button" title="Toggle Play/Pause (Space)">
+          <span id="btn-play-label">PAUSE</span>
+          <kbd>Space</kbd>
+        </button>
+        <button id="btn-step" class="ctrl-btn" type="button" title="Advance 1 Tick (.)">
+          <span>STEP +1</span>
+          <kbd>.</kbd>
+        </button>
+        <button id="btn-reset-sim" class="ctrl-btn" type="button" title="Reset Simulation (Shift+R)">
+          <span>RESET SIM</span>
+          <kbd>⇧R</kbd>
+        </button>
+        <button id="btn-grid" class="ctrl-btn" type="button" title="Cycle Contour / Wireframe / Clean (G)">
+          <span id="btn-grid-label">CONTOURS</span>
+          <kbd>G</kbd>
+        </button>
+      </section>
+
+      <footer class="panel panel-hints">
+        <span><kbd>WASD</kbd> / <kbd>MMB</kbd> Pan</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>RMB</kbd> / <kbd>Q</kbd><kbd>E</kbd> Orbit</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>Scroll</kbd> Zoom</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>R</kbd> Reset Cam</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>Space</kbd> Pause</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>.</kbd> Step</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>⇧R</kbd> Reset Sim</span>
+        <span class="hint-sep">·</span>
+        <span><kbd>G</kbd> Grid</span>
+      </footer>
+    </div>
+
+    <div id="error-banner" class="error-overlay hidden" role="alert">
+      <div class="error-card">
+        <div class="error-header">
+          <span class="error-tag">SYSTEM FAULT</span>
+          <h1 id="error-title">Initialization Failed</h1>
+        </div>
+        <p id="error-message" class="error-message"></p>
+        <pre id="error-detail" class="error-detail hidden"></pre>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -17,6 +17,15 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Module DAG, simulation & rendering architecture, `OrbitalTheater` contract, and multi-provider/T3 Code integration design.
 - [AGENTS.md](AGENTS.md) — Working rules, invariants, and multi-provider agent workflow for this repository.
 
+## Quick Start
+
+```sh
+./scripts/setup.sh          # Verifies Blood 0.0.28 + wasm-ld
+blood test                  # Runs deterministic CPU tests
+./scripts/build-wasm.sh     # Builds hosts/web/public/bloodfront_sim.wasm (~19 KB gzipped)
+cd hosts/web && bun install && bun run dev
+```
+
 ## Status
 
-**Phase 0 (Setup & Spike)** — Repository initialized; toolchain pinning and Blood → `wasm32` → WebGPU spike up next. See [PLAN.md](PLAN.md).
+**Phase 0 Complete** — Blood `0.0.28` → `wasm32-unknown` → WebGPU 3D ridge terrain + instanced Blue/Red units verified live at 144 FPS with byte-identical native/WASM state hashes. Up next: **Phase 1 (Defilade Ground Simulation Core)**. See [PLAN.md](PLAN.md).

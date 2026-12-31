@@ -1,7 +1,7 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** Phase 0 (Toolchain & Vertical Spike)
-> **Target Blood Toolchain:** Pin explicitly in `scripts/BLOOD_VERSION` / `scripts/BLOOD_SHA` (latest observed release at init: `v0.0.28`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
+> **Current Phase:** Phase 1 (Pure Ground Simulation Core — "Defilade Core") *(Phase 0 Complete)*
+> **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
 
@@ -13,17 +13,17 @@
 
 ---
 
-## Phase 0 — Toolchain & Vertical Spike (1–2 days)
+## Phase 0 — Toolchain & Vertical Spike ✅
 
 **Goal:** Prove the entire Blood → `wasm32-unknown` → browser WebGPU + headless `blood test` loop before building game systems.
 
 ### Deliverables
-- [ ] Pin Blood toolchain version + setup script (`scripts/setup.sh`, `scripts/BLOOD_VERSION`) for `macos-arm64` (and `linux-x64` / WSL2 compatibility).
-- [ ] Verify local `wasm-ld` / LLVM toolchain (`brew install llvm lld` on macOS).
-- [ ] Minimal workspace (`workspace.blood`) with `engine/core`, `engine/sim`, and `hosts/web`.
-- [ ] Tiny Blood sim stepping a handful of entities on a procedural ridge heightmap, compiled to `wasm32-unknown` (`--emit cdylib`).
-- [ ] Thin TypeScript + WebGPU host in `hosts/web/` reading instance/terrain buffers from WASM memory and rendering a 3D heightmap + instanced boxes with basic orbit/pan camera.
-- [ ] One passing `blood test` verifying deterministic tick output on CPU.
+- [x] Pin Blood toolchain version + setup script (`scripts/setup.sh`, `scripts/BLOOD_VERSION`) for `macos-arm64` (and `linux-x64` / WSL2 compatibility).
+- [x] Verify local `wasm-ld` / LLVM toolchain (`brew install llvm lld` on macOS).
+- [x] Minimal workspace (`workspace.blood`) with `engine/core`, `engine/sim`, and `hosts/web`.
+- [x] Tiny Blood sim stepping a handful of entities on a procedural ridge heightmap, compiled to `wasm32-unknown` (`--emit cdylib`).
+- [x] Thin TypeScript + WebGPU host in `hosts/web/` reading instance/terrain buffers from WASM memory and rendering a 3D heightmap + instanced boxes with basic orbit/pan camera.
+- [x] One passing `blood test` verifying deterministic tick output on CPU.
 
 ### Exit Gate
 - Browser renders a 3D heightmap + moving instanced units driven live by Blood WASM over WebGPU.

@@ -1,0 +1,33 @@
+namespace bfcore
+
+test "rng matches the splitmix64 reference and repeats per seed" {
+    let r = Rng.new(0)
+    assert r.next_u64() == 0xe220_a839_7b1d_cdaf
+    let a = Rng.new(7)
+    let b = Rng.new(7)
+    for _ in 0..1000 {
+        let x = a.range_f32(-2.0, 3.0)
+        assert x == b.range_f32(-2.0, 3.0)
+        assert x >= -2.0 && x < 3.0
+    }
+}
+
+test "hash is order sensitive" {
+    assert mix_u64(mix_u64(FNV_OFFSET, 1), 2) != mix_u64(mix_u64(FNV_OFFSET, 2), 1)
+    assert mix_f32(FNV_OFFSET, 0.0) != mix_f32(FNV_OFFSET, -0.0)
+}
+
+test "turning takes the short way and never overshoots" {
+    assert turn_toward(0.0, 1.0, 0.25) == 0.25
+    assert turn_toward(0.0, 0.1, 0.25) == 0.1
+    let across = turn_toward(3.0, -3.0, 0.1)
+    assert across > 3.0 && across < std.f32.PI
+}
+
+test "vector math" {
+    let v = Vec2 { x: 3.0, y: 4.0 }
+    assert v.len() == 5.0
+    assert v.sub(v).len() == 0.0
+    let w = Vec3 { x: 1.0, y: 2.0, z: 2.0 }
+    assert w.len() == 3.0
+}

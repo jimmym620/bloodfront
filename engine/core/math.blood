@@ -1,0 +1,42 @@
+namespace bfcore
+
+/// Ground-plane or 2D vector. In the world, `y` of a ground `Vec2` maps to world Z.
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn Vec2.scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+pub fn Vec2.len(a: Vec2) -> f32 { (a.x * a.x + a.y * a.y).sqrt() }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.len(a: Vec3) -> f32 { a.dot(a).sqrt() }
+
+/// Wraps an angle in radians into `[-PI, PI)`.
+pub fn wrap_angle(a: f32) -> f32 {
+    // In-range angles pass through untouched: the round trip through `+ PI` loses bits.
+    if a >= 0.0 - std.f32.PI && a < std.f32.PI {
+        a
+    } else {
+        std.f32.rem_euclid(a + std.f32.PI, std.f32.TAU) - std.f32.PI
+    }
+}
+
+/// Rotates `yaw` toward `target` along the short way, by at most `max_delta` radians.
+pub fn turn_toward(yaw: f32, target: f32, max_delta: f32) -> f32 {
+    let diff = wrap_angle(target - yaw)
+    wrap_angle(yaw + std.f32.clamp(diff, 0.0 - max_delta, max_delta))
+}

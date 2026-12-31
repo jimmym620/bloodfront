@@ -1,0 +1,138 @@
+namespace bfsim
+
+pub const DT: f32 = 1.0 / 30.0
+pub const UNITS_PER_TEAM: u64 = 12
+pub const UNIT_COUNT: u64 = UNITS_PER_TEAM * 2
+/// Units never leave `[-PATROL_LIMIT, PATROL_LIMIT]` on X or Z.
+pub const PATROL_LIMIT: f32 = 60.0
+
+const TEAM_BLUE: u8 = 0
+const TEAM_RED: u8 = 1
+const KIND_TANK: u8 = 0
+const KIND_SQUAD: u8 = 1
+
+const WAYPOINTS: u64 = 4
+const ARRIVE_RADIUS: f32 = 2.5
+const TANK_SPEED: f32 = 4.5
+const TANK_TURN_RATE: f32 = 1.4
+const SQUAD_SPEED: f32 = 2.6
+const SQUAD_TURN_RATE: f32 = 3.0
+
+/// Whole simulation state: terrain plus parallel per-unit columns.
+pub struct SimWorld {
+    pub tick: u64
+    pub terrain: Terrain
+    pub pos_x: Vec<f32>
+    /// Terrain height under the unit.
+    pub pos_y: Vec<f32>
+    pub pos_z: Vec<f32>
+    /// Radians about +Y; 0 faces +Z, forward is `(sin yaw, 0, cos yaw)`.
+    pub yaw: Vec<f32>
+    pub team: Vec<u8>
+    pub kind: Vec<u8>
+    /// Index (0..`WAYPOINTS`) of the waypoint each unit is heading for.
+    pub waypoint: Vec<u64>
+    /// `WAYPOINTS` ground points per unit; `Vec2.y` is world Z.
+    priv routes: Vec<bfcore.Vec2>
+}
+
+pub fn SimWorld.unit_count(w: SimWorld) -> u64 { w.pos_x.len() }
+
+priv fn clamp_to_field(v: f32) -> f32 {
+    std.f32.clamp(v, 0.0 - PATROL_LIMIT, PATROL_LIMIT)
+}
+
+priv fn yaw_to(from: bfcore.Vec2, to: bfcore.Vec2) -> f32 {
+    let d = to.sub(from)
+    std.f32.atan2(d.x, d.y)
+}
+
+/// Patrol loop for one lane: reverse slope, crest approach, valley flank, then back up.
+/// `side` is -1 for the west (Blue) ridge and +1 for the east (Red) ridge.
+priv fn push_route(mut routes: Vec<bfcore.Vec2>, mut rng: bfcore.Rng, side: f32, lane_z: f32) {
+    let xs: [f32; 4] = [RIDGE_X + 8.0, RIDGE_X - 2.0, 8.0, RIDGE_X - 8.0]
+    let zs: [f32; 4] = [0.0, 5.0, 10.0, -6.0]
+    for i in 0..WAYPOINTS {
+        let x = side * (xs[i] + rng.range_f32(-2.5, 2.5))
+        let z = lane_z + zs[i] + rng.range_f32(-2.5, 2.5)
+        routes.push(bfcore.Vec2 { x: clamp_to_field(x), y: clamp_to_field(z) })
+    }
+}
+
+pub fn SimWorld.new(seed: u64) -> SimWorld {
+    let rng = bfcore.Rng.new(seed)
+    let w = SimWorld {
+        tick: 0
+        terrain: Terrain.generate(mut rng)
+        pos_x: []
+        pos_y: []
+        pos_z: []
+        yaw: []
+        team: []
+        kind: []
+        waypoint: []
+        routes: []
+    }
+    for i in 0..UNIT_COUNT {
+        let team = if i < UNITS_PER_TEAM { TEAM_BLUE } else { TEAM_RED }
+        let side: f32 = if team == TEAM_BLUE { -1.0 } else { 1.0 }
+        let slot = i % UNITS_PER_TEAM
+        let lane_z = slot.to_f64().to_f32() * 8.0 - 44.0
+        let route_at = w.routes.len()
+        push_route(mut w.routes, mut rng, side, lane_z)
+        let start = rng.next_u64() % WAYPOINTS
+        let next = (start + 1) % WAYPOINTS
+        let here = w.routes[route_at + start]
+        w.pos_x.push(here.x)
+        w.pos_y.push(w.terrain.sample_height(here.x, here.y))
+        w.pos_z.push(here.y)
+        w.yaw.push(yaw_to(here, w.routes[route_at + next]))
+        w.team.push(team)
+        w.kind.push(if slot % 2 == 0 { KIND_TANK } else { KIND_SQUAD })
+        w.waypoint.push(next)
+    }
+    w
+}
+
+/// Advances the world by one fixed `DT` tick.
+pub fn SimWorld.step(mut w: SimWorld) {
+    for i in 0..w.unit_count() {
+        let tank = w.kind[i] == KIND_TANK
+        let speed = if tank { TANK_SPEED } else { SQUAD_SPEED }
+        let turn_rate = if tank { TANK_TURN_RATE } else { SQUAD_TURN_RATE }
+        let here = bfcore.Vec2 { x: w.pos_x[i], y: w.pos_z[i] }
+        let goal = w.routes[i * WAYPOINTS + w.waypoint[i]]
+        if goal.sub(here).len() <= ARRIVE_RADIUS {
+            w.waypoint[i] = (w.waypoint[i] + 1) % WAYPOINTS
+        }
+        let target = w.routes[i * WAYPOINTS + w.waypoint[i]]
+        let desired = yaw_to(here, target)
+        let yaw = bfcore.turn_toward(w.yaw[i], desired, turn_rate * DT)
+        // Slow to a pivot while the goal is off the nose, so turns never orbit a waypoint.
+        let facing = std.f32.max(0.0, bfcore.wrap_angle(desired - yaw).cos())
+        let travel = speed * facing * facing * DT
+        let x = clamp_to_field(here.x + yaw.sin() * travel)
+        let z = clamp_to_field(here.y + yaw.cos() * travel)
+        w.yaw[i] = yaw
+        w.pos_x[i] = x
+        w.pos_z[i] = z
+        w.pos_y[i] = w.terrain.sample_height(x, z)
+    }
+    w.tick += 1
+}
+
+/// FNV-1a over everything that can change or differ between runs: tick, terrain and units.
+pub fn SimWorld.state_hash(w: SimWorld) -> u64 {
+    let h = bfcore.mix_u64(bfcore.FNV_OFFSET, w.tick)
+    for height in w.terrain.heights {
+        h = bfcore.mix_f32(h, height)
+    }
+    for i in 0..w.unit_count() {
+        h = bfcore.mix_f32(h, w.pos_x[i])
+        h = bfcore.mix_f32(h, w.pos_y[i])
+        h = bfcore.mix_f32(h, w.pos_z[i])
+        h = bfcore.mix_f32(h, w.yaw[i])
+        h = bfcore.mix_u64(h, w.waypoint[i])
+    }
+    h
+}
