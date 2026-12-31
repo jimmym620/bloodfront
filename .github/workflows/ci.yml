@@ -7,38 +7,82 @@ on:
 
 jobs:
   verify:
+    # Apple silicon: the archive below is the macos-arm64 build.
     runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
+      BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check Module DAG & Purity Gate
+      - name: Check module DAG and purity gate
         run: ./scripts/dag.sh
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install Blood toolchain (pinned)
-        run: |
-          BLOOD_VER="$(cat scripts/BLOOD_VERSION | tr -d '[:space:]')"
-          echo "Blood version pinned: $BLOOD_VER"
-          if ! command -v blood >/dev/null 2>&1; then
-            echo "Note: install Blood $BLOOD_VER in runner image or via setup step"
-          fi
-        continue-on-error: true
+      - name: Read pinned Blood version
+        id: blood
+        run: echo "version=$(tr -d '[:space:]' < scripts/BLOOD_VERSION)" >> "$GITHUB_OUTPUT"
 
-      - name: Blood check, lint, tests, verify & WASM build
-        if: ${{ hashFiles('/Users/runner/.blood/bin/blood') != '' }}
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood check
-          blood lint
-          blood test
-          ./bloodfront verify examples/defilade_fixture --json
-          ./bloodfront verify examples/skirmish_demo --json
-          ./scripts/build-wasm.sh examples/skirmish_demo
+      # The archive is cached rather than ~/.blood: the installer checks its SHA-256 and
+      # unpacks the std store with the exact file times Blood expects.
+      - name: Cache Blood archive
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blood-dist
+          key: blood-${{ steps.blood.outputs.version }}-macos-arm64
 
-      - name: Build hosts/web
+      - name: Download Blood
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          mkdir -p ~/blood-dist
+          cd ~/blood-dist
+          base="${BLOOD_DOWNLOAD_URL:-$BLOOD_REPO_URL/v$VERSION}"
+          curl -fsSL --retry 3 -O "$base/blood-$VERSION-macos-arm64.tar.gz"
+          curl -fsSL --retry 3 -O "$base/SHA256SUMS.txt"
+          curl -fsSL --retry 3 -o install.sh "$BLOOD_INSTALLER_URL/v$VERSION/tools/install/install.sh"
+
+      - name: Install Blood
+        env:
+          VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          sh ~/blood-dist/install.sh --version "$VERSION" \
+            --archive ~/blood-dist/blood-"$VERSION"-macos-arm64.tar.gz \
+            --checksums ~/blood-dist/SHA256SUMS.txt
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install clang and wasm-ld
+        run: brew install llvm lld
+
+      - name: Check toolchain
+        run: ./scripts/setup.sh
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood test
+        run: blood test
+
+      - name: Verify defilade_fixture
+        run: ./bloodfront verify examples/defilade_fixture --json
+
+      - name: Verify skirmish_demo
+        run: ./bloodfront verify examples/skirmish_demo --json
+
+      - name: Build and smoke-test WASM
+        run: ./scripts/build-wasm.sh examples/skirmish_demo
+
+      - name: Test and build hosts/web
         working-directory: hosts/web
         run: |
           bun install --frozen-lockfile
+          bun test
           bun run build

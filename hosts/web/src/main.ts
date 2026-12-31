@@ -1,22 +1,35 @@
+import { AssetManager } from './assets';
 import { WebAudioRuntime } from './audio';
 import { DevBridgeClient } from './bridge';
 import { TacticalCamera } from './camera';
 import { parseGlbPbrAsset } from './gltf_pbr';
 import { TacticalHud } from './hud';
-import { LockstepClient } from './net';
-import { VisualParticleSystem } from './particles';
+import { type InputAction, InputActionMap } from './input';
+import { type CommittedNetCommand, LockstepClient, type NetCommand } from './net';
+import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
-import { type AbilitySlotHud, type HudSnapshot, WasmSim, formatStateHash } from './wasm';
+import {
+  type AbilitySlotHud,
+  type HudSnapshot,
+  SPECTATOR_FACTION,
+  VFX_STRIDE_FLOATS,
+  WasmSim,
+  formatStateHash,
+} from './wasm';
 
 const SIM_HZ = 30;
 const SIM_DT = 1 / SIM_HZ;
 const MAX_SUBSTEPS_PER_FRAME = 6;
+const LOCKSTEP_TURN_TICKS = 6;
+const HASH_REFRESH_INTERVAL_TICKS = 15;
 const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
 const GRID_MODE_LABELS: Record<GridMode, string> = {
   0: 'CONTOURS',
   1: 'WIREFRAME',
   2: 'CLEAN',
 };
+const ABILITY_ACTIONS: readonly InputAction[] = ['ability1', 'ability2', 'ability3', 'ability4'];
+const STANCE_LABELS = ['AGGRESSIVE', 'DEFENSIVE', 'HOLD FIRE'] as const;
 
 function requireElement<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -63,6 +76,11 @@ async function boot(): Promise<void> {
   const btnGridLabel = requireElement<HTMLElement>('btn-grid-label');
   const btnLos = requireElement<HTMLButtonElement>('btn-los');
   const btnOrders = requireElement<HTMLButtonElement>('btn-orders');
+  const btnFow = requireElement<HTMLButtonElement>('btn-fow');
+  const btnPerf = requireElement<HTMLButtonElement>('btn-perf');
+  const btnSave = requireElement<HTMLButtonElement>('btn-save');
+  const btnLoadSnap = requireElement<HTMLButtonElement>('btn-load-snap');
+  const inputLoadSnap = requireElement<HTMLInputElement>('input-load-snap');
   const btnAudio = requireElement<HTMLButtonElement>('btn-audio');
   const btnAudioLabel = requireElement<HTMLElement>('btn-audio-label');
 
@@ -96,23 +114,53 @@ async function boot(): Promise<void> {
     return;
   }
 
-  const camera = new TacticalCamera(canvas);
+  const inputMap = new InputActionMap();
+  const camera = new TacticalCamera(canvas, inputMap);
   const audio = new WebAudioRuntime();
   const particles = new VisualParticleSystem();
+  const assets = new AssetManager({
+    gpuDevice: renderer.getDevice?.() ?? null,
+    audioContext: () => audio.getAudioContext(),
+  });
 
   let paused = false;
   let speedIdx = 1;
   let gridMode: GridMode = 0;
   let losEnabled = false;
   let ordersEnabled = true;
+  let fowEnabled = false;
+  let profilerVisible = false;
+  let currentFaction = 0;
   let attackMoveArmed = false;
   let armedAbility: AbilitySlotHud | null = null;
+  let armedBuildDefId: number | null = null;
   let lastHud: HudSnapshot | null = null;
   let lastHash = sim.stateHash();
+  let lastHashTick = Number(sim.tick());
   let terrainVersion = sim.terrainVersion();
+  let lastObstacleCount = sim.obstacleCount();
   let cachedHeights = sim.readHeights();
+  let cachedVisionBytes: Uint8Array | null = null;
   let losDirty = true;
+  let fowDirty = true;
   let hudDirty = true;
+  let lockstepNeedsInitialSubmit = false;
+  let combatIntensitySmooth = 0;
+  let lastFps = 0;
+  let smoothSimMs = 0;
+  let smoothRenderMs = 0;
+
+  // Auto-load custom `.glb` PBR unit meshes declared by the loaded Blood scenario (mesh codes 16 + i).
+  const loadCustomMeshes = async (): Promise<void> => {
+    const uris = sim.readCustomMeshUris();
+    if (uris.length === 0) return;
+    await Promise.all(
+      uris.map(async (uri, idx) => {
+        const mesh = await assets.acquireMesh(uri, 0, idx % 5);
+        await renderer.registerPbrAsset(16 + idx, mesh);
+      }),
+    );
+  };
 
   // Bilinear terrain height sampler for terrain-aware camera & ground raycasting.
   const sampleHeight = (wx: number, wz: number): number => {
@@ -141,16 +189,122 @@ async function boot(): Promise<void> {
   const clearArmedModes = (): void => {
     attackMoveArmed = false;
     armedAbility = null;
+    armedBuildDefId = null;
     hud.setModeBanner(null);
+    hudDirty = true;
+  };
+
+  const refreshObstacles = (): void => {
+    lastObstacleCount = sim.obstacleCount();
+    const obstacles = sim.readObstacles();
+    renderer.uploadObstacles(obstacles);
+    hud.bakeMinimapTerrain(
+      cachedHeights,
+      sim.gridWidth,
+      sim.gridDepth,
+      sim.originX,
+      sim.originZ,
+      sim.worldWidth,
+      sim.worldDepth,
+      obstacles,
+    );
+  };
+
+  const parseEntityIds = (ids?: string[]): bigint[] | null => {
+    if (ids === undefined) return null;
+    const out: bigint[] = [];
+    for (const raw of ids) {
+      try {
+        out.push(BigInt(raw));
+      } catch {
+        // ignore invalid entity id string
+      }
+    }
+    return out;
+  };
+
+  const applySimCommand = (cmd: NetCommand | CommittedNetCommand): void => {
+    const ids = parseEntityIds(cmd.entityIds);
+    const cmdFaction =
+      cmd.faction !== undefined
+        ? cmd.faction
+        : 'player' in cmd && typeof cmd.player === 'number' && cmd.player >= 0
+          ? cmd.player
+          : undefined;
+
+    if (cmd.kind === 'Move' && cmd.x !== undefined && cmd.z !== undefined) {
+      if (ids !== null) sim.orderMoveUnits(ids, cmd.x, cmd.z, false, cmd.yaw);
+      else sim.orderMove(cmd.x, cmd.z, false, cmd.yaw);
+    } else if (cmd.kind === 'AttackMove' && cmd.x !== undefined && cmd.z !== undefined) {
+      if (ids !== null) sim.orderMoveUnits(ids, cmd.x, cmd.z, true, cmd.yaw);
+      else sim.orderMove(cmd.x, cmd.z, true, cmd.yaw);
+    } else if (cmd.kind === 'Stop') {
+      if (ids !== null) sim.orderStopUnits(ids);
+      else sim.orderStop();
+    } else if (cmd.kind === 'SetFacing' && cmd.yaw !== undefined) {
+      if (ids !== null) sim.orderFacingUnits(ids, cmd.yaw);
+      else sim.orderFacing(cmd.yaw);
+    } else if (cmd.kind === 'FocusTarget' && cmd.target !== undefined) {
+      try {
+        const targetId = BigInt(cmd.target);
+        if (ids !== null) sim.orderFocusUnits(ids, targetId);
+        else sim.orderFocus(targetId);
+      } catch {
+        // ignore invalid entity id string
+      }
+    } else if (cmd.kind === 'CallSupport' && cmd.x !== undefined && cmd.z !== undefined) {
+      if (cmdFaction !== undefined) {
+        sim.callSupportFor(cmdFaction, cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
+      } else {
+        sim.callSupport(cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
+      }
+    } else if (cmd.kind === 'PlaceStructure' && cmd.x !== undefined && cmd.z !== undefined) {
+      const defId = Number(cmd.structureKind ?? 0);
+      if (cmdFaction !== undefined) sim.placeStructureFor(cmdFaction, defId, cmd.x, cmd.z);
+      else sim.placeStructure(defId, cmd.x, cmd.z);
+      refreshObstacles();
+    } else if (cmd.kind === 'QueueTrain') {
+      const structure = Number(cmd.structureKind ?? 0);
+      const recipe = Number(cmd.unitKind ?? 0);
+      if (cmdFaction !== undefined) sim.queueTrainFor(cmdFaction, structure, recipe);
+      else sim.queueTrain(structure, recipe);
+    } else if (cmd.kind === 'StartResearch') {
+      const tech = Number(cmd.techId ?? 0);
+      if (cmdFaction !== undefined) sim.startResearchFor(cmdFaction, tech);
+      else sim.startResearch(tech);
+    } else if (cmd.kind === 'SetStance') {
+      const stance = Number(cmd.stance ?? 0);
+      if (ids !== null) sim.setStanceUnits(ids, stance);
+      else sim.setStance(stance);
+    }
+  };
+
+  let lockstep: LockstepClient | null = null;
+
+  const dispatchCommand = (cmd: NetCommand): void => {
+    if (lockstep && lockstep.connected) {
+      const effectiveFaction =
+        cmd.faction ?? (currentFaction === SPECTATOR_FACTION ? Math.max(0, lockstep.player) : currentFaction);
+      const enriched: NetCommand = {
+        ...cmd,
+        entityIds: cmd.entityIds ?? sim.readSelectedIds().map((id) => id.toString()),
+        faction: effectiveFaction,
+      };
+      lockstep.queueCommand(enriched);
+    } else {
+      applySimCommand(cmd);
+    }
     hudDirty = true;
   };
 
   const hud = new TacticalHud({
     onSelectFaction: (factionIndex) => {
       audio.unlock(sim);
+      currentFaction = factionIndex;
       sim.setPlayerFaction(factionIndex);
       clearArmedModes();
       losDirty = true;
+      fowDirty = true;
       hudDirty = true;
     },
     onArmAbility: (slot) => {
@@ -160,6 +314,7 @@ async function boot(): Promise<void> {
         return;
       }
       attackMoveArmed = false;
+      armedBuildDefId = null;
       armedAbility = slot;
       hud.setModeBanner(`TARGETING ${slot.label} — LMB ON MAP TO LAUNCH · RMB/ESC CANCEL`);
       hudDirty = true;
@@ -167,6 +322,7 @@ async function boot(): Promise<void> {
     onActionAttackMove: () => {
       audio.unlock(sim);
       armedAbility = null;
+      armedBuildDefId = null;
       attackMoveArmed = !attackMoveArmed;
       hud.setModeBanner(
         attackMoveArmed ? 'ATTACK-MOVE ARMED — LMB/RMB ON MAP TO ADVANCE · ESC CANCEL' : null,
@@ -175,56 +331,53 @@ async function boot(): Promise<void> {
     },
     onActionStop: () => {
       audio.unlock(sim);
-      sim.orderStop();
+      dispatchCommand({ kind: 'Stop' });
       clearArmedModes();
     },
     onActionFocus: () => {
       audio.unlock(sim);
       focusOnSelection();
     },
+    onSetStance: (stance) => {
+      audio.unlock(sim);
+      dispatchCommand({ kind: 'SetStance', stance });
+      hud.showToast(`STANCE: ${STANCE_LABELS[stance]}`);
+    },
+    onArmBuildStructure: (defId) => {
+      audio.unlock(sim);
+      if (armedBuildDefId === defId) {
+        clearArmedModes();
+        return;
+      }
+      attackMoveArmed = false;
+      armedAbility = null;
+      armedBuildDefId = defId;
+      hud.setModeBanner('BUILD FACTORY ARMED — LMB ON TERRAIN TO PLACE · RMB/ESC CANCEL');
+      hudDirty = true;
+    },
+    onQueueTrain: (structureIndex, recipeIndex) => {
+      audio.unlock(sim);
+      dispatchCommand({ kind: 'QueueTrain', structureKind: structureIndex, unitKind: recipeIndex });
+    },
+    onStartResearch: (techIndex) => {
+      audio.unlock(sim);
+      dispatchCommand({ kind: 'StartResearch', techId: techIndex });
+    },
     onMinimapPan: (wx, wz) => {
       camera.focusWorld(wx, sampleHeight(wx, wz), wz);
     },
     onMinimapOrder: (wx, wz) => {
       audio.unlock(sim);
-      sim.orderMove(wx, wz, attackMoveArmed);
+      dispatchCommand({ kind: attackMoveArmed ? 'AttackMove' : 'Move', x: wx, z: wz });
       clearArmedModes();
     },
   });
-
-  const lockstep = LockstepClient.maybeConnect(1, {
-    onJoined: (player, seed) => {
-      sim.reset(BigInt(seed));
-      sim.setPlayerFaction(player);
-      syncTerrainFull(false);
-    },
-    onTurnCommit: (_turn, commands) => {
-      for (const cmd of commands) {
-        if (cmd.kind === 'Move' && cmd.x !== undefined && cmd.z !== undefined) {
-          sim.orderMove(cmd.x, cmd.z, false);
-        } else if (cmd.kind === 'AttackMove' && cmd.x !== undefined && cmd.z !== undefined) {
-          sim.orderMove(cmd.x, cmd.z, true);
-        } else if (cmd.kind === 'Stop') {
-          sim.orderStop();
-        } else if (cmd.kind === 'SetFacing' && cmd.yaw !== undefined) {
-          sim.orderFacing(cmd.yaw);
-        } else if (cmd.kind === 'CallSupport' && cmd.x !== undefined && cmd.z !== undefined) {
-          sim.callSupport(cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
-        }
-      }
-      hudDirty = true;
-    },
-    onDesync: (turn, hashes) => {
-      console.error('[Bloodfront Lockstep Desync]', turn, hashes);
-    },
-    onToast: (msg) => hud.showToast(msg),
-  });
-  void lockstep;
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
     cachedHeights = sim.readHeights();
     const stats = renderer.initTerrainChunks(sim, cachedHeights);
     terrainVersion = sim.terrainVersion();
+    lastObstacleCount = sim.obstacleCount();
     hud.bakeMinimapTerrain(
       cachedHeights,
       sim.gridWidth,
@@ -236,11 +389,31 @@ async function boot(): Promise<void> {
       sim.readObstacles(),
     );
     losDirty = true;
+    fowDirty = true;
     hudDirty = true;
     if (reframeCamera) {
       camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
     }
   };
+
+  lockstep = LockstepClient.maybeConnect(1, {
+    onJoined: (player, seed) => {
+      sim.reset(BigInt(seed));
+      currentFaction = player;
+      sim.setPlayerFaction(player);
+      lastHash = sim.stateHash();
+      lastHashTick = Number(sim.tick());
+      lockstepNeedsInitialSubmit = true;
+      syncTerrainFull(false);
+    },
+    onTurnCommit: () => {
+      // Buffered inside `lockstep` and consumed deterministically in `tickLoop` via `consumeTurn()`.
+    },
+    onDesync: (turn, hashes) => {
+      console.error('[Bloodfront Lockstep Desync]', turn, hashes);
+    },
+    onToast: (msg) => hud.showToast(msg),
+  });
 
   const syncHudControls = (): void => {
     statusPill.classList.toggle('status-live', !paused);
@@ -251,6 +424,8 @@ async function boot(): Promise<void> {
     btnGridLabel.textContent = GRID_MODE_LABELS[gridMode];
     btnLos.classList.toggle('active', losEnabled);
     btnOrders.classList.toggle('active', ordersEnabled);
+    btnFow.classList.toggle('active', fowEnabled);
+    btnPerf.classList.toggle('active', profilerVisible);
     btnAudioLabel.textContent = audio.isMuted() ? 'MUTED' : 'AUDIO';
     btnAudio.classList.toggle('active', !audio.isMuted());
   };
@@ -263,6 +438,10 @@ async function boot(): Promise<void> {
 
   const togglePause = (): void => {
     paused = !paused;
+    if (paused) {
+      lastHash = sim.stateHash();
+      lastHashTick = Number(sim.tick());
+    }
     syncHudControls();
   };
 
@@ -270,6 +449,7 @@ async function boot(): Promise<void> {
     audio.unlock(sim);
     paused = true;
     lastHash = sim.step(1);
+    lastHashTick = Number(sim.tick());
     if (sim.terrainVersion() !== terrainVersion) {
       terrainVersion = sim.terrainVersion();
       renderer.syncDirtyTerrainChunks(sim);
@@ -286,6 +466,7 @@ async function boot(): Promise<void> {
       );
     }
     losDirty = true;
+    fowDirty = true;
     hudDirty = true;
     syncHudControls();
     syncTelemetry(sim.unitCount());
@@ -294,8 +475,12 @@ async function boot(): Promise<void> {
   const resetSim = (): void => {
     audio.unlock(sim);
     sim.reset();
+    if (fowEnabled) {
+      sim.setFogOfWar(true);
+    }
     particles.clear();
     lastHash = sim.stateHash();
+    lastHashTick = Number(sim.tick());
     clearArmedModes();
     syncTerrainFull(false);
     syncTelemetry(sim.unitCount());
@@ -325,6 +510,67 @@ async function boot(): Promise<void> {
     syncHudControls();
   };
 
+  const toggleFogOfWar = (): void => {
+    fowEnabled = !fowEnabled;
+    sim.setFogOfWar(fowEnabled);
+    renderer.setFogOfWarEnabled(fowEnabled);
+    if (!fowEnabled) {
+      cachedVisionBytes = null;
+    }
+    fowDirty = true;
+    hudDirty = true;
+    syncHudControls();
+    hud.showToast(fowEnabled ? 'FOG OF WAR ENABLED' : 'FOG OF WAR DISABLED');
+  };
+
+  const toggleProfiler = (): void => {
+    profilerVisible = !profilerVisible;
+    hud.setProfilerVisible(profilerVisible);
+    syncHudControls();
+  };
+
+  const saveBinarySnapshot = (): void => {
+    const bytes = sim.saveSnapshot();
+    if (!bytes) {
+      hud.showToast('SNAPSHOT EXPORT UNAVAILABLE IN THIS WASM');
+      return;
+    }
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `bloodfront_tick_${sim.tick().toString()}.bfsnap`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const kb = Math.max(1, Math.round(bytes.byteLength / 1024));
+    hud.showToast(`SAVED SNAPSHOT (${kb} KB)`);
+  };
+
+  const restoreSnapshotBytes = (bytes: Uint8Array): void => {
+    const ok = sim.loadSnapshot(bytes);
+    if (!ok) {
+      hud.showToast('INVALID OR INCOMPATIBLE SNAPSHOT');
+      return;
+    }
+    particles.clear();
+    clearArmedModes();
+    lastHash = sim.stateHash();
+    lastHashTick = Number(sim.tick());
+    syncTerrainFull(false);
+    refreshObstacles();
+    if (fowEnabled) {
+      cachedVisionBytes = sim.readVisionOverlay();
+      renderer.uploadVisionOverlay(cachedVisionBytes, sim.gridWidth, sim.gridDepth);
+      fowDirty = false;
+    }
+    losDirty = true;
+    hudDirty = true;
+    syncTelemetry(sim.unitCount());
+    hud.showToast('SNAPSHOT RESTORED');
+  };
+
   const toggleAudio = (): void => {
     audio.unlock(sim);
     audio.toggleMute();
@@ -338,6 +584,24 @@ async function boot(): Promise<void> {
   btnGrid.addEventListener('click', cycleGridMode);
   btnLos.addEventListener('click', toggleLos);
   btnOrders.addEventListener('click', toggleOrders);
+  btnFow.addEventListener('click', toggleFogOfWar);
+  btnPerf.addEventListener('click', toggleProfiler);
+  btnSave.addEventListener('click', saveBinarySnapshot);
+  btnLoadSnap.addEventListener('click', () => {
+    audio.unlock(sim);
+    inputLoadSnap.click();
+  });
+  inputLoadSnap.addEventListener('change', async () => {
+    const file = inputLoadSnap.files?.[0];
+    inputLoadSnap.value = '';
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      restoreSnapshotBytes(new Uint8Array(buf));
+    } catch (err) {
+      hud.showToast(`Snapshot load error: ${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  });
   btnAudio.addEventListener('click', toggleAudio);
 
   // ============================================================================
@@ -366,9 +630,29 @@ async function boot(): Promise<void> {
       const ray = camera.screenToRay(e.clientX, e.clientY);
       const ground = camera.raycastGround(ray.origin, ray.dir);
 
+      if (armedBuildDefId !== null) {
+        if (ground) {
+          dispatchCommand({
+            kind: 'PlaceStructure',
+            structureKind: armedBuildDefId,
+            x: ground[0],
+            z: ground[2],
+          });
+          hud.showToast('FACTORY PLACED');
+        }
+        clearArmedModes();
+        return;
+      }
+
       if (armedAbility) {
         if (ground) {
-          sim.callSupport(armedAbility.asset, armedAbility.slot, ground[0], ground[2]);
+          dispatchCommand({
+            kind: 'CallSupport',
+            asset: armedAbility.asset,
+            slot: armedAbility.slot,
+            x: ground[0],
+            z: ground[2],
+          });
           hud.showToast(`DISPATCHED ${armedAbility.label}`);
         }
         clearArmedModes();
@@ -377,7 +661,7 @@ async function boot(): Promise<void> {
 
       if (attackMoveArmed) {
         if (ground) {
-          sim.orderMove(ground[0], ground[2], true);
+          dispatchCommand({ kind: 'AttackMove', x: ground[0], z: ground[2] });
         }
         clearArmedModes();
         return;
@@ -389,7 +673,7 @@ async function boot(): Promise<void> {
       boxDragging = false;
       canvas.setPointerCapture(e.pointerId);
     } else if (e.button === 2) {
-      if (armedAbility || attackMoveArmed) {
+      if (armedAbility || attackMoveArmed || armedBuildDefId !== null) {
         clearArmedModes();
         return;
       }
@@ -403,6 +687,9 @@ async function boot(): Promise<void> {
   });
 
   canvas.addEventListener('pointermove', (e) => {
+    const [nx, ny] = camera.clientToNdc(e.clientX, e.clientY);
+    camera.updatePointerNdc(nx, ny);
+
     if (camera.isDragging()) return;
 
     if (lmbDown) {
@@ -476,14 +763,31 @@ async function boot(): Promise<void> {
         if (dragDist >= 3.0) {
           // Right-click drag: Move + Drag-Facing orientation!
           const yaw = Math.atan2(dx, dz);
-          sim.orderMove(start[0], start[2], e.shiftKey, yaw);
+          dispatchCommand({
+            kind: e.shiftKey ? 'AttackMove' : 'Move',
+            x: start[0],
+            z: start[2],
+            yaw,
+          });
         } else {
           // Right-click tap: FocusTarget if enemy clicked, else Move.
           const ray = camera.screenToRay(e.clientX, e.clientY);
           const hoveredTarget = sim.hoverUnit(ray.origin, ray.dir);
-          const focused = hoveredTarget !== 0n ? sim.orderFocus(hoveredTarget) : 0;
-          if (focused === 0) {
-            sim.orderMove(start[0], start[2], e.shiftKey);
+          if (lockstep && lockstep.connected) {
+            if (hoveredTarget !== 0n) {
+              dispatchCommand({ kind: 'FocusTarget', target: hoveredTarget.toString() });
+            } else {
+              dispatchCommand({
+                kind: e.shiftKey ? 'AttackMove' : 'Move',
+                x: start[0],
+                z: start[2],
+              });
+            }
+          } else {
+            const focused = hoveredTarget !== 0n ? sim.orderFocus(hoveredTarget) : 0;
+            if (focused === 0) {
+              sim.orderMove(start[0], start[2], e.shiftKey);
+            }
           }
         }
         hudDirty = true;
@@ -491,15 +795,29 @@ async function boot(): Promise<void> {
     }
   });
 
-  // Drag-and-drop custom `.glb` mesh loader onto viewport!
+  // Drag-and-drop custom `.glb` mesh or `.bfsnap` binary snapshot onto viewport!
   canvas.addEventListener('dragover', (e) => {
     e.preventDefault();
   });
   canvas.addEventListener('drop', async (e) => {
     e.preventDefault();
     const file = e.dataTransfer?.files?.[0];
-    if (!file || !file.name.toLowerCase().endsWith('.glb')) {
-      hud.showToast('Drop a .glb (glTF 2.0 binary) mesh to override unit model');
+    if (!file) {
+      hud.showToast('Drop a .glb mesh or .bfsnap snapshot file');
+      return;
+    }
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.bfsnap')) {
+      try {
+        const buf = await file.arrayBuffer();
+        restoreSnapshotBytes(new Uint8Array(buf));
+      } catch (err) {
+        hud.showToast(`Snapshot error: ${err instanceof Error ? err.message : String(err)}`, 4000);
+      }
+      return;
+    }
+    if (!lowerName.endsWith('.glb')) {
+      hud.showToast('Drop a .glb mesh or .bfsnap snapshot file');
       return;
     }
     try {
@@ -514,58 +832,116 @@ async function boot(): Promise<void> {
   });
 
   // ============================================================================
-  // Keyboard Shortcuts (Control Groups 1-9, Ability Hotkeys, Overlays, Camera)
+  // Configurable Keyboard Shortcuts via InputActionMap
   // ============================================================================
 
   let lastGroupKey = -1;
   let lastGroupTime = 0;
 
+  const armAbilityIndex = (idx: number): void => {
+    if (!lastHud || idx < 0 || idx >= lastHud.abilities.length) return;
+    const ab = lastHud.abilities[idx]!;
+    attackMoveArmed = false;
+    armedAbility = ab;
+    hud.setModeBanner(`TARGETING ${ab.label} — LMB ON MAP TO LAUNCH · RMB/ESC CANCEL`);
+    hudDirty = true;
+  };
+
   window.addEventListener('keydown', (e) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     audio.unlock(sim);
+
+    const noMods = !e.metaKey && !e.ctrlKey && !e.altKey;
 
     if (e.code === 'Escape') {
       clearArmedModes();
       return;
     }
-    if (e.code === 'Space') {
+
+    // Ctrl+S / Cmd+S or bound saveSnapshot key (F5)
+    if (((e.ctrlKey || e.metaKey) && e.code === 'KeyS') || (noMods && inputMap.matches('saveSnapshot', e))) {
+      e.preventDefault();
+      saveBinarySnapshot();
+      return;
+    }
+
+    if (noMods && inputMap.matches('pause', e)) {
       e.preventDefault();
       togglePause();
-    } else if (e.code === 'Period') {
+      return;
+    }
+    if (noMods && inputMap.matches('step', e)) {
       e.preventDefault();
       stepOnce();
-    } else if (e.code === 'KeyR' && e.shiftKey) {
+      return;
+    }
+    if (inputMap.matches('resetSim', e) && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      resetSim();
-    } else if (e.code === 'KeyR' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      camera.reset();
-    } else if (e.code === 'KeyG' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.shiftKey) resetSim();
+      else camera.reset();
+      return;
+    }
+    if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && e.code === 'KeyG') {
       e.preventDefault();
       cycleGridMode();
-    } else if (e.code === 'KeyL' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return;
+    }
+    if (noMods && inputMap.matches('toggleFog', e)) {
+      e.preventDefault();
+      toggleFogOfWar();
+      return;
+    }
+    if (noMods && inputMap.matches('toggleProfiler', e)) {
+      e.preventDefault();
+      toggleProfiler();
+      return;
+    }
+    if (noMods && inputMap.matches('toggleLos', e)) {
       e.preventDefault();
       toggleLos();
-    } else if (e.code === 'KeyO' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return;
+    }
+    if (noMods && inputMap.matches('toggleOrders', e)) {
       e.preventDefault();
       toggleOrders();
-    } else if (e.code === 'KeyM' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return;
+    }
+    if (noMods && inputMap.matches('toggleMute', e)) {
       e.preventDefault();
       toggleAudio();
-    } else if (e.code === 'KeyF' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return;
+    }
+    if (noMods && inputMap.matches('focus', e)) {
       e.preventDefault();
       focusOnSelection();
-    } else if (e.code === 'KeyX' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      return;
+    }
+    if (noMods && inputMap.matches('stop', e)) {
       e.preventDefault();
-      sim.orderStop();
-      hudDirty = true;
-    } else if (e.code === 'KeyB' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      dispatchCommand({ kind: 'Stop' });
+      return;
+    }
+    if (noMods && inputMap.matches('attackMove', e)) {
       e.preventDefault();
       armedAbility = null;
       attackMoveArmed = !attackMoveArmed;
       hud.setModeBanner(attackMoveArmed ? 'ATTACK-MOVE ARMED — CLICK MAP TO ADVANCE' : null);
       hudDirty = true;
-    } else if (e.code.startsWith('Digit')) {
+      return;
+    }
+
+    // Alt + ability1..4 (or non-digit bound ability keys) arm orbital support slots
+    for (let i = 0; i < ABILITY_ACTIONS.length; i++) {
+      const action = ABILITY_ACTIONS[i]!;
+      if (inputMap.matches(action, e) && (e.altKey || !e.code.startsWith('Digit'))) {
+        e.preventDefault();
+        armAbilityIndex(i);
+        return;
+      }
+    }
+
+    // Control Groups 0-9 (Ctrl+Digit assigns, Digit recalls, double-tap focuses)
+    if (e.code.startsWith('Digit')) {
       const digit = Number(e.code.slice(5));
       if (Number.isInteger(digit) && digit >= 0 && digit <= 9) {
         if (e.ctrlKey || e.metaKey) {
@@ -573,13 +949,7 @@ async function boot(): Promise<void> {
           const n = sim.controlGroup(digit, true, false);
           hud.showToast(`CONTROL GROUP ${digit} ASSIGNED (${n})`);
           hudDirty = true;
-        } else if (e.altKey && lastHud && digit >= 1 && digit <= lastHud.abilities.length) {
-          e.preventDefault();
-          const ab = lastHud.abilities[digit - 1]!;
-          armedAbility = ab;
-          hud.setModeBanner(`TARGETING ${ab.label} — LMB ON MAP TO LAUNCH`);
-          hudDirty = true;
-        } else {
+        } else if (!e.altKey) {
           e.preventDefault();
           const n = sim.controlGroup(digit, false, e.shiftKey);
           const now = performance.now();
@@ -595,15 +965,28 @@ async function boot(): Promise<void> {
     }
   });
 
-  // Initial sync
+  // Initial sync & custom PBR mesh auto-loading
   syncTerrainFull(true);
+  const initialSnap = sim.readHudSnapshot();
+  if (initialSnap) {
+    currentFaction = initialSnap.player_faction;
+  }
+  if (initialSnap?.rts?.fog_of_war) {
+    fowEnabled = true;
+    renderer.setFogOfWarEnabled(true);
+    fowDirty = true;
+  }
   syncHudControls();
   syncTelemetry(sim.unitCount());
+  void loadCustomMeshes();
 
   DevBridgeClient.maybeConnect({
     sim: () => sim,
     onToast: (msg) => hud.showToast(msg),
-    onReloadRequested: () => window.location.reload(),
+    onReloadRequested: () => {
+      void assets.reloadAll().then(() => loadCustomMeshes());
+      window.location.reload();
+    },
   });
 
   const resizeObserver = new ResizeObserver(() => {
@@ -621,8 +1004,39 @@ async function boot(): Promise<void> {
     const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.1);
     lastFrameMs = nowMs;
 
+    const simStartMs = performance.now();
     let stepped = false;
-    if (!paused) {
+
+    if (lockstep && lockstep.connected) {
+      if (lockstepNeedsInitialSubmit) {
+        lockstepNeedsInitialSubmit = false;
+        lockstep.submitTurn(0, formatStateHash(lastHash));
+      }
+      if (!paused) {
+        accumulator += dt;
+        const turnDt = SIM_DT * LOCKSTEP_TURN_TICKS;
+        if (accumulator >= turnDt) {
+          const turn = lockstep.consumeTurn();
+          if (turn) {
+            accumulator -= turnDt;
+            for (const cmd of turn.commands) {
+              applySimCommand(cmd);
+            }
+            lastHash = sim.step(LOCKSTEP_TURN_TICKS);
+            lastHashTick = Number(sim.tick());
+            lockstep.submitTurn(turn.turn + 1, formatStateHash(lastHash));
+            stepped = true;
+            hudDirty = true;
+          } else {
+            // Waiting for peer turn commit
+            accumulator = turnDt;
+          }
+        }
+      } else {
+        accumulator = 0;
+        sim.stepVfx(dt);
+      }
+    } else if (!paused) {
       accumulator += dt * SPEED_OPTIONS[speedIdx]!;
       let steps = 0;
       while (accumulator >= SIM_DT && steps < MAX_SUBSTEPS_PER_FRAME) {
@@ -630,23 +1044,12 @@ async function boot(): Promise<void> {
         steps++;
       }
       if (steps > 0) {
-        lastHash = sim.step(steps);
+        sim.stepFast(steps);
         stepped = true;
-        if (sim.terrainVersion() !== terrainVersion) {
-          terrainVersion = sim.terrainVersion();
-          renderer.syncDirtyTerrainChunks(sim);
-          cachedHeights = sim.readHeights();
-          hud.bakeMinimapTerrain(
-            cachedHeights,
-            sim.gridWidth,
-            sim.gridDepth,
-            sim.originX,
-            sim.originZ,
-            sim.worldWidth,
-            sim.worldDepth,
-            sim.readObstacles(),
-          );
-          losDirty = true;
+        const curTick = Number(sim.tick());
+        if (curTick - lastHashTick >= HASH_REFRESH_INTERVAL_TICKS) {
+          lastHash = sim.stateHash();
+          lastHashTick = curTick;
         }
       }
     } else {
@@ -654,8 +1057,50 @@ async function boot(): Promise<void> {
       sim.stepVfx(dt);
     }
 
+    if (stepped) {
+      if (sim.terrainVersion() !== terrainVersion) {
+        terrainVersion = sim.terrainVersion();
+        renderer.syncDirtyTerrainChunks(sim);
+        cachedHeights = sim.readHeights();
+        hud.bakeMinimapTerrain(
+          cachedHeights,
+          sim.gridWidth,
+          sim.gridDepth,
+          sim.originX,
+          sim.originZ,
+          sim.worldWidth,
+          sim.worldDepth,
+          sim.readObstacles(),
+        );
+        losDirty = true;
+        fowDirty = true;
+      }
+
+      // Live RTS structure placement/destruction updates 3D obstacles + minimap
+      const curObsCount = sim.obstacleCount();
+      if (curObsCount !== lastObstacleCount) {
+        lastObstacleCount = curObsCount;
+        const obstacles = sim.readObstacles();
+        renderer.uploadObstacles(obstacles);
+        hud.bakeMinimapTerrain(
+          cachedHeights,
+          sim.gridWidth,
+          sim.gridDepth,
+          sim.originX,
+          sim.originZ,
+          sim.worldWidth,
+          sim.worldDepth,
+          obstacles,
+        );
+      }
+    }
+
+    const simElapsedMs = performance.now() - simStartMs;
+    smoothSimMs = smoothSimMs * 0.85 + simElapsedMs * 0.15;
+
     const { aspect } = renderer.resize();
     camera.update(dt, aspect);
+    renderer.setCameraForCulling(camera.viewProj, camera.eye);
 
     // Drain & play spatialized procedural audio cues from Blood WASM.
     const cues = sim.drainAudioCues();
@@ -670,6 +1115,16 @@ async function boot(): Promise<void> {
       losDirty = false;
     }
 
+    // Update Fog of War vision overlay texture when active & dirty.
+    if (fowEnabled && (fowDirty || (stepped && Number(sim.tick()) % 3 === 0))) {
+      const visionBytes = sim.readVisionOverlay();
+      cachedVisionBytes = visionBytes;
+      renderer.uploadVisionOverlay(visionBytes, sim.gridWidth, sim.gridDepth);
+      fowDirty = false;
+    }
+
+    const renderStartMs = performance.now();
+
     // Upload units, VFX, and tactical overlay lines.
     const units = sim.readRenderUnits();
     const orderLines = ordersEnabled ? sim.readOrderLines() : { data: new Float32Array(0), count: 0 };
@@ -679,7 +1134,11 @@ async function boot(): Promise<void> {
       dragOverlay.facingEnd = rmbCurrWorld;
       dragOverlay.facingAttack = false;
     }
-    if (armedAbility && hoverWorld) {
+    if (armedBuildDefId !== null && hoverWorld) {
+      dragOverlay.targetReticle = hoverWorld;
+      dragOverlay.targetRadius = 4.5;
+      dragOverlay.targetColor = [0.32, 0.92, 0.62];
+    } else if (armedAbility && hoverWorld) {
       dragOverlay.targetReticle = hoverWorld;
       dragOverlay.targetRadius = armedAbility.payload_kind === 'strike' ? 9.5 : 5.5;
       dragOverlay.targetColor =
@@ -688,11 +1147,35 @@ async function boot(): Promise<void> {
     renderer.uploadUnitsAndOverlays(units.data, units.count, orderLines.data, orderLines.count, dragOverlay);
 
     const simVfx = sim.readVfx();
-    particles.reactToSimVfx(simVfx.data, simVfx.count, dt);
+    // Trigger camera trauma on heavy explosions (kind 2) & orbital sky beams (kind 6), and drive dynamic audio tension.
+    let traumaImpulse = 0;
+    for (let i = 0; i < simVfx.count; i++) {
+      const b = i * VFX_STRIDE_FLOATS;
+      const alpha = simVfx.data[b + 9] ?? 0;
+      const rad = simVfx.data[b + 10] ?? 1;
+      const kind = Math.round(simVfx.data[b + 11] ?? 0);
+      if (kind === VFX_SKY_BEAM && alpha > 0.82) {
+        traumaImpulse = Math.max(traumaImpulse, 0.55);
+      } else if (kind === VFX_EXPLOSION && alpha > 0.85 && rad >= 1.8) {
+        traumaImpulse = Math.max(traumaImpulse, 0.35);
+      }
+    }
+    if (traumaImpulse > 0) {
+      camera.addTrauma(traumaImpulse);
+    }
+
+    const targetIntensity = Math.min(1, simVfx.count / 18 + cues.count / 10);
+    combatIntensitySmooth = combatIntensitySmooth * 0.94 + targetIntensity * 0.06;
+    audio.setCombatIntensity(combatIntensitySmooth);
+
+    particles.reactToSimVfx(simVfx.data, simVfx.count, dt, sampleHeight);
     const mergedVfx = particles.mergeWithSimVfx(simVfx.data, simVfx.count);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
 
     renderer.render(camera.viewProj, camera.invViewProj, camera.eye, nowMs * 0.001);
+
+    const renderElapsedMs = performance.now() - renderStartMs;
+    smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
 
     // Refresh HUD at ~15 Hz or immediately on user input.
     if (hudDirty || nowMs - hudTimerMs >= 66) {
@@ -702,15 +1185,33 @@ async function boot(): Promise<void> {
       const snap = sim.readHudSnapshot();
       if (snap) {
         lastHud = snap;
-        hud.render(snap, camera.getGroundFrustumCorners(), armedAbility, attackMoveArmed);
+        hud.render(
+          snap,
+          camera.getGroundFrustumCorners(),
+          armedAbility,
+          attackMoveArmed,
+          fowEnabled ? cachedVisionBytes : null,
+          sim.gridWidth,
+          sim.gridDepth,
+          armedBuildDefId !== null,
+        );
+      }
+      if (profilerVisible) {
+        hud.renderProfiler({
+          fps: lastFps,
+          simMs: smoothSimMs,
+          renderMs: smoothRenderMs,
+          renderStats: renderer.getFrameStats(),
+          lockstep: lockstep ? lockstep.getStats() : null,
+        });
       }
     }
 
     fpsFrames++;
     const fpsElapsed = nowMs - fpsWindowStart;
     if (fpsElapsed >= 250) {
-      const fps = Math.round((fpsFrames * 1000) / fpsElapsed);
-      telFps.textContent = fps.toString();
+      lastFps = Math.round((fpsFrames * 1000) / fpsElapsed);
+      telFps.textContent = lastFps.toString();
       fpsFrames = 0;
       fpsWindowStart = nowMs;
     }

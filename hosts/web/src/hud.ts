@@ -1,9 +1,18 @@
 // Data-driven tactical HUD renderer:
-// - Minimap / Radar (elevation relief, obstacles, unit blips, camera frustum, click-to-pan/order)
-// - Selection Card (archetype, HP bar, directional armor diamond F/S/R/T, weapon reload, cover, quick actions)
+// - Minimap / Radar (elevation relief, obstacles, capture points, structures, Fog of War shroud, unit blips, camera frustum)
+// - Selection Card (archetype, HP bar, directional armor diamond F/S/R/T, weapon reload, cover, quick actions, stance toggles)
 // - Orbital / Ability Bar (faction dominance meter, asset status, clickable cooldown slots)
+// - RTS Economy & Production Panel (auto-shown when `snap.rts` has resources, structures, techs, or VP)
+// - Performance Profiler Overlay (FPS, sim ms, render ms, draw calls, culled units, chunks, VFX, lockstep RTT)
 
-import { type AbilitySlotHud, type HudSnapshot, OBSTACLE_STRIDE_FLOATS, SPECTATOR_FACTION } from './wasm';
+import { type LockstepStats } from './net';
+import { type FrameRenderStats } from './renderer';
+import {
+  type AbilitySlotHud,
+  type HudSnapshot,
+  OBSTACLE_STRIDE_FLOATS,
+  SPECTATOR_FACTION,
+} from './wasm';
 
 export interface HudCallbacks {
   onSelectFaction: (factionIndex: number) => void;
@@ -11,8 +20,20 @@ export interface HudCallbacks {
   onActionAttackMove: () => void;
   onActionStop: () => void;
   onActionFocus: () => void;
+  onSetStance: (stance: 0 | 1 | 2) => void;
+  onArmBuildStructure: (defId: number) => void;
+  onQueueTrain: (structureIndex: number, recipeIndex: number) => void;
+  onStartResearch: (techIndex: number) => void;
   onMinimapPan: (worldX: number, worldZ: number) => void;
   onMinimapOrder: (worldX: number, worldZ: number) => void;
+}
+
+export interface ProfilerSnapshot {
+  fps: number;
+  simMs: number;
+  renderMs: number;
+  renderStats: FrameRenderStats;
+  lockstep: LockstepStats | null;
 }
 
 const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
@@ -21,8 +42,13 @@ export class TacticalHud {
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
   private terrainBgCanvas: HTMLCanvasElement | null = null;
+  private fowShroudCanvas: HTMLCanvasElement | null = null;
+  private fowShroudCtx: CanvasRenderingContext2D | null = null;
+  private fowShroudImage: ImageData | null = null;
 
   private readonly factionBarEl: HTMLElement;
+  private readonly rtsPanelEl: HTMLElement;
+  private readonly profilerPanelEl: HTMLElement;
   private readonly selectionCardEl: HTMLElement;
   private readonly abilityBarEl: HTMLElement;
   private readonly orbitalStatusEl: HTMLElement;
@@ -37,6 +63,7 @@ export class TacticalHud {
   private worldDepth = 1;
   private minimapDragging = false;
   private toastTimer = 0;
+  private activeStance: 0 | 1 | 2 = 0;
 
   constructor(callbacks: HudCallbacks) {
     this.callbacks = callbacks;
@@ -46,6 +73,8 @@ export class TacticalHud {
     this.minimapCtx = ctx;
 
     this.factionBarEl = document.getElementById('faction-switcher')!;
+    this.rtsPanelEl = document.getElementById('rts-panel')!;
+    this.profilerPanelEl = document.getElementById('profiler-panel')!;
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -53,6 +82,14 @@ export class TacticalHud {
     this.toastEl = document.getElementById('toast-banner')!;
 
     this.bindMinimapEvents();
+  }
+
+  public setActiveStance(stance: 0 | 1 | 2): void {
+    this.activeStance = stance;
+  }
+
+  public setProfilerVisible(visible: boolean): void {
+    this.profilerPanelEl.classList.toggle('hidden', !visible);
   }
 
   private bindMinimapEvents(): void {
@@ -128,7 +165,6 @@ export class TacticalHud {
         const gx = Math.min(gridWidth - 1, Math.floor((px / cw) * gridWidth));
         const h = heights[gz * gridWidth + gx] ?? 0;
         const n = Math.min(1, Math.max(0, (h - minH) / span));
-        // Subtle contour banding on radar
         const band = Math.floor(n * 8) / 8;
         const t = n * 0.72 + band * 0.28;
         const idx = (py * cw + px) * 4;
@@ -183,14 +219,61 @@ export class TacticalHud {
     frustumCorners: Array<[number, number]>,
     armedAbility: AbilitySlotHud | null,
     attackMoveArmed: boolean,
+    visionBytes: Uint8Array | null = null,
+    visionW = 0,
+    visionH = 0,
+    buildStructureArmed = false,
   ): void {
-    this.renderMinimap(snap, frustumCorners);
+    this.renderMinimap(snap, frustumCorners, visionBytes, visionW, visionH);
     this.renderFactions(snap);
+    this.renderRtsPanel(snap, buildStructureArmed);
     this.renderSelectionCard(snap, attackMoveArmed);
     this.renderAbilityBar(snap, armedAbility);
   }
 
-  private renderMinimap(snap: HudSnapshot, frustumCorners: Array<[number, number]>): void {
+  public renderProfiler(prof: ProfilerSnapshot): void {
+    const s = prof.renderStats;
+    const totalUnits = s.visibleUnits + s.culledUnits;
+    const net = prof.lockstep;
+    let netText = 'OFFLINE (LOCAL)';
+    let netClass = '';
+    if (net) {
+      if (net.desynced) {
+        netText = `DESYNC T${net.turn}`;
+        netClass = 'prof-desync';
+      } else if (net.connected) {
+        netText = `P${net.player} T${net.turn} · ${net.rttMs.toFixed(0)}ms`;
+      } else {
+        netText = 'CONNECTING...';
+      }
+    }
+
+    this.profilerPanelEl.innerHTML = `
+      <div class="prof-header">
+        <span>PROFILER</span>
+        <span>${prof.fps} FPS</span>
+      </div>
+      <dl class="prof-grid">
+        <div class="prof-row"><dt>SIM</dt><dd>${prof.simMs.toFixed(2)} ms</dd></div>
+        <div class="prof-row"><dt>RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms</dd></div>
+        <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
+        <div class="prof-row"><dt>CHUNKS</dt><dd>${s.visibleChunks}</dd></div>
+        <div class="prof-row"><dt>UNITS</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>
+        <div class="prof-row"><dt>CULLED</dt><dd>${s.culledUnits}</dd></div>
+        <div class="prof-row"><dt>PARTICLES</dt><dd>${s.particles}</dd></div>
+        <div class="prof-row"><dt>DECALS</dt><dd>${s.decals}</dd></div>
+        <div class="prof-row prof-row-full"><dt>LOCKSTEP</dt><dd class="${netClass}">${netText}</dd></div>
+      </dl>
+    `;
+  }
+
+  private renderMinimap(
+    snap: HudSnapshot,
+    frustumCorners: Array<[number, number]>,
+    visionBytes: Uint8Array | null,
+    visionW: number,
+    visionH: number,
+  ): void {
     const ctx = this.minimapCtx;
     const cw = this.minimapCanvas.width;
     const ch = this.minimapCanvas.height;
@@ -214,7 +297,75 @@ export class TacticalHud {
       ctx.stroke();
     }
 
-    // Unit blips
+    // RTS capture points & structures on radar
+    if (snap.rts) {
+      for (const cp of snap.rts.capture_points) {
+        const cx = cp.nx * cw;
+        const cy = cp.nz * ch;
+        const col = cp.owner !== null ? FACTION_HEX[cp.owner % FACTION_HEX.length]! : '#9ab0c4';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      for (const st of snap.rts.structures) {
+        const sx = st.nx * cw;
+        const sy = st.nz * ch;
+        ctx.fillStyle = FACTION_HEX[st.faction % FACTION_HEX.length]!;
+        ctx.fillRect(sx - 3, sy - 3, 6, 6);
+        ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(sx - 3, sy - 3, 6, 6);
+      }
+    }
+
+    // Fog of War shroud mask on radar when active
+    if (snap.rts?.fog_of_war && visionBytes && visionW > 0 && visionH > 0 && visionBytes.length >= visionW * visionH) {
+      if (
+        !this.fowShroudCanvas ||
+        this.fowShroudCanvas.width !== visionW ||
+        this.fowShroudCanvas.height !== visionH
+      ) {
+        this.fowShroudCanvas = document.createElement('canvas');
+        this.fowShroudCanvas.width = visionW;
+        this.fowShroudCanvas.height = visionH;
+        this.fowShroudCtx = this.fowShroudCanvas.getContext('2d');
+        this.fowShroudImage = this.fowShroudCtx?.createImageData(visionW, visionH) ?? null;
+      }
+      if (this.fowShroudCtx && this.fowShroudImage && this.fowShroudCanvas) {
+        const dst = this.fowShroudImage.data;
+        const total = visionW * visionH;
+        for (let i = 0; i < total; i++) {
+          const v = visionBytes[i]!;
+          const o = i * 4;
+          // 0 = unexplored rgba(4, 7, 13, 0.88), 128 = explored rgba(10, 16, 26, 0.50), 255 = visible
+          if (v >= 200) {
+            dst[o] = 0;
+            dst[o + 1] = 0;
+            dst[o + 2] = 0;
+            dst[o + 3] = 0;
+          } else if (v >= 64) {
+            dst[o] = 10;
+            dst[o + 1] = 16;
+            dst[o + 2] = 26;
+            dst[o + 3] = 128;
+          } else {
+            dst[o] = 4;
+            dst[o + 1] = 7;
+            dst[o + 2] = 13;
+            dst[o + 3] = 224;
+          }
+        }
+        this.fowShroudCtx.putImageData(this.fowShroudImage, 0, 0);
+        const prevSmoothing = ctx.imageSmoothingEnabled;
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(this.fowShroudCanvas, 0, 0, cw, ch);
+        ctx.imageSmoothingEnabled = prevSmoothing;
+      }
+    }
+
+    // Unit blips (already FoW-filtered by Blood)
     for (const blip of snap.blips) {
       const px = blip.nx * cw;
       const py = blip.nz * ch;
@@ -280,6 +431,152 @@ export class TacticalHud {
     }
   }
 
+  private renderRtsPanel(snap: HudSnapshot, buildStructureArmed: boolean): void {
+    const rts = snap.rts;
+    const hasRtsContent =
+      Boolean(rts) &&
+      (rts!.resources.length > 0 ||
+        rts!.structures.length > 0 ||
+        rts!.techs.length > 0 ||
+        rts!.vp_target > 0 ||
+        rts!.supply_cap > 0);
+
+    if (!hasRtsContent || !rts) {
+      this.rtsPanelEl.classList.add('hidden');
+      this.rtsPanelEl.dataset.key = '';
+      return;
+    }
+
+    this.rtsPanelEl.classList.remove('hidden');
+    const activeFaction = snap.player_faction === SPECTATOR_FACTION ? 0 : snap.player_faction;
+    const ownedStructures = rts.structures.filter((s) => s.faction === activeFaction);
+
+    const key = [
+      rts.supply_used,
+      rts.supply_cap,
+      Math.floor(rts.victory_points),
+      rts.vp_target,
+      buildStructureArmed ? 1 : 0,
+      rts.resources.map((r) => `${r.index}:${Math.floor(r.amount)}`).join(','),
+      ownedStructures.map((s) => `${s.index}:${s.build_remaining}:${s.queue_len}:${s.train_remaining}`).join(','),
+      rts.techs.map((t) => `${t.index}:${t.done ? 1 : 0}:${t.active ? 1 : 0}:${t.available ? 1 : 0}:${t.remaining_ticks}`).join(','),
+    ].join('|');
+
+    if (this.rtsPanelEl.dataset.key === key) return;
+    this.rtsPanelEl.dataset.key = key;
+
+    const supplyCapped = rts.supply_cap > 0 && rts.supply_used >= rts.supply_cap;
+    const supplyHtml =
+      rts.supply_cap > 0
+        ? `<span class="rts-supply ${supplyCapped ? 'capped' : ''}">SUP ${rts.supply_used}/${rts.supply_cap}</span>`
+        : '';
+
+    const resHtml =
+      rts.resources.length > 0
+        ? `<div class="rts-res-grid">${rts.resources
+            .map((r) => {
+              const val =
+                r.max_storage > 0
+                  ? `${Math.floor(r.amount)}/${Math.round(r.max_storage)}`
+                  : `${Math.floor(r.amount)}`;
+              return `<div class="rts-res-chip"><span class="rts-res-name">${r.name}</span><span class="rts-res-val">${val}</span></div>`;
+            })
+            .join('')}</div>`
+        : '';
+
+    const vpPct = rts.vp_target > 0 ? Math.min(100, Math.round((rts.victory_points / rts.vp_target) * 100)) : 0;
+    const vpHtml =
+      rts.vp_target > 0
+        ? `<div class="rts-vp-wrap">
+            <div class="rts-vp-row"><span>VICTORY POINTS</span><span>${Math.floor(rts.victory_points)}/${Math.round(rts.vp_target)}</span></div>
+            <div class="bar-track"><div class="bar-fill bar-vp" style="width:${vpPct}%"></div></div>
+          </div>`
+        : '';
+
+    const structsHtml =
+      ownedStructures.length > 0
+        ? `<div class="rts-section-label">PRODUCTION</div>
+           <div class="rts-list">${ownedStructures
+             .map((s) => {
+               const building = s.build_remaining > 0;
+               const pct =
+                 building && s.build_total > 0
+                   ? Math.round((1 - s.build_remaining / s.build_total) * 100)
+                   : 100;
+               const meta = building
+                 ? `BUILD ${pct}%`
+                 : s.queue_len > 0
+                   ? `Q:${s.queue_len} (${Math.ceil(s.train_remaining / 30)}s)`
+                   : 'TRAIN';
+               return `<button class="rts-item-btn" data-train-struct="${s.index}" type="button" ${building ? 'disabled' : ''}>
+                 <span>${s.name.toUpperCase()}</span>
+                 <span class="rts-item-meta">${meta}</span>
+               </button>`;
+             })
+             .join('')}</div>`
+        : '';
+
+    const techsHtml =
+      rts.techs.length > 0
+        ? `<div class="rts-section-label">RESEARCH</div>
+           <div class="rts-list">${rts.techs
+             .map((t) => {
+               const cls = t.done ? 'done' : t.active ? 'active' : '';
+               const meta = t.done
+                 ? 'DONE'
+                 : t.active
+                   ? `${Math.ceil(t.remaining_ticks / 30)}s`
+                   : t.available
+                     ? 'RESEARCH'
+                     : 'LOCKED';
+               const disabled = t.done || t.active || !t.available ? 'disabled' : '';
+               return `<button class="rts-item-btn ${cls}" data-research-tech="${t.index}" type="button" ${disabled}>
+                 <span>${t.name.toUpperCase()}</span>
+                 <span class="rts-item-meta">${meta}</span>
+               </button>`;
+             })
+             .join('')}</div>`
+        : '';
+
+    const buildHtml = `
+      <div class="rts-section-label">CONSTRUCTION</div>
+      <div class="rts-list">
+        <button class="rts-item-btn rts-build-btn ${buildStructureArmed ? 'armed' : ''}" data-build-struct="0" type="button">
+          <span>BUILD FACTORY</span>
+          <span class="rts-item-meta">${buildStructureArmed ? 'CLICK MAP' : 'PLACE'}</span>
+        </button>
+      </div>
+    `;
+
+    this.rtsPanelEl.innerHTML = `
+      <div class="rts-header">
+        <span>RTS COMMAND</span>
+        ${supplyHtml}
+      </div>
+      ${resHtml}
+      ${vpHtml}
+      ${buildHtml}
+      ${structsHtml}
+      ${techsHtml}
+    `;
+
+    this.rtsPanelEl.querySelectorAll<HTMLButtonElement>('[data-build-struct]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.callbacks.onArmBuildStructure(Number(btn.dataset.buildStruct));
+      });
+    });
+    this.rtsPanelEl.querySelectorAll<HTMLButtonElement>('[data-train-struct]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.callbacks.onQueueTrain(Number(btn.dataset.trainStruct), 0);
+      });
+    });
+    this.rtsPanelEl.querySelectorAll<HTMLButtonElement>('[data-research-tech]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.callbacks.onStartResearch(Number(btn.dataset.researchTech));
+      });
+    });
+  }
+
   private renderSelectionCard(snap: HudSnapshot, attackMoveArmed: boolean): void {
     const p = snap.primary;
     if (!p || snap.selected_count === 0) {
@@ -304,7 +601,7 @@ export class TacticalHud {
     const countBadge = snap.selected_count > 1 ? `<span class="sel-count">×${snap.selected_count}</span>` : '';
     const coverText = p.cover_pct > 0 ? `COVER ${p.cover_pct}%` : 'OPEN';
 
-    const key = `${p.entity_raw}:${snap.selected_count}:${hpPct}:${cdPct}:${p.order}:${p.cover_pct}:${attackMoveArmed}`;
+    const key = `${p.entity_raw}:${snap.selected_count}:${hpPct}:${cdPct}:${p.order}:${p.cover_pct}:${attackMoveArmed}:${this.activeStance}`;
     if (this.selectionCardEl.dataset.key === key) return;
     this.selectionCardEl.dataset.key = key;
 
@@ -345,9 +642,15 @@ export class TacticalHud {
           <div class="armor-cell armor-r"><span>R</span><b>${Math.round(p.armor_rear)}</b></div>
         </div>
       </div>
+      <div class="sel-stance-row">
+        <span class="sel-stance-label">STANCE</span>
+        <button class="stance-btn ${this.activeStance === 0 ? 'active' : ''}" data-stance="0" type="button">AGG</button>
+        <button class="stance-btn ${this.activeStance === 1 ? 'active' : ''}" data-stance="1" type="button">DEF</button>
+        <button class="stance-btn ${this.activeStance === 2 ? 'active' : ''}" data-stance="2" type="button">HOLD</button>
+      </div>
       <div class="sel-actions">
-        <button id="act-amove" class="mini-btn ${attackMoveArmed ? 'armed' : ''}" type="button">ATK-MOVE <kbd>B</kbd></button>
-        <button id="act-stop" class="mini-btn" type="button">STOP <kbd>X</kbd></button>
+        <button id="act-amove" class="mini-btn ${attackMoveArmed ? 'armed' : ''}" type="button">ATK-MOVE <kbd>X</kbd></button>
+        <button id="act-stop" class="mini-btn" type="button">STOP <kbd>H</kbd></button>
         <button id="act-focus" class="mini-btn" type="button">FOCUS <kbd>F</kbd></button>
       </div>
     `;
@@ -360,6 +663,13 @@ export class TacticalHud {
     });
     this.selectionCardEl.querySelector('#act-focus')?.addEventListener('click', () => {
       this.callbacks.onActionFocus();
+    });
+    this.selectionCardEl.querySelectorAll<HTMLButtonElement>('[data-stance]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const stance = Number(btn.dataset.stance) as 0 | 1 | 2;
+        this.activeStance = stance;
+        this.callbacks.onSetStance(stance);
+      });
     });
   }
 

@@ -1,0 +1,291 @@
+namespace bfsim
+
+// Test-only data: one document holding every section both loaders read.
+const DOCUMENT: str = """
+{
+  "title": "ignored by both loaders",
+  "armors": [{ "name": "plate", "front": 100, "side": 50.5, "rear": 25, "top": 15 }],
+  "weapons": [
+    { "name": "gun", "trajectory": "direct", "range": 60, "muzzle_speed": 200, "cooldown_ticks": 30, "damage": 40, "penetration": 80 },
+    { "name": "lob", "trajectory": "arcing", "range": 90, "min_range": 15, "muzzle_speed": 60, "cooldown_ticks": 90,
+      "damage": 60, "penetration": 20, "blast_radius": 6, "crater_radius": 3, "crater_depth": 1, "dispersion": 0.02, "orbit_damage": 5 }
+  ],
+  "archetypes": [
+    { "name": "scout", "locomotion": "foot", "max_health": 40, "speed": 4, "turn_rate": 6, "radius": 0.5, "hull_height": 0.8,
+      "eye_height": 1.6, "size": [0.6, 1.8, 0.6], "sight_range": 90, "armor": "plate", "weapon": null },
+    { "name": "walker", "locomotion": "vehicle", "max_health": 120, "speed": 5, "reverse_speed": 2, "turn_rate": 1.5, "radius": 1.5,
+      "hull_height": 1, "eye_height": 2.2, "size": [2, 2.2, 3], "sight_range": 80, "armor": "plate", "weapon": "lob" }
+  ],
+  "factions": [{ "name": "a", "alliance": 0 }, { "name": "b", "alliance": 1 }],
+  "resources": [{ "name": "ore", "starting": 200, "max_storage": 1000 }, { "name": "fuel" }],
+  "techs": [
+    { "name": "alloys", "costs": { "ore": 50 }, "research_ticks": 4, "damage_mult": 1.25 },
+    { "name": "drives", "research_ticks": 6, "prereq": "alloys", "speed_mult": 1.5 }
+  ],
+  "structures": [
+    { "name": "yard", "max_health": 300, "build_ticks": 2, "radius": 3, "supply_grant": 10, "costs": { "ore": 20 },
+      "recipes": [
+        { "archetype": "walker", "costs": { "ore": 30 }, "train_ticks": 5, "supply_cost": 3 },
+        { "archetype": 0, "train_ticks": 1, "prereq_tech": "alloys" }
+      ] }
+  ]
+}
+"""
+
+priv fn loaded_rts() -> RtsState fails { LoadError } {
+    let rts = RtsState.new(2)
+    load_rts_defs_json(mut rts, DOCUMENT)?
+    rts
+}
+
+test "a registry loads from JSON with names resolved to ids" {
+    let r = load_registry_json(DOCUMENT)?
+    assert r.armors.len() == 1 && r.armors[0].side == 50.5
+    assert r.weapon_names == ["gun", "lob"] && r.archetype_names == ["scout", "walker"] && r.faction_names == ["a", "b"]
+    assert r.weapons[0].trajectory == Trajectory.Direct && r.weapons[0].blast_radius == 0.0
+    assert r.weapons[1].trajectory == Trajectory.Arcing && r.weapons[1].min_range == 15.0 && r.weapons[1].orbit_damage == 5.0
+    assert r.archetypes[0].locomotion == Locomotion.Foot && r.archetypes[0].weapon.is_none() && r.archetypes[0].reverse_speed == 0.0
+    assert r.archetypes[1].weapon == .Some(WeaponId { index: 1 }) && r.archetypes[1].size.z == 3.0
+    assert r.hostile(0, 1) && load_registry_json("{}")?.archetypes.len() == 0
+}
+
+test "economy definitions load from JSON and run" {
+    let rts = loaded_rts()?
+    assert rts.balance(1, 0) == 200.0 && rts.balance(1, 1) == 0.0 && rts.resource_defs[0].max_storage == 1000.0
+    assert rts.tech_defs[1].prereq == .Some(TechId { index: 0 }) && rts.tech_defs[1].damage_mult == 1.0
+    let yard = rts.structure_defs[0]
+    assert yard.recipes[0].archetype.index == 1 && yard.recipes[1].archetype.index == 0
+    assert yard.recipes[1].prereq_tech == .Some(TechId { index: 0 }) && yard.recipes[0].prereq_tech.is_none()
+    assert rts.place_structure(0, StructureDefId { index: 0 }, bfcore.Vec2 { x: 0.0, y: 0.0 }, false) == .Some(0)
+    let _ = rts.step_production()
+    let _ = rts.step_production()
+    assert rts.queue_train(0, 0, 0) && rts.balance(0, 0) == 150.0
+    // A second document adds to what is there and may refer to it.
+    load_rts_defs_json(mut rts, "{\"techs\": [{\"name\": \"optics\", \"research_ticks\": 1, \"prereq\": \"drives\", \"costs\": {\"fuel\": 1}}]}")?
+    assert rts.tech_defs[2].prereq == .Some(TechId { index: 1 }) && rts.economies[0].techs_done.len() == 3
+}
+
+priv fn registry_error(text: str) -> LoadError {
+    match (try load_registry_json(text)) {
+        .Ok(_) => LoadError { path: "loaded", reason: "" },
+        .Err(e) => e.clone(),
+    }
+}
+
+test "bad registry documents name the field at fault" {
+    assert registry_error("{\"armors\": [").reason.len() > 0
+    assert registry_error("[]").reason == "expected an object"
+    assert registry_error("{\"armors\": {}}") == LoadError { path: "armors", reason: "expected an array" }
+    assert registry_error("{\"factions\": [3]}") == LoadError { path: "factions[0]", reason: "expected an object" }
+    assert registry_error("{\"factions\": [{\"name\": \"a\"}]}") == LoadError { path: "factions[0].alliance", reason: "missing" }
+    assert registry_error("{\"factions\": [{\"name\": \"a\", \"alliance\": -1}]}").path == "factions[0].alliance"
+    assert registry_error("{\"factions\": [{\"name\": \"a\", \"alliance\": 0}, {\"name\": \"a\", \"alliance\": 1}]}").path == "factions[1].name"
+    assert registry_error(DOCUMENT.replace("\"min_range\"", "\"min_rnage\"")) == LoadError { path: "weapons[1].min_rnage", reason: "unknown field" }
+    assert registry_error(DOCUMENT.replace("\"weapon\": \"lob\"", "\"weapon\": \"laser\"")).path == "archetypes[1].weapon"
+    assert registry_error(DOCUMENT.replace("\"arcing\"", "\"curved\"")).path == "weapons[1].trajectory"
+    assert registry_error(DOCUMENT.replace("[2, 2.2, 3]", "[2, 2.2]")).path == "archetypes[1].size"
+    assert registry_error(DOCUMENT.replace("\"range\": 60", "\"range\": 1e99")).path == "weapons[0].range"
+    // Well-formed but unusable values are caught by `Registry.problems`.
+    assert registry_error(DOCUMENT.replace("\"range\": 60", "\"range\": 0")).reason.contains("weapon gun")
+}
+
+test "a bad economy document leaves the state alone" {
+    let rts = loaded_rts()?
+    let before = rts.encode_state()
+    for bad in [
+        "{\"resources\": [{\"name\": \"gas\"}], \"techs\": [{\"name\": \"t\"}]}"
+        "{\"resources\": [{\"name\": \"ore\"}]}"
+        "{\"techs\": [{\"name\": \"t\", \"research_ticks\": 1, \"costs\": {\"gas\": 1}}]}"
+        "{\"techs\": [{\"name\": \"t\", \"research_ticks\": 1, \"costs\": {\"ore\": -1}}]}"
+        "{\"techs\": [{\"name\": \"t\", \"research_ticks\": 1, \"prereq\": \"t\"}]}"
+        "{\"structures\": [{\"name\": \"s\", \"max_health\": 1, \"build_ticks\": 1, \"radius\": 1, \"recipes\": [{\"archetype\": \"walker\", \"train_ticks\": 1}]}]}"
+    ] {
+        let result = try load_rts_defs_json(mut rts, bad)
+        assert result.is_err()
+    }
+    assert rts.encode_state() == before && rts.resource_defs.len() == 2 && rts.structure_defs.len() == 1
+}
+
+/// A match under way: research, a training queue, a wreck, a half-taken point and a part-used node.
+priv fn busy_rts() -> RtsState fails { LoadError } {
+    let rts = loaded_rts()?
+    let here = bfcore.Vec2 { x: 1.0, y: -2.0 }
+    let _ = rts.place_structure(0, StructureDefId { index: 0 }, here, true)
+    let _ = rts.place_structure(1, StructureDefId { index: 0 }, here, true)
+    let _ = rts.place_structure(1, StructureDefId { index: 0 }, here, false)
+    let _ = rts.queue_train(0, 0, 0)
+    let _ = rts.queue_train(0, 0, 0)
+    let _ = rts.set_rally(0, 0, bfcore.Vec2 { x: 30.0, y: 31.0 })
+    let _ = rts.damage_structure(1, 1000.0)
+    let _ = rts.start_research(1, TechId { index: 0 })
+    let _ = rts.add_capture_point(CapturePoint {
+        pos: here, radius: 5.0, owner: .Some(0), progress: 0.25, capturing_faction: .Some(1)
+        capture_rate_per_sec: 0.5, resource: 0, income_per_sec: 1.0, vp_per_sec: 2.0
+    })
+    let _ = rts.add_resource_node(ResourceNode { pos: here, radius: 5.0, resource: 1, remaining: 12.5, harvest_per_sec: 1.0 })
+    rts.economies[1].victory_points = 7.5
+    let _ = rts.step_production()
+    rts
+}
+
+test "economy state survives encode and decode and continues identically" {
+    let a = busy_rts()?
+    let b = loaded_rts()?
+    let bytes = a.encode_state()
+    assert b.hash(1) != a.hash(1) && b.decode_state(bytes)
+    assert b.hash(1) == a.hash(1) && b.encode_state() == bytes
+    assert b.structures.len() == 3 && !b.structures[1].alive && b.structures[0].queue.len() == 2
+    assert b.economies[1].active_tech == .Some(0) && b.economies[1].victory_points == 7.5
+    assert b.capture_points[0].capturing_faction == .Some(1) && b.resource_nodes[0].remaining == 12.5
+    let trained: u64 = 0
+    for _ in 0..12 {
+        let from_a = a.step_production()
+        assert from_a == b.step_production()
+        trained += from_a.len()
+    }
+    assert trained == 2 && a.hash(1) == b.hash(1) && b.has_tech(1, TechId { index: 0 })
+}
+
+test "damaged economy bytes are refused and change nothing" {
+    let bytes = busy_rts()?.encode_state()
+    let b = loaded_rts()?
+    let before = b.hash(1)
+    for cut in 0..bytes.len() { assert !b.decode_state(bytes.view_of()[0..cut]) }
+    let long = bytes.clone()
+    long.push(0)
+    let bare = RtsState.new(2)
+    assert !b.decode_state(long) && !bare.decode_state(bytes) && b.hash(1) == before
+}
+
+test "destroying a structure frees its queue's supply and lowers the cap" {
+    let rts = loaded_rts()?
+    let _ = rts.place_structure(0, StructureDefId { index: 0 }, bfcore.Vec2 { x: 0.0, y: 0.0 }, true)
+    assert rts.queue_train(0, 0, 0) && rts.queue_train(0, 0, 0)
+    assert rts.economies[0].supply_used == 6 && rts.economies[0].supply_cap == 60
+    assert !rts.damage_structure(0, 100.0) && rts.structures[0].health == 200.0
+    assert !rts.damage_structure(0, std.f32.NAN) && !rts.damage_structure(0, 0.0 - 5.0) && !rts.damage_structure(9, 1.0)
+    assert rts.damage_structure(0, 200.0) && !rts.damage_structure(0, 1.0)
+    assert !rts.structures[0].alive && rts.structures[0].queue.len() == 0
+    assert rts.economies[0].supply_used == 0 && rts.economies[0].supply_cap == 50
+    assert !rts.set_rally(0, 0, bfcore.Vec2 { x: 1.0, y: 1.0 })
+}
+
+test "rally points need the owner and a finite point, and supply never goes negative" {
+    let rts = loaded_rts()?
+    let to = bfcore.Vec2 { x: 4.0, y: 5.0 }
+    let _ = rts.place_structure(0, StructureDefId { index: 0 }, bfcore.Vec2 { x: 0.0, y: 0.0 }, true)
+    assert rts.set_rally(0, 0, to) && rts.structures[0].rally == to
+    assert !rts.set_rally(1, 0, to) && !rts.set_rally(0, 3, to) && !rts.set_rally(0, 0, bfcore.Vec2 { x: std.f32.NAN, y: 0.0 })
+    assert rts.queue_train(0, 0, 0)
+    let trained: Vec<TrainedSpawn> = []
+    for _ in 0..5 { trained.append_move(rts.step_production()) }
+    assert trained.len() == 1 && trained[0].supply_cost == 3 && trained[0].rally == to
+    rts.reclaim_supply(0, 2)
+    assert rts.economies[0].supply_used == 1
+    rts.reclaim_supply(0, 9)
+    rts.reclaim_supply(9, 1)
+    assert rts.economies[0].supply_used == 0
+}
+
+/// One of the five commands the economy and stances added.
+priv fn drawn_new_command(mut t: std.Tape) -> Command {
+    let faction = t.pick(4).to_u32()
+    let index = t.pick(9).to_u32()
+    let at = bfcore.Vec2 { x: t.pick(200).to_f32() - 100.0, y: t.pick(200).to_f32() * 0.25 }
+    let kind = t.pick(5)
+    if kind == 0 {
+        Command.PlaceStructure { faction, def_id: index, at }
+    } else if kind == 1 {
+        Command.QueueTrain { faction, structure: index, recipe: t.pick(5).to_u32() }
+    } else if kind == 2 {
+        Command.StartResearch { faction, tech: index }
+    } else if kind == 3 {
+        Command.SetRally { faction, structure: index, to: at }
+    } else {
+        Command.SetStance {
+            unit: bfcore.EntityId.from_raw(t.pick_any())
+            stance: Stance.from_tag(t.pick(3).to_u8()) ?? Stance.Aggressive
+        }
+    }
+}
+
+test "economy and stance commands survive encode and decode" (seed: u64, mut t: std.Tape) {
+    let log = CommandLog.new()
+    for _ in 0..t.pick(12) { log.push(t.pick(50), drawn_new_command(mut t)) }
+    let bytes = log.encode()
+    let back = CommandLog.decode(bytes)?
+    assert back.entries == log.entries && back.encode() == bytes && back.hash_pending(1) == log.hash_pending(1)
+    if log.entries.len() > 0 {
+        let cut = bytes.len() - 1 - t.pick(bytes.len() - 8)
+        let refused = try CommandLog.decode(bytes.view_of()[0..cut])
+        assert refused.is_err()
+    }
+}
+
+test "each new command has its own tag and an unknown stance is refused" {
+    let to = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    let unit = bfcore.EntityId { index: 0, generation: 0 }
+    let commands = [
+        Command.PlaceStructure { faction: 0, def_id: 0, at: to }
+        Command.QueueTrain { faction: 0, structure: 0, recipe: 0 }
+        Command.StartResearch { faction: 0, tech: 0 }
+        Command.SetRally { faction: 0, structure: 0, to }
+        Command.SetStance { unit, stance: .HoldFire }
+    ]
+    let hashes: Vec<u64> = []
+    for i in 0..commands.len() {
+        let log = CommandLog.new()
+        log.push(0, commands[i])
+        let bytes = log.encode()
+        assert bytes[16].to_u64() == 7 + i
+        assert !hashes.contains(log.hash_pending(1))
+        hashes.push(log.hash_pending(1))
+        if i == 4 {
+            bytes[bytes.len() - 1] = 3
+            let refused = try CommandLog.decode(bytes)
+            assert refused.is_err()
+        }
+    }
+}
+
+test "the world applies stances and leaves economy commands to the battle" {
+    let r = load_registry_json(DOCUMENT)?
+    let w = World.new(1, 0.1)
+    let unit = w.spawn(r, Spawn {
+        archetype: ArchetypeId { index: 0 }, faction: FactionId { index: 0 }
+        pos: bfcore.Vec3 { x: 3.0, y: 1.0, z: 4.0 }, yaw: 0.0, squad: NO_SQUAD
+    })
+    let to = bfcore.Vec2 { x: 3.0, y: 4.0 }
+    assert w.supply_cost[0] == 0 && w.leash_anchor[0] == to
+    let start = w.hash(1)
+    assert w.apply(.SetStance { unit, stance: .HoldFire }) && w.stance[0] == Stance.HoldFire && w.order[0] == Order.Idle
+    let held = w.hash(1)
+    w.supply_cost[0] = 2
+    let costed = w.hash(1)
+    w.leash_anchor[0] = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    assert start != held && held != costed && costed != w.hash(1)
+    assert !w.apply(.PlaceStructure { faction: 0, def_id: 0, at: to }) && !w.apply(.QueueTrain { faction: 0, structure: 0, recipe: 0 })
+    assert !w.apply(.StartResearch { faction: 0, tech: 0 }) && !w.apply(.SetRally { faction: 0, structure: 0, to })
+    assert w.despawn(unit) && !w.apply(.SetStance { unit, stance: .Defensive })
+}
+
+test "a world takes over restored slots and squad numbering" {
+    let r = load_registry_json(DOCUMENT)?
+    let spawn = Spawn {
+        archetype: ArchetypeId { index: 1 }, faction: FactionId { index: 1 }
+        pos: bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, squad: NO_SQUAD
+    }
+    let a = World.new(1, 0.1)
+    let first = a.spawn(r, spawn)
+    let _ = a.spawn(r, spawn)
+    let _ = a.new_squad()
+    assert a.despawn(first) && a.spawn(r, spawn).generation == 1
+    let (generations, live, free) = a.slots.export_generations()
+
+    // An empty world grows its columns to fit the slots it is given.
+    let b = World.new(1, 0.1)
+    b.replace_slots(bfcore.Slots.from_raw(generations, live, free))
+    b.set_next_squad_id(a.next_squad_id())
+    assert b.capacity() == 2 && b.live_count() == 2 && b.archetype.len() == 2 && b.leash_anchor.len() == 2
+    assert b.id_at(0) == a.id_at(0) && b.new_squad() == 1 && a.spawn(r, spawn) == b.spawn(r, spawn)
+}

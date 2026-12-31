@@ -84,30 +84,27 @@ pub fn VisionMap.refresh(mut v: VisionMap, terrain: Terrain, registry: bfsim.Reg
 
 priv fn VisionMap.reveal_circle(mut v: VisionMap, terrain: Terrain, alliance: u32, center: bfcore.Vec2, range: f32) {
     let .Some(base) = v.plane_offset(alliance) else { return }
-    let r_cells = (range / terrain.cell).ceil().to_i64()
-    let c = terrain.cell_at(center)
-    let cx = c.0.to_i64()
-    let cz = c.1.to_i64()
-    let w = v.width.to_i64()
-    let d = v.depth.to_i64()
     let r2 = range * range
-    let z0 = std.num.max(0i64, cz - r_cells)
-    let z1 = std.num.min(d - 1, cz + r_cells)
-    let x0 = std.num.max(0i64, cx - r_cells)
-    let x1 = std.num.min(w - 1, cx + r_cells)
-    for iz in z0..(z1 + 1) {
-        let wz = terrain.world_z(iz.to_u64())
-        let dz = wz - center.y
-        let dz2 = dz * dz
-        let row = base + iz.to_u64() * v.width
-        for ix in x0..(x1 + 1) {
-            let wx = terrain.world_x(ix.to_u64())
-            let dx = wx - center.x
-            if dx * dx + dz2 <= r2 {
-                v.cells[row + ix.to_u64()] = VIS_VISIBLE
-            }
+    let z_span = grid_span(center.y - terrain.origin.y, range, terrain.cell, v.depth)
+    for iz in z_span.0..z_span.1 {
+        let dz = terrain.world_z(iz) - center.y
+        // Each row of a circle is one run of cells, so solve its ends once and fill between.
+        let half = std.f32.max(0.0, r2 - dz * dz).sqrt()
+        let x_span = grid_span(center.x - terrain.origin.x, half, terrain.cell, v.width)
+        let row = base + iz * v.width
+        for ix in x_span.0..x_span.1 {
+            v.cells[row + ix] = VIS_VISIBLE
         }
     }
+}
+
+/// Grid points (as a half-open index range within `0..count`) no further than `half` metres
+/// from `centre`, both measured from the grid's first point.
+priv fn grid_span(centre: f32, half: f32, cell: f32, count: u64) -> (u64, u64) {
+    let last = (count - 1).to_f32()
+    let lo = std.f32.max(0.0, ((centre - half) / cell).ceil())
+    let hi = std.f32.min(last, ((centre + half) / cell).floor())
+    if lo <= hi { (lo.to_u64(), hi.to_u64() + 1) } else { (0u64, 0u64) }
 }
 
 /// Folds explored & visible Fog of War state into `seed`.

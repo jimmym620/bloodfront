@@ -67,6 +67,11 @@ pub fn VisualRegistry.new() -> VisualRegistry {
     }
 }
 
+/// URI behind `MeshKind.Custom { slot }`, or `.None` for a slot nobody registered.
+pub fn VisualRegistry.custom_mesh_uri(vr: VisualRegistry, slot: u32) -> Option<str> {
+    vr.custom_mesh_uris.get_cloned(slot.to_u64())
+}
+
 /// Registers a custom glTF/GLB URI (relative or absolute URL) and returns its `MeshKind`.
 pub fn VisualRegistry.add_custom_mesh(mut vr: VisualRegistry, uri: str) -> MeshKind {
     let slot = vr.custom_mesh_uris.len().to_u32()

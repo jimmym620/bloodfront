@@ -1,12 +1,25 @@
-// Generic procedural kitbash mesh generator + zero-dependency glTF 2.0 / GLB static mesh loader.
+// Generic procedural kitbash mesh generator + 3-tier LOD builder + zero-dependency glTF 2.0 / GLB static mesh loader.
 // Vertex layout across all unit meshes: [px, py, pz, nx, ny, nz, u, v, partId] (9 floats = 36 bytes).
 // Normalized unit bounds: base at y = 0, top at y = 1, centered in X/Z, local +Z is forward.
+//
+// Canonical partId convention (consumed by tactical.wgsl unit_vs, shadow_unit_vs, unit_fs):
+//   0.0  = Main chassis / armored hull (static relative to hull_yaw)
+//   1.0  = Tracks / wheels / heavy foundation (dark undercarriage, static relative to hull_yaw)
+//   1.25 = Hull accent / glacis chevron / ground chevron (static relative to hull_yaw, emissive accent)
+//   2.0  = Turret / cupola / emitter yoke / trooper helmet (rotates by turret_yaw - hull_yaw)
+//   3.0  = Barrel / muzzle / weapon / emitter core (rotates by turret_yaw - hull_yaw + recoils along local -Z)
 
 export const UNIT_VERTEX_FLOATS = 9;
 
 export interface UnitMeshGeometry {
   vertices: Float32Array;
   indices: Uint32Array;
+}
+
+export interface UnitLodSet {
+  lod0: UnitMeshGeometry;
+  lod1: UnitMeshGeometry;
+  lod2: UnitMeshGeometry;
 }
 
 function pushBox(
@@ -55,22 +68,45 @@ function pushBox(
   }
 }
 
+/** Ultra-light 12-triangle prism impostor (LOD2) for distant units (> 165m). */
+export function buildLod2ImpostorMesh(
+  sx = 0.88,
+  sy = 0.86,
+  sz = 0.96,
+  partId = 0.0,
+): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  pushBox(v, idx, 0.0, sy * 0.5, 0.0, sx, sy, sz, partId);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
 /** MeshKind 0: Armored tracked hull with side sponsons, beveled turret, and heavy direct cannon. */
 export function buildTrackedArmorMesh(): UnitMeshGeometry {
   const v: number[] = [];
   const idx: number[] = [];
-  // Track sponsons (part 3)
-  pushBox(v, idx, -0.42, 0.16, 0.0, 0.18, 0.32, 1.04, 3.0);
-  pushBox(v, idx, 0.42, 0.16, 0.0, 0.18, 0.32, 1.04, 3.0);
-  // Sloped main armored chassis (part 0)
+  // Track sponsons (part 1.0: dark undercarriage)
+  pushBox(v, idx, -0.42, 0.16, 0.0, 0.18, 0.32, 1.04, 1.0);
+  pushBox(v, idx, 0.42, 0.16, 0.0, 0.18, 0.32, 1.04, 1.0);
+  // Sloped main armored chassis (part 0.0)
   pushBox(v, idx, 0.0, 0.32, -0.02, 0.72, 0.38, 0.96, 0.0);
-  // Upper turret + commander cupola (part 1)
-  pushBox(v, idx, 0.0, 0.70, -0.06, 0.56, 0.36, 0.58, 1.0);
-  pushBox(v, idx, -0.12, 0.93, -0.12, 0.18, 0.12, 0.18, 1.0);
-  // Forward cannon barrel + muzzle brake + bright glacis chevron (part 2)
-  pushBox(v, idx, 0.0, 0.72, 0.50, 0.11, 0.10, 0.74, 2.0);
-  pushBox(v, idx, 0.0, 0.72, 0.88, 0.16, 0.14, 0.12, 2.0);
-  pushBox(v, idx, 0.0, 0.52, 0.42, 0.48, 0.06, 0.14, 2.0);
+  // Bright glacis chevron on hull front (part 1.25: static hull accent)
+  pushBox(v, idx, 0.0, 0.52, 0.42, 0.48, 0.06, 0.14, 1.25);
+  // Upper turret + commander cupola (part 2.0: rotates with turret_yaw)
+  pushBox(v, idx, 0.0, 0.70, -0.06, 0.56, 0.36, 0.58, 2.0);
+  pushBox(v, idx, -0.12, 0.93, -0.12, 0.18, 0.12, 0.18, 2.0);
+  // Forward cannon barrel + muzzle brake (part 3.0: rotates with turret_yaw + recoils -Z)
+  pushBox(v, idx, 0.0, 0.72, 0.50, 0.11, 0.10, 0.74, 3.0);
+  pushBox(v, idx, 0.0, 0.72, 0.88, 0.16, 0.14, 0.12, 3.0);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+function buildTrackedArmorLod1(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  pushBox(v, idx, 0.0, 0.28, 0.0, 0.96, 0.48, 1.02, 0.0);
+  pushBox(v, idx, 0.0, 0.70, -0.06, 0.56, 0.36, 0.58, 2.0);
+  pushBox(v, idx, 0.0, 0.72, 0.54, 0.12, 0.12, 0.82, 3.0);
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
@@ -79,21 +115,30 @@ export function buildSquadTrooperMesh(): UnitMeshGeometry {
   const v: number[] = [];
   const idx: number[] = [];
   const troopers: Array<[number, number, number]> = [
-    [0.0, 0.28, 1.0],
+    [0.0, 0.28, 0.0],
     [-0.42, -0.22, 0.0],
     [0.42, -0.22, 0.0],
-    [0.0, -0.45, 3.0],
+    [0.0, -0.45, 1.0],
   ];
   for (const [tx, tz, part] of troopers) {
-    // Torso & legs
+    // Torso & legs (hull)
     pushBox(v, idx, tx, 0.38, tz, 0.28, 0.64, 0.24, part);
-    // Helmet
-    pushBox(v, idx, tx, 0.84, tz, 0.22, 0.24, 0.22, 1.0);
-    // Forward weapon silhouette
-    pushBox(v, idx, tx + 0.12, 0.52, tz + 0.18, 0.07, 0.07, 0.34, 2.0);
+    // Helmet (turret part 2.0)
+    pushBox(v, idx, tx, 0.84, tz, 0.22, 0.24, 0.22, 2.0);
+    // Forward weapon silhouette (barrel part 3.0)
+    pushBox(v, idx, tx + 0.12, 0.52, tz + 0.18, 0.07, 0.07, 0.34, 3.0);
   }
-  // Ground directional chevron
-  pushBox(v, idx, 0.0, 0.04, 0.54, 0.58, 0.06, 0.14, 2.0);
+  // Ground directional chevron (static hull accent)
+  pushBox(v, idx, 0.0, 0.04, 0.54, 0.58, 0.06, 0.14, 1.25);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+function buildSquadTrooperLod1(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  pushBox(v, idx, 0.0, 0.45, 0.24, 0.30, 0.86, 0.26, 0.0);
+  pushBox(v, idx, -0.38, 0.45, -0.22, 0.30, 0.86, 0.26, 0.0);
+  pushBox(v, idx, 0.38, 0.45, -0.22, 0.30, 0.86, 0.26, 0.0);
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
@@ -101,16 +146,25 @@ export function buildSquadTrooperMesh(): UnitMeshGeometry {
 export function buildArtilleryCarrierMesh(): UnitMeshGeometry {
   const v: number[] = [];
   const idx: number[] = [];
-  // Tracks (part 3)
-  pushBox(v, idx, -0.40, 0.16, 0.0, 0.16, 0.30, 0.98, 3.0);
-  pushBox(v, idx, 0.40, 0.16, 0.0, 0.16, 0.30, 0.98, 3.0);
-  // Flat carrier deck + forward cab (part 0)
+  // Tracks (part 1.0)
+  pushBox(v, idx, -0.40, 0.16, 0.0, 0.16, 0.30, 0.98, 1.0);
+  pushBox(v, idx, 0.40, 0.16, 0.0, 0.16, 0.30, 0.98, 1.0);
+  // Flat carrier deck + forward cab (part 0.0)
   pushBox(v, idx, 0.0, 0.30, 0.0, 0.72, 0.32, 0.92, 0.0);
-  pushBox(v, idx, 0.0, 0.54, 0.24, 0.62, 0.22, 0.34, 1.0);
-  // Rear breech cradle (part 1)
-  pushBox(v, idx, 0.0, 0.58, -0.18, 0.44, 0.28, 0.40, 1.0);
-  // Steeply elevated indirect-fire barrel (part 2)
-  pushBox(v, idx, 0.0, 0.86, 0.06, 0.15, 0.15, 0.84, 2.0, -0.78);
+  pushBox(v, idx, 0.0, 0.54, 0.24, 0.62, 0.22, 0.34, 0.0);
+  // Rear breech cradle (part 2.0: turret)
+  pushBox(v, idx, 0.0, 0.58, -0.18, 0.44, 0.28, 0.40, 2.0);
+  // Steeply elevated indirect-fire barrel (part 3.0: barrel + recoil)
+  pushBox(v, idx, 0.0, 0.86, 0.06, 0.15, 0.15, 0.84, 3.0, -0.78);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+function buildArtilleryCarrierLod1(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  pushBox(v, idx, 0.0, 0.28, 0.0, 0.92, 0.44, 0.98, 0.0);
+  pushBox(v, idx, 0.0, 0.58, -0.16, 0.46, 0.28, 0.42, 2.0);
+  pushBox(v, idx, 0.0, 0.86, 0.06, 0.16, 0.16, 0.84, 3.0, -0.78);
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
@@ -118,17 +172,26 @@ export function buildArtilleryCarrierMesh(): UnitMeshGeometry {
 export function buildEmplacementMesh(): UnitMeshGeometry {
   const v: number[] = [];
   const idx: number[] = [];
-  // Heavy cruciform foundation (part 3)
-  pushBox(v, idx, 0.0, 0.14, 0.0, 1.02, 0.28, 0.64, 3.0);
-  pushBox(v, idx, 0.0, 0.14, 0.0, 0.64, 0.28, 1.02, 3.0);
-  // Armored turret pedestal (part 0)
+  // Heavy cruciform foundation (part 1.0)
+  pushBox(v, idx, 0.0, 0.14, 0.0, 1.02, 0.28, 0.64, 1.0);
+  pushBox(v, idx, 0.0, 0.14, 0.0, 0.64, 0.28, 1.02, 1.0);
+  // Armored turret pedestal (part 0.0)
   pushBox(v, idx, 0.0, 0.42, 0.0, 0.68, 0.34, 0.68, 0.0);
-  // Rotating emitter yoke (part 1)
-  pushBox(v, idx, -0.24, 0.68, 0.0, 0.12, 0.30, 0.28, 1.0);
-  pushBox(v, idx, 0.24, 0.68, 0.0, 0.12, 0.30, 0.28, 1.0);
-  // Skyward glowing ion dish / twin emitter core (part 2)
-  pushBox(v, idx, 0.0, 0.82, 0.0, 0.42, 0.14, 0.42, 2.0, -0.25);
-  pushBox(v, idx, 0.0, 0.96, -0.04, 0.14, 0.26, 0.14, 2.0, -0.25);
+  // Rotating emitter yoke (part 2.0: turret)
+  pushBox(v, idx, -0.24, 0.68, 0.0, 0.12, 0.30, 0.28, 2.0);
+  pushBox(v, idx, 0.24, 0.68, 0.0, 0.12, 0.30, 0.28, 2.0);
+  // Skyward glowing ion dish / twin emitter core (part 3.0: barrel + recoil)
+  pushBox(v, idx, 0.0, 0.82, 0.0, 0.42, 0.14, 0.42, 3.0, -0.25);
+  pushBox(v, idx, 0.0, 0.96, -0.04, 0.14, 0.26, 0.14, 3.0, -0.25);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+function buildEmplacementLod1(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  pushBox(v, idx, 0.0, 0.26, 0.0, 0.92, 0.52, 0.92, 0.0);
+  pushBox(v, idx, 0.0, 0.72, 0.0, 0.52, 0.36, 0.46, 2.0);
+  pushBox(v, idx, 0.0, 0.92, -0.02, 0.28, 0.22, 0.28, 3.0, -0.25);
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
@@ -136,21 +199,77 @@ export function buildEmplacementMesh(): UnitMeshGeometry {
 export function buildScoutVehicleMesh(): UnitMeshGeometry {
   const v: number[] = [];
   const idx: number[] = [];
-  // 4 armored wheel pods (part 3)
+  // 4 armored wheel pods (part 1.0)
   for (const sx of [-0.42, 0.42]) {
     for (const sz of [-0.32, 0.32]) {
-      pushBox(v, idx, sx, 0.18, sz, 0.16, 0.36, 0.28, 3.0);
+      pushBox(v, idx, sx, 0.18, sz, 0.16, 0.36, 0.28, 1.0);
     }
   }
-  // Low sleek wedge chassis (part 0)
+  // Low sleek wedge chassis (part 0.0)
   pushBox(v, idx, 0.0, 0.36, 0.0, 0.72, 0.34, 0.96, 0.0);
-  // Compact sensor turret (part 1)
-  pushBox(v, idx, 0.0, 0.66, -0.06, 0.42, 0.28, 0.46, 1.0);
-  // Twin light autocannons + sensor bar (part 2)
-  pushBox(v, idx, -0.10, 0.68, 0.36, 0.07, 0.07, 0.56, 2.0);
-  pushBox(v, idx, 0.10, 0.68, 0.36, 0.07, 0.07, 0.56, 2.0);
+  // Compact sensor turret (part 2.0)
+  pushBox(v, idx, 0.0, 0.66, -0.06, 0.42, 0.28, 0.46, 2.0);
   pushBox(v, idx, 0.0, 0.86, -0.10, 0.30, 0.08, 0.12, 2.0);
+  // Twin light autocannons (part 3.0)
+  pushBox(v, idx, -0.10, 0.68, 0.36, 0.07, 0.07, 0.56, 3.0);
+  pushBox(v, idx, 0.10, 0.68, 0.36, 0.07, 0.07, 0.56, 3.0);
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+function buildScoutVehicleLod1(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  pushBox(v, idx, 0.0, 0.30, 0.0, 0.88, 0.46, 0.96, 0.0);
+  pushBox(v, idx, 0.0, 0.68, -0.06, 0.44, 0.30, 0.46, 2.0);
+  pushBox(v, idx, 0.0, 0.68, 0.36, 0.22, 0.08, 0.56, 3.0);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/**
+ * Generates a 3-tier LOD set for built-in mesh codes (0..4):
+ * - LOD0 (< 75m): full procedural kitbash
+ * - LOD1 (75..165m): simplified hull + turret + barrel (retains animation parts)
+ * - LOD2 (> 165m): ultra-light 12-triangle prism impostor
+ */
+export function buildUnitLodSet(meshCode: number): UnitLodSet {
+  switch (meshCode) {
+    case 0:
+      return {
+        lod0: buildTrackedArmorMesh(),
+        lod1: buildTrackedArmorLod1(),
+        lod2: buildLod2ImpostorMesh(0.96, 0.82, 1.04, 0.0),
+      };
+    case 1:
+      return {
+        lod0: buildSquadTrooperMesh(),
+        lod1: buildSquadTrooperLod1(),
+        lod2: buildLod2ImpostorMesh(0.84, 0.88, 0.84, 0.0),
+      };
+    case 2:
+      return {
+        lod0: buildArtilleryCarrierMesh(),
+        lod1: buildArtilleryCarrierLod1(),
+        lod2: buildLod2ImpostorMesh(0.92, 0.92, 0.98, 0.0),
+      };
+    case 3:
+      return {
+        lod0: buildEmplacementMesh(),
+        lod1: buildEmplacementLod1(),
+        lod2: buildLod2ImpostorMesh(0.98, 0.96, 0.98, 0.0),
+      };
+    case 4:
+      return {
+        lod0: buildScoutVehicleMesh(),
+        lod1: buildScoutVehicleLod1(),
+        lod2: buildLod2ImpostorMesh(0.86, 0.74, 0.96, 0.0),
+      };
+    default:
+      return {
+        lod0: buildTrackedArmorMesh(),
+        lod1: buildTrackedArmorLod1(),
+        lod2: buildLod2ImpostorMesh(0.92, 0.84, 0.98, 0.0),
+      };
+  }
 }
 
 /** Unit cube centered at origin with unit side length (for rigid obstacle boxes). */
@@ -262,7 +381,7 @@ function readIndexAccessor(
 
 /**
  * Parses a binary glTF 2.0 (`.glb`) static mesh into Bloodfront's normalized
- * `[px, py, pz, nx, ny, nz, partId]` layout (base at y = 0, unit bounding size).
+ * `[px, py, pz, nx, ny, nz, u, v, partId]` layout (base at y = 0, unit bounding size).
  */
 export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
   const dv = new DataView(arrayBuffer);
@@ -304,7 +423,6 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
   let minZ = Number.POSITIVE_INFINITY;
   let maxZ = Number.NEGATIVE_INFINITY;
 
-  let primCount = 0;
   for (const mesh of jsonDoc.meshes) {
     for (const prim of mesh.primitives ?? []) {
       if (prim.attributes.POSITION === undefined) continue;
@@ -316,8 +434,6 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
           : null;
       const vCount = pos.length / 3;
       const baseVertex = rawVerts.length / UNIT_VERTEX_FLOATS;
-      const partId = primCount % 3;
-      primCount++;
 
       for (let i = 0; i < vCount; i++) {
         const px = pos[i * 3]!;
@@ -332,7 +448,7 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
         const nx = norm ? norm[i * 3]! : 0;
         const ny = norm ? norm[i * 3 + 1]! : 1;
         const nz = norm ? norm[i * 3 + 2]! : 0;
-        rawVerts.push(px, py, pz, nx, ny, nz, 0, 0, partId);
+        rawVerts.push(px, py, pz, nx, ny, nz, 0, 0, 0);
       }
 
       if (prim.indices !== undefined) {

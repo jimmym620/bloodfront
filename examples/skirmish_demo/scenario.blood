@@ -2,7 +2,9 @@ namespace skirmish_demo
 
 // Phase 2 engine showcase scenario: rectangular 80 x 64 battlefield with twin ridges,
 // central bastion obstacles, rubble cover zones, five distinct data-driven unit archetypes,
-// styled factions, orbital bombardments, drop-pod reinforcements, and active combat.
+// styled factions, orbital bombardments, drop-pod reinforcements, and active combat, over a
+// small economy: two resources, a base and a factory per side, two techs, a contested capture
+// point and an ore field.
 
 pub const NAME: str = "skirmish_demo"
 pub const DT: f32 = 1.0 / 30.0
@@ -26,6 +28,21 @@ pub const SLOT_BARRAGE: u32 = 0
 pub const SLOT_POD: u32 = 1
 pub const VANGUARD_SHIP: u32 = 0
 pub const COALITION_SHIP: u32 = 1
+
+pub const CREDITS: u32 = 0
+pub const ALLOYS: u32 = 1
+
+pub const COMMAND_BASE: bfsim.StructureDefId = bfsim.StructureDefId { index: 0 }
+pub const VEHICLE_FACTORY: bfsim.StructureDefId = bfsim.StructureDefId { index: 1 }
+
+pub const COMPOSITE_PLATING: bfsim.TechId = bfsim.TechId { index: 0 }
+pub const OVERCHARGED_BARRELS: bfsim.TechId = bfsim.TechId { index: 1 }
+
+/// Structures by index, in the order the opening commands build them.
+pub const VANGUARD_BASE: u32 = 0
+pub const COALITION_BASE: u32 = 1
+pub const VANGUARD_FACTORY: u32 = 2
+pub const COALITION_FACTORY: u32 = 3
 
 priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
 priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
@@ -65,22 +82,22 @@ pub fn registry() -> bfsim.Registry {
 
     let _ = r.add_archetype("Vanguard MBT", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 260.0, speed: 5.2, reverse_speed: 2.6, turn_rate: 1.25, radius: 1.9
-        hull_height: 1.0, eye_height: 2.4, size: v3(3.4, 2.4, 5.8), sight_range: 95.0
+        hull_height: 1.0, eye_height: 2.4, size: v3(3.4, 2.4, 5.8), sight_range: 52.0
         armor: heavy_plate, weapon: .Some(rail_cannon)
     })
     let _ = r.add_archetype("Recon Striker", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 120.0, speed: 9.2, reverse_speed: 4.5, turn_rate: 2.4, radius: 1.4
-        hull_height: 0.85, eye_height: 2.0, size: v3(2.4, 1.8, 4.2), sight_range: 105.0
+        hull_height: 0.85, eye_height: 2.0, size: v3(2.4, 1.8, 4.2), sight_range: 64.0
         armor: scout_plate, weapon: .Some(autocannon)
     })
     let _ = r.add_archetype("Assault Trooper", bfsim.ArchetypeDef {
         locomotion: .Foot, max_health: 34.0, speed: 3.4, reverse_speed: 0.0, turn_rate: 6.5, radius: 0.55
-        hull_height: 0.9, eye_height: 1.7, size: v3(0.9, 1.8, 0.9), sight_range: 64.0
+        hull_height: 0.9, eye_height: 1.7, size: v3(0.9, 1.8, 0.9), sight_range: 38.0
         armor: infantry_kit, weapon: .Some(carbine)
     })
     let _ = r.add_archetype("Siege Mortar", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 135.0, speed: 3.8, reverse_speed: 1.8, turn_rate: 1.0, radius: 1.7
-        hull_height: 0.95, eye_height: 2.1, size: v3(3.0, 2.1, 4.8), sight_range: 65.0
+        hull_height: 0.95, eye_height: 2.1, size: v3(3.0, 2.1, 4.8), sight_range: 32.0
         armor: light_plate, weapon: .Some(howitzer)
     })
     let _ = r.add_archetype("Orbital Battery", bfsim.ArchetypeDef {
@@ -176,8 +193,57 @@ pub fn theater() -> bforbital.OrbitalTheater {
     t
 }
 
+priv fn price(credits: f32, alloys: f32) -> Vec<bfsim.ResourceCost> {
+    [bfsim.ResourceCost { resource: CREDITS, amount: credits }, bfsim.ResourceCost { resource: ALLOYS, amount: alloys }]
+}
+
+/// Resources, techs, buildings with what they train, the central capture point and the ore
+/// field. Also the template a saved battle of this scenario is loaded with.
+pub fn economy() -> bfsim.RtsState {
+    let r = bfsim.RtsState.new(2)
+    let _ = r.add_resource("Credits", 1200.0, 5000.0)
+    let _ = r.add_resource("Alloys", 400.0, 2000.0)
+
+    let _ = r.add_tech(bfsim.TechDef {
+        name: "Composite Plating", costs: price(150.0, 100.0), research_ticks: 600, prereq: .None
+        damage_mult: 1.0, armor_mult: 1.15, speed_mult: 1.0, income_mult: 1.0
+    })
+    let _ = r.add_tech(bfsim.TechDef {
+        name: "Overcharged Barrels", costs: price(200.0, 80.0), research_ticks: 600, prereq: .None
+        damage_mult: 1.15, armor_mult: 1.0, speed_mult: 1.0, income_mult: 1.0
+    })
+
+    let _ = r.add_structure_def(bfsim.StructureDef {
+        name: "Command Base", max_health: 2400.0, build_ticks: 90, radius: 5.0, supply_grant: 20
+        costs: price(400.0, 0.0), prereq_tech: .None
+        recipes: [
+            bfsim.TrainRecipe { archetype: ASSAULT_SQUAD, costs: price(50.0, 0.0), train_ticks: 90, supply_cost: 1, prereq_tech: .None }
+            bfsim.TrainRecipe { archetype: RECON_SCOUT, costs: price(110.0, 10.0), train_ticks: 150, supply_cost: 2, prereq_tech: .None }
+        ]
+    })
+    let _ = r.add_structure_def(bfsim.StructureDef {
+        name: "Vehicle Factory", max_health: 1500.0, build_ticks: 150, radius: 4.0, supply_grant: 10
+        costs: price(300.0, 100.0), prereq_tech: .None
+        recipes: [
+            bfsim.TrainRecipe { archetype: HEAVY_ARMOR, costs: price(240.0, 60.0), train_ticks: 300, supply_cost: 4, prereq_tech: .None }
+            bfsim.TrainRecipe { archetype: ARTILLERY, costs: price(200.0, 50.0), train_ticks: 270, supply_cost: 3, prereq_tech: .None }
+        ]
+    })
+
+    // The bastion fills the middle of the zone, so holding it means fighting around the walls.
+    let _ = r.add_capture_point(bfsim.CapturePoint {
+        pos: v2(0.0, 0.0), radius: 16.0, owner: .None, progress: 0.0
+        capturing_faction: .None, capture_rate_per_sec: 0.2, resource: CREDITS, income_per_sec: 8.0, vp_per_sec: 1.0
+    })
+    let _ = r.add_resource_node(bfsim.ResourceNode {
+        pos: v2(0.0, -28.0), radius: 12.0, resource: ALLOYS, remaining: 3000.0, harvest_per_sec: 2.5
+    })
+    r
+}
+
 pub fn build(seed: u64) -> bfground.Battle {
     let b = bfground.Battle.new(registry(), terrain(), theater(), seed, DT, bfground.Config.default())
+    b.rts = economy()
     let east_facing = std.f32.PI * 0.5
     let west_facing = 0.0 - std.f32.PI * 0.5
 
@@ -212,6 +278,19 @@ pub fn build(seed: u64) -> bfground.Battle {
         let spot = v2(44.0, -14.0).add(bfground.formation_offset(k, 5, 2.0))
         let _ = b.spawn(ASSAULT_SQUAD, COALITION, spot, west_facing, c_squad)
     }
+
+    // Each side opens by paying for its base and factory, then puts them to work. These are
+    // ordinary commands, so they replay like any player's.
+    b.command(0, .PlaceStructure { faction: VANGUARD.index, def_id: COMMAND_BASE.index, at: v2(-68.0, 12.0) })
+    b.command(0, .PlaceStructure { faction: COALITION.index, def_id: COMMAND_BASE.index, at: v2(66.0, -10.0) })
+    b.command(0, .PlaceStructure { faction: VANGUARD.index, def_id: VEHICLE_FACTORY.index, at: v2(-66.0, 38.0) })
+    b.command(0, .PlaceStructure { faction: COALITION.index, def_id: VEHICLE_FACTORY.index, at: v2(66.0, -38.0) })
+    b.command(100, .QueueTrain { faction: VANGUARD.index, structure: VANGUARD_BASE, recipe: 0 })
+    b.command(100, .QueueTrain { faction: COALITION.index, structure: COALITION_BASE, recipe: 0 })
+    b.command(130, .StartResearch { faction: VANGUARD.index, tech: OVERCHARGED_BARRELS.index })
+    b.command(130, .StartResearch { faction: COALITION.index, tech: COMPOSITE_PLATING.index })
+    b.command(160, .QueueTrain { faction: VANGUARD.index, structure: VANGUARD_FACTORY, recipe: 1 })
+    b.command(160, .QueueTrain { faction: COALITION.index, structure: COALITION_FACTORY, recipe: 0 })
 
     // Opening tactical choreography (players can override any Vanguard unit live at any time!)
     b.command(12, .AttackMove { unit: v_scout1, to: v2(-4.0, -18.0) })

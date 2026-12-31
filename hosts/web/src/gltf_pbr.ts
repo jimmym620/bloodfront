@@ -1,7 +1,8 @@
 // Full glTF 2.0 / GLB PBR Asset Loader:
-// Supports POSITION, NORMAL, TEXCOORD_0, INDICES, PBR metallic-roughness materials,
-// embedded PNG/JPEG albedo/emissive/normal textures, node hierarchy transforms, and
-// keyframe TRS animation clips.
+// Supports POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0, INDICES,
+// PBR metallic-roughness + normal + emissive textures & factors,
+// skeletal skins (inverseBindMatrices), node hierarchy transforms,
+// and keyframe TRS animation clip evaluation (with quaternion slerp).
 
 export interface PbrMaterialData {
   baseColorFactor: [number, number, number, number];
@@ -10,6 +11,12 @@ export interface PbrMaterialData {
   emissiveFactor: [number, number, number];
   albedoImageBytes?: Uint8Array;
   albedoMimeType?: string;
+  normalImageBytes?: Uint8Array;
+  normalMimeType?: string;
+  metallicRoughnessImageBytes?: Uint8Array;
+  metallicRoughnessMimeType?: string;
+  emissiveImageBytes?: Uint8Array;
+  emissiveMimeType?: string;
 }
 
 export interface GltfAnimationTrack {
@@ -25,6 +32,50 @@ export interface GltfAnimationClip {
   tracks: GltfAnimationTrack[];
 }
 
+export interface NodeTrsTransform {
+  translation: [number, number, number];
+  rotation: [number, number, number, number];
+  scale: [number, number, number];
+  matrix: Float32Array;
+  hasTranslation?: boolean;
+  hasRotation?: boolean;
+  hasScale?: boolean;
+}
+
+export interface GltfNodeHierarchy {
+  /** Parent node index for each node (-1 for root nodes). */
+  parents: Int32Array;
+  /** Topological order where every parent appears before its children. */
+  topoOrder: Int32Array;
+  /** Rest local translation per node (nodeCount * 3). */
+  restTranslations: Float32Array;
+  /** Rest local rotation quaternion per node (nodeCount * 4). */
+  restRotations: Float32Array;
+  /** Rest local scale per node (nodeCount * 3). */
+  restScales: Float32Array;
+  /** Optional explicit rest local 4x4 matrix if the glTF node defined `matrix` directly. */
+  restMatrices?: Array<Float32Array | null>;
+}
+
+export interface GltfSkinData {
+  joints: number[];
+  inverseBindMatrices: Float32Array;
+  skeleton?: number;
+}
+
+export interface GltfSkinningAttributes {
+  /** 4 joint indices per vertex */
+  joints: Uint16Array;
+  /** 4 normalized joint weights per vertex */
+  weights: Float32Array;
+}
+
+export interface SkinningScratch {
+  trsPose: Map<number, NodeTrsTransform>;
+  worldMatrices: Float32Array;
+  jointMatrices: Float32Array;
+}
+
 export interface PbrMeshAsset {
   /** Interleaved 9 floats per vertex: [px, py, pz, nx, ny, nz, u, v, partId] */
   vertices: Float32Array;
@@ -32,6 +83,19 @@ export interface PbrMeshAsset {
   material: PbrMaterialData;
   animations: GltfAnimationClip[];
   hasUvs: boolean;
+  skins: GltfSkinData[];
+  skinning?: GltfSkinningAttributes;
+  /** Source scene node index per vertex (for rigid node TRS animation) */
+  vertexNodeIndices?: Int32Array;
+  nodeCount: number;
+  /** Scene graph hierarchy and rest local TRS for parent->child world matrix propagation. */
+  hierarchy?: GltfNodeHierarchy;
+  /** Un-normalized mesh-local bind vertices (9 floats/vertex) for exact skinning/TRS before unit-box normalization. */
+  rawBindVertices?: Float32Array;
+  /** Unit-box normalization offset `[cx, minY, cz]` applied by `parseGlbPbrAsset`. */
+  normOffset?: [number, number, number];
+  /** Unit-box normalization scale `[sx, sy, sz]` applied by `parseGlbPbrAsset`. */
+  normScale?: [number, number, number];
 }
 
 interface GltfAccessor {
@@ -55,17 +119,27 @@ interface GltfMaterial {
     metallicFactor?: number;
     roughnessFactor?: number;
     baseColorTexture?: { index: number };
+    metallicRoughnessTexture?: { index: number };
   };
+  normalTexture?: { index: number };
+  emissiveTexture?: { index: number };
   emissiveFactor?: [number, number, number];
 }
 
 interface GltfNode {
   mesh?: number;
+  skin?: number;
   children?: number[];
   translation?: [number, number, number];
   rotation?: [number, number, number, number];
   scale?: [number, number, number];
   matrix?: number[];
+}
+
+interface GltfSkinDef {
+  inverseBindMatrices?: number;
+  skeleton?: number;
+  joints: number[];
 }
 
 interface GltfDoc {
@@ -75,11 +149,18 @@ interface GltfDoc {
   textures?: Array<{ source?: number }>;
   images?: Array<{ bufferView?: number; mimeType?: string }>;
   nodes?: GltfNode[];
+  skins?: GltfSkinDef[];
   scenes?: Array<{ nodes?: number[] }>;
   scene?: number;
   meshes?: Array<{
     primitives?: Array<{
-      attributes: { POSITION?: number; NORMAL?: number; TEXCOORD_0?: number };
+      attributes: {
+        POSITION?: number;
+        NORMAL?: number;
+        TEXCOORD_0?: number;
+        JOINTS_0?: number;
+        WEIGHTS_0?: number;
+      };
       indices?: number;
       material?: number;
       mode?: number;
@@ -100,7 +181,8 @@ function mat4Identity(): Float32Array {
   return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 }
 
-function mat4FromTrs(
+export function writeMat4FromTrs(
+  out: Float32Array,
   t: [number, number, number],
   q: [number, number, number, number],
   s: [number, number, number],
@@ -110,16 +192,18 @@ function mat4FromTrs(
   const xx = x * x2, xy = x * y2, xz = x * z2;
   const yy = y * y2, yz = y * z2, zz = z * z2;
   const wx = w * x2, wy = w * y2, wz = w * z2;
-  const out = new Float32Array(16);
   out[0] = (1 - (yy + zz)) * s[0];
   out[1] = (xy + wz) * s[0];
   out[2] = (xz - wy) * s[0];
+  out[3] = 0;
   out[4] = (xy - wz) * s[1];
   out[5] = (1 - (xx + zz)) * s[1];
   out[6] = (yz + wx) * s[1];
+  out[7] = 0;
   out[8] = (xz + wy) * s[2];
   out[9] = (yz - wx) * s[2];
   out[10] = (1 - (xx + yy)) * s[2];
+  out[11] = 0;
   out[12] = t[0];
   out[13] = t[1];
   out[14] = t[2];
@@ -127,15 +211,40 @@ function mat4FromTrs(
   return out;
 }
 
+function mat4FromTrs(
+  t: [number, number, number],
+  q: [number, number, number, number],
+  s: [number, number, number],
+): Float32Array {
+  return writeMat4FromTrs(new Float32Array(16), t, q, s);
+}
+
+function mulMat4Into(
+  out: Float32Array,
+  outOff: number,
+  a: Float32Array,
+  aOff: number,
+  b: Float32Array,
+  bOff: number,
+): void {
+  const a0 = a[aOff]!, a1 = a[aOff + 1]!, a2 = a[aOff + 2]!, a3 = a[aOff + 3]!;
+  const a4 = a[aOff + 4]!, a5 = a[aOff + 5]!, a6 = a[aOff + 6]!, a7 = a[aOff + 7]!;
+  const a8 = a[aOff + 8]!, a9 = a[aOff + 9]!, a10 = a[aOff + 10]!, a11 = a[aOff + 11]!;
+  const a12 = a[aOff + 12]!, a13 = a[aOff + 13]!, a14 = a[aOff + 14]!, a15 = a[aOff + 15]!;
+  for (let c = 0; c < 4; c++) {
+    const bc = bOff + c * 4;
+    const b0 = b[bc]!, b1 = b[bc + 1]!, b2 = b[bc + 2]!, b3 = b[bc + 3]!;
+    const oc = outOff + c * 4;
+    out[oc] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+    out[oc + 1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+    out[oc + 2] = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+    out[oc + 3] = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+  }
+}
+
 function mulMat4(a: Float32Array, b: Float32Array): Float32Array {
   const out = new Float32Array(16);
-  for (let c = 0; c < 4; c++) {
-    const b0 = b[c * 4]!, b1 = b[c * 4 + 1]!, b2 = b[c * 4 + 2]!, b3 = b[c * 4 + 3]!;
-    out[c * 4] = a[0]! * b0 + a[4]! * b1 + a[8]! * b2 + a[12]! * b3;
-    out[c * 4 + 1] = a[1]! * b0 + a[5]! * b1 + a[9]! * b2 + a[13]! * b3;
-    out[c * 4 + 2] = a[2]! * b0 + a[6]! * b1 + a[10]! * b2 + a[14]! * b3;
-    out[c * 4 + 3] = a[3]! * b0 + a[7]! * b1 + a[11]! * b2 + a[15]! * b3;
-  }
+  mulMat4Into(out, 0, a, 0, b, 0);
   return out;
 }
 
@@ -145,12 +254,41 @@ function readFloats(doc: GltfDoc, bin: DataView, accessorIndex: number, comps: n
   const bv = doc.bufferViews?.[acc.bufferView];
   if (!bv) throw new Error(`Missing bufferView ${acc.bufferView}`);
   const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
-  const stride = bv.byteStride ?? comps * 4;
+  const compBytes = acc.componentType === 5126 ? 4 : acc.componentType === 5123 ? 2 : 1;
+  const stride = bv.byteStride ?? comps * compBytes;
   const out = new Float32Array(acc.count * comps);
   for (let i = 0; i < acc.count; i++) {
     const off = base + i * stride;
     for (let k = 0; k < comps; k++) {
-      out[i * comps + k] = bin.getFloat32(off + k * 4, true);
+      if (acc.componentType === 5126) {
+        out[i * comps + k] = bin.getFloat32(off + k * 4, true);
+      } else if (acc.componentType === 5123) {
+        out[i * comps + k] = bin.getUint16(off + k * 2, true) / 65535;
+      } else if (acc.componentType === 5121) {
+        out[i * comps + k] = bin.getUint8(off + k) / 255;
+      } else {
+        out[i * comps + k] = 0;
+      }
+    }
+  }
+  return out;
+}
+
+function readJoints4(doc: GltfDoc, bin: DataView, accessorIndex: number): Uint16Array {
+  const acc = doc.accessors?.[accessorIndex];
+  if (!acc || acc.bufferView === undefined) throw new Error(`Missing JOINTS_0 accessor ${accessorIndex}`);
+  const bv = doc.bufferViews?.[acc.bufferView];
+  if (!bv) throw new Error(`Missing JOINTS_0 bufferView ${acc.bufferView}`);
+  const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const compBytes = acc.componentType === 5123 ? 2 : 1;
+  const stride = bv.byteStride ?? 4 * compBytes;
+  const out = new Uint16Array(acc.count * 4);
+  for (let i = 0; i < acc.count; i++) {
+    const off = base + i * stride;
+    for (let k = 0; k < 4; k++) {
+      out[i * 4 + k] = acc.componentType === 5123
+        ? bin.getUint16(off + k * 2, true)
+        : bin.getUint8(off + k);
     }
   }
   return out;
@@ -172,9 +310,28 @@ function readIndices(doc: GltfDoc, bin: DataView, accessorIndex: number): Uint32
   return out;
 }
 
+function extractTextureBytes(
+  doc: GltfDoc,
+  buffer: ArrayBuffer,
+  binOffset: number,
+  texIndex: number | undefined,
+): { bytes: Uint8Array; mimeType: string } | null {
+  if (texIndex === undefined) return null;
+  const imgIdx = doc.textures?.[texIndex]?.source;
+  const imgDef = imgIdx !== undefined ? doc.images?.[imgIdx] : undefined;
+  if (imgDef?.bufferView === undefined) return null;
+  const bv = doc.bufferViews?.[imgDef.bufferView];
+  if (!bv) return null;
+  return {
+    bytes: new Uint8Array(buffer, binOffset + (bv.byteOffset ?? 0), bv.byteLength).slice(),
+    mimeType: imgDef.mimeType ?? 'image/png',
+  };
+}
+
 /**
  * Parses a full glTF 2.0 `.glb` binary asset including node hierarchy transforms,
- * UV coordinates, PBR material properties, embedded albedo image bytes, and keyframe animations.
+ * UV coordinates, PBR material properties & textures (albedo, normal, metallic-roughness, emissive),
+ * skeletal skinning (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`), and keyframe TRS animations.
  */
 export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
   const dv = new DataView(buffer);
@@ -201,54 +358,104 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     throw new Error('GLB contains no mesh primitives');
   }
 
-  // Resolve world matrices for every node in the scene hierarchy.
-  const nodeWorlds: Float32Array[] = [];
+  // Resolve world matrices & build parent->child hierarchy for every node.
   const nodes = doc.nodes ?? [];
-  for (let i = 0; i < nodes.length; i++) nodeWorlds.push(mat4Identity());
+  const nodeCount = Math.max(nodes.length, 1);
+  const nodeWorlds: Float32Array[] = [];
+  const parents = new Int32Array(nodeCount);
+  parents.fill(-1);
+  const restTranslations = new Float32Array(nodeCount * 3);
+  const restRotations = new Float32Array(nodeCount * 4);
+  const restScales = new Float32Array(nodeCount * 3);
+  const restMatrices: Array<Float32Array | null> = new Array<Float32Array | null>(nodeCount).fill(null);
+
+  for (let i = 0; i < nodeCount; i++) {
+    nodeWorlds.push(mat4Identity());
+    const n = nodes[i];
+    const t = n?.translation ?? [0, 0, 0];
+    const r = n?.rotation ?? [0, 0, 0, 1];
+    const s = n?.scale ?? [1, 1, 1];
+    restTranslations[i * 3] = t[0];
+    restTranslations[i * 3 + 1] = t[1];
+    restTranslations[i * 3 + 2] = t[2];
+    restRotations[i * 4] = r[0];
+    restRotations[i * 4 + 1] = r[1];
+    restRotations[i * 4 + 2] = r[2];
+    restRotations[i * 4 + 3] = r[3];
+    restScales[i * 3] = s[0];
+    restScales[i * 3 + 1] = s[1];
+    restScales[i * 3 + 2] = s[2];
+    if (n?.matrix) {
+      restMatrices[i] = new Float32Array(n.matrix);
+    }
+    for (const c of n?.children ?? []) {
+      if (c >= 0 && c < nodeCount) parents[c] = i;
+    }
+  }
+
+  const visited = new Uint8Array(nodeCount);
+  const topoList: number[] = [];
 
   const visitNode = (idx: number, parentWorld: Float32Array): void => {
+    if (idx < 0 || idx >= nodeCount || visited[idx]) return;
+    visited[idx] = 1;
+    topoList.push(idx);
     const n = nodes[idx];
-    if (!n) return;
-    const local = n.matrix
+    const local = n?.matrix
       ? new Float32Array(n.matrix)
       : mat4FromTrs(
-          n.translation ?? [0, 0, 0],
-          n.rotation ?? [0, 0, 0, 1],
-          n.scale ?? [1, 1, 1],
+          n?.translation ?? [0, 0, 0],
+          n?.rotation ?? [0, 0, 0, 1],
+          n?.scale ?? [1, 1, 1],
         );
     const world = mulMat4(parentWorld, local);
     nodeWorlds[idx] = world;
-    for (const c of n.children ?? []) visitNode(c, world);
+    for (const c of n?.children ?? []) visitNode(c, world);
   };
 
   const sceneRoots = doc.scenes?.[doc.scene ?? 0]?.nodes ?? [];
-  if (sceneRoots.length > 0) {
-    for (const r of sceneRoots) visitNode(r, mat4Identity());
-  } else {
-    for (let i = 0; i < nodes.length; i++) visitNode(i, mat4Identity());
+  for (const r of sceneRoots) visitNode(r, mat4Identity());
+  for (let i = 0; i < nodeCount; i++) {
+    if (!visited[i] && parents[i] === -1) visitNode(i, mat4Identity());
   }
+  for (let i = 0; i < nodeCount; i++) {
+    if (!visited[i]) visitNode(i, mat4Identity());
+  }
+  const hierarchy: GltfNodeHierarchy = {
+    parents,
+    topoOrder: new Int32Array(topoList),
+    restTranslations,
+    restRotations,
+    restScales,
+    restMatrices,
+  };
 
-  // Collect mesh instances paired with their node transform (or identity if no nodes).
-  const meshInstances: Array<{ meshIdx: number; world: Float32Array }> = [];
+  // Collect mesh instances paired with their node index & transform.
+  const meshInstances: Array<{ meshIdx: number; nodeIdx: number; world: Float32Array }> = [];
   for (let i = 0; i < nodes.length; i++) {
     if (nodes[i]?.mesh !== undefined) {
-      meshInstances.push({ meshIdx: nodes[i]!.mesh!, world: nodeWorlds[i]! });
+      meshInstances.push({ meshIdx: nodes[i]!.mesh!, nodeIdx: i, world: nodeWorlds[i]! });
     }
   }
   if (meshInstances.length === 0) {
     for (let i = 0; i < doc.meshes.length; i++) {
-      meshInstances.push({ meshIdx: i, world: mat4Identity() });
+      meshInstances.push({ meshIdx: i, nodeIdx: 0, world: mat4Identity() });
     }
   }
 
   const rawVerts: number[] = [];
+  const rawBindVerts: number[] = [];
   const rawIndices: number[] = [];
+  const rawVertexNodes: number[] = [];
+  const rawJoints: number[] = [];
+  const rawWeights: number[] = [];
+  let hasSkinning = false;
+
   let minX = Number.POSITIVE_INFINITY, maxX = Number.NEGATIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY, maxY = Number.NEGATIVE_INFINITY;
   let minZ = Number.POSITIVE_INFINITY, maxZ = Number.NEGATIVE_INFINITY;
   let hasUvs = false;
   let primaryMatIdx: number | undefined;
-  let partCounter = 0;
 
   for (const inst of meshInstances) {
     const mesh = doc.meshes[inst.meshIdx];
@@ -261,12 +468,13 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
       const pos = readFloats(doc, binView, prim.attributes.POSITION, 3);
       const norm = prim.attributes.NORMAL !== undefined ? readFloats(doc, binView, prim.attributes.NORMAL, 3) : null;
       const uv = prim.attributes.TEXCOORD_0 !== undefined ? readFloats(doc, binView, prim.attributes.TEXCOORD_0, 2) : null;
+      const joints = prim.attributes.JOINTS_0 !== undefined ? readJoints4(doc, binView, prim.attributes.JOINTS_0) : null;
+      const weights = prim.attributes.WEIGHTS_0 !== undefined ? readFloats(doc, binView, prim.attributes.WEIGHTS_0, 4) : null;
       if (uv) hasUvs = true;
+      if (joints && weights) hasSkinning = true;
 
       const vCount = pos.length / 3;
       const baseVertex = rawVerts.length / 9;
-      const partId = partCounter % 3;
-      partCounter++;
 
       for (let i = 0; i < vCount; i++) {
         const lx = pos[i * 3]!, ly = pos[i * 3 + 1]!, lz = pos[i * 3 + 2]!;
@@ -291,7 +499,19 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
 
         const u = uv ? uv[i * 2]! : 0;
         const v = uv ? uv[i * 2 + 1]! : 0;
-        rawVerts.push(px, py, pz, nx, ny, nz, u, v, partId);
+        rawVerts.push(px, py, pz, nx, ny, nz, u, v, 0);
+        rawBindVerts.push(lx, ly, lz, lnx, lny, lnz, u, v, 0);
+        rawVertexNodes.push(inst.nodeIdx);
+
+        if (joints && weights) {
+          rawJoints.push(joints[i * 4]!, joints[i * 4 + 1]!, joints[i * 4 + 2]!, joints[i * 4 + 3]!);
+          const w0 = weights[i * 4]!, w1 = weights[i * 4 + 1]!, w2 = weights[i * 4 + 2]!, w3 = weights[i * 4 + 3]!;
+          const wSum = w0 + w1 + w2 + w3 || 1;
+          rawWeights.push(w0 / wSum, w1 / wSum, w2 / wSum, w3 / wSum);
+        } else {
+          rawJoints.push(0, 0, 0, 0);
+          rawWeights.push(1, 0, 0, 0);
+        }
       }
 
       if (prim.indices !== undefined) {
@@ -322,7 +542,7 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     vertices[i + 8] = rawVerts[i + 8]!;
   }
 
-  // Extract PBR material & embedded albedo texture bytes if present.
+  // Extract PBR material & embedded albedo, normal, metallic-roughness, and emissive textures.
   const matDef = primaryMatIdx !== undefined ? doc.materials?.[primaryMatIdx] : doc.materials?.[0];
   const pbr = matDef?.pbrMetallicRoughness;
   const material: PbrMaterialData = {
@@ -332,15 +552,47 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     emissiveFactor: matDef?.emissiveFactor ?? [0, 0, 0],
   };
 
-  const texIdx = pbr?.baseColorTexture?.index;
-  const imgIdx = texIdx !== undefined ? doc.textures?.[texIdx]?.source : undefined;
-  const imgDef = imgIdx !== undefined ? doc.images?.[imgIdx] : undefined;
-  if (imgDef?.bufferView !== undefined) {
-    const bv = doc.bufferViews?.[imgDef.bufferView];
-    if (bv) {
-      material.albedoImageBytes = new Uint8Array(buffer, binOffset + (bv.byteOffset ?? 0), bv.byteLength).slice();
-      material.albedoMimeType = imgDef.mimeType ?? 'image/png';
+  const albedoTex = extractTextureBytes(doc, buffer, binOffset, pbr?.baseColorTexture?.index);
+  if (albedoTex) {
+    material.albedoImageBytes = albedoTex.bytes;
+    material.albedoMimeType = albedoTex.mimeType;
+  }
+  const normalTex = extractTextureBytes(doc, buffer, binOffset, matDef?.normalTexture?.index);
+  if (normalTex) {
+    material.normalImageBytes = normalTex.bytes;
+    material.normalMimeType = normalTex.mimeType;
+  }
+  const mrTex = extractTextureBytes(doc, buffer, binOffset, pbr?.metallicRoughnessTexture?.index);
+  if (mrTex) {
+    material.metallicRoughnessImageBytes = mrTex.bytes;
+    material.metallicRoughnessMimeType = mrTex.mimeType;
+  }
+  const emissiveTex = extractTextureBytes(doc, buffer, binOffset, matDef?.emissiveTexture?.index);
+  if (emissiveTex) {
+    material.emissiveImageBytes = emissiveTex.bytes;
+    material.emissiveMimeType = emissiveTex.mimeType;
+  }
+
+  // Parse skeletal skins (joints + inverseBindMatrices).
+  const skins: GltfSkinData[] = [];
+  for (const skin of doc.skins ?? []) {
+    let inverseBindMatrices: Float32Array;
+    if (skin.inverseBindMatrices !== undefined) {
+      inverseBindMatrices = readFloats(doc, binView, skin.inverseBindMatrices, 16);
+    } else {
+      inverseBindMatrices = new Float32Array(skin.joints.length * 16);
+      for (let j = 0; j < skin.joints.length; j++) {
+        inverseBindMatrices[j * 16] = 1;
+        inverseBindMatrices[j * 16 + 5] = 1;
+        inverseBindMatrices[j * 16 + 10] = 1;
+        inverseBindMatrices[j * 16 + 15] = 1;
+      }
     }
+    skins.push({
+      joints: skin.joints.slice(),
+      inverseBindMatrices,
+      skeleton: skin.skeleton,
+    });
   }
 
   // Parse keyframe animation clips if present.
@@ -361,7 +613,407 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     animations.push({ name: anim.name ?? `clip_${animations.length}`, duration, tracks });
   }
 
-  return { vertices, indices: new Uint32Array(rawIndices), material, animations, hasUvs };
+  return {
+    vertices,
+    indices: new Uint32Array(rawIndices),
+    material,
+    animations,
+    hasUvs,
+    skins,
+    skinning: hasSkinning
+      ? { joints: new Uint16Array(rawJoints), weights: new Float32Array(rawWeights) }
+      : undefined,
+    vertexNodeIndices: new Int32Array(rawVertexNodes),
+    nodeCount,
+    hierarchy,
+    rawBindVertices: new Float32Array(rawBindVerts),
+    normOffset: [cx, minY, cz],
+    normScale: [sx, sy, sz],
+  };
+}
+
+function findKeyframePair(times: Float32Array, t: number): { i0: number; i1: number; alpha: number } {
+  const n = times.length;
+  if (n <= 1 || t <= times[0]!) return { i0: 0, i1: 0, alpha: 0 };
+  if (t >= times[n - 1]!) return { i0: n - 1, i1: n - 1, alpha: 0 };
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (times[mid]! <= t) lo = mid;
+    else hi = mid;
+  }
+  const t0 = times[lo]!;
+  const t1 = times[hi]!;
+  const span = t1 - t0;
+  return { i0: lo, i1: hi, alpha: span > 1e-6 ? (t - t0) / span : 0 };
+}
+
+function slerpQuat(
+  out: [number, number, number, number],
+  ax: number, ay: number, az: number, aw: number,
+  bx: number, by: number, bz: number, bw: number,
+  t: number,
+): void {
+  let dot = ax * bx + ay * by + az * bz + aw * bw;
+  if (dot < 0) {
+    dot = -dot;
+    bx = -bx; by = -by; bz = -bz; bw = -bw;
+  }
+  let s0: number;
+  let s1: number;
+  if (dot > 0.9995) {
+    s0 = 1 - t;
+    s1 = t;
+  } else {
+    const omega = Math.acos(Math.min(1, Math.max(-1, dot)));
+    const sinOmega = Math.sin(omega);
+    s0 = Math.sin((1 - t) * omega) / sinOmega;
+    s1 = Math.sin(t * omega) / sinOmega;
+  }
+  const rx = s0 * ax + s1 * bx;
+  const ry = s0 * ay + s1 * by;
+  const rz = s0 * az + s1 * bz;
+  const rw = s0 * aw + s1 * bw;
+  const invLen = 1 / (Math.hypot(rx, ry, rz, rw) || 1);
+  out[0] = rx * invLen;
+  out[1] = ry * invLen;
+  out[2] = rz * invLen;
+  out[3] = rw * invLen;
+}
+
+/**
+ * Evaluates a `GltfAnimationClip` at `timeSec` (looping over `clip.duration`) and writes
+ * per-node TRS + composed 4x4 matrices into `out` (reusing existing entries to avoid per-frame allocations).
+ */
+export function sampleAnimationClip(
+  clip: GltfAnimationClip,
+  timeSec: number,
+  out: Map<number, NodeTrsTransform> = new Map(),
+): Map<number, NodeTrsTransform> {
+  const t = clip.duration > 1e-6 ? ((timeSec % clip.duration) + clip.duration) % clip.duration : 0;
+
+  // Reset existing entries to identity TRS without allocating new objects
+  for (const entry of out.values()) {
+    entry.translation[0] = 0; entry.translation[1] = 0; entry.translation[2] = 0;
+    entry.rotation[0] = 0; entry.rotation[1] = 0; entry.rotation[2] = 0; entry.rotation[3] = 1;
+    entry.scale[0] = 1; entry.scale[1] = 1; entry.scale[2] = 1;
+    entry.hasTranslation = false;
+    entry.hasRotation = false;
+    entry.hasScale = false;
+  }
+
+  for (let i = 0; i < clip.tracks.length; i++) {
+    const track = clip.tracks[i]!;
+    if (track.times.length === 0) continue;
+    let node = out.get(track.nodeIndex);
+    if (!node) {
+      node = {
+        translation: [0, 0, 0],
+        rotation: [0, 0, 0, 1],
+        scale: [1, 1, 1],
+        matrix: mat4Identity(),
+        hasTranslation: false,
+        hasRotation: false,
+        hasScale: false,
+      };
+      out.set(track.nodeIndex, node);
+    }
+
+    const { i0, i1, alpha } = findKeyframePair(track.times, t);
+    const v = track.values;
+    if (track.path === 'translation') {
+      const o0 = i0 * 3, o1 = i1 * 3;
+      node.translation[0] = v[o0]! + (v[o1]! - v[o0]!) * alpha;
+      node.translation[1] = v[o0 + 1]! + (v[o1 + 1]! - v[o0 + 1]!) * alpha;
+      node.translation[2] = v[o0 + 2]! + (v[o1 + 2]! - v[o0 + 2]!) * alpha;
+      node.hasTranslation = true;
+    } else if (track.path === 'scale') {
+      const o0 = i0 * 3, o1 = i1 * 3;
+      node.scale[0] = v[o0]! + (v[o1]! - v[o0]!) * alpha;
+      node.scale[1] = v[o0 + 1]! + (v[o1 + 1]! - v[o0 + 1]!) * alpha;
+      node.scale[2] = v[o0 + 2]! + (v[o1 + 2]! - v[o0 + 2]!) * alpha;
+      node.hasScale = true;
+    } else if (track.path === 'rotation') {
+      const o0 = i0 * 4, o1 = i1 * 4;
+      slerpQuat(
+        node.rotation,
+        v[o0]!, v[o0 + 1]!, v[o0 + 2]!, v[o0 + 3]!,
+        v[o1]!, v[o1 + 1]!, v[o1 + 2]!, v[o1 + 3]!,
+        alpha,
+      );
+      node.hasRotation = true;
+    }
+  }
+
+  for (const node of out.values()) {
+    writeMat4FromTrs(node.matrix, node.translation, node.rotation, node.scale);
+  }
+  return out;
+}
+
+const SCRATCH_LOCAL_MAT = new Float32Array(16);
+const SCRATCH_T: [number, number, number] = [0, 0, 0];
+const SCRATCH_R: [number, number, number, number] = [0, 0, 0, 1];
+const SCRATCH_S: [number, number, number] = [1, 1, 1];
+
+/**
+ * Propagates parent->child scene hierarchy (`world = parentWorld * localTRS`) into a flat
+ * `Float32Array` of `nodeCount * 16` floats. Zero-alloc when `outWorlds` is pre-allocated.
+ */
+export function computeNodeWorldMatrices(
+  asset: PbrMeshAsset,
+  trsPose: Map<number, NodeTrsTransform>,
+  outWorlds?: Float32Array,
+): Float32Array {
+  const nodeCount = Math.max(asset.nodeCount, 1);
+  const worlds = outWorlds && outWorlds.length >= nodeCount * 16
+    ? outWorlds
+    : new Float32Array(nodeCount * 16);
+  const hierarchy = asset.hierarchy;
+  const orderLen = hierarchy ? hierarchy.topoOrder.length : nodeCount;
+
+  for (let k = 0; k < orderLen; k++) {
+    const idx = hierarchy ? hierarchy.topoOrder[k]! : k;
+    if (idx < 0 || idx >= nodeCount) continue;
+
+    const pose = trsPose.get(idx);
+    let localMat: Float32Array = SCRATCH_LOCAL_MAT;
+
+    if (pose) {
+      // If `sampleAnimationClip` populated channel flags and we have rest TRS, preserve un-animated channels!
+      if (
+        hierarchy &&
+        (pose.hasTranslation !== undefined || pose.hasRotation !== undefined || pose.hasScale !== undefined)
+      ) {
+        if (pose.hasTranslation) {
+          SCRATCH_T[0] = pose.translation[0];
+          SCRATCH_T[1] = pose.translation[1];
+          SCRATCH_T[2] = pose.translation[2];
+        } else {
+          SCRATCH_T[0] = hierarchy.restTranslations[idx * 3]!;
+          SCRATCH_T[1] = hierarchy.restTranslations[idx * 3 + 1]!;
+          SCRATCH_T[2] = hierarchy.restTranslations[idx * 3 + 2]!;
+        }
+        if (pose.hasRotation) {
+          SCRATCH_R[0] = pose.rotation[0];
+          SCRATCH_R[1] = pose.rotation[1];
+          SCRATCH_R[2] = pose.rotation[2];
+          SCRATCH_R[3] = pose.rotation[3];
+        } else {
+          SCRATCH_R[0] = hierarchy.restRotations[idx * 4]!;
+          SCRATCH_R[1] = hierarchy.restRotations[idx * 4 + 1]!;
+          SCRATCH_R[2] = hierarchy.restRotations[idx * 4 + 2]!;
+          SCRATCH_R[3] = hierarchy.restRotations[idx * 4 + 3]!;
+        }
+        if (pose.hasScale) {
+          SCRATCH_S[0] = pose.scale[0];
+          SCRATCH_S[1] = pose.scale[1];
+          SCRATCH_S[2] = pose.scale[2];
+        } else {
+          SCRATCH_S[0] = hierarchy.restScales[idx * 3]!;
+          SCRATCH_S[1] = hierarchy.restScales[idx * 3 + 1]!;
+          SCRATCH_S[2] = hierarchy.restScales[idx * 3 + 2]!;
+        }
+        writeMat4FromTrs(SCRATCH_LOCAL_MAT, SCRATCH_T, SCRATCH_R, SCRATCH_S);
+      } else {
+        localMat = pose.matrix;
+      }
+    } else if (hierarchy) {
+      const restMat = hierarchy.restMatrices?.[idx];
+      if (restMat) {
+        localMat = restMat;
+      } else {
+        SCRATCH_T[0] = hierarchy.restTranslations[idx * 3]!;
+        SCRATCH_T[1] = hierarchy.restTranslations[idx * 3 + 1]!;
+        SCRATCH_T[2] = hierarchy.restTranslations[idx * 3 + 2]!;
+        SCRATCH_R[0] = hierarchy.restRotations[idx * 4]!;
+        SCRATCH_R[1] = hierarchy.restRotations[idx * 4 + 1]!;
+        SCRATCH_R[2] = hierarchy.restRotations[idx * 4 + 2]!;
+        SCRATCH_R[3] = hierarchy.restRotations[idx * 4 + 3]!;
+        SCRATCH_S[0] = hierarchy.restScales[idx * 3]!;
+        SCRATCH_S[1] = hierarchy.restScales[idx * 3 + 1]!;
+        SCRATCH_S[2] = hierarchy.restScales[idx * 3 + 2]!;
+        writeMat4FromTrs(SCRATCH_LOCAL_MAT, SCRATCH_T, SCRATCH_R, SCRATCH_S);
+      }
+    } else {
+      SCRATCH_LOCAL_MAT.fill(0);
+      SCRATCH_LOCAL_MAT[0] = 1;
+      SCRATCH_LOCAL_MAT[5] = 1;
+      SCRATCH_LOCAL_MAT[10] = 1;
+      SCRATCH_LOCAL_MAT[15] = 1;
+    }
+
+    const parentIdx = hierarchy ? hierarchy.parents[idx]! : -1;
+    const dstOff = idx * 16;
+    if (parentIdx >= 0 && parentIdx < nodeCount) {
+      mulMat4Into(worlds, dstOff, worlds, parentIdx * 16, localMat, 0);
+    } else {
+      for (let m = 0; m < 16; m++) worlds[dstOff + m] = localMat[m]!;
+    }
+  }
+
+  return worlds;
+}
+
+/** Creates reusable zero-allocation scratch buffers for per-frame `evaluateSkinnedVertices`. */
+export function createSkinningScratch(asset: PbrMeshAsset): SkinningScratch {
+  const nodeCount = Math.max(asset.nodeCount, 1);
+  const maxJoints = asset.skins.reduce((acc, s) => Math.max(acc, s.joints.length), 1);
+  return {
+    trsPose: new Map<number, NodeTrsTransform>(),
+    worldMatrices: new Float32Array(nodeCount * 16),
+    jointMatrices: new Float32Array(maxJoints * 16),
+  };
+}
+
+/**
+ * Evaluates hierarchical TRS animation at `timeSec` AND applies linear-blend skeletal skinning
+ * (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`) to vertex positions & normals, falling back
+ * to rigid hierarchical node transforms when unskinned.
+ */
+export function evaluateSkinnedVertices(
+  asset: PbrMeshAsset,
+  timeSec: number,
+  outVerts?: Float32Array,
+  clipIndex = 0,
+  scratch?: SkinningScratch,
+): Float32Array {
+  const out = outVerts && outVerts.length >= asset.vertices.length
+    ? outVerts
+    : new Float32Array(asset.vertices.length);
+
+  if (asset.animations.length === 0) {
+    out.set(asset.vertices);
+    return out;
+  }
+
+  const clip = asset.animations[((clipIndex % asset.animations.length) + asset.animations.length) % asset.animations.length]!;
+  const trsPose = scratch ? scratch.trsPose : new Map<number, NodeTrsTransform>();
+  sampleAnimationClip(clip, timeSec, trsPose);
+
+  const nodeCount = Math.max(asset.nodeCount, 1);
+  const worlds = computeNodeWorldMatrices(asset, trsPose, scratch?.worldMatrices);
+
+  const useRawBind = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
+  const src = useRawBind ? asset.rawBindVertices! : asset.vertices;
+  const normOx = useRawBind ? asset.normOffset![0] : 0;
+  const normOy = useRawBind ? asset.normOffset![1] : 0;
+  const normOz = useRawBind ? asset.normOffset![2] : 0;
+  const invSx = useRawBind ? 1 / asset.normScale![0] : 1;
+  const invSy = useRawBind ? 1 / asset.normScale![1] : 1;
+  const invSz = useRawBind ? 1 / asset.normScale![2] : 1;
+
+  const vCount = asset.vertices.length / 9;
+
+  if (asset.skinning && asset.skins.length > 0 && asset.skins[0]!.joints.length > 0) {
+    // Linear-Blend Skeletal Skinning: J[j] = world[skin.joints[j]] * inverseBindMatrices[j]
+    const skin = asset.skins[0]!;
+    const jointCount = skin.joints.length;
+    const jointMats = scratch && scratch.jointMatrices.length >= jointCount * 16
+      ? scratch.jointMatrices
+      : new Float32Array(jointCount * 16);
+    const ibms = skin.inverseBindMatrices;
+
+    for (let j = 0; j < jointCount; j++) {
+      const nodeIdx = skin.joints[j]!;
+      const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
+      mulMat4Into(jointMats, j * 16, worlds, clampedNode * 16, ibms, j * 16);
+    }
+
+    const joints = asset.skinning.joints;
+    const weights = asset.skinning.weights;
+
+    for (let i = 0; i < vCount; i++) {
+      const jOff = i * 4;
+      const j0 = Math.min(joints[jOff]!, jointCount - 1) * 16;
+      const j1 = Math.min(joints[jOff + 1]!, jointCount - 1) * 16;
+      const j2 = Math.min(joints[jOff + 2]!, jointCount - 1) * 16;
+      const j3 = Math.min(joints[jOff + 3]!, jointCount - 1) * 16;
+      const w0 = weights[jOff]!;
+      const w1 = weights[jOff + 1]!;
+      const w2 = weights[jOff + 2]!;
+      const w3 = weights[jOff + 3]!;
+
+      const m0 = w0 * jointMats[j0]! + w1 * jointMats[j1]! + w2 * jointMats[j2]! + w3 * jointMats[j3]!;
+      const m1 = w0 * jointMats[j0 + 1]! + w1 * jointMats[j1 + 1]! + w2 * jointMats[j2 + 1]! + w3 * jointMats[j3 + 1]!;
+      const m2 = w0 * jointMats[j0 + 2]! + w1 * jointMats[j1 + 2]! + w2 * jointMats[j2 + 2]! + w3 * jointMats[j3 + 2]!;
+      const m4 = w0 * jointMats[j0 + 4]! + w1 * jointMats[j1 + 4]! + w2 * jointMats[j2 + 4]! + w3 * jointMats[j3 + 4]!;
+      const m5 = w0 * jointMats[j0 + 5]! + w1 * jointMats[j1 + 5]! + w2 * jointMats[j2 + 5]! + w3 * jointMats[j3 + 5]!;
+      const m6 = w0 * jointMats[j0 + 6]! + w1 * jointMats[j1 + 6]! + w2 * jointMats[j2 + 6]! + w3 * jointMats[j3 + 6]!;
+      const m8 = w0 * jointMats[j0 + 8]! + w1 * jointMats[j1 + 8]! + w2 * jointMats[j2 + 8]! + w3 * jointMats[j3 + 8]!;
+      const m9 = w0 * jointMats[j0 + 9]! + w1 * jointMats[j1 + 9]! + w2 * jointMats[j2 + 9]! + w3 * jointMats[j3 + 9]!;
+      const m10 = w0 * jointMats[j0 + 10]! + w1 * jointMats[j1 + 10]! + w2 * jointMats[j2 + 10]! + w3 * jointMats[j3 + 10]!;
+      const m12 = w0 * jointMats[j0 + 12]! + w1 * jointMats[j1 + 12]! + w2 * jointMats[j2 + 12]! + w3 * jointMats[j3 + 12]!;
+      const m13 = w0 * jointMats[j0 + 13]! + w1 * jointMats[j1 + 13]! + w2 * jointMats[j2 + 13]! + w3 * jointMats[j3 + 13]!;
+      const m14 = w0 * jointMats[j0 + 14]! + w1 * jointMats[j1 + 14]! + w2 * jointMats[j2 + 14]! + w3 * jointMats[j3 + 14]!;
+
+      const off = i * 9;
+      const px = src[off]!;
+      const py = src[off + 1]!;
+      const pz = src[off + 2]!;
+      const wx = m0 * px + m4 * py + m8 * pz + m12;
+      const wy = m1 * px + m5 * py + m9 * pz + m13;
+      const wz = m2 * px + m6 * py + m10 * pz + m14;
+
+      out[off] = (wx - normOx) * invSx;
+      out[off + 1] = (wy - normOy) * invSy;
+      out[off + 2] = (wz - normOz) * invSz;
+
+      const nx = src[off + 3]!;
+      const ny = src[off + 4]!;
+      const nz = src[off + 5]!;
+      const rnx = m0 * nx + m4 * ny + m8 * nz;
+      const rny = m1 * nx + m5 * ny + m9 * nz;
+      const rnz = m2 * nx + m6 * ny + m10 * nz;
+      const invL = 1 / (Math.hypot(rnx, rny, rnz) || 1);
+      out[off + 3] = rnx * invL;
+      out[off + 4] = rny * invL;
+      out[off + 5] = rnz * invL;
+      out[off + 6] = asset.vertices[off + 6]!;
+      out[off + 7] = asset.vertices[off + 7]!;
+      out[off + 8] = asset.vertices[off + 8]!;
+    }
+  } else {
+    // Unskinned fallback: rigid hierarchical node world transforms
+    const nodeIds = asset.vertexNodeIndices;
+    for (let i = 0; i < vCount; i++) {
+      const rawNode = nodeIds ? nodeIds[i]! : 0;
+      const mOff = (rawNode >= 0 && rawNode < nodeCount ? rawNode : 0) * 16;
+      const m0 = worlds[mOff]!, m1 = worlds[mOff + 1]!, m2 = worlds[mOff + 2]!;
+      const m4 = worlds[mOff + 4]!, m5 = worlds[mOff + 5]!, m6 = worlds[mOff + 6]!;
+      const m8 = worlds[mOff + 8]!, m9 = worlds[mOff + 9]!, m10 = worlds[mOff + 10]!;
+      const m12 = worlds[mOff + 12]!, m13 = worlds[mOff + 13]!, m14 = worlds[mOff + 14]!;
+
+      const off = i * 9;
+      const px = src[off]!;
+      const py = src[off + 1]!;
+      const pz = src[off + 2]!;
+      const wx = m0 * px + m4 * py + m8 * pz + m12;
+      const wy = m1 * px + m5 * py + m9 * pz + m13;
+      const wz = m2 * px + m6 * py + m10 * pz + m14;
+
+      out[off] = (wx - normOx) * invSx;
+      out[off + 1] = (wy - normOy) * invSy;
+      out[off + 2] = (wz - normOz) * invSz;
+
+      const nx = src[off + 3]!;
+      const ny = src[off + 4]!;
+      const nz = src[off + 5]!;
+      const rnx = m0 * nx + m4 * ny + m8 * nz;
+      const rny = m1 * nx + m5 * ny + m9 * nz;
+      const rnz = m2 * nx + m6 * ny + m10 * nz;
+      const invL = 1 / (Math.hypot(rnx, rny, rnz) || 1);
+      out[off + 3] = rnx * invL;
+      out[off + 4] = rny * invL;
+      out[off + 5] = rnz * invL;
+      out[off + 6] = asset.vertices[off + 6]!;
+      out[off + 7] = asset.vertices[off + 7]!;
+      out[off + 8] = asset.vertices[off + 8]!;
+    }
+  }
+
+  return out;
 }
 
 /** Decodes embedded GLB image bytes into a GPU texture ready for PBR sampling. */
@@ -369,13 +1021,14 @@ export async function createGltfGpuTexture(
   device: GPUDevice,
   bytes: Uint8Array,
   mimeType = 'image/png',
+  format: GPUTextureFormat = 'rgba8unorm-srgb',
 ): Promise<GPUTexture> {
   const blob = new Blob([bytes as unknown as BlobPart], { type: mimeType });
   const bitmap = await createImageBitmap(blob);
   const tex = device.createTexture({
-    label: 'glTF PBR Albedo Texture',
+    label: `glTF PBR Texture (${format})`,
     size: { width: bitmap.width, height: bitmap.height },
-    format: 'rgba8unorm-srgb',
+    format,
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
   device.queue.copyExternalImageToTexture(

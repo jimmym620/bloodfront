@@ -77,3 +77,31 @@ pub fn Slots.release(mut s: Slots, id: EntityId) -> bool {
         false
     }
 }
+
+/// Everything needed to rebuild the allocator with `from_raw`: every slot's generation, its live
+/// flag, and the stack of free slots (next one to be reused last).
+pub fn Slots.export_generations(s: Slots) -> (Vec<u32>, Vec<bool>, Vec<u32>) {
+    (s.generation.clone(), s.alive.clone(), s.free.clone())
+}
+
+/// Rebuilds an allocator from `export_generations`: it hands out the same handles from then on.
+/// Damaged input stays memory-safe: missing live flags read as dead, and free entries that are
+/// out of range, live or repeated are dropped.
+pub fn Slots.from_raw(move generations: Vec<u32>, move live: Vec<bool>, move free: Vec<u32>) -> Slots {
+    let count = generations.len()
+    let alive = [i < live.len() && live[i] for i in 0..count]
+    let reusable = [!l for l in alive]
+    let kept: Vec<u32> = []
+    for index in free {
+        let i = index.to_u64()
+        if i < count && reusable[i] {
+            reusable[i] = false
+            kept.push(index)
+        }
+    }
+    let live_count: u64 = 0
+    for l in alive {
+        if l { live_count += 1 }
+    }
+    Slots { generation: generations, alive, free: kept, live: live_count }
+}

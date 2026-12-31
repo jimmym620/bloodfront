@@ -4,9 +4,14 @@ namespace bfrender
 // Projects `bfground.Battle` into tightly packed, WebGPU-aligned buffers consumed by
 // `hosts/web` (and `hosts/native` in Phase 3) with zero GPU dependencies inside Blood.
 
-/// Floats per unit instance (64 bytes = 4 x vec4<f32>):
-/// `[x, y, z, yaw, sx, sy, sz, hp_frac, r, g, b, mesh_kind, acc_r, acc_g, acc_b, flags]`
-pub const UNIT_INSTANCE_FLOATS: u64 = 16
+/// Floats per unit instance (80 bytes = 5 x vec4<f32>):
+/// `[x, y, z, yaw, sx, sy, sz, hp_frac, r, g, b, mesh_kind, acc_r, acc_g, acc_b, flags,
+///   turret_yaw, recoil, vet_level, suppression]`
+/// `turret_yaw` is a world azimuth like `yaw`, not an offset from the hull.
+pub const UNIT_INSTANCE_FLOATS: u64 = 20
+
+/// Viewer that is no faction: sees everything, whatever the Fog of War.
+pub const ALL_SEEING: u32 = std.u32.MAX
 
 /// Unit instance flag bits packed into float slot 15.
 pub const FLAG_SELECTED: u32 = 1u32
@@ -280,15 +285,17 @@ pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, even
     }
 }
 
-priv fn contains_slot(slots: [u64], slot: u64) -> bool {
+/// One flag per slot in `0..capacity`, set for each of `slots`: constant-time membership for
+/// loops over every unit.
+pub fn slot_mask(slots: [u64], capacity: u64) -> Vec<bool> {
+    let mask = Vec.filled(capacity, false)
     for s in slots {
-        if s == slot { return true }
+        if s < capacity { mask[s] = true }
     }
-    false
+    mask
 }
 
-/// Writes `UNIT_INSTANCE_FLOATS` floats per live unit into `out`.
-/// Returns units written, or 0 if `out` is too small.
+/// `write_unit_instances_for_faction` for a viewer that sees everything.
 pub fn RenderState.write_unit_instances(
     r: RenderState,
     battle: bfground.Battle,
@@ -296,16 +303,30 @@ pub fn RenderState.write_unit_instances(
     hovered_slot: u64,
     mut out: [f32],
 ) -> u64 {
+    r.write_unit_instances_for_faction(battle, selected_slots, hovered_slot, ALL_SEEING, mut out)
+}
+
+/// Writes `UNIT_INSTANCE_FLOATS` floats into `out` per live unit that `player_faction` can see
+/// through the Fog of War. Returns units written, or 0 if `out` has no room for every live one.
+pub fn RenderState.write_unit_instances_for_faction(
+    r: RenderState,
+    battle: bfground.Battle,
+    selected_slots: [u64],
+    hovered_slot: u64,
+    player_faction: u32,
+    mut out: [f32],
+) -> u64 {
     let live = battle.world.live_count()
     if out.len() < live * UNIT_INSTANCE_FLOATS { return 0 }
+    let selected = slot_mask(selected_slots, battle.world.capacity())
     let written: u64 = 0
     for i in 0..battle.world.capacity() {
-        if battle.world.is_live_at(i) {
+        if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let a_style = r.visuals.archetype_style(battle.world.archetype[i])
             let f_style = r.visuals.faction_style(battle.world.faction[i])
             let flags: u32 = 0
-            if contains_slot(selected_slots, i) { flags = flags | FLAG_SELECTED }
+            if selected[i] { flags = flags | FLAG_SELECTED }
             if i == hovered_slot { flags = flags | FLAG_HOVERED }
             if def.locomotion == bfsim.Locomotion.Foot {
                 flags = flags | FLAG_ON_FOOT
@@ -339,6 +360,10 @@ pub fn RenderState.write_unit_instances(
             out[at + 13] = f_style.accent.g
             out[at + 14] = f_style.accent.b
             out[at + 15] = flags.to_f32()
+            out[at + 16] = battle.world.turret_yaw[i]
+            out[at + 17] = battle.world.recoil[i]
+            out[at + 18] = battle.world.veterancy_level(i).to_f32()
+            out[at + 19] = battle.world.suppression[i]
             written += 1
         }
     }
@@ -360,6 +385,74 @@ pub fn write_obstacles(terrain: bfground.Terrain, mut out: [f32]) -> u64 {
         out[at + 5] = b.max.z - b.min.z
         out[at + 6] = 0.0
         out[at + 7] = 0.0
+    }
+    count
+}
+
+priv fn structure_shown(battle: bfground.Battle, s: bfsim.Structure, player_faction: u32) -> bool {
+    s.alive && battle.sees(player_faction, s.faction, s.pos)
+}
+
+/// Structures `write_structures` will emit for `player_faction`.
+pub fn structure_count(battle: bfground.Battle, player_faction: u32) -> u64 {
+    let n: u64 = 0
+    for s in battle.rts.structures {
+        if structure_shown(battle, s, player_faction) { n += 1 }
+    }
+    n
+}
+
+/// Writes each live structure `player_faction` can see as an `OBSTACLE_FLOATS` box, laid out
+/// like `write_obstacles`. One still under construction rises out of the ground as it is built.
+pub fn write_structures(battle: bfground.Battle, player_faction: u32, mut out: [f32]) -> u64 {
+    if out.len() < structure_count(battle, player_faction) * OBSTACLE_FLOATS { return 0 }
+    let written: u64 = 0
+    for s in battle.rts.structures {
+        if structure_shown(battle, s, player_faction) {
+            let def = battle.rts.structure_defs[s.def.to_u64()]
+            let built = 1.0 - s.build_remaining.to_f32() / std.num.max(1u32, def.build_ticks).to_f32()
+            let height = bfground.structure_height(def.radius) * std.f32.clamp(built, 0.15, 1.0)
+            let at = written * OBSTACLE_FLOATS
+            out[at] = s.pos.x
+            out[at + 1] = battle.terrain.height_at(s.pos.x, s.pos.y) + height * 0.5
+            out[at + 2] = s.pos.y
+            out[at + 3] = def.radius * 2.0
+            out[at + 4] = height
+            out[at + 5] = def.radius * 2.0
+            out[at + 6] = 0.0
+            out[at + 7] = 0.0
+            written += 1
+        }
+    }
+    written
+}
+
+/// Writes a Fog of War byte per terrain point into `out` (`width * depth`), as `player_faction`'s
+/// alliance knows it: `0` unexplored, `128` explored, `255` visible. All `255` without Fog of War
+/// and for a viewer that is no faction. Returns bytes written, or 0 if `out` is too small.
+pub fn write_vision_overlay(battle: bfground.Battle, player_faction: u32, mut out: [u8]) -> u64 {
+    let v = battle.vision
+    let count = v.width * v.depth
+    if out.len() < count { return 0 }
+    let f = player_faction.to_u64()
+    if !battle.config.fog_of_war || f >= battle.registry.factions.len() {
+        for i in 0..count {
+            out[i] = 255u8
+        }
+        return count
+    }
+    let alliance = battle.registry.factions[f].alliance
+    for iz in 0..v.depth {
+        for ix in 0..v.width {
+            let state = v.state_at_cell(alliance, ix, iz)
+            out[iz * v.width + ix] = if state == bfground.VIS_VISIBLE {
+                255u8
+            } else if state == bfground.VIS_EXPLORED {
+                128u8
+            } else {
+                0u8
+            }
+        }
     }
     count
 }
@@ -496,13 +589,20 @@ pub fn order_line_count(battle: bfground.Battle) -> u64 {
     n
 }
 
-/// Writes `OVERLAY_LINE_FLOATS` per active unit order line (`Move`, `AttackMove`, `Focus`, `Face`).
+/// `write_order_lines_for_faction` for a viewer that sees everything.
 pub fn write_order_lines(battle: bfground.Battle, mut out: [f32]) -> u64 {
+    write_order_lines_for_faction(battle, ALL_SEEING, mut out)
+}
+
+/// Writes `OVERLAY_LINE_FLOATS` per active unit order line (`Move`, `AttackMove`, `Focus`, `Face`),
+/// leaving out units hidden from `player_faction` by the Fog of War and focus lines onto them.
+/// Returns lines written: at most `order_line_count`, which counts hidden units too.
+pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u32, mut out: [f32]) -> u64 {
     let max_lines = out.len() / OVERLAY_LINE_FLOATS
     let written: u64 = 0
     for i in 0..battle.world.capacity() {
         if written >= max_lines { break }
-        if battle.world.is_live_at(i) {
+        if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
             let start = bfcore.Vec3 { x: battle.world.pos_x[i], y: battle.world.pos_y[i] + 0.5, z: battle.world.pos_z[i] }
             match battle.world.order[i] {
                 .Idle => (),
@@ -524,6 +624,7 @@ pub fn write_order_lines(battle: bfground.Battle, mut out: [f32]) -> u64 {
                 },
                 .Focus { target } => {
                     if battle.world.index_of(target) is .Some(j) {
+                        if !battle.sees(player_faction, battle.world.faction[j], battle.world.ground_position(j)) { continue }
                         let end = bfcore.Vec3 { x: battle.world.pos_x[j], y: battle.world.pos_y[j] + 1.2, z: battle.world.pos_z[j] }
                         let at = written * OVERLAY_LINE_FLOATS
                         out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z

@@ -2,8 +2,14 @@ namespace bfground
 
 // Full binary Save / Load snapshot for `Battle` (versioned magic header + deterministic
 // round-trip restoring exact `state_hash()` and continuation parity).
+//
+// A snapshot holds state, not definitions: the caller supplies the registry, orbital assets and
+// RTS definitions the battle was built with. The RTS and orbital sections are the canonical
+// bytes of `RtsState.encode_state` and `OrbitalTheater.encode_state`.
 
-pub const SNAPSHOT_MAGIC: u32 = 0x42465331u32 // "BFS1"
+/// First bytes of a snapshot; bump it when the layout changes. "BFS1" saves are refused: they
+/// lack the economy, theater, handle generations and statistics.
+pub const SNAPSHOT_MAGIC: u32 = 0x42465332u32 // "BFS2"
 
 @derive(Copy, Eq, Show)
 pub struct BadSnapshot { pub at: u64 }
@@ -50,8 +56,78 @@ priv fn SnapReader.v3(mut r: SnapReader, bytes: [u8]) -> bfcore.Vec3 fails { Bad
     bfcore.Vec3 { x, y, z }
 }
 
-/// Serializes the complete live simulation state of `b` into a self-contained binary snapshot.
-/// Caller supplies the same `Registry` and `OrbitalTheater` support definitions when loading.
+/// A count of things that take at least `size` bytes each, so damaged input cannot ask for
+/// more than the rest of the file could hold.
+priv fn SnapReader.count(mut r: SnapReader, bytes: [u8], size: u64) -> u64 fails { BadSnapshot } {
+    let n = r.u64(bytes)?
+    if n > (bytes.len() - r.at) / size { fail BadSnapshot { at: r.at - 8 } }
+    n
+}
+
+/// An index that must be below `limit`.
+priv fn SnapReader.below(mut r: SnapReader, bytes: [u8], limit: u64) -> u32 fails { BadSnapshot } {
+    let i = r.u32(bytes)?
+    if i.to_u64() >= limit { fail BadSnapshot { at: r.at - 4 } }
+    i
+}
+
+/// A `u16` stored in four bytes.
+priv fn SnapReader.u16(mut r: SnapReader, bytes: [u8]) -> u16 fails { BadSnapshot } {
+    r.below(bytes, std.u16.MAX.to_u64() + 1)?.to_u16()
+}
+
+/// A length-prefixed section written by `push_section`.
+priv fn SnapReader.section(mut r: SnapReader, bytes: [u8]) -> Vec<u8> fails { BadSnapshot } {
+    let n = r.count(bytes, 1)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.u8(bytes)?) }
+    out
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, section: [u8]) {
+    out.push_u64_le(section.len())
+    for x in section { out.push_byte(x) }
+}
+
+priv fn push_stats(mut out: std.bytes.Bytes, s: Stats) {
+    let all: [u64; 15] = [
+        s.shots, s.hits, s.hits_front, s.hits_side, s.hits_rear, s.hits_top, s.kills, s.craters
+        s.strikes, s.pods, s.pod_units, s.orbit_shots, s.orbit_hits, s.commands, s.rejected
+    ]
+    for n in all { out.push_u64_le(n) }
+}
+
+priv fn SnapReader.stats(mut r: SnapReader, bytes: [u8]) -> Stats fails { BadSnapshot } {
+    Stats {
+        shots: r.u64(bytes)?
+        hits: r.u64(bytes)?
+        hits_front: r.u64(bytes)?
+        hits_side: r.u64(bytes)?
+        hits_rear: r.u64(bytes)?
+        hits_top: r.u64(bytes)?
+        kills: r.u64(bytes)?
+        craters: r.u64(bytes)?
+        strikes: r.u64(bytes)?
+        pods: r.u64(bytes)?
+        pod_units: r.u64(bytes)?
+        orbit_shots: r.u64(bytes)?
+        orbit_hits: r.u64(bytes)?
+        commands: r.u64(bytes)?
+        rejected: r.u64(bytes)?
+    }
+}
+
+/// Commands of `b.log` already handed out. Ticks alone cannot tell: a unit finishing training
+/// files its rally order for the tick being played, to run on the next.
+priv fn Battle.commands_played(b: Battle) -> u64 {
+    let rest = b.log.clone()
+    let pending: u64 = 0
+    while rest.next_due(std.u64.MAX).is_some() { pending += 1 }
+    b.log.entries.len() - pending
+}
+
+/// Serializes the complete live simulation state of `b` into a binary snapshot. Load it with
+/// the same registry, orbital assets and RTS definitions.
 pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_u32_le(SNAPSHOT_MAGIC)
@@ -86,15 +162,21 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
         push_v3(mut out, ob.bounds.max)
     }
 
-    // World slots & columns (preserve exact slot indices and generations)
-    let cap = b.world.capacity()
+    // Slot allocator: exact generations and reuse order, so handles stay valid.
+    let (generations, live, free) = b.world.slots.export_generations()
+    let cap = generations.len()
     out.push_u64_le(cap)
     for i in 0..cap {
-        let live = b.world.is_live_at(i)
-        out.push_byte(if live { 1u8 } else { 0u8 })
-        let id = b.world.id_at(i)
-        out.push_u64_le(id.raw())
-        if live {
+        out.push_u32_le(generations[i])
+        out.push_byte(if live[i] { 1u8 } else { 0u8 })
+    }
+    out.push_u64_le(free.len())
+    for index in free { out.push_u32_le(index) }
+    out.push_u32_le(b.world.next_squad_id())
+
+    // Columns of live slots; `spawn` rewrites an empty slot's before anything reads them.
+    for i in 0..cap {
+        if live[i] {
             out.push_u32_le(b.world.archetype[i])
             out.push_u32_le(b.world.faction[i])
             push_f32(mut out, b.world.pos_x[i])
@@ -118,12 +200,13 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
             } else {
                 out.push_byte(0u8)
             }
-            let st: u8 = match b.world.stance[i] { .Aggressive => 0u8, .Defensive => 1u8, .HoldFire => 2u8 }
-            out.push_byte(st)
+            out.push_byte(b.world.stance[i].tag())
             out.push_u32_le(b.world.xp[i])
             push_f32(mut out, b.world.suppression[i])
             out.push_u32_le(b.world.squad[i])
             out.push_u32_le(b.world.squad_slot[i])
+            out.push_u32_le(b.world.supply_cost[i])
+            push_v2(mut out, b.world.leash_anchor[i])
             out.push_u64_le(b.engaged_until[i])
         }
     }
@@ -139,13 +222,14 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
         push_f32(mut out, s.blast_radius)
         push_f32(mut out, s.crater_radius)
         push_f32(mut out, s.crater_depth)
-        out.push_u32_le(s.age)
+        out.push_u32_le(s.age.to_u32())
+        out.push_u64_le(s.shooter.raw())
         match s.cargo {
             .Shell => { out.push_byte(0u8) },
             .Pod { archetype, count } => {
                 out.push_byte(1u8)
-                out.push_u32_le(archetype)
-                out.push_u32_le(count)
+                out.push_u32_le(archetype.to_u32())
+                out.push_u32_le(count.to_u32())
             },
         }
     }
@@ -154,20 +238,35 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     out.push_u64_le(b.vision.cells.len())
     for c in b.vision.cells { out.push_byte(c) }
 
-    // Command log bytes
-    let log_bytes = b.log.encode()
-    out.push_u64_le(log_bytes.len())
-    for lb in log_bytes { out.push_byte(lb) }
+    push_stats(mut out, b.stats)
+    push_section(mut out, b.rts.encode_state())
+    push_section(mut out, b.theater.encode_state())
+    push_section(mut out, b.log.encode())
+    out.push_u64_le(b.commands_played())
 
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Restores a `Battle` saved by `Battle.save_snapshot`, preserving exact `state_hash()`
-/// and deterministic continuation.
+/// `Battle.load_snapshot_with_rts` for a battle without RTS definitions. Fails, rather than
+/// dropping the economy, when the saved battle had any.
 pub fn Battle.load_snapshot(
     bytes: [u8],
     move registry: bfsim.Registry,
     move theater: bforbital.OrbitalTheater,
+) -> Battle fails { BadSnapshot } {
+    let rts = bfsim.RtsState.new(registry.factions.len())
+    Battle.load_snapshot_with_rts(bytes, move registry, move theater, move rts)?
+}
+
+/// Restores a `Battle` saved by `Battle.save_snapshot`, preserving exact `state_hash()`
+/// and deterministic continuation. `theater` must hold the same assets and `rts_template` the
+/// same resource, structure and tech definitions as the saved battle; whatever changes during
+/// play in them is replaced. Host-side event recording is off in the result.
+pub fn Battle.load_snapshot_with_rts(
+    bytes: [u8],
+    move registry: bfsim.Registry,
+    move theater: bforbital.OrbitalTheater,
+    move rts_template: bfsim.RtsState,
 ) -> Battle fails { BadSnapshot } {
     let r = SnapReader { at: 0 }
     if r.u32(bytes)? != SNAPSHOT_MAGIC { fail BadSnapshot { at: 0 } }
@@ -193,14 +292,15 @@ pub fn Battle.load_snapshot(
     let max_climb = r.f32(bytes)?
     let t_ver = r.u64(bytes)?
     let nav_ver = r.u64(bytes)?
-    if width < 2 || depth < 2 || !(cell > 0.0) { fail BadSnapshot { at: r.at } }
+    // Each cell takes six bytes, so a grid larger than the file is damage.
+    if width < 2 || depth < 2 || !(cell > 0.0) || width > bytes.len() / depth { fail BadSnapshot { at: r.at } }
     let terrain = Terrain.flat(width, depth, cell, origin, 0.0)
     terrain.max_climb = max_climb
     let cells = width * depth
     for i in 0..cells { terrain.heights[i] = r.f32(bytes)? }
     for i in 0..cells { terrain.cover[i] = r.u8(bytes)? }
     for i in 0..cells { terrain.cost[i] = r.u8(bytes)? }
-    let ob_count = r.u64(bytes)?
+    let ob_count = r.count(bytes, 24)?
     for _ in 0..ob_count {
         let mn = r.v3(bytes)?
         let mx = r.v3(bytes)?
@@ -213,24 +313,24 @@ pub fn Battle.load_snapshot(
     b.world.tick = tick
     b.world.rng = bfcore.Rng.from_raw_state(rng_state)
 
-    let cap = r.u64(bytes)?
-    // Restore exact slot indices via alloc + release for empty slots.
-    let to_release: Vec<bfcore.EntityId> = []
+    let cap = r.count(bytes, 5)?
+    let generations: Vec<u32> = Vec.with_capacity(cap)
+    let live: Vec<bool> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        generations.push(r.u32(bytes)?)
+        live.push(r.u8(bytes)? != 0u8)
+    }
+    let free: Vec<u32> = []
+    for _ in 0..r.count(bytes, 4)? { free.push(r.below(bytes, cap)?) }
+    b.world.replace_slots(bfcore.Slots.from_raw(move generations, move live, move free))
+    b.world.set_next_squad_id(r.u32(bytes)?)
+    let archetypes = b.registry.archetypes.len()
+    let factions = b.registry.factions.len()
     for i in 0..cap {
-        let live = r.u8(bytes)? != 0u8
-        let raw_id = r.u64(bytes)?
-        let _ = raw_id
-        let id = b.world.spawn(b.registry, bfsim.Spawn {
-            archetype: bfsim.ArchetypeId { index: 0 }
-            faction: bfsim.FactionId { index: 0 }
-            pos: bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-            yaw: 0.0
-            squad: bfsim.NO_SQUAD
-        })
         b.engaged_until.push(0)
-        if live {
-            b.world.archetype[i] = r.u32(bytes)?
-            b.world.faction[i] = r.u32(bytes)?
+        if b.world.is_live_at(i) {
+            b.world.archetype[i] = r.below(bytes, archetypes)?
+            b.world.faction[i] = r.below(bytes, factions)?
             b.world.pos_x[i] = r.f32(bytes)?
             b.world.pos_y[i] = r.f32(bytes)?
             b.world.pos_z[i] = r.f32(bytes)?
@@ -255,22 +355,19 @@ pub fn Battle.load_snapshot(
             }
             let has_af = r.u8(bytes)? != 0u8
             b.world.arrive_facing[i] = if has_af { .Some(r.f32(bytes)?) } else { .None }
-            let st = r.u8(bytes)?
-            b.world.stance[i] = if st == 1u8 { bfsim.Stance.Defensive } else if st == 2u8 { bfsim.Stance.HoldFire } else { bfsim.Stance.Aggressive }
+            let .Some(stance) = bfsim.Stance.from_tag(r.u8(bytes)?) else { fail BadSnapshot { at: r.at - 1 } }
+            b.world.stance[i] = stance
             b.world.xp[i] = r.u32(bytes)?
             b.world.suppression[i] = r.f32(bytes)?
             b.world.squad[i] = r.u32(bytes)?
             b.world.squad_slot[i] = r.u32(bytes)?
+            b.world.supply_cost[i] = r.u32(bytes)?
+            b.world.leash_anchor[i] = r.v2(bytes)?
             b.engaged_until[i] = r.u64(bytes)?
-        } else {
-            to_release.push(id)
         }
     }
-    for dead in to_release {
-        let _ = b.world.despawn(dead)
-    }
 
-    let shot_n = r.u64(bytes)?
+    let shot_n = r.count(bytes, 61)?
     b.shots.reserve(shot_n)
     for _ in 0..shot_n {
         let pos = r.v3(bytes)?
@@ -281,16 +378,18 @@ pub fn Battle.load_snapshot(
         let blast_radius = r.f32(bytes)?
         let crater_radius = r.f32(bytes)?
         let crater_depth = r.f32(bytes)?
-        let age = r.u32(bytes)?
+        let age = r.u16(bytes)?
+        let shooter = bfcore.EntityId.from_raw(r.u64(bytes)?)
         let ctag = r.u8(bytes)?
         let cargo = if ctag == 0u8 {
             Cargo.Shell
+        } else if ctag == 1u8 {
+            let archetype = r.u16(bytes)?
+            Cargo.Pod { archetype, count: r.u16(bytes)? }
         } else {
-            let archetype = r.u32(bytes)?
-            let count = r.u32(bytes)?
-            Cargo.Pod { archetype, count }
+            fail BadSnapshot { at: r.at - 1 }
         }
-        b.shots.push(Shot { pos, vel, faction, damage, penetration, blast_radius, crater_radius, crater_depth, cargo, age })
+        b.shots.push(Shot { pos, vel, faction, damage, penetration, blast_radius, crater_radius, crater_depth, cargo, age, shooter })
     }
 
     let vis_n = r.u64(bytes)?
@@ -299,20 +398,19 @@ pub fn Battle.load_snapshot(
         b.vision.cells[i] = r.u8(bytes)?
     }
 
-    let log_n = r.u64(bytes)?
-    let log_buf: Vec<u8> = Vec.with_capacity(log_n)
-    for _ in 0..log_n { log_buf.push(r.u8(bytes)?) }
-    let decoded = try bfsim.CommandLog.decode(log_buf)
+    b.stats = r.stats(bytes)?
+    b.rts = move rts_template
+    if !b.rts.decode_state(r.section(bytes)?) { fail BadSnapshot { at: r.at } }
+    if !b.theater.decode_state(r.section(bytes)?) { fail BadSnapshot { at: r.at } }
+    let decoded = try bfsim.CommandLog.decode(r.section(bytes)?)
     if decoded is .Ok(log) {
         b.log = move log
     } else {
         fail BadSnapshot { at: r.at }
     }
-    // Fast-forward command cursor past already-played ticks
-    while b.log.next_due(if tick > 0 { tick - 1 } else { 0 }).is_some() {
-        if tick == 0 { break }
-    }
-    if tick == 0 { b.log.rewind() }
+    let played = r.u64(bytes)?
+    if played > b.log.entries.len() || r.at != bytes.len() { fail BadSnapshot { at: r.at } }
+    for _ in 0..played { let _ = b.log.next_due(std.u64.MAX) }
 
     b
 }

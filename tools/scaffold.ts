@@ -374,6 +374,62 @@ pub fn bf_audio_cue_count(handle: u64) -> u32 { bfweb.audio_cue_count(handle) }
 pub fn bf_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 { bfweb.drain_audio_cues(handle, mut out) }
 @export("bf_set_param")
 pub fn bf_set_param(handle: u64, kv_utf8: [u8]) -> u32 { bfweb.set_param(handle, kv_utf8) }
+@export("bf_step_fast")
+pub fn bf_step_fast(handle: u64, steps: u32) -> u64 { bfweb.step_fast(handle, steps) }
+@export("bf_write_vision_overlay")
+pub fn bf_write_vision_overlay(handle: u64, mut out: [u8]) -> u32 { bfweb.write_vision_overlay(handle, mut out) }
+@export("bf_set_fog_of_war")
+pub fn bf_set_fog_of_war(handle: u64, enabled: u32) -> u32 { bfweb.set_fog_of_war(handle, enabled) }
+@export("bf_custom_mesh_count")
+pub fn bf_custom_mesh_count(handle: u64) -> u32 { bfweb.custom_mesh_count(handle) }
+@export("bf_write_custom_mesh_uri")
+pub fn bf_write_custom_mesh_uri(handle: u64, index: u32, mut out: [u8]) -> u32 { bfweb.write_custom_mesh_uri(handle, index, mut out) }
+@export("bf_place_structure")
+pub fn bf_place_structure(handle: u64, def_id: u32, x: f32, z: f32) -> u32 { bfweb.place_structure(handle, def_id, x, z) }
+@export("bf_queue_train")
+pub fn bf_queue_train(handle: u64, structure: u32, recipe: u32) -> u32 { bfweb.queue_train(handle, structure, recipe) }
+@export("bf_start_research")
+pub fn bf_start_research(handle: u64, tech: u32) -> u32 { bfweb.start_research(handle, tech) }
+@export("bf_set_stance")
+pub fn bf_set_stance(handle: u64, stance: u32) -> u32 { bfweb.set_stance(handle, stance) }
+@export("bf_save_snapshot_len")
+pub fn bf_save_snapshot_len(handle: u64) -> u32 { bfweb.save_snapshot_len(handle) }
+@export("bf_write_snapshot")
+pub fn bf_write_snapshot(handle: u64, mut out: [u8]) -> u32 { bfweb.write_snapshot(handle, mut out) }
+@export("bf_load_snapshot")
+pub fn bf_load_snapshot(handle: u64, bytes: [u8]) -> u32 { bfweb.load_snapshot(handle, bytes) }
+@export("bf_selected_count")
+pub fn bf_selected_count(handle: u64) -> u32 { bfweb.selected_count(handle) }
+@export("bf_write_selected_ids")
+pub fn bf_write_selected_ids(handle: u64, mut out: [u64]) -> u32 { bfweb.write_selected_ids(handle, mut out) }
+@export("bf_order_move_units")
+pub fn bf_order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    bfweb.order_move_units(handle, units, x, z, attack, has_facing, yaw)
+}
+@export("bf_order_focus_units")
+pub fn bf_order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
+    bfweb.order_focus_units(handle, units, target_raw)
+}
+@export("bf_order_facing_units")
+pub fn bf_order_facing_units(handle: u64, units: [u64], yaw: f32) -> u32 { bfweb.order_facing_units(handle, units, yaw) }
+@export("bf_order_stop_units")
+pub fn bf_order_stop_units(handle: u64, units: [u64]) -> u32 { bfweb.order_stop_units(handle, units) }
+@export("bf_set_stance_units")
+pub fn bf_set_stance_units(handle: u64, units: [u64], stance: u32) -> u32 { bfweb.set_stance_units(handle, units, stance) }
+@export("bf_call_support_for")
+pub fn bf_call_support_for(handle: u64, faction: u32, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
+    bfweb.call_support_for(handle, faction, asset, slot, x, z)
+}
+@export("bf_place_structure_for")
+pub fn bf_place_structure_for(handle: u64, faction: u32, def_id: u32, x: f32, z: f32) -> u32 {
+    bfweb.place_structure_for(handle, faction, def_id, x, z)
+}
+@export("bf_queue_train_for")
+pub fn bf_queue_train_for(handle: u64, faction: u32, structure: u32, recipe: u32) -> u32 {
+    bfweb.queue_train_for(handle, faction, structure, recipe)
+}
+@export("bf_start_research_for")
+pub fn bf_start_research_for(handle: u64, faction: u32, tech: u32) -> u32 { bfweb.start_research_for(handle, faction, tech) }
 `,
 );
 

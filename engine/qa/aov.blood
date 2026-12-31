@@ -126,13 +126,13 @@ priv fn matches_query(q: str, a: str, b: str) -> bool {
 /// Builds the structured, query-filterable engine catalog JSON payload.
 pub fn build_catalog(query: str) -> EngineCatalog {
     let all_modules: Vec<CatalogModule> = [
-        CatalogModule { package: "bfcore", path: "engine/core", layer: "pure-sim", summary: "Deterministic Vec2/Vec3/Aabb/Mat4/Quat math, splitmix64 RNG, FNV-1a hash, generational EntityId slots" }
-        CatalogModule { package: "bfsim", path: "engine/sim", layer: "pure-sim", summary: "SoA World, caller-supplied Registry (archetype/weapon/armor/faction), typed Command log & canonical replay bytes" }
-        CatalogModule { package: "bforbital", path: "engine/orbital", layer: "pure-sim", summary: "OrbitalTheater contract: orbiting assets, dominance share, strike & drop-pod support slots, ground-to-orbit return fire" }
-        CatalogModule { package: "bfground", path: "engine/ground", layer: "pure-sim", summary: "Heightfield terrain + craters + obstacles, DDA LOS & hull-down Exposure, Dijkstra flow fields, steering, ballistics, directional armor, Battle loop" }
-        CatalogModule { package: "bfspace", path: "engine/space", layer: "pure-sim", summary: "2.5D/3D space fleet combat: capital ships, 4-arc directional shields, destructible hardpoints, fighter squadrons, stations, live OrbitalTheater sync" }
-        CatalogModule { package: "bfgalaxy", path: "engine/galaxy", layer: "pure-sim", summary: "Strategic star-lane graph, planets, economy/production queues, fleet transit, SpaceBattle & PlanetaryInvasion multi-theater triggers" }
-        CatalogModule { package: "bfrender", path: "engine/render", layer: "pure-view", summary: "VisualRegistry, 16x16 ChunkGrid dirty rebuilds, aligned RenderState buffers over pkg/gpu, VFX emitters, LOS/order overlays, shared tactical.wgsl" }
+        CatalogModule { package: "bfcore", path: "engine/core", layer: "pure-sim", summary: "Deterministic Vec2/Vec3/Aabb/Mat4/Quat math, splitmix64 RNG, FNV-1a hash, generational EntityId slots, SceneGraph/Prefabs/Tags, EventBus/Triggers, StateMachine, BehaviorTree" }
+        CatalogModule { package: "bfsim", path: "engine/sim", layer: "pure-sim", summary: "SoA World (turret_yaw/recoil/stances/XP/suppression), caller-supplied Registry, JSON scenario loader, RtsState (resources/buildings/queues/capture points/tech tree), typed CommandLog" }
+        CatalogModule { package: "bforbital", path: "engine/orbital", layer: "pure-sim", summary: "OrbitalTheater contract: orbiting assets, dominance share, strike & drop-pod support slots, ground-to-orbit return fire, binary snapshot codecs" }
+        CatalogModule { package: "bfground", path: "engine/ground", layer: "pure-sim", summary: "Heightfield terrain + craters + obstacles, DDA LOS & hull-down Exposure, SpatialGrid, VisionMap Fog of War, shared flow fields, ballistics, directional armor, SkirmishAi, BFS2 save/load, Battle loop" }
+        CatalogModule { package: "bfspace", path: "engine/space", layer: "pure-sim", summary: "2.5D/3D space fleet combat: capital ships, 4-arc directional shields, destructible hardpoints, finite hangars, SpaceCommandLog, live OrbitalTheater sync" }
+        CatalogModule { package: "bfgalaxy", path: "engine/galaxy", layer: "pure-sim", summary: "Strategic 4X star-lane graph, planets, BuildCatalog economy, fleets, DiplomacyMatrix, EmpireResearch, upkeep, GalaxyAi, StrategicCommandLog" }
+        CatalogModule { package: "bfrender", path: "engine/render", layer: "pure-view", summary: "VisualRegistry (custom .glb URIs), 16x16 ChunkGrid dirty rebuilds, 20-float turret/recoil RenderState buffers, FoW vision overlay, VFX emitters, PBR/shadow/HDR/FXAA WGSL" }
         CatalogModule { package: "bfui", path: "engine/ui", layer: "pure-view", summary: "SelectionState (ray pick, NDC box select, control groups, drag-facing commands) and JSON HudSnapshot" }
         CatalogModule { package: "bfaudio", path: "engine/audio", layer: "pure-view", summary: "11 procedural stereo SFX clips over pkg/audio + audio.sfx and spatial equal-power AudioMixer" }
         CatalogModule { package: "bfqa", path: "engine/qa", layer: "qa", summary: "Invariants, telemetry metrics, replay verification, --set ParamOverride registry, golden PNG diff, framing checks, engine catalog" }
@@ -148,6 +148,7 @@ pub fn build_catalog(query: str) -> EngineCatalog {
         CatalogCommand { name: "pick", usage: "bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v] [--json]", summary: "Exact pixel pick returning entity ID, archetype, faction, world coords, cover %, exposure, depth" }
         CatalogCommand { name: "inspect", usage: "bloodfront inspect <target> [--tick T] [--seed S] --entity RAW_ID [--set k=v] [--json]", summary: "Inspect one entity's full combat, armor, order, cover, and exposure state" }
         CatalogCommand { name: "catalog", usage: "bloodfront catalog [query]", summary: "Dump structured JSON catalog of engine modules, CLI commands, tunable parameters, AOVs, and schemas" }
+        CatalogCommand { name: "bench", usage: "bloodfront bench <target> [--units 500,1000,5000] [--ticks N] [--fog]", summary: "Run mass-unit simulation scale benchmark reporting elapsed_ms, ms_per_tick, and state_hash as JSON" }
     ]
 
     let all_aovs: Vec<CatalogEntry> = [

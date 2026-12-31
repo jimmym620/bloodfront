@@ -1,7 +1,7 @@
 // Bloodfront HDR Post-Processing Shaders:
 // 1. Bright-pass bloom extraction
 // 2. Separable Gaussian blur (horizontal & vertical)
-// 3. ACES filmic tonemapping + bloom composite + subtle tactical vignette
+// 3. FXAA anti-aliasing + ACES filmic tonemapping + bloom composite + radial AO vignette
 
 struct PostParams {
   // x: texelW, y: texelH, z: bloomThreshold, w: bloomIntensity
@@ -68,17 +68,57 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn sample_tonemapped_luma(uv: vec2<f32>, exposure: f32) -> f32 {
+  let c = aces_filmic(textureSample(srcTex, linearSampler, uv).rgb * exposure);
+  return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
 @fragment
 fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
-  let hdr = textureSample(srcTex, linearSampler, input.uv).rgb;
+  let texel = post.p0.xy;
+  let exposure = post.p1.x;
+
+  // FXAA 3.11 edge-directed anti-aliasing on full-res HDR scene
+  let hdrM = textureSample(srcTex, linearSampler, input.uv).rgb;
+  let lumaM = dot(aces_filmic(hdrM * exposure), vec3<f32>(0.299, 0.587, 0.114));
+  let lumaNW = sample_tonemapped_luma(input.uv + vec2<f32>(-texel.x, -texel.y), exposure);
+  let lumaNE = sample_tonemapped_luma(input.uv + vec2<f32>(texel.x, -texel.y), exposure);
+  let lumaSW = sample_tonemapped_luma(input.uv + vec2<f32>(-texel.x, texel.y), exposure);
+  let lumaSE = sample_tonemapped_luma(input.uv + vec2<f32>(texel.x, texel.y), exposure);
+
+  let lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+  let lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+  let lumaRange = lumaMax - lumaMin;
+
+  var dir = vec2<f32>(
+    -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+    (lumaNW + lumaSW) - (lumaNE + lumaSE),
+  );
+  let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
+  let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+  dir = clamp(dir * rcpDirMin, vec2<f32>(-6.0), vec2<f32>(6.0)) * texel;
+
+  let rgbA = 0.5 * (
+    textureSample(srcTex, linearSampler, input.uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+    textureSample(srcTex, linearSampler, input.uv + dir * (2.0 / 3.0 - 0.5)).rgb
+  );
+  let rgbB = rgbA * 0.5 + 0.25 * (
+    textureSample(srcTex, linearSampler, input.uv + dir * -0.5).rgb +
+    textureSample(srcTex, linearSampler, input.uv + dir * 0.5).rgb
+  );
+  let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
+  let aaHdr = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+  let hdr = select(hdrM, aaHdr, lumaRange > max(0.0312, lumaMax * 0.0833));
+
   let bloom = textureSample(bloomTex, linearSampler, input.uv).rgb;
 
-  var col = (hdr + bloom * post.p0.w) * post.p1.x;
+  var col = (hdr + bloom * post.p0.w) * exposure;
   col = aces_filmic(col);
 
-  // Subtle tactical edge vignette
-  let d = distance(input.uv, vec2<f32>(0.5, 0.5));
-  let vig = 1.0 - smoothstep(0.48, 0.92, d) * post.p1.y;
+  // Subtle radial ambient-occlusion vignette (darkens screen corners gently without crushing center)
+  let centered = (input.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.15, 1.0);
+  let radial = dot(centered, centered);
+  let vig = 1.0 - smoothstep(0.18, 0.78, radial) * post.p1.y;
   col *= vig;
 
   // Linear -> sRGB gamma encoding (swapchain uses non-sRGB bgra8unorm)

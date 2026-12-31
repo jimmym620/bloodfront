@@ -138,6 +138,15 @@ pub enum Stance {
     HoldFire
 }
 
+/// Stable number of a stance in replays, snapshots and hashes.
+pub fn Stance.tag(s: Stance) -> u8 {
+    match s { .Aggressive => 0, .Defensive => 1, .HoldFire => 2 }
+}
+
+pub fn Stance.from_tag(tag: u8) -> Option<Stance> {
+    match tag { 0 => .Some(.Aggressive), 1 => .Some(.Defensive), 2 => .Some(.HoldFire), _ => .None }
+}
+
 /// Completed unit spawn emitted by a structure's production queue.
 @derive(Copy, Eq, Show)
 pub struct TrainedSpawn {
@@ -145,6 +154,8 @@ pub struct TrainedSpawn {
     pub archetype: ArchetypeId
     pub at: bfcore.Vec2
     pub rally: bfcore.Vec2
+    /// Supply the unit holds until it dies; pass it to `reclaim_supply` then.
+    pub supply_cost: u32
 }
 
 /// Complete general-purpose RTS economy, building, territory, and tech-tree state.
@@ -374,6 +385,40 @@ pub fn RtsState.queue_train(mut r: RtsState, faction: u32, structure_idx: u32, r
     true
 }
 
+/// Gives back supply held by units that died. Never drops below zero.
+pub fn RtsState.reclaim_supply(mut r: RtsState, faction: u32, amount: u32) {
+    let fi = faction.to_u64()
+    if fi >= r.economies.len() { return }
+    let used = r.economies[fi].supply_used
+    r.economies[fi].supply_used = used - std.num.min(used, amount)
+}
+
+/// Damages structure `idx`. Returns true when this hit destroys it: its queue is lost, the
+/// supply reserved by queued units is given back, and the faction's supply cap drops.
+pub fn RtsState.damage_structure(mut r: RtsState, idx: u64, damage: f32) -> bool {
+    if idx >= r.structures.len() || !r.structures[idx].alive || !(damage > 0.0) { return false }
+    r.structures[idx].health = std.f32.max(0.0, r.structures[idx].health - damage)
+    if r.structures[idx].health > 0.0 { return false }
+    let def = r.structures[idx].def.to_u64()
+    for k in 0..r.structures[idx].queue.len() {
+        let recipe = r.structures[idx].queue[k].recipe_idx.to_u64()
+        r.reclaim_supply(r.structures[idx].faction, r.structure_defs[def].recipes[recipe].supply_cost)
+    }
+    r.structures[idx].alive = false
+    r.structures[idx].queue.clear()
+    r.recompute_supply_caps()
+    true
+}
+
+/// Sets where units trained by a live structure of `faction` gather.
+pub fn RtsState.set_rally(mut r: RtsState, faction: u32, structure_idx: u32, rally: bfcore.Vec2) -> bool {
+    let si = structure_idx.to_u64()
+    if si >= r.structures.len() || !r.structures[si].alive || r.structures[si].faction != faction { return false }
+    if !(rally.x.is_finite() && rally.y.is_finite()) { return false }
+    r.structures[si].rally = rally
+    true
+}
+
 /// Advances structure construction, unit production queues, and research by one tick.
 /// Returns any newly trained units to spawn on the battlefield.
 pub fn RtsState.step_production(mut r: RtsState) -> Vec<TrainedSpawn> {
@@ -417,6 +462,7 @@ pub fn RtsState.step_production(mut r: RtsState) -> Vec<TrainedSpawn> {
                     archetype: arch
                     at: spawn_pos
                     rally: r.structures[si].rally
+                    supply_cost: r.structure_defs[di].recipes[done.recipe_idx.to_u64()].supply_cost
                 })
             }
         }
@@ -425,14 +471,30 @@ pub fn RtsState.step_production(mut r: RtsState) -> Vec<TrainedSpawn> {
     spawns
 }
 
-/// Steps capture points and resource harvesting using live unit positions from `world`.
+/// `step_territory_and_harvest_with` over every slot of `world`, for callers with no spatial index.
 pub fn RtsState.step_territory_and_harvest(mut r: RtsState, world: World, dt: f32) {
+    r.step_territory_and_harvest_with(world, dt) { _, _ =>
+        let all: Vec<u64> = []
+        for i in 0..world.capacity() { all.push(i) }
+        all
+    }
+}
+
+/// Steps capture points and resource harvesting using live unit positions from `world`.
+/// `query(centre, radius)` returns the slots that may stand within `radius` of `centre`, each
+/// once and in any order. It may return too many, but must not miss one.
+pub fn RtsState.step_territory_and_harvest_with(
+    mut r: RtsState,
+    world: World,
+    dt: f32,
+    query: (bfcore.Vec2, f32) -> Vec<u64>,
+) {
     // 1. Capture points: uncontested presence captures; held points yield income + VP.
     for ci in 0..r.capture_points.len() {
         let cp = r.capture_points[ci]
         let present: Option<u32> = .None
         let contested = false
-        for i in 0..world.capacity() {
+        for i in query(cp.pos, cp.radius) {
             if world.is_live_at(i) && world.ground_position(i).dist(cp.pos) <= cp.radius {
                 let f = world.faction[i]
                 if present is .Some(prev) {
@@ -471,7 +533,10 @@ pub fn RtsState.step_territory_and_harvest(mut r: RtsState, world: World, dt: f3
     for ni in 0..r.resource_nodes.len() {
         if r.resource_nodes[ni].remaining <= 0.0 { continue }
         let node = r.resource_nodes[ni]
-        for i in 0..world.capacity() {
+        // Lowest slot first, whatever order the query used: it decides who gets the last of it.
+        let near = query(node.pos, node.radius)
+        near.sort()
+        for i in near {
             if r.resource_nodes[ni].remaining <= 0.0 { break }
             if world.is_live_at(i) && world.ground_position(i).dist(node.pos) <= node.radius {
                 let fac = world.faction[i]
@@ -495,29 +560,230 @@ pub fn RtsState.vp_winner(r: RtsState) -> Option<u32> {
     .None
 }
 
+priv fn mix_point(h: u64, p: bfcore.Vec2) -> u64 { bfcore.mix_f32(bfcore.mix_f32(h, p.x), p.y) }
+
+priv fn mix_index(h: u64, index: Option<u32>) -> u64 {
+    if index is .Some(i) { bfcore.mix_u64(bfcore.mix_u64(h, 1), i.to_u64()) } else { bfcore.mix_u64(h, 0) }
+}
+
 /// Folds all mutable RTS economy, structure, tech, capture-point, and node state into `seed`.
 pub fn RtsState.hash(r: RtsState, seed: u64) -> u64 {
     let h = bfcore.mix_u64(seed, r.economies.len())
     for e in r.economies {
         h = bfcore.mix_u64(bfcore.mix_u64(h, e.supply_used.to_u64()), e.supply_cap.to_u64())
         h = bfcore.mix_f32(bfcore.mix_u64(h, e.tech_remaining.to_u64()), e.victory_points)
+        h = mix_index(h, e.active_tech)
         for bal in e.resources {
             h = bfcore.mix_f32(h, bal)
         }
         for d in e.techs_done {
-            h = bfcore.mix_u64(h, if d { 1u64 } else { 0u64 })
+            h = bfcore.mix_bool(h, d)
         }
     }
     h = bfcore.mix_u64(h, r.structures.len())
     for s in r.structures {
-        h = bfcore.mix_u64(bfcore.mix_u64(h, if s.alive { 1u64 } else { 0u64 }), s.build_remaining.to_u64())
-        h = bfcore.mix_f32(bfcore.mix_u64(h, s.queue.len()), s.health)
+        h = bfcore.mix_u64(bfcore.mix_u64(h, s.def.to_u64()), s.faction.to_u64())
+        h = bfcore.mix_u64(bfcore.mix_bool(h, s.alive), s.build_remaining.to_u64())
+        h = mix_point(mix_point(bfcore.mix_f32(h, s.health), s.pos), s.rally)
+        h = bfcore.mix_u64(h, s.queue.len())
+        for item in s.queue {
+            h = bfcore.mix_u64(bfcore.mix_u64(h, item.recipe_idx.to_u64()), item.remaining_ticks.to_u64())
+        }
     }
     for cp in r.capture_points {
-        h = bfcore.mix_f32(bfcore.mix_u64(h, (cp.owner ?? 9999u32).to_u64()), cp.progress)
+        h = mix_index(mix_index(bfcore.mix_f32(h, cp.progress), cp.owner), cp.capturing_faction)
     }
     for n in r.resource_nodes {
         h = bfcore.mix_f32(h, n.remaining)
     }
     h
+}
+
+/// First bytes of `encode_state` output; bump it when the layout changes.
+const STATE_MAGIC: u32 = 0x3153_5452 // "RTS1"
+
+priv fn push_index(mut out: std.bytes.Bytes, index: Option<u32>) {
+    if index is .Some(i) {
+        out.push_byte(1)
+        out.push_u32_le(i)
+    } else {
+        out.push_byte(0)
+    }
+}
+
+priv fn push_flag(mut out: std.bytes.Bytes, flag: bool) { out.push_byte(if flag { 1 } else { 0 }) }
+
+/// Canonical bytes of everything that changes during a match: economies, research, structures
+/// with their queues, capture points and resource nodes. Definitions are not included: decode
+/// into a state built from the same ones.
+pub fn RtsState.encode_state(r: RtsState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(STATE_MAGIC)
+    push_f32(mut out, r.vp_target)
+    out.push_u32_le(r.base_supply_cap)
+    out.push_u64_le(r.resource_defs.len())
+    out.push_u64_le(r.tech_defs.len())
+    out.push_u64_le(r.economies.len())
+    for e in r.economies {
+        for balance in e.resources { push_f32(mut out, balance) }
+        out.push_u32_le(e.supply_used)
+        out.push_u32_le(e.supply_cap)
+        push_f32(mut out, e.victory_points)
+        for done in e.techs_done { push_flag(mut out, done) }
+        push_index(mut out, e.active_tech)
+        out.push_u32_le(e.tech_remaining)
+    }
+    out.push_u64_le(r.structures.len())
+    for s in r.structures {
+        out.push_u32_le(s.def)
+        out.push_u32_le(s.faction)
+        push_point(mut out, s.pos)
+        push_f32(mut out, s.health)
+        out.push_u32_le(s.build_remaining)
+        push_point(mut out, s.rally)
+        push_flag(mut out, s.alive)
+        out.push_u64_le(s.queue.len())
+        for item in s.queue {
+            out.push_u32_le(item.recipe_idx)
+            out.push_u32_le(item.remaining_ticks)
+        }
+    }
+    out.push_u64_le(r.capture_points.len())
+    for cp in r.capture_points {
+        push_point(mut out, cp.pos)
+        push_f32(mut out, cp.radius)
+        push_index(mut out, cp.owner)
+        push_f32(mut out, cp.progress)
+        push_index(mut out, cp.capturing_faction)
+        push_f32(mut out, cp.capture_rate_per_sec)
+        out.push_u32_le(cp.resource)
+        push_f32(mut out, cp.income_per_sec)
+        push_f32(mut out, cp.vp_per_sec)
+    }
+    out.push_u64_le(r.resource_nodes.len())
+    for n in r.resource_nodes {
+        push_point(mut out, n.pos)
+        push_f32(mut out, n.radius)
+        out.push_u32_le(n.resource)
+        push_f32(mut out, n.remaining)
+        push_f32(mut out, n.harvest_per_sec)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The changing part of an `RtsState`, held apart until all of it has been read.
+priv struct Restored {
+    vp_target: f32
+    base_supply_cap: u32
+    economies: Vec<FactionEconomy>
+    structures: Vec<Structure>
+    capture_points: Vec<CapturePoint>
+    resource_nodes: Vec<ResourceNode>
+}
+
+priv fn read_flag(mut c: Reader, bytes: [u8]) -> bool fails { BadReplay } {
+    let b = c.u8(bytes)?
+    if b > 1 { fail BadReplay { at: c.at - 1 } }
+    b == 1
+}
+
+/// An optional index that must be below `limit`.
+priv fn read_index(mut c: Reader, bytes: [u8], limit: u64) -> Option<u32> fails { BadReplay } {
+    if !read_flag(mut c, bytes)? { return .None }
+    .Some(read_below(mut c, bytes, limit)?)
+}
+
+priv fn read_below(mut c: Reader, bytes: [u8], limit: u64) -> u32 fails { BadReplay } {
+    let i = c.u32(bytes)?
+    if i.to_u64() >= limit { fail BadReplay { at: c.at - 4 } }
+    i
+}
+
+priv fn read_economy(mut c: Reader, bytes: [u8], resources: u64, techs: u64) -> FactionEconomy fails { BadReplay } {
+    let balances: Vec<f32> = []
+    for _ in 0..resources { balances.push(c.f32(bytes)?) }
+    let supply_used = c.u32(bytes)?
+    let supply_cap = c.u32(bytes)?
+    let victory_points = c.f32(bytes)?
+    let techs_done: Vec<bool> = []
+    for _ in 0..techs { techs_done.push(read_flag(mut c, bytes)?) }
+    let active_tech = read_index(mut c, bytes, techs)?
+    let tech_remaining = c.u32(bytes)?
+    FactionEconomy { resources: balances, supply_used, supply_cap, victory_points, techs_done, active_tech, tech_remaining }
+}
+
+priv fn read_structure(mut c: Reader, bytes: [u8], defs: Vec<StructureDef>, factions: u64) -> Structure fails { BadReplay } {
+    let def = read_below(mut c, bytes, defs.len())?
+    let faction = read_below(mut c, bytes, factions)?
+    let pos = c.point(bytes)?
+    let health = c.f32(bytes)?
+    let build_remaining = c.u32(bytes)?
+    let rally = c.point(bytes)?
+    let alive = read_flag(mut c, bytes)?
+    let queue: Vec<ProductionItem> = []
+    for _ in 0..c.u64(bytes)? {
+        let recipe_idx = read_below(mut c, bytes, defs[def.to_u64()].recipes.len())?
+        queue.push(ProductionItem { recipe_idx, remaining_ticks: c.u32(bytes)? })
+    }
+    Structure { def, faction, pos, health, build_remaining, rally, queue, alive }
+}
+
+priv fn read_state(r: RtsState, bytes: [u8]) -> Restored fails { BadReplay } {
+    let c = Reader { at: 0 }
+    if c.u32(bytes)? != STATE_MAGIC { fail BadReplay { at: 0 } }
+    let vp_target = c.f32(bytes)?
+    let base_supply_cap = c.u32(bytes)?
+    let resources = r.resource_defs.len()
+    let techs = r.tech_defs.len()
+    let factions = r.economies.len()
+    if c.u64(bytes)? != resources || c.u64(bytes)? != techs || c.u64(bytes)? != factions {
+        fail BadReplay { at: c.at }
+    }
+    let economies: Vec<FactionEconomy> = []
+    for _ in 0..factions { economies.push(read_economy(mut c, bytes, resources, techs)?) }
+    let structures: Vec<Structure> = []
+    for _ in 0..c.u64(bytes)? { structures.push(read_structure(mut c, bytes, r.structure_defs, factions)?) }
+    let capture_points: Vec<CapturePoint> = []
+    for _ in 0..c.u64(bytes)? {
+        capture_points.push(CapturePoint {
+            pos: c.point(bytes)?
+            radius: c.f32(bytes)?
+            owner: read_index(mut c, bytes, factions)?
+            progress: c.f32(bytes)?
+            capturing_faction: read_index(mut c, bytes, factions)?
+            capture_rate_per_sec: c.f32(bytes)?
+            resource: c.u32(bytes)?
+            income_per_sec: c.f32(bytes)?
+            vp_per_sec: c.f32(bytes)?
+        })
+    }
+    let resource_nodes: Vec<ResourceNode> = []
+    for _ in 0..c.u64(bytes)? {
+        resource_nodes.push(ResourceNode {
+            pos: c.point(bytes)?
+            radius: c.f32(bytes)?
+            resource: c.u32(bytes)?
+            remaining: c.f32(bytes)?
+            harvest_per_sec: c.f32(bytes)?
+        })
+    }
+    if c.at != bytes.len() { fail BadReplay { at: c.at } }
+    Restored { vp_target, base_supply_cap, economies, structures, capture_points, resource_nodes }
+}
+
+/// Restores what `encode_state` wrote into a state holding the same definitions and faction
+/// count. Returns false and changes nothing when the bytes are damaged or do not fit.
+pub fn RtsState.decode_state(mut r: RtsState, bytes: [u8]) -> bool {
+    match move (try read_state(r, bytes)) {
+        .Ok(s) => {
+            r.vp_target = s.vp_target
+            r.base_supply_cap = s.base_supply_cap
+            r.economies = s.economies
+            r.structures = s.structures
+            r.capture_points = s.capture_points
+            r.resource_nodes = s.resource_nodes
+            true
+        },
+        .Err(_) => false,
+    }
 }

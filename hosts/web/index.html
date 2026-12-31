@@ -46,13 +46,16 @@
         <div id="faction-switcher" class="faction-switcher" aria-label="Active Command Faction"></div>
       </section>
 
+      <!-- Mid-left: Auto-shown RTS Economy, Production & Tech Panel -->
+      <section id="rts-panel" class="panel panel-rts hidden" aria-label="RTS Economy and Production"></section>
+
       <!-- Top-center: Mode & Toast Banners -->
       <div class="top-banners">
         <div id="mode-banner" class="mode-banner hidden"></div>
         <div id="toast-banner" class="toast-banner hidden"></div>
       </div>
 
-      <!-- Top-right: Sim, Overlay & Audio Controls -->
+      <!-- Top-right: Sim, Overlay, FoW, Profiler, Snapshot & Audio Controls -->
       <section class="panel panel-controls" aria-label="Simulation and Overlay Controls">
         <button id="btn-play" class="ctrl-btn ctrl-btn-primary" type="button" title="Toggle Play/Pause (Space)">
           <span id="btn-play-label">PAUSE</span>
@@ -69,9 +72,8 @@
           <span>RESET</span>
           <kbd>⇧R</kbd>
         </button>
-        <button id="btn-grid" class="ctrl-btn" type="button" title="Cycle Contours / Wireframe / Clean (G)">
+        <button id="btn-grid" class="ctrl-btn" type="button" title="Cycle Contours / Wireframe / Clean (Shift+G)">
           <span id="btn-grid-label">CONTOURS</span>
-          <kbd>G</kbd>
         </button>
         <button id="btn-los" class="ctrl-btn" type="button" title="Toggle LOS / Defilade Overlay (L)">
           <span>LOS</span>
@@ -81,11 +83,30 @@
           <span>ORDERS</span>
           <kbd>O</kbd>
         </button>
+        <button id="btn-fow" class="ctrl-btn" type="button" title="Toggle Fog of War (G)">
+          <span>FOW</span>
+          <kbd>G</kbd>
+        </button>
+        <button id="btn-perf" class="ctrl-btn" type="button" title="Toggle Performance Profiler (F3)">
+          <span>PERF</span>
+          <kbd>F3</kbd>
+        </button>
+        <button id="btn-save" class="ctrl-btn" type="button" title="Download Binary Snapshot (Ctrl+S / F5)">
+          <span>SAVE</span>
+          <kbd>⌃S</kbd>
+        </button>
+        <button id="btn-load-snap" class="ctrl-btn" type="button" title="Load Binary Snapshot (.bfsnap)">
+          <span>LOAD</span>
+        </button>
+        <input id="input-load-snap" type="file" accept=".bfsnap" class="hidden" />
         <button id="btn-audio" class="ctrl-btn active" type="button" title="Toggle Procedural Audio (M)">
           <span id="btn-audio-label">AUDIO</span>
           <kbd>M</kbd>
         </button>
       </section>
+
+      <!-- Top-right (below controls): Toggleable Performance Profiler Overlay -->
+      <section id="profiler-panel" class="panel panel-profiler hidden" aria-label="Performance Profiler"></section>
 
       <!-- Bottom-left: Interactive Tactical Minimap / Radar -->
       <section class="panel panel-minimap" aria-label="Tactical Radar Minimap">
@@ -117,9 +138,11 @@
         <span class="hint-sep">·</span>
         <span><kbd>Q</kbd><kbd>E</kbd>/<kbd>Alt+LMB</kbd> Orbit</span>
         <span class="hint-sep">·</span>
-        <span><kbd>F</kbd> Focus</span>
+        <span><kbd>G</kbd> FoW</span>
         <span class="hint-sep">·</span>
-        <span>Drop <kbd>.glb</kbd> Mesh</span>
+        <span><kbd>F3</kbd> Perf</span>
+        <span class="hint-sep">·</span>
+        <span>Drop <kbd>.glb</kbd> / <kbd>.bfsnap</kbd></span>
       </footer>
     </div>
 

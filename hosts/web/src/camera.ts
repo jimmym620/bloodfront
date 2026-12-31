@@ -1,3 +1,5 @@
+import { type InputActionMap } from './input';
+
 export interface CameraPose {
   targetX: number;
   targetY: number;
@@ -7,11 +9,26 @@ export interface CameraPose {
   distance: number;
 }
 
+export interface CameraWaypoint {
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  yaw: number;
+  pitch: number;
+  distance: number;
+  /** Travel duration in seconds from the previous pose to this waypoint. */
+  duration: number;
+  /** Optional dwell duration in seconds at this waypoint before advancing. */
+  hold?: number;
+}
+
 const MIN_PITCH = 0.24;
 const MAX_PITCH = 1.44;
 const MIN_DISTANCE = 18;
 const MAX_DISTANCE = 310;
 const DAMPING = 14;
+const TRAUMA_DECAY_PER_SEC = 1.65;
+const EDGE_SCROLL_THRESHOLD = 0.92;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
@@ -19,6 +36,17 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
+}
+
+function smoothstep(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
 }
 
 function perspectiveZO(fovY: number, aspect: number, near: number, far: number, out: Float32Array): void {
@@ -170,11 +198,29 @@ export class TacticalCamera {
   private minBoundZ = -80;
   private maxBoundZ = 80;
   private heightSampler: ((x: number, z: number) => number) | null = null;
+  private inputMap: InputActionMap | null = null;
 
   private readonly keys = new Set<string>();
   private dragMode: 'none' | 'pan' | 'orbit' = 'none';
   private lastPointerX = 0;
   private lastPointerY = 0;
+
+  // Screen shake (trauma-based quadratic decay)
+  private trauma = 0;
+  private shakeClock = 0;
+
+  // Toggleable mouse edge-scroll
+  private edgeScrollEnabled = false;
+  private pointerNdcX = 0;
+  private pointerNdcY = 0;
+  private pointerInBounds = false;
+
+  // Smooth cinematic waypoint fly-through
+  private cinematicWaypoints: CameraWaypoint[] = [];
+  private cinematicLoop = false;
+  private cinematicIndex = 0;
+  private cinematicElapsed = 0;
+  private cinematicStartPose: CameraPose | null = null;
 
   private readonly projMat = new Float32Array(16);
   private readonly viewMat = new Float32Array(16);
@@ -189,33 +235,37 @@ export class TacticalCamera {
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
   private readonly onPointerUpBound: (e: PointerEvent) => void;
+  private readonly onPointerLeaveBound: () => void;
   private readonly onWheelBound: (e: WheelEvent) => void;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, inputMap?: InputActionMap) {
     this.canvas = canvas;
+    this.inputMap = inputMap ?? null;
 
     this.onKeyDownBound = (e) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      this.keys.add(e.code);
+      this.onKeyDown(e);
     };
     this.onKeyUpBound = (e) => {
-      this.keys.delete(e.code);
+      this.onKeyUp(e);
     };
     this.onBlurBound = () => {
       this.keys.clear();
       this.dragMode = 'none';
+      this.pointerInBounds = false;
     };
     this.onPointerDownBound = (e) => {
       // Middle-mouse drag: pan (or Shift+MMB = orbit). Alt+LMB drag = orbit.
       // LMB and RMB stay free for RTS selection & tactical commands!
       if (e.button === 1) {
         e.preventDefault();
+        this.stopCinematic();
         this.dragMode = e.shiftKey ? 'orbit' : 'pan';
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
         this.canvas.setPointerCapture(e.pointerId);
       } else if (e.button === 0 && e.altKey) {
         e.preventDefault();
+        this.stopCinematic();
         this.dragMode = 'orbit';
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
@@ -223,6 +273,9 @@ export class TacticalCamera {
       }
     };
     this.onPointerMoveBound = (e) => {
+      const [nx, ny] = this.clientToNdc(e.clientX, e.clientY);
+      this.updatePointerNdc(nx, ny);
+
       if (this.dragMode === 'none') return;
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
@@ -245,20 +298,100 @@ export class TacticalCamera {
         }
       }
     };
+    this.onPointerLeaveBound = () => {
+      this.pointerInBounds = false;
+    };
     this.onWheelBound = (e) => {
       e.preventDefault();
+      this.stopCinematic();
       const factor = Math.exp(e.deltaY * 0.0011);
       this.desired.distance = clamp(this.desired.distance * factor, MIN_DISTANCE, MAX_DISTANCE);
     };
 
-    window.addEventListener('keydown', this.onKeyDownBound);
-    window.addEventListener('keyup', this.onKeyUpBound);
-    window.addEventListener('blur', this.onBlurBound);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', this.onKeyDownBound);
+      window.addEventListener('keyup', this.onKeyUpBound);
+      window.addEventListener('blur', this.onBlurBound);
+    }
     canvas.addEventListener('pointerdown', this.onPointerDownBound);
     canvas.addEventListener('pointermove', this.onPointerMoveBound);
     canvas.addEventListener('pointerup', this.onPointerUpBound);
     canvas.addEventListener('pointercancel', this.onPointerUpBound);
+    canvas.addEventListener('pointerleave', this.onPointerLeaveBound);
     canvas.addEventListener('wheel', this.onWheelBound, { passive: false });
+  }
+
+  public setInputMap(map: InputActionMap | null): void {
+    this.inputMap = map;
+  }
+
+  public getPose(): CameraPose {
+    return { ...this.current };
+  }
+
+  public onKeyDown(e: KeyboardEvent): void {
+    if (
+      (typeof HTMLInputElement !== 'undefined' && e.target instanceof HTMLInputElement) ||
+      (typeof HTMLTextAreaElement !== 'undefined' && e.target instanceof HTMLTextAreaElement)
+    ) {
+      return;
+    }
+    this.keys.add(e.code);
+  }
+
+  public onKeyUp(e: KeyboardEvent): void {
+    this.keys.delete(e.code);
+  }
+
+  /** Adds explosion/impact camera trauma (`0..1`), decaying quadratically over time. */
+  public addTrauma(amount: number): void {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    this.trauma = clamp(this.trauma + amount, 0, 1);
+  }
+
+  public getTrauma(): number {
+    return this.trauma;
+  }
+
+  /** Toggles mouse edge-scroll panning when the pointer approaches the viewport edges. */
+  public setEdgeScroll(enabled: boolean): void {
+    this.edgeScrollEnabled = enabled;
+  }
+
+  public isEdgeScrollEnabled(): boolean {
+    return this.edgeScrollEnabled;
+  }
+
+  /** Updates pointer NDC coordinates (`[-1, 1]`) used for edge-scroll panning. */
+  public updatePointerNdc(nx: number, ny: number): void {
+    this.pointerNdcX = clamp(nx, -1, 1);
+    this.pointerNdcY = clamp(ny, -1, 1);
+    this.pointerInBounds = Math.abs(nx) <= 1 && Math.abs(ny) <= 1;
+  }
+
+  /** Starts a smooth cinematic camera fly-through across a sequence of waypoints. */
+  public startCinematic(waypoints: CameraWaypoint[], loop = false): void {
+    if (!waypoints.length) {
+      this.stopCinematic();
+      return;
+    }
+    this.cinematicWaypoints = waypoints.map((wp) => ({ ...wp }));
+    this.cinematicLoop = loop;
+    this.cinematicIndex = 0;
+    this.cinematicElapsed = 0;
+    this.cinematicStartPose = { ...this.current };
+  }
+
+  public stopCinematic(): void {
+    this.cinematicWaypoints = [];
+    this.cinematicLoop = false;
+    this.cinematicIndex = 0;
+    this.cinematicElapsed = 0;
+    this.cinematicStartPose = null;
+  }
+
+  public isCinematicActive(): boolean {
+    return this.cinematicWaypoints.length > 0;
   }
 
   public isDragging(): boolean {
@@ -298,16 +431,22 @@ export class TacticalCamera {
   }
 
   public reset(): void {
+    this.stopCinematic();
     this.desired = { ...this.defaultPose };
   }
 
   public focusWorld(x: number, y: number, z: number, zoomDistance?: number): void {
+    this.stopCinematic();
     this.desired.targetX = clamp(x, this.minBoundX, this.maxBoundX);
     this.desired.targetY = y;
     this.desired.targetZ = clamp(z, this.minBoundZ, this.maxBoundZ);
     if (zoomDistance !== undefined) {
       this.desired.distance = clamp(zoomDistance, MIN_DISTANCE, MAX_DISTANCE);
     }
+  }
+
+  public get right(): [number, number, number] {
+    return this.getRightAxis();
   }
 
   public getRightAxis(): [number, number, number] {
@@ -334,6 +473,11 @@ export class TacticalCamera {
   public screenToRay(clientX: number, clientY: number): { origin: [number, number, number]; dir: [number, number, number] } {
     const [nx, ny] = this.clientToNdc(clientX, clientY);
     return this.ndcToRay(nx, ny);
+  }
+
+  /** Alias for `screenToRay(clientX, clientY)`. */
+  public screenToWorldRay(clientX: number, clientY: number): { origin: [number, number, number]; dir: [number, number, number] } {
+    return this.screenToRay(clientX, clientY);
   }
 
   public ndcToRay(ndcX: number, ndcY: number): { origin: [number, number, number]; dir: [number, number, number] } {
@@ -409,6 +553,48 @@ export class TacticalCamera {
     return out;
   }
 
+  private advanceCinematic(safeDt: number): void {
+    const wp = this.cinematicWaypoints[this.cinematicIndex];
+    if (!wp || !this.cinematicStartPose) {
+      this.stopCinematic();
+      return;
+    }
+
+    const duration = Math.max(0.001, wp.duration);
+    const hold = Math.max(0, wp.hold ?? 0);
+    this.cinematicElapsed += safeDt;
+
+    const travelT = smoothstep(this.cinematicElapsed / duration);
+    const from = this.cinematicStartPose;
+
+    this.desired.targetX = lerp(from.targetX, wp.targetX, travelT);
+    this.desired.targetY = lerp(from.targetY, wp.targetY, travelT);
+    this.desired.targetZ = lerp(from.targetZ, wp.targetZ, travelT);
+    this.desired.yaw = lerpAngle(from.yaw, wp.yaw, travelT);
+    this.desired.pitch = clamp(lerp(from.pitch, wp.pitch, travelT), MIN_PITCH, MAX_PITCH);
+    this.desired.distance = clamp(lerp(from.distance, wp.distance, travelT), MIN_DISTANCE, MAX_DISTANCE);
+
+    if (this.cinematicElapsed >= duration + hold) {
+      this.cinematicElapsed = 0;
+      this.cinematicStartPose = {
+        targetX: wp.targetX,
+        targetY: wp.targetY,
+        targetZ: wp.targetZ,
+        yaw: wp.yaw,
+        pitch: clamp(wp.pitch, MIN_PITCH, MAX_PITCH),
+        distance: clamp(wp.distance, MIN_DISTANCE, MAX_DISTANCE),
+      };
+      this.cinematicIndex++;
+      if (this.cinematicIndex >= this.cinematicWaypoints.length) {
+        if (this.cinematicLoop) {
+          this.cinematicIndex = 0;
+        } else {
+          this.stopCinematic();
+        }
+      }
+    }
+  }
+
   public update(dt: number, aspect: number): void {
     const safeDt = Math.min(dt, 0.1);
 
@@ -416,27 +602,58 @@ export class TacticalCamera {
     let rightInput = 0;
     let orbitInput = 0;
 
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forwardInput += 1;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forwardInput -= 1;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rightInput += 1;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
-    if (this.keys.has('KeyQ')) orbitInput -= 1;
-    if (this.keys.has('KeyE')) orbitInput += 1;
-
-    if (forwardInput !== 0 || rightInput !== 0) {
-      const len = Math.hypot(forwardInput, rightInput);
-      const speed = this.desired.distance * 0.72 * safeDt;
-      this.panLocal((rightInput / len) * speed, (forwardInput / len) * speed);
+    if (this.inputMap) {
+      if (this.inputMap.matchesAny('panUp', this.keys)) forwardInput += 1;
+      if (this.inputMap.matchesAny('panDown', this.keys)) forwardInput -= 1;
+      if (this.inputMap.matchesAny('panRight', this.keys)) rightInput += 1;
+      if (this.inputMap.matchesAny('panLeft', this.keys)) rightInput -= 1;
+      if (this.inputMap.matchesAny('orbitLeft', this.keys)) orbitInput -= 1;
+      if (this.inputMap.matchesAny('orbitRight', this.keys)) orbitInput += 1;
+    } else {
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forwardInput += 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forwardInput -= 1;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rightInput += 1;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
+      if (this.keys.has('KeyQ')) orbitInput -= 1;
+      if (this.keys.has('KeyE')) orbitInput += 1;
     }
 
-    if (orbitInput !== 0) {
-      this.desired.yaw += orbitInput * 1.45 * safeDt;
+    if (forwardInput !== 0 || rightInput !== 0 || orbitInput !== 0) {
+      this.stopCinematic();
     }
 
-    // Terrain-aware target elevation tracking
-    if (this.heightSampler) {
-      const groundY = this.heightSampler(this.desired.targetX, this.desired.targetZ);
-      this.desired.targetY = lerp(this.desired.targetY, groundY + 1.5, 1 - Math.exp(-8 * safeDt));
+    if (this.edgeScrollEnabled && this.dragMode === 'none' && this.pointerInBounds && !this.isCinematicActive()) {
+      const margin = 1 - EDGE_SCROLL_THRESHOLD;
+      if (this.pointerNdcX > EDGE_SCROLL_THRESHOLD) {
+        rightInput += clamp((this.pointerNdcX - EDGE_SCROLL_THRESHOLD) / margin, 0, 1);
+      } else if (this.pointerNdcX < -EDGE_SCROLL_THRESHOLD) {
+        rightInput -= clamp((-EDGE_SCROLL_THRESHOLD - this.pointerNdcX) / margin, 0, 1);
+      }
+      if (this.pointerNdcY > EDGE_SCROLL_THRESHOLD) {
+        forwardInput += clamp((this.pointerNdcY - EDGE_SCROLL_THRESHOLD) / margin, 0, 1);
+      } else if (this.pointerNdcY < -EDGE_SCROLL_THRESHOLD) {
+        forwardInput -= clamp((-EDGE_SCROLL_THRESHOLD - this.pointerNdcY) / margin, 0, 1);
+      }
+    }
+
+    if (this.isCinematicActive()) {
+      this.advanceCinematic(safeDt);
+    } else {
+      if (forwardInput !== 0 || rightInput !== 0) {
+        const len = Math.hypot(forwardInput, rightInput);
+        const speed = this.desired.distance * 0.72 * safeDt;
+        this.panLocal((rightInput / len) * speed, (forwardInput / len) * speed);
+      }
+
+      if (orbitInput !== 0) {
+        this.desired.yaw += orbitInput * 1.45 * safeDt;
+      }
+
+      // Terrain-aware target elevation tracking
+      if (this.heightSampler) {
+        const groundY = this.heightSampler(this.desired.targetX, this.desired.targetZ);
+        this.desired.targetY = lerp(this.desired.targetY, groundY + 1.5, 1 - Math.exp(-8 * safeDt));
+      }
     }
 
     const alpha = 1 - Math.exp(-DAMPING * safeDt);
@@ -447,41 +664,59 @@ export class TacticalCamera {
     this.current.pitch = lerp(this.current.pitch, this.desired.pitch, alpha);
     this.current.distance = lerp(this.current.distance, this.desired.distance, alpha);
 
+    // Quadratic trauma decay screen shake offset (applied non-destructively to render eye/target)
+    let shakeRight = 0;
+    let shakeUp = 0;
+    let shakeForward = 0;
+    if (this.trauma > 0.0001) {
+      this.shakeClock += safeDt;
+      const shake = this.trauma * this.trauma;
+      const amp = shake * clamp(this.current.distance * 0.022, 0.45, 3.2);
+      const t = this.shakeClock;
+      shakeRight = (Math.sin(t * 47.3) * 0.65 + Math.cos(t * 83.1) * 0.35) * amp;
+      shakeUp = (Math.cos(t * 53.7) * 0.65 + Math.sin(t * 97.4) * 0.35) * amp * 0.85;
+      shakeForward = Math.sin(t * 39.1) * amp * 0.35;
+      this.trauma = Math.max(0, this.trauma - TRAUMA_DECAY_PER_SEC * safeDt);
+    }
+
     const cosP = Math.cos(this.current.pitch);
     const sinP = Math.sin(this.current.pitch);
     const sinY = Math.sin(this.current.yaw);
     const cosY = Math.cos(this.current.yaw);
 
-    const eyeX = this.current.targetX + this.current.distance * cosP * sinY;
-    const eyeY = this.current.targetY + this.current.distance * sinP;
-    const eyeZ = this.current.targetZ + this.current.distance * cosP * cosY;
+    const shakeX = cosY * shakeRight - sinY * shakeForward;
+    const shakeY = shakeUp;
+    const shakeZ = -sinY * shakeRight - cosY * shakeForward;
+
+    const targetX = this.current.targetX + shakeX * 0.55;
+    const targetY = this.current.targetY + shakeY * 0.55;
+    const targetZ = this.current.targetZ + shakeZ * 0.55;
+
+    const eyeX = this.current.targetX + this.current.distance * cosP * sinY + shakeX;
+    const eyeY = this.current.targetY + this.current.distance * sinP + shakeY;
+    const eyeZ = this.current.targetZ + this.current.distance * cosP * cosY + shakeZ;
 
     this.eye[0] = eyeX;
     this.eye[1] = eyeY;
     this.eye[2] = eyeZ;
 
     perspectiveZO((42 * Math.PI) / 180, aspect, 0.5, 950, this.projMat);
-    lookAt(
-      eyeX,
-      eyeY,
-      eyeZ,
-      this.current.targetX,
-      this.current.targetY,
-      this.current.targetZ,
-      this.viewMat,
-    );
+    lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, this.viewMat);
     multiplyMat4(this.projMat, this.viewMat, this.viewProj);
     invertMat4(this.viewProj, this.invViewProj);
   }
 
   public destroy(): void {
-    window.removeEventListener('keydown', this.onKeyDownBound);
-    window.removeEventListener('keyup', this.onKeyUpBound);
-    window.removeEventListener('blur', this.onBlurBound);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onKeyDownBound);
+      window.removeEventListener('keyup', this.onKeyUpBound);
+      window.removeEventListener('blur', this.onBlurBound);
+    }
     this.canvas.removeEventListener('pointerdown', this.onPointerDownBound);
     this.canvas.removeEventListener('pointermove', this.onPointerMoveBound);
     this.canvas.removeEventListener('pointerup', this.onPointerUpBound);
     this.canvas.removeEventListener('pointercancel', this.onPointerUpBound);
+    this.canvas.removeEventListener('pointerleave', this.onPointerLeaveBound);
     this.canvas.removeEventListener('wheel', this.onWheelBound);
   }
 }

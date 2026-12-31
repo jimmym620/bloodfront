@@ -1,0 +1,319 @@
+namespace bfcore
+
+/// Generational handle of a scene node; a destroyed node's handle never matches a later one.
+@derive(Copy, Eq, Show)
+pub struct NodeId { pub entity: EntityId }
+
+/// Position, rotation and scale relative to the parent.
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub pos: Vec3
+    pub rot: Quat
+    pub scale: Vec3
+}
+
+pub fn Transform.identity() -> Transform {
+    Transform {
+        pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        rot: Quat.identity()
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+}
+
+/// Scales, then rotates, then translates.
+pub fn Transform.to_mat4(t: Transform) -> Mat4 {
+    Mat4.translation(t.pos).mul(t.rot.to_mat4()).mul(Mat4.scale(t.scale))
+}
+
+priv fn Transform.is_finite(t: Transform) -> bool {
+    t.pos.is_finite() && t.scale.is_finite() && t.rot.norm_sq().is_finite()
+}
+
+priv struct Node {
+    parent: Option<NodeId>
+    /// In the order they were attached.
+    children: Vec<NodeId>
+    local: Transform
+    world: Mat4
+    /// The local transform or parent changed since `world` was computed.
+    dirty: bool
+    mask: u64
+    /// Indices into `SceneGraph.tag_names`, in the order they were added.
+    tags: Vec<u32>
+}
+
+priv fn Node.empty() -> Node {
+    Node {
+        parent: .None, children: [], local: Transform.identity(), world: Mat4.identity()
+        dirty: true, mask: 0, tags: []
+    }
+}
+
+/// Transform hierarchy with tags. The same calls always give the same ids, orders and matrices.
+pub struct SceneGraph {
+    priv slots: Slots
+    priv nodes: Vec<Node>
+    priv tag_names: Vec<str>
+}
+
+pub fn SceneGraph.new() -> SceneGraph { SceneGraph { slots: Slots.new(), nodes: [], tag_names: [] } }
+
+pub fn SceneGraph.node_count(g: SceneGraph) -> u64 { g.slots.live_count() }
+pub fn SceneGraph.is_live(g: SceneGraph, id: NodeId) -> bool { g.slots.is_live(id.entity) }
+
+priv fn SceneGraph.index_of(g: SceneGraph, id: NodeId) -> Option<u64> {
+    if g.is_live(id) { .Some(id.entity.index.to_u64()) } else { .None }
+}
+
+/// Adds a root node with an identity transform. Use `reparent` or `create_child` to nest it.
+pub fn SceneGraph.create_node(mut g: SceneGraph) -> NodeId {
+    let entity = g.slots.alloc()
+    let i = entity.index.to_u64()
+    if i == g.nodes.len() { g.nodes.push(Node.empty()) } else { g.nodes[i] = Node.empty() }
+    NodeId { entity }
+}
+
+/// Adds a node under `parent`, or returns `.None` when the parent is gone.
+pub fn SceneGraph.create_child(mut g: SceneGraph, parent: NodeId) -> Option<NodeId> {
+    if !g.is_live(parent) { return .None }
+    let id = g.create_node()
+    let _ = g.reparent(id, .Some(parent))
+    .Some(id)
+}
+
+pub fn SceneGraph.parent(g: SceneGraph, id: NodeId) -> Option<NodeId> {
+    let .Some(i) = g.index_of(id) else { return .None }
+    g.nodes[i].parent
+}
+
+/// Children in the order they were attached; empty for a node that is gone.
+pub fn SceneGraph.children(g: SceneGraph, id: NodeId) -> Vec<NodeId> {
+    let .Some(i) = g.index_of(id) else { return [] }
+    g.nodes[i].children.clone()
+}
+
+priv fn SceneGraph.detach(mut g: SceneGraph, id: NodeId) {
+    let i = id.entity.index.to_u64()
+    if g.nodes[i].parent is .Some(parent) {
+        let p = parent.entity.index.to_u64()
+        g.nodes[p].children = [c for c in g.nodes[p].children if c != id]
+        g.nodes[i].parent = .None
+    }
+}
+
+/// Moves a node, with everything under it, below `parent` (or to the root for `.None`). Its
+/// local transform is kept. Returns false when either node is gone or the move would form a loop.
+pub fn SceneGraph.reparent(mut g: SceneGraph, id: NodeId, parent: Option<NodeId>) -> bool {
+    let .Some(i) = g.index_of(id) else { return false }
+    if parent is .Some(p) {
+        if !g.is_live(p) { return false }
+        let above: Option<NodeId> = .Some(p)
+        while above is .Some(a) {
+            if a == id { return false }
+            above = g.nodes[a.entity.index.to_u64()].parent
+        }
+    }
+    g.detach(id)
+    if parent is .Some(p) { g.nodes[p.entity.index.to_u64()].children.push(id) }
+    g.nodes[i].parent = parent
+    g.nodes[i].dirty = true
+    true
+}
+
+/// The node and everything under it, parents before children.
+priv fn SceneGraph.subtree(g: SceneGraph, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = [id]
+    let next: u64 = 0
+    while next < out.len() {
+        let i = out[next].entity.index.to_u64()
+        for k in 0..g.nodes[i].children.len() { out.push(g.nodes[i].children[k]) }
+        next += 1
+    }
+    out
+}
+
+/// Removes a node and everything under it.
+pub fn SceneGraph.destroy_node(mut g: SceneGraph, id: NodeId) -> bool {
+    if !g.is_live(id) { return false }
+    g.detach(id)
+    for n in g.subtree(id) { let _ = g.slots.release(n.entity) }
+    true
+}
+
+/// Returns false, changing nothing, when the node is gone or a value is not finite.
+pub fn SceneGraph.set_local_transform(mut g: SceneGraph, id: NodeId, pos: Vec3, rot: Quat, scale: Vec3) -> bool {
+    let .Some(i) = g.index_of(id) else { return false }
+    let local = Transform { pos, rot, scale }
+    if !local.is_finite() { return false }
+    g.nodes[i].local = local
+    g.nodes[i].dirty = true
+    true
+}
+
+pub fn SceneGraph.local_transform(g: SceneGraph, id: NodeId) -> Option<Transform> {
+    let .Some(i) = g.index_of(id) else { return .None }
+    .Some(g.nodes[i].local)
+}
+
+/// Recomputes the world matrix of every node that changed, and of everything under it.
+pub fn SceneGraph.update_world_transforms(mut g: SceneGraph) {
+    for root in 0..g.nodes.len() {
+        if !g.slots.is_live_at(root) || g.nodes[root].parent.is_some() { continue }
+        for n in g.subtree(NodeId { entity: g.slots.id_at(root) }) {
+            let i = n.entity.index.to_u64()
+            if !g.nodes[i].dirty { continue }
+            let local = g.nodes[i].local.to_mat4()
+            g.nodes[i].world = if g.nodes[i].parent is .Some(p) {
+                g.nodes[p.entity.index.to_u64()].world.mul(local)
+            } else {
+                local
+            }
+            // Parents come first, so marking the children is enough to reach the whole subtree.
+            for k in 0..g.nodes[i].children.len() {
+                let c = g.nodes[i].children[k].entity.index.to_u64()
+                g.nodes[c].dirty = true
+            }
+            g.nodes[i].dirty = false
+        }
+    }
+}
+
+/// World matrix as of the last `update_world_transforms`; identity for a node added since.
+pub fn SceneGraph.world_matrix(g: SceneGraph, id: NodeId) -> Option<Mat4> {
+    let .Some(i) = g.index_of(id) else { return .None }
+    .Some(g.nodes[i].world)
+}
+
+/// World position as of the last `update_world_transforms`.
+pub fn SceneGraph.world_position(g: SceneGraph, id: NodeId) -> Option<Vec3> {
+    let .Some(i) = g.index_of(id) else { return .None }
+    let m = g.nodes[i].world.m
+    .Some(Vec3 { x: m[12], y: m[13], z: m[14] })
+}
+
+priv fn SceneGraph.tag_index(g: SceneGraph, tag: str) -> Option<u32> {
+    for i in 0..g.tag_names.len() {
+        if g.tag_names[i] == tag { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Puts the node in the group `tag`. Returns false when the node is gone.
+pub fn SceneGraph.add_tag(mut g: SceneGraph, id: NodeId, tag: str) -> bool {
+    let .Some(i) = g.index_of(id) else { return false }
+    if g.tag_index(tag).is_none() { g.tag_names.push(tag.clone()) }
+    let t = g.tag_index(tag) ?? 0
+    if !g.nodes[i].tags.contains(t) { g.nodes[i].tags.push(t) }
+    true
+}
+
+pub fn SceneGraph.has_tag(g: SceneGraph, id: NodeId, tag: str) -> bool {
+    let .Some(i) = g.index_of(id) else { return false }
+    let .Some(t) = g.tag_index(tag) else { return false }
+    g.nodes[i].tags.contains(t)
+}
+
+/// Live nodes in the group, in slot order.
+pub fn SceneGraph.nodes_with_tag(g: SceneGraph, tag: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let .Some(t) = g.tag_index(tag) else { return out }
+    for i in 0..g.nodes.len() {
+        if g.slots.is_live_at(i) && g.nodes[i].tags.contains(t) { out.push(NodeId { entity: g.slots.id_at(i) }) }
+    }
+    out
+}
+
+/// Sets the node's 64 caller-defined flag bits: cheaper to test than string tags.
+pub fn SceneGraph.set_mask(mut g: SceneGraph, id: NodeId, mask: u64) -> bool {
+    let .Some(i) = g.index_of(id) else { return false }
+    g.nodes[i].mask = mask
+    true
+}
+
+pub fn SceneGraph.mask(g: SceneGraph, id: NodeId) -> u64 {
+    let .Some(i) = g.index_of(id) else { return 0 }
+    g.nodes[i].mask
+}
+
+/// Live nodes that have every bit of `mask` set, in slot order.
+pub fn SceneGraph.nodes_with_mask(g: SceneGraph, mask: u64) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    for i in 0..g.nodes.len() {
+        if g.slots.is_live_at(i) && g.nodes[i].mask & mask == mask { out.push(NodeId { entity: g.slots.id_at(i) }) }
+    }
+    out
+}
+
+/// Folds every live node's place, transform and tags into `seed`, in slot order.
+pub fn SceneGraph.hash(g: SceneGraph, seed: u64) -> u64 {
+    let h = mix_u64(seed, g.node_count())
+    for i in 0..g.nodes.len() {
+        if !g.slots.is_live_at(i) { continue }
+        h = mix_u64(h, g.slots.id_at(i).raw())
+        h = mix_u64(h, if g.nodes[i].parent is .Some(p) { p.entity.raw() } else { EntityId.none().raw() })
+        let t = g.nodes[i].local
+        for v in [t.pos.x, t.pos.y, t.pos.z, t.rot.x, t.rot.y, t.rot.z, t.rot.w, t.scale.x, t.scale.y, t.scale.z] {
+            h = mix_f32(h, v)
+        }
+        h = mix_u64(mix_u64(h, g.nodes[i].mask), g.nodes[i].tags.len())
+        for tag in g.nodes[i].tags { h = mix_u64(h, tag.to_u64()) }
+    }
+    h
+}
+
+priv struct PrefabNode {
+    /// Index of an earlier prefab node; `.None` only for the first.
+    parent: Option<u64>
+    local: Transform
+    mask: u64
+    tags: Vec<str>
+}
+
+/// A reusable copy of a node and everything under it, independent of the graph it came from.
+pub struct Prefab {
+    priv nodes: Vec<PrefabNode>
+}
+
+pub fn Prefab.node_count(p: Prefab) -> u64 { p.nodes.len() }
+
+/// Copies a node and everything under it into a template.
+pub fn SceneGraph.to_prefab(g: SceneGraph, root: NodeId) -> Option<Prefab> {
+    if !g.is_live(root) { return .None }
+    let ids = g.subtree(root)
+    let out: Vec<PrefabNode> = []
+    for k in 0..ids.len() {
+        let i = ids[k].entity.index.to_u64()
+        let parent: Option<u64> = .None
+        if k > 0 {
+            for j in 0..k {
+                if g.nodes[i].parent == .Some(ids[j]) { parent = .Some(j) }
+            }
+        }
+        out.push(PrefabNode {
+            parent
+            local: g.nodes[i].local
+            mask: g.nodes[i].mask
+            tags: [g.tag_names[t.to_u64()].clone() for t in g.nodes[i].tags]
+        })
+    }
+    .Some(Prefab { nodes: out })
+}
+
+/// Adds a fresh copy of the template under `parent` (or at the root for `.None`) and returns
+/// its top node. Returns `.None` when the parent is gone.
+pub fn SceneGraph.instantiate(mut g: SceneGraph, prefab: Prefab, parent: Option<NodeId>) -> Option<NodeId> {
+    if parent is .Some(p) {
+        if !g.is_live(p) { return .None }
+    }
+    let made: Vec<NodeId> = []
+    for n in prefab.nodes {
+        let id = g.create_node()
+        let above: Option<NodeId> = if n.parent is .Some(j) { .Some(made[j]) } else { parent }
+        let _ = g.reparent(id, above)
+        let _ = g.set_local_transform(id, n.local.pos, n.local.rot, n.local.scale)
+        let _ = g.set_mask(id, n.mask)
+        for tag in n.tags { let _ = g.add_tag(id, tag) }
+        made.push(id)
+    }
+    if made.len() > 0 { .Some(made[0]) } else { .None }
+}

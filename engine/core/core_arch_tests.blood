@@ -1,0 +1,283 @@
+namespace bfcore
+
+priv fn at(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+priv const ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+
+priv fn close(a: Option<Vec3>, b: Vec3) -> bool {
+    let .Some(p) = a else { return false }
+    p.sub(b).len() < 0.0001
+}
+
+/// Handle no node ever has: what a refused call yields in these tests.
+priv const GONE: NodeId = NodeId { entity: EntityId { index: std.u32.MAX, generation: 0 } }
+
+priv fn child_of(mut g: SceneGraph, parent: NodeId) -> NodeId { g.create_child(parent) ?? GONE }
+
+test "world transforms combine every ancestor's scale, rotation and position" {
+    let g = SceneGraph.new()
+    let hull = g.create_node()
+    let turret = child_of(mut g, hull)
+    let muzzle = child_of(mut g, turret)
+    assert g.set_local_transform(hull, at(10.0, 0.0, 0.0), Quat.from_yaw(std.f32.PI * 0.5), at(2.0, 2.0, 2.0))
+    assert g.set_local_transform(turret, at(0.0, 1.0, 0.0), Quat.identity(), ONE)
+    assert g.set_local_transform(muzzle, at(0.0, 0.0, 3.0), Quat.identity(), ONE)
+    g.update_world_transforms()
+    // Yaw 90 degrees turns forward (+Z) to +X; the hull's scale doubles both offsets.
+    assert close(g.world_position(turret), at(10.0, 2.0, 0.0))
+    assert close(g.world_position(muzzle), at(16.0, 2.0, 0.0))
+
+    // Moving only the root carries the untouched children along.
+    assert g.set_local_transform(hull, at(0.0, 0.0, 5.0), Quat.identity(), ONE)
+    g.update_world_transforms()
+    assert close(g.world_position(muzzle), at(0.0, 1.0, 8.0))
+    assert !g.set_local_transform(hull, at(std.f32.NAN, 0.0, 0.0), Quat.identity(), ONE)
+    assert !g.set_local_transform(hull, at(0.0, 0.0, 0.0), Quat { x: 0.0, y: 0.0, z: 0.0, w: std.f32.INFINITY }, ONE)
+}
+
+test "reparenting refuses loops and destroying takes the whole subtree" {
+    let g = SceneGraph.new()
+    let a = g.create_node()
+    let b = child_of(mut g, a)
+    let c = child_of(mut g, b)
+    let other = g.create_node()
+    assert !g.reparent(a, .Some(c)) && !g.reparent(a, .Some(a))
+    assert g.parent(b) == .Some(a) && g.children(a) == [b]
+    assert g.reparent(c, .Some(other)) && g.children(b).len() == 0 && g.children(other) == [c]
+    assert g.reparent(c, .Some(b))
+
+    assert g.destroy_node(b) && !g.destroy_node(b)
+    assert g.node_count() == 2 && g.children(a).len() == 0
+    assert g.world_matrix(c).is_none() && g.world_position(b).is_none() && g.create_child(c).is_none()
+    // A reused slot starts clean, and the old handle stays dead.
+    let d = g.create_node()
+    assert d != b && d != c && !g.is_live(b) && !g.is_live(c)
+    assert g.parent(d).is_none() && g.children(d).len() == 0
+}
+
+test "tags and masks group nodes in slot order" {
+    let g = SceneGraph.new()
+    let a = g.create_node()
+    let b = g.create_node()
+    let c = g.create_node()
+    assert g.add_tag(c, "red") && g.add_tag(a, "red") && g.add_tag(a, "red") && g.add_tag(b, "blue")
+    assert g.nodes_with_tag("red") == [a, c] && g.nodes_with_tag("green").len() == 0
+    assert g.has_tag(b, "blue") && !g.has_tag(b, "red") && !g.has_tag(b, "green")
+    assert g.set_mask(a, 0b011) && g.set_mask(b, 0b111) && g.mask(c) == 0
+    assert g.nodes_with_mask(0b011) == [a, b] && g.nodes_with_mask(0b100) == [b]
+    assert g.destroy_node(a) && g.nodes_with_tag("red") == [c] && !g.add_tag(a, "red")
+    // The slot's next node does not inherit the tags or mask.
+    let d = g.create_node()
+    assert !g.has_tag(d, "red") && g.mask(d) == 0
+}
+
+test "a prefab stamps out independent copies" {
+    let source = SceneGraph.new()
+    let root = source.create_node()
+    let left = child_of(mut source, root)
+    let right = child_of(mut source, root)
+    let tip = child_of(mut source, left)
+    assert source.set_local_transform(tip, at(0.0, 0.0, 2.0), Quat.identity(), ONE)
+    assert source.set_local_transform(right, at(1.0, 0.0, 0.0), Quat.identity(), ONE)
+    assert source.add_tag(tip, "tip") && source.set_mask(right, 5)
+    let .Some(prefab) = source.to_prefab(root) else {
+        assert false
+        return
+    }
+    assert prefab.node_count() == 4 && source.destroy_node(root) && source.to_prefab(root).is_none()
+
+    let g = SceneGraph.new()
+    let base = g.create_node()
+    assert g.set_local_transform(base, at(0.0, 7.0, 0.0), Quat.identity(), ONE)
+    let one = g.instantiate(prefab, .Some(base)) ?? GONE
+    let two = g.instantiate(prefab, .None) ?? GONE
+    g.update_world_transforms()
+    assert g.node_count() == 9 && g.children(base) == [one] && g.parent(two).is_none()
+    let tips = g.nodes_with_tag("tip")
+    assert tips.len() == 2 && close(g.world_position(tips[0]), at(0.0, 7.0, 2.0)) && close(g.world_position(tips[1]), at(0.0, 0.0, 2.0))
+    assert g.nodes_with_mask(5) == [g.children(one)[1], g.children(two)[1]]
+    assert g.destroy_node(one) && g.is_live(two) && g.instantiate(prefab, .Some(one)).is_none()
+}
+
+/// One random edit of a graph, naming nodes by any handle ever made, live or stale.
+priv fn edit_scene(mut t: std.Tape, mut g: SceneGraph, mut made: Vec<NodeId>) {
+    let id = made[t.pick(made.len())]
+    let kind = t.pick(5)
+    if kind == 0 {
+        made.push(g.create_node())
+    } else if kind == 1 {
+        if g.create_child(id) is .Some(c) { made.push(c) }
+    } else if kind == 2 {
+        let _ = g.reparent(id, .Some(made[t.pick(made.len())]))
+    } else if kind == 3 {
+        let _ = g.set_local_transform(id, at(t.pick(9).to_f32(), 1.0, 0.0), Quat.identity(), ONE)
+    } else {
+        let _ = g.destroy_node(id)
+    }
+}
+
+test "any edits keep the hierarchy consistent and world positions summed" (seed: u64, mut t: std.Tape) {
+    let g = SceneGraph.new()
+    let made: Vec<NodeId> = [g.create_node()]
+    for _ in 0..t.pick(16) {
+        edit_scene(mut t, mut g, mut made)
+        if t.pick(2) == 0 { g.update_world_transforms() }
+    }
+    g.update_world_transforms()
+    for id in made {
+        if !g.is_live(id) { continue }
+        for c in g.children(id) { assert g.parent(c) == .Some(id) }
+        // With no rotation or scale the world position is the sum up to the root.
+        let sum = at(0.0, 0.0, 0.0)
+        let above: Option<NodeId> = .Some(id)
+        let depth: u64 = 0
+        while above is .Some(a) {
+            sum = sum.add((g.local_transform(a) ?? Transform.identity()).pos)
+            above = g.parent(a)
+            depth += 1
+            assert depth <= g.node_count()
+        }
+        assert close(g.world_position(id), sum)
+    }
+}
+
+priv fn signal(tag: u32) -> SignalPayload { SignalPayload { tag, a: 0, b: 0, x: 0.0, y: 0.0 } }
+
+test "the event bus keeps topics apart and signals in order" {
+    let bus = EventBus.new()
+    let hits = bus.topic("hits")
+    let deaths = bus.topic("deaths")
+    assert bus.topic("hits") == hits && hits != deaths
+    assert bus.emit(hits, signal(1)) && bus.emit(deaths, signal(9)) && bus.emit(hits, signal(2))
+    assert !bus.emit(TopicId { index: 7 }, signal(0))
+    assert bus.drain(hits) == [signal(1), signal(2)]
+    assert bus.drain(hits).len() == 0 && bus.pending_count(deaths) == 1
+    bus.clear()
+    assert bus.pending_count(deaths) == 0 && bus.topic("deaths") == deaths
+}
+
+test "triggers fire on time, once or repeatedly" {
+    let bus = EventBus.new()
+    let out = bus.topic("out")
+    let ts = TriggerSystem.new()
+    let once = ts.add(.AtTick { tick: 3 }, TriggerAction { topic: out, payload: signal(1) }, false)
+    let every = ts.add(.Every { start: 2, period: 4 }, TriggerAction { topic: out, payload: signal(2) }, true)
+    let never = ts.add(.Every { start: 0, period: 0 }, TriggerAction { topic: out, payload: signal(3) }, true)
+    let log: Vec<u64> = []
+    for tick in 0u64..11 {
+        for id in ts.step(tick, mut bus) { log.push(tick * 10 + id.index.to_u64()) }
+    }
+    assert log == [21, 30, 61, 101]
+    assert bus.drain(out) == [signal(2), signal(1), signal(2), signal(2)]
+    assert !ts.is_armed(once) && ts.is_armed(every) && ts.is_armed(never)
+    assert ts.set_armed(once, true) && ts.step(11, mut bus) == [once]
+}
+
+test "signal triggers count each signal once and chain within a tick" {
+    let bus = EventBus.new()
+    let kills = bus.topic("kills")
+    let alarm = bus.topic("alarm")
+    let done = bus.topic("done")
+    let ts = TriggerSystem.new()
+    // Listed before the trigger that sets it off.
+    let second = ts.add(.Signals { topic: alarm, tag: .None, count: 1 }, TriggerAction { topic: done, payload: signal(0) }, true)
+    let first = ts.add(.Signals { topic: kills, tag: .Some(5), count: 2 }, TriggerAction { topic: alarm, payload: signal(0) }, true)
+    let _ = bus.emit(kills, signal(5))
+    let _ = bus.emit(kills, signal(6))
+    // The undrained signal is seen on two steps but counts once.
+    assert ts.step(0, mut bus).len() == 0 && ts.step(1, mut bus).len() == 0
+    let _ = bus.drain(kills)
+    let _ = bus.emit(kills, signal(5))
+    assert ts.step(2, mut bus) == [first, second]
+    assert bus.pending_count(done) == 1 && ts.step(3, mut bus).len() == 0
+}
+
+test "the state machine follows its table and ages its state" {
+    let m = StateMachine.new(0, [
+        Transition { from: 0, event: 1, to: 1 }
+        Transition { from: 0, event: 1, to: 2 }
+        Transition { from: 1, event: 2, to: 0 }
+        Transition { from: 1, event: 3, to: 1 }
+    ])
+    assert !m.step(2) && m.current() == 0
+    assert m.step(1) && m.current() == 1
+    m.advance()
+    m.advance()
+    assert m.ticks_in_state() == 2 && !m.step(9) && m.ticks_in_state() == 2
+    let before = m.hash(FNV_OFFSET)
+    assert m.step(3) && m.current() == 1 && m.ticks_in_state() == 0 && m.hash(FNV_OFFSET) != before
+}
+
+test "selectors and sequences resume the running child" {
+    let t = BtTree.new()
+    let a = t.add(.Leaf { action_id: 1 })
+    let b = t.add(.Leaf { action_id: 2 })
+    let seq = t.add(.Sequence { children: [a, b] })
+    let c = t.add(.Leaf { action_id: 3 })
+    let _ = t.add(.Selector { children: [seq, c] })
+    let bb = Blackboard.new()
+    let calls: Vec<u32> = []
+    // Action 1 succeeds, action 2 is still running.
+    assert t.tick(0, mut bb, { id => calls.push(id); if id == 2 { .Running } else { .Success } }) == BtStatus.Running
+    // Action 2 now fails, so the selector falls through to action 3 without repeating 1.
+    assert t.tick(1, mut bb, { id => calls.push(id); if id == 2 { .Failure } else { .Success } }) == BtStatus.Success
+    assert calls == [1, 2, 2, 3]
+    // Finished, so the next run starts over.
+    assert t.tick(2, mut bb, { id => calls.push(id); .Success }) == BtStatus.Success
+    assert calls == [1, 2, 2, 3, 1, 2]
+}
+
+test "inverters, cooldowns and bad references" {
+    let t = BtTree.new()
+    let leaf = t.add(.Leaf { action_id: 1 })
+    let not = t.add(.Inverter { child: leaf })
+    let _ = t.add(.Cooldown { child: not, ticks: 5 })
+    let bb = Blackboard.new()
+    let runs: u64 = 0
+    for tick in 0u64..11 {
+        let status = t.tick(tick, mut bb, { _ => runs += 1; .Failure })
+        assert status == if tick % 5 == 0 { BtStatus.Success } else { BtStatus.Failure }
+    }
+    assert runs == 3
+    let broken = BtTree.new()
+    let _ = broken.add(.Selector { children: [0, 9] })
+    let empty = Blackboard.new()
+    assert broken.tick(0, mut empty, { _ => .Success }) == BtStatus.Failure
+    assert BtTree.new().tick(0, mut empty, { _ => .Success }) == BtStatus.Failure
+}
+
+test "blackboard values hash the same whatever order they were set in" {
+    let a = Blackboard.new()
+    let b = Blackboard.new()
+    a.set(7, 70)
+    a.set(2, 20)
+    a.set(7, 71)
+    b.set(2, 20)
+    b.set(7, 71)
+    assert a.get(7) == .Some(71) && a.get(2) == .Some(20) && a.get(3).is_none()
+    assert a.hash(FNV_OFFSET) == b.hash(FNV_OFFSET)
+    b.set(3, 0)
+    assert a.hash(FNV_OFFSET) != b.hash(FNV_OFFSET)
+}
+
+test "restored slots hand out the same handles as the original" (seed: u64, mut t: std.Tape) {
+    let s = Slots.new()
+    for _ in 0..t.pick(24) {
+        if t.pick(3) == 0 && s.capacity() > 0 {
+            let _ = s.release(s.id_at(t.pick(s.capacity())))
+        } else {
+            let _ = s.alloc()
+        }
+    }
+    let (generations, live, free) = s.export_generations()
+    let back = Slots.from_raw(generations, live, free)
+    assert back.live_count() == s.live_count() && back.capacity() == s.capacity()
+    for i in 0..s.capacity() { assert back.id_at(i) == s.id_at(i) && back.is_live_at(i) == s.is_live_at(i) }
+    for _ in 0..6 { assert back.alloc() == s.alloc() }
+}
+
+test "damaged slot data never reuses a live slot" {
+    let s = Slots.from_raw([4, 0, 2], [true], [0, 2, 2, 9])
+    assert s.live_count() == 1 && s.is_live_at(0) && !s.is_live_at(1)
+    assert s.alloc() == EntityId { index: 2, generation: 2 }
+    assert s.alloc() == EntityId { index: 3, generation: 0 }
+}

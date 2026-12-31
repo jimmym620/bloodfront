@@ -98,3 +98,331 @@ test "phase 2 chunked terrain, rich render units, selection, hud json, and audio
 
     assert destroy(handle) == 1
 }
+
+/// Faction 0's scout and truck and, 60 m away, a hostile truck in the fog. Faction 0 can build a
+/// depot, train scouts there and research one tech.
+priv fn foggy(seed: u64) -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let skin = r.add_armor("skin", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let truck = r.add_archetype("truck", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 10.0, speed: 2.0, reverse_speed: 1.0, turn_rate: 3.0, radius: 0.5
+        hull_height: 1.0, eye_height: 1.8, size: bfcore.Vec3 { x: 2.0, y: 3.0, z: 4.0 }, sight_range: 20.0
+        armor: skin, weapon: .None
+    })
+    let scout = r.add_archetype("scout", bfsim.ArchetypeDef { locomotion: .Foot, ..r.archetypes[0] })
+    let zero = r.add_faction("zero", bfsim.FactionDef { alliance: 0 })
+    let one = r.add_faction("one", bfsim.FactionDef { alliance: 1 })
+    let cfg = bfground.Config.default()
+    cfg.fog_of_war = true
+    let terrain = bfground.Terrain.flat(41, 11, 2.0, v2(-40.0, -10.0), 0.0)
+    let b = bfground.Battle.new(move r, move terrain, bforbital.OrbitalTheater.new(), seed, 0.1, cfg)
+    let ore = b.rts.add_resource("ore", 100.0, 0.0)
+    let tech = b.rts.add_tech(bfsim.TechDef {
+        name: "drills", costs: [bfsim.ResourceCost { resource: ore.index, amount: 30.0 }], research_ticks: 5, prereq: .None
+        damage_mult: 1.0, armor_mult: 1.0, speed_mult: 1.0, income_mult: 2.0
+    })
+    let _ = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "depot", max_health: 50.0, build_ticks: 4, radius: 2.0, supply_grant: 0
+        costs: [bfsim.ResourceCost { resource: ore.index, amount: 40.0 }]
+        recipes: [bfsim.TrainRecipe {
+            archetype: scout, costs: [bfsim.ResourceCost { resource: ore.index, amount: 20.0 }]
+            train_ticks: 3, supply_cost: 1, prereq_tech: .Some(tech)
+        }]
+        prereq_tech: .None
+    })
+    let _ = b.spawn(scout, zero, v2(-30.0, 0.0), 0.5, bfsim.NO_SQUAD)
+    let _ = b.spawn(truck, zero, v2(-26.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    let hidden = b.spawn(truck, one, v2(30.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    b.command(0, .Move { unit: hidden, to: v2(30.0, 8.0) })
+    b
+}
+
+priv fn foggy_host(seed: u64) -> u64 {
+    let visuals = bfrender.VisualRegistry.new()
+    let mesh = visuals.add_custom_mesh("models/scout.glb")
+    visuals.set_archetype(bfsim.ArchetypeId { index: 1 }, bfrender.ArchetypeStyle {
+        mesh, scale_bias: bfcore.Vec3 { x: 2.0, y: 1.0, z: 1.0 }
+    })
+    adopt_styled(foggy(seed), move visuals, [], 0)
+}
+
+test "step_fast plays the same ticks as step without hashing" {
+    let fast = foggy_host(4)
+    let slow = foggy_host(4)
+    assert step_fast(fast, 7) == 7 && step(slow, 7) == state_hash(fast)
+    assert step_fast(fast, 0) == 7
+    assert destroy(fast) == 1 && destroy(slow) == 1 && step_fast(fast, 1) == 0
+}
+
+test "render units are 20 floats each and leave out what the fog hides" {
+    let handle = foggy_host(4)
+    assert step_fast(handle, 1) == 1
+    assert RENDER_UNIT_STRIDE == 20 && unit_count(handle) == 3
+    let out: Vec<f32> = Vec.filled(60, -7.0f32)
+    assert write_render_units(handle, mut out.items.slice_mut(0, 59)) == 0
+    assert write_render_units(handle, mut out) == 2
+    // The scout: position, facing, scaled size, full health, on foot.
+    assert out[0] == -30.0 && out[2] == 0.0 && out[3] == 0.5
+    assert out[4] == 4.0 && out[5] == 3.0 && out[6] == 4.0 && out[7] == 1.0
+    assert (out[15].to_u32() & bfrender.FLAG_ON_FOOT) != 0
+    assert out[20] == -26.0 && out[39] != -7.0 && out[40] == -7.0
+    assert set_fog_of_war(handle, 0) == 1 && write_render_units(handle, mut out) == 3 && out[40] == 30.0
+    assert destroy(handle) == 1
+}
+
+test "the vision overlay follows the player's alliance and the fog switch" {
+    let handle = foggy_host(4)
+    assert step_fast(handle, 1) == 1
+    let cells: Vec<u8> = Vec.filled(41 * 11, 7u8)
+    assert write_vision_overlay(handle, mut cells.items.slice_mut(0, 450)) == 0
+    assert write_vision_overlay(handle, mut cells) == 451
+    // Row z = 0: the scout stands at column 5, the hostile truck at column 35.
+    assert cells[5 * 41 + 5] == 255 && cells[5 * 41 + 35] == 0
+    assert set_player_faction(handle, 1) == 1 && write_vision_overlay(handle, mut cells) == 451
+    assert cells[5 * 41 + 5] == 0 && cells[5 * 41 + 35] == 255
+    assert set_fog_of_war(handle, 0) == 1 && write_vision_overlay(handle, mut cells) == 451
+    assert cells[5 * 41 + 5] == 255
+    // Switching it on takes effect at once, without waiting for the next refresh.
+    assert set_player_faction(handle, 0) == 1 && set_fog_of_war(handle, 1) == 1
+    assert write_vision_overlay(handle, mut cells) == 451 && cells[5 * 41 + 35] == 0
+    assert destroy(handle) == 1 && set_fog_of_war(handle, 1) == 0
+}
+
+test "picks, box selection and order lines do not reveal hostiles in the fog" {
+    let b = foggy(4)
+    b.run(1)
+    let above = bfcore.Vec3 { x: 30.0, y: 20.0, z: 0.0 }
+    let down = bfcore.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    assert bfui.pick_unit_ray(b, above, down, 50.0) == .Some(b.world.id_at(2))
+    assert bfui.pick_unit_ray_for_faction(b, above, down, 50.0, 0).is_none()
+    assert bfui.pick_unit_ray_for_faction(b, above, down, 50.0, 1) == .Some(b.world.id_at(2))
+    let own = bfcore.Vec3 { x: -30.0, y: 20.0, z: 0.0 }
+    assert bfui.pick_unit_ray_for_faction(b, own, down, 50.0, 0) == .Some(b.world.id_at(0))
+
+    // A box around the hostile alone. World x / 40 is screen x here; depth is always 0.5.
+    let m: [f32; 16] = [0.0; 16]
+    m[0] = 0.025
+    m[14] = 0.5
+    m[15] = 1.0
+    let vp = bfcore.Mat4 { m }
+    let player = bfui.SelectionState.new(0)
+    assert player.select_screen_box(b, vp, 0.5, -1.0, 1.0, 1.0, false) == 0
+    let spectator = bfui.SelectionState.new(bfui.SPECTATOR)
+    assert spectator.select_screen_box(b, vp, 0.5, -1.0, 1.0, 1.0, false) == 1
+
+    // Only the hidden truck has an order.
+    let lines: Vec<f32> = Vec.filled(3 * bfrender.OVERLAY_LINE_FLOATS, 0.0f32)
+    assert bfrender.write_order_lines(b, mut lines) == 1
+    assert bfrender.write_order_lines_for_faction(b, 0, mut lines) == 0
+    assert bfrender.write_order_lines_for_faction(b, 1, mut lines) == 1
+    b.config.fog_of_war = false
+    assert bfrender.write_order_lines_for_faction(b, 0, mut lines) == 1
+    assert bfui.pick_unit_ray_for_faction(b, above, down, 50.0, 0) == .Some(b.world.id_at(2))
+    assert player.select_screen_box(b, vp, 0.5, -1.0, 1.0, 1.0, false) == 1
+}
+
+test "custom mesh uris come out by index" {
+    let handle = foggy_host(4)
+    assert custom_mesh_count(handle) == 1
+    let buf: Vec<u8> = Vec.filled(32, 0u8)
+    let n = write_custom_mesh_uri(handle, 0, mut buf)
+    assert n == 16 && std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()])? == "models/scout.glb"
+    assert write_custom_mesh_uri(handle, 0, mut buf.items.slice_mut(0, 15)) == 0
+    assert write_custom_mesh_uri(handle, 1, mut buf) == 0
+    assert destroy(handle) == 1 && custom_mesh_count(handle) == 0
+}
+
+test "building, research and training are ordered through the host and refused when impossible" {
+    let handle = foggy_host(4)
+    assert queue_train(handle, 0, 0) == 0 && place_structure(handle, 9, 0.0, 0.0) == 0 && start_research(handle, 9) == 0
+    assert place_structure(handle, 0, std.f32.NAN, 0.0) == 0
+    assert obstacle_count(handle) == 0 && place_structure(handle, 0, -20.0, 4.0) == 1
+    assert start_research(handle, 0) == 1
+    assert step_fast(handle, 1) == 1 && obstacle_count(handle) == 1
+    // 30 ore left: neither another depot nor a second go at the running research.
+    assert place_structure(handle, 0, -20.0, -4.0) == 0 && start_research(handle, 0) == 0
+    // Training waits for the depot and the tech.
+    assert queue_train(handle, 0, 0) == 0
+    assert step_fast(handle, 6) == 7 && queue_train(handle, 0, 0) == 1
+    assert step_fast(handle, 5) == 12 && unit_count(handle) == 4 && queue_train(handle, 0, 0) == 0
+    assert destroy(handle) == 1
+}
+
+test "stances go to the selected units of the player" {
+    let handle = foggy_host(4)
+    assert set_stance(handle, 1) == 0
+    assert pick_unit(handle, -26.0, 20.0, 0.0, 0.0, -1.0, 0.0, 0, 0) != 0
+    let before = state_hash(handle)
+    assert set_stance(handle, 3) == 0 && set_stance(handle, 2) == 1
+    assert step(handle, 1) != before
+    let stance = std.hot.try_with_box<HostSession, bfsim.Stance>(handle) { s => s.battle.world.stance[1] }
+    assert stance == .Some(bfsim.Stance.HoldFire)
+    assert destroy(handle) == 1
+}
+
+test "a snapshot written through the host loads and plays on identically" {
+    let handle = foggy_host(4)
+    assert place_structure(handle, 0, -20.0, 4.0) == 1 && start_research(handle, 0) == 1
+    assert step_fast(handle, 3) == 3
+    let len = save_snapshot_len(handle)
+    assert len > 451
+    let bytes: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+    assert write_snapshot(handle, mut bytes.items.slice_mut(0, len.to_u64() - 1)) == 0
+    assert write_snapshot(handle, mut bytes) == len
+    let fresh = foggy(4)
+    let restored = bfground.Battle.load_snapshot_with_rts(bytes, foggy(4).registry.clone(), bforbital.OrbitalTheater.new(), fresh.rts.clone())?
+    assert restored.state_hash() == state_hash(handle)
+    restored.run(30)
+    assert restored.state_hash() == step(handle, 30)
+    assert destroy(handle) == 1 && save_snapshot_len(handle) == 0 && write_snapshot(handle, mut bytes) == 0
+}
+
+/// `foggy` with sixteen units, eight a side, and a drop pod for each faction in orbit.
+priv fn duel(seed: u64) -> bfground.Battle {
+    let b = foggy(seed)
+    let truck = bfsim.ArchetypeId { index: 0 }
+    let zero = bfsim.FactionId { index: 0 }
+    let one = bfsim.FactionId { index: 1 }
+    for k in 3u64..9 {
+        let _ = b.spawn(truck, zero, v2(-34.0 + k.to_f32() * 2.0, 6.0), 0.0, bfsim.NO_SQUAD)
+    }
+    for k in 9u64..16 {
+        let _ = b.spawn(truck, one, v2(10.0 + k.to_f32() * 2.0, -6.0), 0.0, bfsim.NO_SQUAD)
+    }
+    let pod = b.theater.add_support(bforbital.SupportDef {
+        payload: .DropPod { archetype: 1, count: 2, altitude: 50.0, fall_speed: 50.0 }
+        delay_ticks: 5, cooldown_ticks: 100, min_dominance: 0.0
+    })
+    let _ = b.theater.add_asset(0, 100.0, 1.0, [pod])
+    let _ = b.theater.add_asset(1, 100.0, 1.0, [pod])
+    b
+}
+
+/// A host of `duel` played by `faction`, which has selected only the unit in `slot`.
+priv fn duel_peer(faction: u32, slot: u64) -> u64 {
+    let handle = adopt_styled(duel(11), bfrender.VisualRegistry.new(), [], faction)
+    let _ = std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.selection.selected.push(s.battle.world.id_at(slot))
+        0u32
+    }
+    handle
+}
+
+test "lockstep peers with different players and selections stay identical under explicit orders" {
+    let peer_a = duel_peer(0, 0)
+    let peer_b = duel_peer(1, 15)
+    let units: Vec<u64> = std.hot.try_with_box<HostSession, Vec<u64>>(peer_a) { s =>
+        let ids: Vec<u64> = []
+        for i in 0..s.battle.world.capacity() { ids.push(s.battle.world.id_at(i).raw()) }
+        ids
+    } ?? []
+    assert units.len() == 16
+    let own: Vec<u64> = [0]
+    assert selected_count(peer_a) == 1 && write_selected_ids(peer_a, mut own) == 1 && own[0] == units[0]
+    assert selected_count(peer_b) == 1 && write_selected_ids(peer_b, mut own) == 1 && own[0] == units[15]
+    assert write_selected_ids(peer_a, mut own.items.slice_mut(0, 0)) == 0
+    assert state_hash(peer_a) == state_hash(peer_b)
+
+    // A handle that was never given out and a repeat are both ignored.
+    let squad_a = [units[1], units[3], units[1], 0xffff_0000_0000_0003u64]
+    let squad_b = [units[14], units[15]]
+    for peer in [peer_a, peer_b] {
+        assert order_move_units(peer, squad_a, -20.0, -4.0, 0, 0, 0.0) == 2
+        assert order_move_units(peer, squad_b, 20.0, 4.0, 1, 1, 1.0) == 2
+        assert order_focus_units(peer, [units[4], units[13]], units[13]) == 1
+        assert order_facing_units(peer, [units[5], units[12]], 2.0) == 2
+        assert set_stance_units(peer, [units[6], units[11]], 2) == 2 && set_stance_units(peer, squad_a, 3) == 0
+        assert place_structure_for(peer, 0, 0, -20.0, 8.0) == 1 && place_structure_for(peer, 1, 0, 34.0, 8.0) == 1
+        assert start_research_for(peer, 0, 0) == 1 && start_research_for(peer, 1, 0) == 1
+        assert call_support_for(peer, 0, 0, 0, -10.0, 0.0) == 1 && call_support_for(peer, 1, 1, 0, 10.0, 0.0) == 1
+        assert call_support_for(peer, 0, 1, 0, 0.0, 0.0) == 0 && place_structure_for(peer, 9, 0, 0.0, 0.0) == 0
+        assert start_research_for(peer, 9, 0) == 0 && queue_train_for(peer, 0, 0, 0) == 0
+    }
+    assert step(peer_a, 20) == step(peer_b, 20)
+    for peer in [peer_a, peer_b] {
+        assert order_stop_units(peer, squad_a) == 2
+        assert queue_train_for(peer, 0, 0, 0) == 1 && queue_train_for(peer, 1, 1, 0) == 1
+        assert queue_train_for(peer, 0, 1, 0) == 0
+    }
+    // One peer may batch its ticks differently from the other.
+    assert step_fast(peer_a, 40) == 60
+    for _ in 0..40 { let _ = step_fast(peer_b, 1) }
+    assert tick(peer_a) == 60 && tick(peer_b) == 60 && state_hash(peer_a) == state_hash(peer_b)
+
+    // The orders did what they said, for both sides, and nobody's selection moved.
+    assert unit_count(peer_a) == 16 + 4 + 2 && unit_count(peer_b) == 22
+    let landed = std.hot.try_with_box<HostSession, bool>(peer_b) { s =>
+        let w = s.battle.world
+        w.ground_position(1).dist(v2(-26.0, 0.0)) > 1.0 && w.order[1] == bfsim.Order.Idle
+            && w.ground_position(15).dist(v2(40.0, -6.0)) > 5.0
+            && w.stance[6] == bfsim.Stance.HoldFire && w.stance[11] == bfsim.Stance.HoldFire
+            && s.battle.rts.has_tech(0, bfsim.TechId { index: 0 }) && s.battle.rts.has_tech(1, bfsim.TechId { index: 0 })
+            && s.battle.stats.rejected == 0
+    }
+    assert landed == .Some(true)
+    assert write_selected_ids(peer_a, mut own) == 1 && own[0] == units[0]
+    assert destroy(peer_a) == 1 && destroy(peer_b) == 1
+    assert selected_count(peer_a) == 0 && order_stop_units(peer_a, units) == 0 && start_research_for(peer_a, 0, 0) == 0
+}
+
+test "only orders to the player's own side are heard" {
+    let handle = duel_peer(0, 0)
+    let units: Vec<u64> = std.hot.try_with_box<HostSession, Vec<u64>>(handle) { s =>
+        [s.battle.world.id_at(1).raw(), s.battle.world.id_at(15).raw()]
+    } ?? []
+    assert order_stop_units(handle, [units[1]]) == 1 && start_research_for(handle, 1, 0) == 1
+    assert audio_cue_count(handle) == 0
+    assert order_stop_units(handle, units) == 2 && audio_cue_count(handle) == 1
+    assert start_research(handle, 0) == 1 && audio_cue_count(handle) == 2
+    assert destroy(handle) == 1
+}
+
+test "territory and harvest come out the same through the spatial grid as over every unit" {
+    let b = duel(5)
+    b.config.fog_of_war = false
+    b.rts.vp_target = 100.0
+    // Contested, held by one side, off the edge of the field, and an ore field that runs dry.
+    for at in [v2(0.0, 0.0), v2(-26.0, 4.0), v2(60.0, 0.0)] {
+        let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+            pos: at, radius: if at.x == 0.0 { 34.0 } else { 21.0 }, owner: .None, progress: 0.0
+            capturing_faction: .None, capture_rate_per_sec: 0.7, resource: 0, income_per_sec: 1.5, vp_per_sec: 1.0
+        })
+    }
+    let _ = b.rts.add_resource_node(bfsim.ResourceNode {
+        pos: v2(2.0, 0.0), radius: 33.0, resource: 0, remaining: 40.0, harvest_per_sec: 1.3
+    })
+    let plain = b.rts.clone()
+    for _ in 0..60 {
+        // Nothing else touches the economy, so stepping a copy over every unit has to match.
+        plain.step_territory_and_harvest(b.world, b.world.dt)
+        b.step()
+        assert b.rts.hash(bfcore.FNV_OFFSET) == plain.hash(bfcore.FNV_OFFSET)
+    }
+    assert b.rts.capture_points[0].owner.is_none() && b.rts.capture_points[1].owner == .Some(0u32)
+    assert b.rts.capture_points[2].owner == .Some(1u32) && b.rts.resource_nodes[0].remaining == 0.0
+}
+
+test "the skirmish AI opens, contests ground, then assaults once a wave is ready" {
+    let b = duel(5)
+    b.config.fog_of_war = false
+    let config = bfground.SkirmishAiConfig.default(0)
+    config.wave_size = 20
+    let ai = bfground.SkirmishAi.new(config, v2(-30.0, 0.0))
+    assert ai.think(mut b) == 1 && ai.phase.current() == bfground.AI_OPENING
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: v2(0.0, 0.0), radius: 5.0, owner: .None, progress: 0.0
+        capturing_faction: .None, capture_rate_per_sec: 0.1, resource: 0, income_per_sec: 0.0, vp_per_sec: 0.0
+    })
+    b.run(30)
+    assert ai.think(mut b) == 1 && ai.phase.current() == bfground.AI_CONTESTING
+    b.run(30)
+    ai.config.wave_size = 3
+    assert ai.think(mut b) > 3 && ai.phase.current() == bfground.AI_ASSAULTING
+    b.run(30)
+    // Everyone is on the way: the assault goes on without new orders.
+    assert ai.think(mut b) == 0 && ai.phase.current() == bfground.AI_ASSAULTING
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, v2(-30.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    b.run(30)
+    // One straggler is no wave.
+    assert ai.think(mut b) == 1 && ai.phase.current() == bfground.AI_CONTESTING
+}

@@ -1,0 +1,190 @@
+namespace bfcore
+
+@derive(Copy, Eq, Show)
+pub struct TopicId { pub index: u32 }
+
+/// What a signal carries. The caller decides what each field means per topic and `tag`.
+@derive(Copy, Eq, Show)
+pub struct SignalPayload {
+    pub tag: u32
+    pub a: u64
+    pub b: u64
+    pub x: f32
+    pub y: f32
+}
+
+/// Named topics, each with a queue of signals kept in the order they were emitted.
+pub struct EventBus {
+    priv names: Vec<str>
+    priv queues: Vec<Vec<SignalPayload>>
+    /// Per topic: signals ever emitted, which numbers them for `TriggerSystem`.
+    priv emitted: Vec<u64>
+}
+
+pub fn EventBus.new() -> EventBus { EventBus { names: [], queues: [], emitted: [] } }
+
+/// The topic called `name`, created on first use. Ids follow creation order.
+pub fn EventBus.topic(mut bus: EventBus, name: str) -> TopicId {
+    for i in 0..bus.names.len() {
+        if bus.names[i] == name { return TopicId { index: i.to_u32() } }
+    }
+    bus.names.push(name.clone())
+    bus.queues.push([])
+    bus.emitted.push(0)
+    TopicId { index: (bus.names.len() - 1).to_u32() }
+}
+
+/// Queues a signal. Returns false when the topic does not exist.
+pub fn EventBus.emit(mut bus: EventBus, topic: TopicId, payload: SignalPayload) -> bool {
+    let t = topic.index.to_u64()
+    if t >= bus.queues.len() { return false }
+    bus.queues[t].push(payload)
+    bus.emitted[t] += 1
+    true
+}
+
+pub fn EventBus.pending_count(bus: EventBus, topic: TopicId) -> u64 {
+    let t = topic.index.to_u64()
+    if t < bus.queues.len() { bus.queues[t].len() } else { 0 }
+}
+
+/// Takes every queued signal of one topic, oldest first.
+pub fn EventBus.drain(mut bus: EventBus, topic: TopicId) -> Vec<SignalPayload> {
+    let t = topic.index.to_u64()
+    if t >= bus.queues.len() { return [] }
+    std.mem.take(mut bus.queues[t])
+}
+
+/// Drops every queued signal. Topics stay.
+pub fn EventBus.clear(mut bus: EventBus) {
+    for i in 0..bus.queues.len() { bus.queues[i].clear() }
+}
+
+priv fn mix_signal(h: u64, s: SignalPayload) -> u64 {
+    mix_f32(mix_f32(mix_u64(mix_u64(mix_u64(h, s.tag.to_u64()), s.a), s.b), s.x), s.y)
+}
+
+/// Folds every queue into `seed`.
+pub fn EventBus.hash(bus: EventBus, seed: u64) -> u64 {
+    let h = mix_u64(seed, bus.queues.len())
+    for i in 0..bus.queues.len() {
+        h = mix_u64(mix_u64(h, bus.emitted[i]), bus.queues[i].len())
+        for s in bus.queues[i] { h = mix_signal(h, s) }
+    }
+    h
+}
+
+@derive(Copy, Eq, Show)
+pub struct TriggerId { pub index: u32 }
+
+/// What a trigger waits for.
+@derive(Copy, Eq, Show)
+pub enum TriggerCondition {
+    /// The tick has been reached. A repeating trigger then fires on every step.
+    AtTick { tick: u64 }
+    /// `start`, and every `period` ticks after it. A period of 0 never fires.
+    Every { start: u64, period: u64 }
+    /// `count` signals on `topic` since the trigger last fired, only those with `tag` if given.
+    Signals { topic: TopicId, tag: Option<u32>, count: u32 }
+}
+
+/// What a trigger does: emit `payload` on `topic`.
+@derive(Copy, Eq, Show)
+pub struct TriggerAction {
+    pub topic: TopicId
+    pub payload: SignalPayload
+}
+
+priv struct Trigger {
+    condition: TriggerCondition
+    action: TriggerAction
+    repeating: bool
+    armed: bool
+    /// Matching signals counted since the last firing.
+    count: u64
+    /// Number of the first signal on the topic not looked at yet.
+    next_signal: u64
+}
+
+/// Declarative rules evaluated once per tick, in the order they were added.
+pub struct TriggerSystem {
+    priv triggers: Vec<Trigger>
+}
+
+pub fn TriggerSystem.new() -> TriggerSystem { TriggerSystem { triggers: [] } }
+
+/// Adds an armed trigger. A one-shot trigger disarms itself after firing.
+pub fn TriggerSystem.add(mut ts: TriggerSystem, condition: TriggerCondition, action: TriggerAction, repeating: bool) -> TriggerId {
+    ts.triggers.push(Trigger { condition, action, repeating, armed: true, count: 0, next_signal: 0 })
+    TriggerId { index: (ts.triggers.len() - 1).to_u32() }
+}
+
+/// Arms or disarms a trigger. Signals that pass while it is disarmed are not counted.
+pub fn TriggerSystem.set_armed(mut ts: TriggerSystem, id: TriggerId, armed: bool) -> bool {
+    let i = id.index.to_u64()
+    if i >= ts.triggers.len() { return false }
+    ts.triggers[i].armed = armed
+    ts.triggers[i].count = 0
+    true
+}
+
+pub fn TriggerSystem.is_armed(ts: TriggerSystem, id: TriggerId) -> bool {
+    id.index.to_u64() < ts.triggers.len() && ts.triggers[id.index.to_u64()].armed
+}
+
+/// Counts queued signals this trigger has not looked at yet.
+priv fn Trigger.absorb(mut t: Trigger, bus: EventBus) {
+    if t.condition is .Signals { topic, tag, count: _ } {
+        let q = topic.index.to_u64()
+        if q >= bus.queues.len() { return }
+        let first = bus.emitted[q] - bus.queues[q].len()
+        for n in std.num.max(first, t.next_signal)..bus.emitted[q] {
+            if t.armed && (tag ?? bus.queues[q][n - first].tag) == bus.queues[q][n - first].tag { t.count += 1 }
+        }
+        t.next_signal = bus.emitted[q]
+    }
+}
+
+priv fn Trigger.is_due(t: Trigger, tick: u64) -> bool {
+    match t.condition {
+        .AtTick { tick: due } => tick >= due,
+        .Every { start, period } => period > 0 && tick >= start && (tick - start) % period == 0,
+        .Signals { topic: _, tag: _, count } => t.count > 0 && t.count >= count.to_u64(),
+    }
+}
+
+/// Fires every armed trigger whose condition holds, each at most once, and returns them in
+/// firing order. A signal emitted by one trigger can set off others in the same step. Call it
+/// once per tick, before draining the topics triggers listen to: it reads signals without
+/// taking them, and never counts one twice.
+pub fn TriggerSystem.step(mut ts: TriggerSystem, tick: u64, mut bus: EventBus) -> Vec<TriggerId> {
+    let fired: Vec<TriggerId> = []
+    let done = Vec.filled(ts.triggers.len(), false)
+    loop {
+        let before = fired.len()
+        for i in 0..ts.triggers.len() {
+            if done[i] || !ts.triggers[i].armed { continue }
+            ts.triggers[i].absorb(bus)
+            if !ts.triggers[i].is_due(tick) { continue }
+            done[i] = true
+            ts.triggers[i].count = 0
+            ts.triggers[i].armed = ts.triggers[i].repeating
+            let action = ts.triggers[i].action
+            let _ = bus.emit(action.topic, action.payload)
+            fired.push(TriggerId { index: i.to_u32() })
+        }
+        if fired.len() == before { break }
+    }
+    // Signals emitted after a trigger had its turn count toward its next firing.
+    for i in 0..ts.triggers.len() { ts.triggers[i].absorb(bus) }
+    fired
+}
+
+/// Folds each trigger's progress into `seed`.
+pub fn TriggerSystem.hash(ts: TriggerSystem, seed: u64) -> u64 {
+    let h = mix_u64(seed, ts.triggers.len())
+    for t in ts.triggers {
+        h = mix_u64(mix_u64(mix_bool(h, t.armed), t.count), t.next_signal)
+    }
+    h
+}

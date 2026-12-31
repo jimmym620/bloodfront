@@ -6,6 +6,7 @@ export interface BloodWasmExports {
   bf_create: (seed: bigint) => bigint;
   bf_destroy: (handle: bigint) => number;
   bf_step: (handle: bigint, steps: number) => bigint;
+  bf_step_fast?: (handle: bigint, steps: number) => bigint;
   bf_step_vfx: (handle: bigint, dtSec: number) => number;
   bf_tick: (handle: bigint) => bigint;
   bf_state_hash: (handle: bigint) => bigint;
@@ -30,6 +31,46 @@ export interface BloodWasmExports {
   bf_order_line_count: (handle: bigint) => number;
   bf_write_order_lines: (handle: bigint, ptr: number, len: number) => number;
   bf_write_los_overlay: (handle: bigint, ptr: number, len: number) => number;
+  // Wave 2 FoW, custom meshes, RTS commands & binary snapshots (optional for older WASMs)
+  bf_write_vision_overlay?: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_fog_of_war?: (handle: bigint, enabled: number) => number;
+  bf_custom_mesh_count?: (handle: bigint) => number;
+  bf_write_custom_mesh_uri?: (handle: bigint, index: number, ptr: number, len: number) => number;
+  bf_place_structure?: (handle: bigint, defId: number, x: number, z: number) => number;
+  bf_queue_train?: (handle: bigint, structure: number, recipe: number) => number;
+  bf_start_research?: (handle: bigint, tech: number) => number;
+  bf_set_stance?: (handle: bigint, stance: number) => number;
+  bf_save_snapshot_len?: (handle: bigint) => number;
+  bf_write_snapshot?: (handle: bigint, ptr: number, len: number) => number;
+  bf_load_snapshot?: (handle: bigint, ptr: number, len: number) => number;
+  // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
+  bf_selected_count?: (handle: bigint) => number;
+  bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
+  bf_order_move_units?: (
+    handle: bigint,
+    ptr: number,
+    len: number,
+    x: number,
+    z: number,
+    attack: number,
+    hasFacing: number,
+    yaw: number,
+  ) => number;
+  bf_order_focus_units?: (handle: bigint, ptr: number, len: number, targetRaw: bigint) => number;
+  bf_order_facing_units?: (handle: bigint, ptr: number, len: number, yaw: number) => number;
+  bf_order_stop_units?: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_stance_units?: (handle: bigint, ptr: number, len: number, stance: number) => number;
+  bf_call_support_for?: (
+    handle: bigint,
+    faction: number,
+    asset: number,
+    slot: number,
+    x: number,
+    z: number,
+  ) => number;
+  bf_place_structure_for?: (handle: bigint, faction: number, defId: number, x: number, z: number) => number;
+  bf_queue_train_for?: (handle: bigint, faction: number, structure: number, recipe: number) => number;
+  bf_start_research_for?: (handle: bigint, faction: number, tech: number) => number;
   // Phase 2 controls / selection / HUD
   bf_set_player_faction: (handle: bigint, faction: number) => number;
   bf_pick_unit: (
@@ -88,7 +129,8 @@ export interface BloodWasmExports {
   bf_set_param?: (handle: bigint, ptr: number, len: number) => number;
 }
 
-export const RENDER_UNIT_STRIDE_FLOATS = 16;
+/** 20-float (5 x vec4) unit instance layout including turret_yaw, recoil, vet_level, suppression. */
+export const RENDER_UNIT_STRIDE_FLOATS = 20;
 export const TERRAIN_VERTEX_FLOATS = 9;
 export const OBSTACLE_STRIDE_FLOATS = 8;
 export const VFX_STRIDE_FLOATS = 12;
@@ -157,6 +199,61 @@ export interface MinimapBlip {
   on_foot: boolean;
 }
 
+export interface ResourceHud {
+  index: number;
+  name: string;
+  amount: number;
+  /** 0 when storage is unlimited. */
+  max_storage: number;
+}
+
+export interface StructureHud {
+  index: number;
+  def: number;
+  name: string;
+  faction: number;
+  nx: number;
+  nz: number;
+  health: number;
+  max_health: number;
+  build_remaining: number;
+  build_total: number;
+  queue_len: number;
+  train_remaining: number;
+}
+
+export interface CapturePointHud {
+  index: number;
+  nx: number;
+  nz: number;
+  radius: number;
+  owner: number | null;
+  capturing_faction: number | null;
+  progress: number;
+}
+
+export interface TechHud {
+  index: number;
+  name: string;
+  done: boolean;
+  active: boolean;
+  available: boolean;
+  remaining_ticks: number;
+  research_ticks: number;
+}
+
+export interface RtsHud {
+  resources: ResourceHud[];
+  supply_used: number;
+  supply_cap: number;
+  victory_points: number;
+  vp_target: number;
+  structures: StructureHud[];
+  capture_points: CapturePointHud[];
+  techs: TechHud[];
+  fog_of_war: boolean;
+}
+
 export interface HudSnapshot {
   tick: number;
   player_faction: number;
@@ -166,9 +263,11 @@ export interface HudSnapshot {
   abilities: AbilitySlotHud[];
   blips: MinimapBlip[];
   control_groups: number[];
+  rts?: RtsHud;
 }
 
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
+const EMPTY_F32 = new Float32Array(0);
 
 const REQUIRED_EXPORTS = [
   'memory',
@@ -229,6 +328,18 @@ interface ScratchBuf {
   bytes: number;
 }
 
+function growF32(current: Float32Array<ArrayBuffer>, needed: number): Float32Array<ArrayBuffer> {
+  if (current.length >= needed) return current;
+  const next = Math.max(needed, Math.max(256, current.length * 2));
+  return new Float32Array(next);
+}
+
+function growU8(current: Uint8Array<ArrayBuffer>, needed: number): Uint8Array<ArrayBuffer> {
+  if (current.length >= needed) return current;
+  const next = Math.max(needed, Math.max(256, current.length * 2));
+  return new Uint8Array(next);
+}
+
 export class WasmSim {
   private readonly exports: BloodWasmExports;
   private handle: bigint;
@@ -242,10 +353,27 @@ export class WasmSim {
   public readonly worldWidth: number;
   public readonly worldDepth: number;
 
+  // WASM-side linear memory scratch arenas
   private readonly scratchF32: ScratchBuf = { ptr: 0, bytes: 0 };
   private readonly scratchU32: ScratchBuf = { ptr: 0, bytes: 0 };
+  private readonly scratchU64: ScratchBuf = { ptr: 0, bytes: 0 };
   private readonly scratchU8: ScratchBuf = { ptr: 0, bytes: 0 };
   private readonly matBuf: ScratchBuf = { ptr: 0, bytes: 0 };
+
+  // Zero-GC JS-side reusable scratch buffers (returned as `.subarray(0, len)` views)
+  private unitScratch = new Float32Array(256 * RENDER_UNIT_STRIDE_FLOATS);
+  private vfxScratch = new Float32Array(512 * VFX_STRIDE_FLOATS);
+  private orderScratch = new Float32Array(128 * OVERLAY_LINE_FLOATS);
+  private obstacleScratch = new Float32Array(64 * OBSTACLE_STRIDE_FLOATS);
+  private audioCueScratch = new Float32Array(64 * AUDIO_CUE_FLOATS);
+  private visionScratch = new Uint8Array(0);
+  private losScratch = new Uint8Array(0);
+
+  private readonly unitResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+  private readonly vfxResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+  private readonly orderResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+  private readonly audioCueResult = { data: EMPTY_F32 as Float32Array, count: 0 };
+
   private readonly decoder = new TextDecoder();
   private readonly encoder = new TextEncoder();
 
@@ -267,6 +395,10 @@ export class WasmSim {
     this.originZ = this.exports.bf_origin_z(this.handle);
     this.worldWidth = (this.gridWidth - 1) * this.cellSize;
     this.worldDepth = (this.gridDepth - 1) * this.cellSize;
+
+    this.visionScratch = new Uint8Array(this.gridWidth * this.gridDepth);
+    this.visionScratch.fill(255);
+    this.losScratch = new Uint8Array(this.gridWidth * this.gridDepth);
 
     this.ensureScratch(this.matBuf, 16 * 4);
     this.ensureScratch(this.scratchU32, 16 * 4);
@@ -335,6 +467,14 @@ export class WasmSim {
     return BigInt.asUintN(64, this.exports.bf_step(this.handle, steps));
   }
 
+  /** Fast single-player step that skips per-tick full state hashing when `bf_step_fast` is exported. */
+  public stepFast(steps = 1): bigint {
+    if (typeof this.exports.bf_step_fast === 'function') {
+      return BigInt.asUintN(64, this.exports.bf_step_fast(this.handle, steps));
+    }
+    return this.step(steps);
+  }
+
   public stepVfx(dtSec: number): number {
     return this.exports.bf_step_vfx(this.handle, dtSec);
   }
@@ -353,6 +493,10 @@ export class WasmSim {
 
   public unitCount(): number {
     return this.exports.bf_unit_count(this.handle);
+  }
+
+  public obstacleCount(): number {
+    return this.exports.bf_obstacle_count(this.handle);
   }
 
   public reset(newSeed?: bigint): void {
@@ -408,55 +552,285 @@ export class WasmSim {
 
   public readObstacles(): Float32Array {
     const count = this.exports.bf_obstacle_count(this.handle);
-    if (count <= 0) return new Float32Array(0);
+    if (count <= 0) return EMPTY_F32;
     const floats = count * OBSTACLE_STRIDE_FLOATS;
     const ptr = this.ensureScratch(this.scratchF32, floats * 4);
     const written = this.exports.bf_write_obstacles(this.handle, ptr, floats);
-    const copy = new Float32Array(written * OBSTACLE_STRIDE_FLOATS);
-    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written * OBSTACLE_STRIDE_FLOATS));
-    return copy;
+    const outFloats = written * OBSTACLE_STRIDE_FLOATS;
+    this.obstacleScratch = growF32(this.obstacleScratch, outFloats);
+    this.obstacleScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    return this.obstacleScratch.subarray(0, outFloats);
   }
 
   public readRenderUnits(): { data: Float32Array; count: number } {
     const count = this.exports.bf_unit_count(this.handle);
-    if (count <= 0) return { data: new Float32Array(0), count: 0 };
+    if (count <= 0) {
+      this.unitResult.data = EMPTY_F32;
+      this.unitResult.count = 0;
+      return this.unitResult;
+    }
     const floats = count * RENDER_UNIT_STRIDE_FLOATS;
     const ptr = this.ensureScratch(this.scratchF32, floats * 4);
     const written = this.exports.bf_write_render_units(this.handle, ptr, floats);
-    const copy = new Float32Array(written * RENDER_UNIT_STRIDE_FLOATS);
-    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written * RENDER_UNIT_STRIDE_FLOATS));
-    return { data: copy, count: written };
+    const outFloats = written * RENDER_UNIT_STRIDE_FLOATS;
+    this.unitScratch = growF32(this.unitScratch, outFloats);
+    this.unitScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.unitResult.data = this.unitScratch.subarray(0, outFloats);
+    this.unitResult.count = written;
+    return this.unitResult;
   }
 
   public readVfx(): { data: Float32Array; count: number } {
     const count = this.exports.bf_vfx_count(this.handle);
-    if (count <= 0) return { data: new Float32Array(0), count: 0 };
+    if (count <= 0) {
+      this.vfxResult.data = EMPTY_F32;
+      this.vfxResult.count = 0;
+      return this.vfxResult;
+    }
     const floats = count * VFX_STRIDE_FLOATS;
     const ptr = this.ensureScratch(this.scratchF32, floats * 4);
     const written = this.exports.bf_write_vfx(this.handle, ptr, floats);
-    const copy = new Float32Array(written * VFX_STRIDE_FLOATS);
-    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written * VFX_STRIDE_FLOATS));
-    return { data: copy, count: written };
+    const outFloats = written * VFX_STRIDE_FLOATS;
+    this.vfxScratch = growF32(this.vfxScratch, outFloats);
+    this.vfxScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.vfxResult.data = this.vfxScratch.subarray(0, outFloats);
+    this.vfxResult.count = written;
+    return this.vfxResult;
   }
 
   public readOrderLines(): { data: Float32Array; count: number } {
     const count = this.exports.bf_order_line_count(this.handle);
-    if (count <= 0) return { data: new Float32Array(0), count: 0 };
+    if (count <= 0) {
+      this.orderResult.data = EMPTY_F32;
+      this.orderResult.count = 0;
+      return this.orderResult;
+    }
     const floats = count * OVERLAY_LINE_FLOATS;
     const ptr = this.ensureScratch(this.scratchF32, floats * 4);
     const written = this.exports.bf_write_order_lines(this.handle, ptr, floats);
-    const copy = new Float32Array(written * OVERLAY_LINE_FLOATS);
-    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written * OVERLAY_LINE_FLOATS));
-    return { data: copy, count: written };
+    const outFloats = written * OVERLAY_LINE_FLOATS;
+    this.orderScratch = growF32(this.orderScratch, outFloats);
+    this.orderScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.orderResult.data = this.orderScratch.subarray(0, outFloats);
+    this.orderResult.count = written;
+    return this.orderResult;
   }
 
   public readLosOverlay(): Uint8Array {
     const count = this.gridWidth * this.gridDepth;
     const ptr = this.ensureScratch(this.scratchU8, count);
     const written = this.exports.bf_write_los_overlay(this.handle, ptr, count);
-    const copy = new Uint8Array(count);
-    copy.set(new Uint8Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
-    return copy;
+    this.losScratch = growU8(this.losScratch, count);
+    this.losScratch.set(new Uint8Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
+    return this.losScratch.subarray(0, count);
+  }
+
+  /** Reads Fog-of-War vision bytes (`0` unexplored, `128` explored, `255` visible). */
+  public readVisionOverlay(): Uint8Array {
+    const count = this.gridWidth * this.gridDepth;
+    this.visionScratch = growU8(this.visionScratch, count);
+    const view = this.visionScratch.subarray(0, count);
+    if (typeof this.exports.bf_write_vision_overlay !== 'function') {
+      view.fill(255);
+      return view;
+    }
+    const ptr = this.ensureScratch(this.scratchU8, count);
+    const written = this.exports.bf_write_vision_overlay(this.handle, ptr, count);
+    if (written > 0) {
+      view.set(new Uint8Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
+    } else {
+      view.fill(255);
+    }
+    return view;
+  }
+
+  /** Enables or disables Fog of War in the running battle session. */
+  public setFogOfWar(enabled: boolean): boolean {
+    return (this.exports.bf_set_fog_of_war?.(this.handle, enabled ? 1 : 0) ?? 0) !== 0;
+  }
+
+  /** Reads custom `.glb` mesh URIs registered by the scenario (mesh codes `16 + index`). */
+  public readCustomMeshUris(): string[] {
+    const count = this.exports.bf_custom_mesh_count?.(this.handle) ?? 0;
+    if (count <= 0 || typeof this.exports.bf_write_custom_mesh_uri !== 'function') return [];
+    const uris: string[] = [];
+    const cap = 1024;
+    const ptr = this.ensureScratch(this.scratchU8, cap);
+    for (let i = 0; i < count; i++) {
+      const n = this.exports.bf_write_custom_mesh_uri(this.handle, i, ptr, cap);
+      if (n > 0) {
+        uris.push(this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, n)));
+      }
+    }
+    return uris;
+  }
+
+  private writeEntityIdsScratch(ids: readonly bigint[]): { ptr: number; len: number } {
+    if (ids.length === 0) return { ptr: 0, len: 0 };
+    const ptr = this.ensureScratch(this.scratchU64, ids.length * 8);
+    const view = new BigUint64Array(this.exports.memory.buffer, ptr, ids.length);
+    for (let i = 0; i < ids.length; i++) {
+      view[i] = BigInt.asUintN(64, ids[i]!);
+    }
+    return { ptr, len: ids.length };
+  }
+
+  public readSelectedIds(): bigint[] {
+    if (
+      typeof this.exports.bf_selected_count !== 'function' ||
+      typeof this.exports.bf_write_selected_ids !== 'function'
+    ) {
+      return [];
+    }
+    const count = this.exports.bf_selected_count(this.handle);
+    if (count <= 0) return [];
+    const ptr = this.ensureScratch(this.scratchU64, count * 8);
+    const written = this.exports.bf_write_selected_ids(this.handle, ptr, count);
+    if (written <= 0) return [];
+    const view = new BigUint64Array(this.exports.memory.buffer, ptr, Math.min(count, written));
+    const out: bigint[] = new Array(view.length);
+    for (let i = 0; i < view.length; i++) {
+      out[i] = BigInt.asUintN(64, view[i]!);
+    }
+    return out;
+  }
+
+  public orderMoveUnits(
+    ids: readonly bigint[],
+    x: number,
+    z: number,
+    attack: boolean,
+    facingYaw?: number,
+  ): number {
+    if (typeof this.exports.bf_order_move_units !== 'function') {
+      return this.orderMove(x, z, attack, facingYaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    const hasFacing = typeof facingYaw === 'number' && Number.isFinite(facingYaw);
+    return this.exports.bf_order_move_units(
+      this.handle,
+      ptr,
+      len,
+      x,
+      z,
+      attack ? 1 : 0,
+      hasFacing ? 1 : 0,
+      hasFacing ? facingYaw! : 0,
+    );
+  }
+
+  public orderFocusUnits(ids: readonly bigint[], targetRaw: bigint): number {
+    if (typeof this.exports.bf_order_focus_units !== 'function') {
+      return this.orderFocus(targetRaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_focus_units(this.handle, ptr, len, targetRaw);
+  }
+
+  public orderFacingUnits(ids: readonly bigint[], yaw: number): number {
+    if (typeof this.exports.bf_order_facing_units !== 'function') {
+      return this.orderFacing(yaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_facing_units(this.handle, ptr, len, yaw);
+  }
+
+  public orderStopUnits(ids: readonly bigint[]): number {
+    if (typeof this.exports.bf_order_stop_units !== 'function') {
+      return this.orderStop();
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_stop_units(this.handle, ptr, len);
+  }
+
+  public setStanceUnits(ids: readonly bigint[], stance: number): number {
+    if (typeof this.exports.bf_set_stance_units !== 'function') {
+      return this.setStance(stance);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_set_stance_units(this.handle, ptr, len, stance >>> 0);
+  }
+
+  public callSupportFor(faction: number, asset: number, slot: number, x: number, z: number): number {
+    if (typeof this.exports.bf_call_support_for !== 'function') {
+      return this.callSupport(asset, slot, x, z);
+    }
+    return this.exports.bf_call_support_for(
+      this.handle,
+      faction >>> 0,
+      asset >>> 0,
+      slot >>> 0,
+      x,
+      z,
+    );
+  }
+
+  public placeStructureFor(faction: number, defId: number, x: number, z: number): number {
+    if (typeof this.exports.bf_place_structure_for !== 'function') {
+      return this.placeStructure(defId, x, z);
+    }
+    return this.exports.bf_place_structure_for(this.handle, faction >>> 0, defId >>> 0, x, z);
+  }
+
+  public queueTrainFor(faction: number, structure: number, recipe: number): number {
+    if (typeof this.exports.bf_queue_train_for !== 'function') {
+      return this.queueTrain(structure, recipe);
+    }
+    return this.exports.bf_queue_train_for(this.handle, faction >>> 0, structure >>> 0, recipe >>> 0);
+  }
+
+  public startResearchFor(faction: number, tech: number): number {
+    if (typeof this.exports.bf_start_research_for !== 'function') {
+      return this.startResearch(tech);
+    }
+    return this.exports.bf_start_research_for(this.handle, faction >>> 0, tech >>> 0);
+  }
+
+  public placeStructure(defId: number, x: number, z: number): number {
+    return this.exports.bf_place_structure?.(this.handle, defId >>> 0, x, z) ?? 0;
+  }
+
+  public queueTrain(structure: number, recipe: number): number {
+    return this.exports.bf_queue_train?.(this.handle, structure >>> 0, recipe >>> 0) ?? 0;
+  }
+
+  public startResearch(tech: number): number {
+    return this.exports.bf_start_research?.(this.handle, tech >>> 0) ?? 0;
+  }
+
+  public setStance(stance: number): number {
+    return this.exports.bf_set_stance?.(this.handle, stance >>> 0) ?? 0;
+  }
+
+  /** Exports a deterministic binary battle snapshot, or `null` if not supported by this WASM. */
+  public saveSnapshot(): Uint8Array | null {
+    if (
+      typeof this.exports.bf_save_snapshot_len !== 'function' ||
+      typeof this.exports.bf_write_snapshot !== 'function'
+    ) {
+      return null;
+    }
+    const len = this.exports.bf_save_snapshot_len(this.handle);
+    if (len <= 0) return null;
+    const ptr = this.ensureScratch(this.scratchU8, len);
+    const written = this.exports.bf_write_snapshot(this.handle, ptr, len);
+    if (written <= 0) return null;
+    const out = new Uint8Array(written);
+    out.set(new Uint8Array(this.exports.memory.buffer, ptr, written));
+    return out;
+  }
+
+  /** Restores a `BFS2` binary battle snapshot into the running session. */
+  public loadSnapshot(bytes: Uint8Array): boolean {
+    if (typeof this.exports.bf_load_snapshot !== 'function' || bytes.length === 0) return false;
+    const ptr = this.ensureScratch(this.scratchU8, bytes.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return this.exports.bf_load_snapshot(this.handle, ptr, bytes.length) !== 0;
   }
 
   public setPlayerFaction(faction: number): void {
@@ -581,7 +955,7 @@ export class WasmSim {
 
   public readAudioSfx(kind: number): Float32Array {
     const len = this.exports.bf_audio_sfx_len(this.handle, kind);
-    if (len <= 0) return new Float32Array(0);
+    if (len <= 0) return EMPTY_F32;
     const ptr = this.ensureScratch(this.scratchF32, len * 4);
     const written = this.exports.bf_write_audio_sfx(this.handle, kind, ptr, len);
     const copy = new Float32Array(written);
@@ -591,13 +965,20 @@ export class WasmSim {
 
   public drainAudioCues(): { data: Float32Array; count: number } {
     const count = this.exports.bf_audio_cue_count(this.handle);
-    if (count <= 0) return { data: new Float32Array(0), count: 0 };
+    if (count <= 0) {
+      this.audioCueResult.data = EMPTY_F32;
+      this.audioCueResult.count = 0;
+      return this.audioCueResult;
+    }
     const floats = count * AUDIO_CUE_FLOATS;
     const ptr = this.ensureScratch(this.scratchF32, floats * 4);
     const written = this.exports.bf_drain_audio_cues(this.handle, ptr, floats);
-    const copy = new Float32Array(written * AUDIO_CUE_FLOATS);
-    copy.set(new Float32Array(this.exports.memory.buffer, ptr, written * AUDIO_CUE_FLOATS));
-    return { data: copy, count: written };
+    const outFloats = written * AUDIO_CUE_FLOATS;
+    this.audioCueScratch = growF32(this.audioCueScratch, outFloats);
+    this.audioCueScratch.set(new Float32Array(this.exports.memory.buffer, ptr, outFloats));
+    this.audioCueResult.data = this.audioCueScratch.subarray(0, outFloats);
+    this.audioCueResult.count = written;
+    return this.audioCueResult;
   }
 
   public setParam(kv: string): boolean {
@@ -609,7 +990,7 @@ export class WasmSim {
   }
 
   public destroy(): void {
-    for (const buf of [this.scratchF32, this.scratchU32, this.scratchU8, this.matBuf]) {
+    for (const buf of [this.scratchF32, this.scratchU32, this.scratchU64, this.scratchU8, this.matBuf]) {
       if (buf.ptr !== 0) {
         this.exports.blood_free(buf.ptr, buf.bytes);
         buf.ptr = 0;

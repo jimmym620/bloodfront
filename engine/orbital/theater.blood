@@ -281,3 +281,177 @@ pub fn OrbitalTheater.hash(t: OrbitalTheater, seed: u64) -> u64 {
     }
     h
 }
+
+/// First bytes of `encode_state` output; bump it when the layout changes.
+const STATE_MAGIC: u32 = 0x3142_524f // "ORB1"
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+
+/// Canonical bytes of everything that changes during a battle: asset health, time off station,
+/// slot cooldowns and payloads on their way. Assets and supports themselves are not included:
+/// decode into a theater set up the same way.
+pub fn OrbitalTheater.encode_state(t: OrbitalTheater) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_u32_le(STATE_MAGIC)
+    out.push_u64_le(t.assets.len())
+    for a in t.assets {
+        push_f32(mut out, a.health)
+        out.push_u64_le(a.away_until)
+        out.push_u64_le(a.slots.len())
+        for s in a.slots { out.push_u64_le(s.ready_tick) }
+    }
+    out.push_u64_le(t.pending.len())
+    for p in t.pending {
+        out.push_u64_le(p.release_tick)
+        out.push_u32_le(p.release.faction)
+        push_f32(mut out, p.release.at.x)
+        push_f32(mut out, p.release.at.y)
+        match p.release.payload {
+            .Strike { damage, penetration, blast_radius, crater_radius, crater_depth, altitude, fall_speed } => {
+                out.push_byte(0)
+                push_f32(mut out, damage)
+                push_f32(mut out, penetration)
+                push_f32(mut out, blast_radius)
+                push_f32(mut out, crater_radius)
+                push_f32(mut out, crater_depth)
+                push_f32(mut out, altitude)
+                push_f32(mut out, fall_speed)
+            },
+            .DropPod { archetype, count, altitude, fall_speed } => {
+                out.push_byte(1)
+                out.push_u32_le(archetype)
+                out.push_u32_le(count)
+                push_f32(mut out, altitude)
+                push_f32(mut out, fall_speed)
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The bytes ended early or do not describe this theater.
+@derive(Copy)
+priv struct BadState {}
+
+@derive(Copy)
+priv struct Reader { at: u64 }
+
+priv fn Reader.u8(mut r: Reader, bytes: [u8]) -> u8 fails { BadState } {
+    if r.at + 1 > bytes.len() { fail BadState {} }
+    r.at += 1
+    bytes[r.at - 1]
+}
+
+priv fn Reader.u32(mut r: Reader, bytes: [u8]) -> u32 fails { BadState } {
+    if r.at + 4 > bytes.len() { fail BadState {} }
+    r.at += 4
+    std.bytes.load_u32_le(bytes, r.at - 4)
+}
+
+priv fn Reader.u64(mut r: Reader, bytes: [u8]) -> u64 fails { BadState } {
+    if r.at + 8 > bytes.len() { fail BadState {} }
+    r.at += 8
+    std.bytes.load_u64_le(bytes, r.at - 8)
+}
+
+priv fn Reader.f32(mut r: Reader, bytes: [u8]) -> f32 fails { BadState } { std.f32.from_bits(r.u32(bytes)?) }
+
+priv fn read_pending(mut r: Reader, bytes: [u8]) -> Pending fails { BadState } {
+    let release_tick = r.u64(bytes)?
+    let faction = r.u32(bytes)?
+    let x = r.f32(bytes)?
+    let y = r.f32(bytes)?
+    let tag = r.u8(bytes)?
+    let payload = if tag == 0 {
+        Payload.Strike {
+            damage: r.f32(bytes)?
+            penetration: r.f32(bytes)?
+            blast_radius: r.f32(bytes)?
+            crater_radius: r.f32(bytes)?
+            crater_depth: r.f32(bytes)?
+            altitude: r.f32(bytes)?
+            fall_speed: r.f32(bytes)?
+        }
+    } else if tag == 1 {
+        Payload.DropPod {
+            archetype: r.u32(bytes)?
+            count: r.u32(bytes)?
+            altitude: r.f32(bytes)?
+            fall_speed: r.f32(bytes)?
+        }
+    } else {
+        fail BadState {}
+    }
+    Pending { release_tick, release: Release { faction, payload, at: bfcore.Vec2 { x, y } } }
+}
+
+priv fn read_state(t: OrbitalTheater, bytes: [u8]) -> (Vec<Asset>, Vec<Pending>) fails { BadState } {
+    let r = Reader { at: 0 }
+    if r.u32(bytes)? != STATE_MAGIC || r.u64(bytes)? != t.assets.len() { fail BadState {} }
+    let assets = t.assets.clone()
+    for i in 0..assets.len() {
+        assets[i].health = r.f32(bytes)?
+        assets[i].away_until = r.u64(bytes)?
+        if r.u64(bytes)? != assets[i].slots.len() { fail BadState {} }
+        for s in 0..assets[i].slots.len() { assets[i].slots[s].ready_tick = r.u64(bytes)? }
+    }
+    let pending: Vec<Pending> = []
+    for _ in 0..r.u64(bytes)? { pending.push(read_pending(mut r, bytes)?) }
+    if r.at != bytes.len() { fail BadState {} }
+    (assets, pending)
+}
+
+/// Restores what `encode_state` wrote into a theater with the same assets and slots. Returns
+/// false and changes nothing when the bytes are damaged or do not fit.
+pub fn OrbitalTheater.decode_state(mut t: OrbitalTheater, bytes: [u8]) -> bool {
+    match move (try read_state(t, bytes)) {
+        .Ok((assets, pending)) => {
+            t.assets = assets
+            t.pending = pending
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "orbital state survives encode and decode, and damaged bytes change nothing" {
+    let build = OrbitalTheater.new()
+    let strike = build.add_support(SupportDef {
+        payload: .Strike {
+            damage: 9.0, penetration: 8.0, blast_radius: 7.0, crater_radius: 6.0, crater_depth: 5.0
+            altitude: 40.0, fall_speed: 30.0
+        }
+        delay_ticks: 20, cooldown_ticks: 90, min_dominance: 0.0
+    })
+    let pod = build.add_support(SupportDef {
+        payload: .DropPod { archetype: 2, count: 3, altitude: 50.0, fall_speed: 60.0 }
+        delay_ticks: 30, cooldown_ticks: 70, min_dominance: 0.0
+    })
+    let asset = build.add_asset(0, 100.0, 1.0, [strike, pod])
+    build.set_withdrawal(asset, 0.5, 40)
+    let fresh = OrbitalTheater { supports: build.supports.clone(), assets: build.assets.clone(), pending: [] }
+    let at = bfcore.Vec2 { x: 3.0, y: -4.0 }
+    assert build.request(0, asset, 0, at, 5).is_none() && build.request(0, asset, 1, at, 6).is_none()
+    assert build.return_fire(asset, 60.0, 7) == ReturnFire.Withdrew
+
+    let bytes = build.encode_state()
+    let untouched = fresh.hash(1)
+    for cut in 0..bytes.len() { assert !fresh.decode_state(bytes.view_of()[0..cut]) }
+    let long = bytes.clone()
+    long.push(0)
+    let bare = OrbitalTheater.new()
+    assert !fresh.decode_state(long) && !bare.decode_state(bytes)
+    assert fresh.hash(1) == untouched
+
+    assert fresh.decode_state(bytes)
+    assert fresh.hash(1) == build.hash(1) && fresh.encode_state() == bytes
+    assert fresh.assets[0].health == 40.0 && fresh.assets[0].away_until == 47 && fresh.assets[0].slots[0].ready_tick == 95
+    // Both go on to release the same payloads on the same ticks.
+    let a: Vec<Release> = []
+    let b: Vec<Release> = []
+    for tick in 7u64..40 {
+        build.step(tick, mut a)
+        fresh.step(tick, mut b)
+    }
+    assert a.len() == 2 && a == b
+}

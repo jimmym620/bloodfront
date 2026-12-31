@@ -144,17 +144,30 @@ pub fn SelectionState.select_same_archetype(mut s: SelectionState, world: bfsim.
 
 /// Picks the closest live unit hit by a world ray `(origin, dir)` within `max_dist`,
 /// using a generous hit cylinder (`radius + pad`, `eye_height + 0.4`) for comfortable RTS clicking.
+/// For a viewer that sees everything; a player's click goes through `pick_unit_ray_for_faction`.
 pub fn pick_unit_ray(
     battle: bfground.Battle,
     origin: bfcore.Vec3,
     dir: bfcore.Vec3,
     max_dist: f32,
 ) -> Option<bfcore.EntityId> {
+    pick_unit_ray_for_faction(battle, origin, dir, max_dist, SPECTATOR)
+}
+
+/// `pick_unit_ray` for `player_faction`: hostiles hidden from it by the Fog of War are skipped,
+/// so a click neither selects them nor gives them away.
+pub fn pick_unit_ray_for_faction(
+    battle: bfground.Battle,
+    origin: bfcore.Vec3,
+    dir: bfcore.Vec3,
+    max_dist: f32,
+    player_faction: u32,
+) -> Option<bfcore.EntityId> {
     let end = origin.add(dir.normalized().scale(max_dist))
     let best_t: f32 = 2.0
     let best_id: Option<bfcore.EntityId> = .None
     for i in 0..battle.world.capacity() {
-        if battle.world.is_live_at(i) {
+        if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let pad = std.f32.max(0.75, def.radius * 0.45)
             if bfground.cylinder_hit(origin, end, battle.world.position(i), def.radius + pad, def.eye_height + 0.45) is .Some(t) {
@@ -170,6 +183,7 @@ pub fn pick_unit_ray(
 
 /// Selects units whose projected screen NDC coordinates fall inside `[min_x..max_x] x [min_y..max_y]`.
 /// Prefers `player_faction` units when any fall inside the box; falls back to all units if none match.
+/// Hostiles hidden from the player by the Fog of War are never selected.
 pub fn SelectionState.select_screen_box(
     mut s: SelectionState,
     battle: bfground.Battle,
@@ -187,7 +201,7 @@ pub fn SelectionState.select_screen_box(
     let friendly: Vec<bfcore.EntityId> = []
     let all: Vec<bfcore.EntityId> = []
     for i in 0..battle.world.capacity() {
-        if battle.world.is_live_at(i) {
+        if battle.world.is_live_at(i) && battle.sees(s.player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let center = bfcore.Vec3 {
                 x: battle.world.pos_x[i]
