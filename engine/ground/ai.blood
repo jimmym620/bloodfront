@@ -1,0 +1,138 @@
+namespace bfground
+
+// General-purpose built-in deterministic RTS Skirmish AI.
+// Zero hardcoded game content or LLM dependencies: operates purely on generic `Battle` +
+// `RtsState` primitives (structures, recipes, tech tree, capture points, and combat units).
+
+@derive(Copy)
+pub struct SkirmishAiConfig {
+    pub faction: u32
+    /// Ticks between AI decision passes.
+    pub think_interval: u64
+    /// Minimum idle combat units to assemble before launching an attack wave.
+    pub wave_size: u64
+    /// Health fraction below which a damaged unit retreats toward its home base.
+    pub retreat_health_frac: f32
+}
+
+pub fn SkirmishAiConfig.default(faction: u32) -> SkirmishAiConfig {
+    SkirmishAiConfig {
+        faction
+        think_interval: 30
+        wave_size: 3
+        retreat_health_frac: 0.25
+    }
+}
+
+@derive(Copy)
+pub struct SkirmishAi {
+    pub config: SkirmishAiConfig
+    pub last_think_tick: u64
+    pub home: bfcore.Vec2
+}
+
+pub fn SkirmishAi.new(config: SkirmishAiConfig, home: bfcore.Vec2) -> SkirmishAi {
+    SkirmishAi { config, last_think_tick: 0, home }
+}
+
+/// Runs one deterministic AI decision pass if `think_interval` ticks have elapsed.
+/// Emits normal commands into `battle` and queues production/research in `battle.rts`.
+/// Returns number of actions issued.
+pub fn SkirmishAi.think(mut ai: SkirmishAi, mut battle: Battle) -> u64 {
+    let tick = battle.world.tick
+    if tick > 0 && tick < ai.last_think_tick + ai.config.think_interval { return 0 }
+    ai.last_think_tick = tick
+    let fac = ai.config.faction
+    let actions: u64 = 0
+
+    // 1. Research first available affordable tech if idle.
+    let fi = fac.to_u64()
+    if fi < battle.rts.economies.len() && battle.rts.economies[fi].active_tech.is_none() {
+        for ti in 0..battle.rts.tech_defs.len() {
+            if battle.rts.start_research(fac, bfsim.TechId { index: ti.to_u32() }) {
+                actions += 1
+                break
+            }
+        }
+    }
+
+    // 2. Train units from any complete idle friendly structure.
+    for si in 0..battle.rts.structures.len() {
+        if battle.rts.structures[si].alive
+            && battle.rts.structures[si].faction == fac
+            && battle.rts.structures[si].build_remaining == 0
+            && battle.rts.structures[si].queue.len() < 2
+        {
+            let di = battle.rts.structures[si].def.to_u64()
+            for ri in 0..battle.rts.structure_defs[di].recipes.len() {
+                if battle.rts.queue_train(fac, si.to_u32(), ri.to_u32()) {
+                    actions += 1
+                    break
+                }
+            }
+        }
+    }
+
+    // 3. Collect idle friendly units & retreat severely damaged ones.
+    let idle_units: Vec<bfcore.EntityId> = []
+    for i in 0..battle.world.capacity() {
+        if !battle.world.is_live_at(i) || battle.world.faction[i] != fac { continue }
+        let def = battle.registry.archetype(battle.world.archetype[i])
+        if def.speed <= 0.0 { continue }
+        let id = battle.world.id_at(i)
+        let hp_frac = battle.world.health[i] / def.max_health
+        if hp_frac < ai.config.retreat_health_frac && battle.world.ground_position(i).dist(ai.home) > 10.0 {
+            battle.command(tick, .Move { unit: id, to: ai.home })
+            actions += 1
+        } else if battle.world.order[i] == bfsim.Order.Idle {
+            idle_units.push(id)
+        }
+    }
+    if idle_units.len() == 0 { return actions }
+
+    // 4. Prioritize capturing the nearest unowned/hostile capture point.
+    let target_cp: Option<bfcore.Vec2> = .None
+    let best_cp_dist: f32 = 1000000.0
+    for cp in battle.rts.capture_points {
+        if cp.owner != .Some(fac) {
+            let d = cp.pos.dist(ai.home)
+            if d < best_cp_dist {
+                best_cp_dist = d
+                target_cp = .Some(cp.pos)
+            }
+        }
+    }
+    if target_cp is .Some(cp_pos) {
+        let u = idle_units[0]
+        battle.command(tick, .AttackMove { unit: u, to: cp_pos })
+        actions += 1
+        if idle_units.len() == 1 { return actions }
+    }
+
+    // 5. Once an attack wave has assembled, attack-move toward the nearest visible/known enemy.
+    if idle_units.len() >= ai.config.wave_size {
+        let enemy_pos: Option<bfcore.Vec2> = .None
+        let best_d: f32 = 1000000.0
+        for j in 0..battle.world.capacity() {
+            if battle.world.is_live_at(j) && battle.registry.hostile(fac, battle.world.faction[j]) {
+                let p = battle.world.ground_position(j)
+                let visible = !battle.config.fog_of_war
+                    || battle.vision.is_visible(battle.terrain, battle.registry.factions[fi].alliance, p)
+                if visible {
+                    let d = p.dist(ai.home)
+                    if d < best_d {
+                        best_d = d
+                        enemy_pos = .Some(p)
+                    }
+                }
+            }
+        }
+        if enemy_pos is .Some(ep) {
+            for u in idle_units {
+                battle.command(tick, .AttackMove { unit: u, to: ep })
+                actions += 1
+            }
+        }
+    }
+    actions
+}

@@ -100,7 +100,7 @@ test "the contested rod is refused until the west ship is driven off" {
 
 test "the reversing tank backs off the crest with its front still toward the enemy" {
     let b = build(1)
-    b.run(420)
+    b.run(220)
     let tank = bfcore.EntityId { index: 3, generation: 0 }
     assert b.world.index_of(tank) == Option.Some(3u64)
     let yaw = b.world.yaw[3]

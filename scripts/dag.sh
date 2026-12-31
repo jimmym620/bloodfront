@@ -57,10 +57,18 @@ for m in manifests:
     deps = re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', deps_block)
     packages[name] = (rel, layer, deps)
 
-    # Check caps: [] on pure engine layers
+    # Check top-level package `caps: []` on pure engine layers (never match Dep { caps: [] })
     if name in PURE_ENGINE:
-        if not re.search(r'\bcaps:\s*\[\s*\]', text):
-            errors.append(f"{m}: pure engine package '{name}' must declare `caps: []`")
+        # Remove nested Dep { ... } blocks and test_caps before inspecting top-level caps
+        stripped = re.sub(r'Dep\s*\{[^}]*\}', '', text)
+        stripped = re.sub(r'\btest_caps\s*:\s*\[[^\]]*\]', '', stripped)
+        caps_matches = re.findall(r'\bcaps\s*:\s*\[([^\]]*)\]', stripped)
+        if not caps_matches:
+            errors.append(f"{m}: pure engine package '{name}' is missing top-level `caps: []`")
+        else:
+            for c in caps_matches:
+                if c.strip() != "":
+                    errors.append(f"{m}: pure engine package '{name}' declares forbidden capabilities `caps: [{c.strip()}]`")
 
     # Verify strict downward DAG
     for dep in deps:

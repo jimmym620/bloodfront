@@ -1,0 +1,87 @@
+namespace bfsim
+
+test "general RTS economy: resources, buildings, production queues, tech tree, capture points, and harvesting" {
+    let rts = RtsState.new(2)
+    let gold = rts.add_resource("gold", 200.0, 1000.0)
+    let wood = rts.add_resource("wood", 100.0, 1000.0)
+    let iron_tech = rts.add_tech(TechDef {
+        name: "iron_forging"
+        costs: [ResourceCost { resource: gold.index, amount: 80.0 }]
+        research_ticks: 5
+        prereq: .None
+        damage_mult: 1.25, armor_mult: 1.1, speed_mult: 1.0, income_mult: 1.2
+    })
+    let barracks = rts.add_structure_def(StructureDef {
+        name: "barracks"
+        max_health: 500.0, build_ticks: 4, radius: 3.0, supply_grant: 10
+        costs: [ResourceCost { resource: wood.index, amount: 50.0 }]
+        recipes: [
+            TrainRecipe {
+                archetype: ArchetypeId { index: 0 }
+                costs: [ResourceCost { resource: gold.index, amount: 40.0 }]
+                train_ticks: 3, supply_cost: 2, prereq_tech: .Some(iron_tech)
+            }
+        ]
+        prereq_tech: .None
+    })
+
+    // Place barracks (deducts 50 wood) and verify build progress + supply cap increase.
+    let .Some(b_id) = rts.place_structure(0, barracks, bfcore.Vec2 { x: 0.0, y: 0.0 }, false) else {
+        assert false
+        return
+    }
+    assert rts.balance(0, wood.index) == 50.0
+    assert rts.economies[0].supply_cap == 50
+    for _ in 0..4 {
+        let _ = rts.step_production()
+    }
+    assert rts.economies[0].supply_cap == 60
+
+    // Training fails before iron_tech is researched!
+    assert !rts.queue_train(0, b_id, 0)
+    assert rts.start_research(0, iron_tech)
+    for _ in 0..5 {
+        let _ = rts.step_production()
+    }
+    assert rts.has_tech(0, iron_tech)
+    assert (rts.modifiers(0).damage_mult - 1.25).abs() < 0.001
+
+    // Now training succeeds and spawns a unit after 3 ticks.
+    assert rts.queue_train(0, b_id, 0)
+    let spawned: u64 = 0
+    for _ in 0..3 {
+        spawned += rts.step_production().len()
+    }
+    assert spawned == 1 && rts.economies[0].supply_used == 2
+
+    // Capture point & resource node harvesting.
+    let _ = rts.add_capture_point(CapturePoint {
+        pos: bfcore.Vec2 { x: 10.0, y: 0.0 }, radius: 5.0, owner: .None, progress: 0.0
+        capturing_faction: .None, capture_rate_per_sec: 0.5, resource: gold.index, income_per_sec: 10.0, vp_per_sec: 5.0
+    })
+    let _ = rts.add_resource_node(ResourceNode {
+        pos: bfcore.Vec2 { x: 10.0, y: 0.0 }, radius: 5.0, resource: wood.index, remaining: 30.0, harvest_per_sec: 10.0
+    })
+    rts.vp_target = 10.0
+
+    let reg = Registry.new()
+    let arm = reg.add_armor("a", ArmorDef { front: 10.0, side: 10.0, rear: 10.0, top: 10.0 })
+    let arch = reg.add_archetype("u", ArchetypeDef {
+        locomotion: .Foot, max_health: 50.0, speed: 3.0, reverse_speed: 0.0, turn_rate: 5.0, radius: 0.5
+        hull_height: 0.8, eye_height: 1.5, size: bfcore.Vec3 { x: 1.0, y: 1.5, z: 1.0 }, sight_range: 20.0
+        armor: arm, weapon: .None
+    })
+    let f0 = reg.add_faction("alpha", FactionDef { alliance: 0 })
+    let w = World.new(1, 1.0)
+    let _ = w.spawn(reg, Spawn { archetype: arch, faction: f0, pos: bfcore.Vec3 { x: 10.0, y: 0.0, z: 0.0 }, yaw: 0.0, squad: NO_SQUAD })
+
+    let gold_before = rts.balance(0, gold.index)
+    let wood_before = rts.balance(0, wood.index)
+    for _ in 0..4 {
+        rts.step_territory_and_harvest(w, 1.0)
+    }
+    assert rts.capture_points[0].owner == .Some(0u32)
+    assert rts.balance(0, gold.index) > gold_before
+    assert rts.balance(0, wood.index) > wood_before
+    assert rts.vp_winner() == .Some(0u32)
+}

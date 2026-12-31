@@ -94,3 +94,74 @@ test "space battle is deterministic for any tape-chosen seed and command mix" (s
     b.run(40)
     assert a.state_hash() == b.state_hash()
 }
+
+test "short-range ships (<45 weapon range) close within weapon range and fire" {
+    let r = SpaceRegistry.new()
+    let f0 = r.add_faction("a", bfsim.FactionDef { alliance: 0 })
+    let f1 = r.add_faction("b", bfsim.FactionDef { alliance: 1 })
+    let brawler = r.add_ship("brawler", ShipDef {
+        class: .Escort
+        max_hull: 120.0
+        shields: ShieldProfile { fore: 20.0, port: 20.0, starboard: 20.0, aft: 20.0, regen_per_sec: 0.0 }
+        speed: 18.0, turn_rate: 2.0, radius: 5.0, orbital_strength: 1.0
+        hardpoints: [
+            HardpointDef { kind: .TurretBattery, max_health: 40.0, damage: 25.0, range: 25.0, cooldown_ticks: 10, anti_fighter: true, support: .None, launches: .None }
+        ]
+    })
+    let sb = SpaceBattle.new(move r, 19, 1.0 / 30.0)
+    let a = sb.spawn(brawler, f0, v3(-60.0, 0.0, 0.0), 1.57)
+    let b = sb.spawn(brawler, f1, v3(60.0, 0.0, 0.0), -1.57)
+    let _ = sb.apply(.Attack { ship: a, target: b, focus_hardpoint: .None })
+    sb.run(300)
+    assert sb.stats.shots > 5
+}
+
+test "hangar bays stop launching once finite reserves are spent" {
+    let setup = test_space_setup(21)
+    let sb = setup.0
+    // Keep enemy alive far away so hangars keep trying to launch across 1200 ticks.
+    sb.ships[2].pos = v3(500.0, 0.0, 0.0)
+    sb.ships[0].order = .Hold
+    sb.ships[1].order = .Hold
+    sb.run(1200)
+    // Two cruisers * DEFAULT_HANGAR_RESERVES (4) = 8 total max launches.
+    assert sb.stats.squadrons_launched == (DEFAULT_HANGAR_RESERVES * 2).to_u64()
+}
+
+test "theater sync retires dead ships on slot reuse and sums simultaneous space + ground AA damage" {
+    let setup = test_space_setup(22)
+    let sb = setup.0
+    let theater = setup.1
+    sb.sync_with_theater(mut theater, 0)
+    // Simultaneously damage cruiser 0 in space (-120) AND via ground AA (-80) before syncing.
+    let start_hull = sb.ships[0].hull
+    sb.ships[0].hull = start_hull - 120.0
+    let _ = theater.return_fire(0, 80.0, 1)
+    sb.sync_with_theater(mut theater, 1)
+    assert (sb.ships[0].hull - (start_hull - 200.0)).abs() < 0.01
+    assert (theater.assets[0].health - sb.ships[0].hull).abs() < 0.01
+
+    // Kill the enemy station (slot 2), then spawn a new friendly cruiser into the reused slot!
+    sb.ships[2].hull = 0.0
+    let _ = sb.slots.release(sb.ships[2].id)
+    sb.live_flags[2] = false
+    let _ = sb.spawn(setup.2, bfsim.FactionId { index: 0 }, v3(-40.0, 0.0, 0.0), 0.0)
+    sb.sync_with_theater(mut theater, 2)
+    // Old enemy station asset (index 2) MUST be retired (health == 0) despite slot reuse!
+    assert theater.assets[2].health == 0.0
+    assert theater.dominance(0, 2) == 1.0
+}
+
+test "space command log round-trips encode and decode byte-for-byte" {
+    let log = SpaceCommandLog.new()
+    let s0 = bfcore.EntityId { index: 0, generation: 0 }
+    let s1 = bfcore.EntityId { index: 1, generation: 0 }
+    log.push(4, .Move { ship: s0, to: v3(10.0, 2.0, -5.0) })
+    log.push(1, .Attack { ship: s0, target: s1, focus_hardpoint: .Some(2u32) })
+    log.push(9, .Hold { ship: s1 })
+    let bytes = log.encode()
+    let decoded = SpaceCommandLog.decode(bytes)?
+    assert decoded.entries.len() == 3
+    assert decoded.entries[0].tick == 1
+    assert decoded.encode() == bytes
+}

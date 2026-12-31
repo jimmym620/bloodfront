@@ -401,9 +401,9 @@ mkdir -p target/web
 out="target/web/bloodfront_sim.wasm"
 blood build . --target wasm32-unknown-unknown --emit cdylib -o "$out"
 echo "Built $out ($(wc -c < "$out" | tr -d ' ') bytes)"
-if [ -d "${ENGINE_ROOT}/hosts/web" ]; then
-  cp "$out" "${ENGINE_ROOT}/hosts/web/public/bloodfront_sim.wasm"
-  (cd "${ENGINE_ROOT}/hosts/web" && bun run build)
+if [ -n "\${BLOODFRONT_HOST_DIR:-}" ] && [ -d "\${BLOODFRONT_HOST_DIR}" ]; then
+  cp "$out" "\${BLOODFRONT_HOST_DIR}/public/bloodfront_sim.wasm"
+  (cd "\${BLOODFRONT_HOST_DIR}" && bun run build)
 fi
 `;
 writeFileSync(resolve(destDir, 'scripts/build-web.sh'), buildWebScript);
@@ -411,8 +411,13 @@ chmodSync(resolve(destDir, 'scripts/build-web.sh'), 0o755);
 
 const syncScript = `#!/usr/bin/env bash
 # Re-syncs vendor/bloodfront from a local Bloodfront engine checkout.
+# Usage: ./scripts/sync-engine.sh /path/to/bloodfront
 set -euo pipefail
-src="\${1:-${ENGINE_ROOT}}"
+src="\${1:-\${BLOODFRONT_ENGINE_DIR:-}}"
+if [ -z "$src" ] || [ ! -d "$src/engine" ]; then
+  echo "usage: $0 /path/to/bloodfront  (or set BLOODFRONT_ENGINE_DIR)" >&2
+  exit 2
+fi
 root="$(cd "$(dirname "\${BASH_SOURCE[0]}")/.." && pwd)"
 for rel in engine hosts/native hosts/web/abi tools/cli; do
   rm -rf "$root/vendor/bloodfront/$rel"

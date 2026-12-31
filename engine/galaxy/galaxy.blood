@@ -24,6 +24,14 @@ pub enum BuildKind {
 }
 
 @derive(Copy)
+pub struct BuildSpec {
+    pub kind: BuildKind
+    pub cost_credits: f32
+    pub cost_alloys: f32
+    pub build_ticks: u32
+}
+
+@derive(Copy)
 pub struct BuildOrder {
     pub kind: BuildKind
     pub remaining_ticks: u32
@@ -61,9 +69,9 @@ pub struct Fleet {
 
 @derive(Copy, Eq, Show)
 pub enum StrategicCommand {
-    MoveFleet { fleet: u32, to_planet: u32 }
+    MoveFleet { faction: u32, fleet: u32, to_planet: u32 }
     QueueBuild { faction: u32, planet: u32, kind: BuildKind, cost_credits: f32, cost_alloys: f32, build_ticks: u32 }
-    LaunchInvasion { fleet: u32, planet: u32 }
+    LaunchInvasion { faction: u32, fleet: u32, planet: u32 }
 }
 
 /// Multi-theater escalation events emitted by `Galaxy.step()`.
@@ -81,6 +89,7 @@ pub struct Galaxy {
     pub planets: Vec<Planet>
     pub lanes: Vec<StarLane>
     pub fleets: Vec<Fleet>
+    pub build_catalog: Vec<BuildSpec>
     pub triggers: Vec<TheaterTrigger>
 }
 
@@ -93,8 +102,28 @@ pub fn Galaxy.new() -> Galaxy {
         planets: []
         lanes: []
         fleets: []
+        build_catalog: []
         triggers: []
     }
+}
+
+/// Registers an authoritative engine-side build cost and duration for `kind`.
+/// When registered, `QueueBuild` always enforces this catalog price and build time.
+pub fn Galaxy.register_build(mut g: Galaxy, spec: BuildSpec) {
+    for i in 0..g.build_catalog.len() {
+        if g.build_catalog[i].kind == spec.kind {
+            g.build_catalog[i] = spec
+            return
+        }
+    }
+    g.build_catalog.push(spec)
+}
+
+priv fn Galaxy.lookup_build(g: Galaxy, kind: BuildKind) -> Option<BuildSpec> {
+    for spec in g.build_catalog {
+        if spec.kind == kind { return .Some(spec) }
+    }
+    .None
 }
 
 pub fn Galaxy.add_faction(mut g: Galaxy, name: str, alliance: u32, credits: f32, alloys: f32) -> bfsim.FactionId {
@@ -221,23 +250,53 @@ pub fn Galaxy.shortest_path(g: Galaxy, start: u32, goal: u32) -> Vec<u32> {
     path
 }
 
-priv fn Galaxy.has_hostile_orbit(g: Galaxy, planet: u32, faction: u32) -> bool {
+/// Returns the first hostile faction holding orbit at `planet` (station owner or orbiting fleet),
+/// or `.None` if orbit is clear of hostiles to `faction`.
+priv fn Galaxy.hostile_orbit_faction(g: Galaxy, planet: u32, faction: u32) -> Option<u32> {
     let p = g.planets[planet.to_u64()]
-    if p.defense_station.is_some() && g.hostile(faction, p.owner) { return true }
+    if p.defense_station.is_some() && g.hostile(faction, p.owner) { return .Some(p.owner) }
     for f in g.fleets {
         if f.alive && f.dest_planet.is_none() && f.at_planet == planet && f.ships.len() > 0 && g.hostile(faction, f.faction) {
-            return true
+            return .Some(f.faction)
         }
     }
-    false
+    .None
+}
+
+priv fn Galaxy.has_hostile_orbit(g: Galaxy, planet: u32, faction: u32) -> bool {
+    g.hostile_orbit_faction(planet, faction).is_some()
 }
 
 /// Applies one strategic command (hyperlane fleet move, planetary production order, or invasion launch).
 pub fn Galaxy.apply(mut g: Galaxy, cmd: StrategicCommand) -> bool {
     match cmd {
-        .MoveFleet { fleet, to_planet } => {
+        .MoveFleet { faction, fleet, to_planet } => {
             let fi = fleet.to_u64()
-            if fi >= g.fleets.len() || !g.fleets[fi].alive || to_planet.to_u64() >= g.planets.len() { return false }
+            if fi >= g.fleets.len() || !g.fleets[fi].alive || g.fleets[fi].faction != faction || to_planet.to_u64() >= g.planets.len() {
+                return false
+            }
+            if g.fleets[fi].dest_planet is .Some(in_flight) {
+                // Mid-flight redirect: never reset progress back to origin.
+                if to_planet == in_flight {
+                    g.fleets[fi].route.clear()
+                    return true
+                }
+                if to_planet == g.fleets[fi].at_planet {
+                    // Reverse back toward origin along the same lane.
+                    let origin = g.fleets[fi].at_planet
+                    let full = lane_cost(g, origin, in_flight) ?? 1u32
+                    let covered = if full > g.fleets[fi].travel_remaining { full - g.fleets[fi].travel_remaining } else { 1u32 }
+                    g.fleets[fi].at_planet = in_flight
+                    g.fleets[fi].dest_planet = .Some(origin)
+                    g.fleets[fi].travel_remaining = std.num.max(1u32, covered)
+                    g.fleets[fi].route.clear()
+                    return true
+                }
+                let next_path = g.shortest_path(in_flight, to_planet)
+                if next_path.len() == 0 { return false }
+                g.fleets[fi].route = next_path
+                return true
+            }
             let path = g.shortest_path(g.fleets[fi].at_planet, to_planet)
             if path.len() == 0 { return false }
             let first = path[0]
@@ -254,16 +313,25 @@ pub fn Galaxy.apply(mut g: Galaxy, cmd: StrategicCommand) -> bool {
             let pi = planet.to_u64()
             let fi = faction.to_u64()
             if pi >= g.planets.len() || fi >= g.treasuries.len() || g.planets[pi].owner != faction { return false }
-            if g.treasuries[fi].credits < cost_credits || g.treasuries[fi].alloys < cost_alloys { return false }
-            g.treasuries[fi].credits -= cost_credits
-            g.treasuries[fi].alloys -= cost_alloys
-            g.planets[pi].build_queue.push(BuildOrder { kind, remaining_ticks: std.num.max(1u32, build_ticks) })
+            let credits = cost_credits
+            let alloys = cost_alloys
+            let ticks = build_ticks
+            if g.lookup_build(kind) is .Some(spec) {
+                credits = spec.cost_credits
+                alloys = spec.cost_alloys
+                ticks = spec.build_ticks
+            }
+            if !(credits.is_finite() && alloys.is_finite()) || credits < 0.0 || alloys < 0.0 { return false }
+            if g.treasuries[fi].credits < credits || g.treasuries[fi].alloys < alloys { return false }
+            g.treasuries[fi].credits -= credits
+            g.treasuries[fi].alloys -= alloys
+            g.planets[pi].build_queue.push(BuildOrder { kind, remaining_ticks: std.num.max(1u32, ticks) })
             true
         },
-        .LaunchInvasion { fleet, planet } => {
+        .LaunchInvasion { faction, fleet, planet } => {
             let fi = fleet.to_u64()
             let pi = planet.to_u64()
-            if fi >= g.fleets.len() || pi >= g.planets.len() || !g.fleets[fi].alive { return false }
+            if fi >= g.fleets.len() || pi >= g.planets.len() || !g.fleets[fi].alive || g.fleets[fi].faction != faction { return false }
             if g.fleets[fi].dest_planet.is_some() || g.fleets[fi].at_planet != planet { return false }
             if g.fleets[fi].ground_forces.len() == 0 { return false }
             if !g.hostile(g.fleets[fi].faction, g.planets[pi].owner) { return false }
@@ -326,12 +394,12 @@ pub fn Galaxy.step(mut g: Galaxy) {
                     g.fleets[fi].travel_remaining = 0
                     // Check if hostile orbital defenses/fleets contest arrival -> SpaceBattle trigger!
                     let fac = g.fleets[fi].faction
-                    if g.has_hostile_orbit(next_p, fac) {
+                    if g.hostile_orbit_faction(next_p, fac) is .Some(defender_fac) {
                         g.fleets[fi].route.clear()
                         g.triggers.push(.SpaceBattle {
                             planet: next_p
                             attacker_faction: fac
-                            defender_faction: g.planets[next_p].owner
+                            defender_faction: defender_fac
                         })
                     } else if g.fleets[fi].route.len() > 0 {
                         let hop = g.fleets[fi].route[0]
@@ -389,20 +457,21 @@ pub fn Galaxy.spawn_space_battle(
     }
     let att_n: u32 = 0
     let def_n: u32 = 0
-    for f in g.fleets {
-        if f.alive && f.dest_planet.is_none() && f.at_planet == planet {
-            let is_def = f.faction == p.owner
-            for ship_def in f.ships {
+    for fi in 0..g.fleets.len() {
+        if g.fleets[fi].alive && g.fleets[fi].dest_planet.is_none() && g.fleets[fi].at_planet == planet {
+            let is_def = g.fleets[fi].faction == p.owner
+            for ship_def in g.fleets[fi].ships {
                 let k = if is_def { def_n } else { att_n }
                 let x = if is_def { 45.0 } else { -75.0 }
                 let z = (k.to_f32() - 1.0) * 32.0
                 let yaw = if is_def { 0.0 - std.f32.PI * 0.5 } else { std.f32.PI * 0.5 }
-                let _ = sb.spawn(
+                let sid = sb.spawn(
                     bfspace.ShipDefId { index: ship_def }
-                    bfsim.FactionId { index: f.faction }
+                    bfsim.FactionId { index: g.fleets[fi].faction }
                     bfcore.Vec3 { x, y: 0.0, z }
                     yaw
                 )
+                sb.set_source_fleet(sid, fi.to_u32())
                 if is_def { def_n += 1 } else { att_n += 1 }
             }
         }
@@ -411,6 +480,7 @@ pub fn Galaxy.spawn_space_battle(
 }
 
 /// Writes surviving orbital ships/station back from a concluded `SpaceBattle` onto `planet`.
+/// Each surviving ship returns ONLY to its tagged `source_fleet` (zero ship duplication).
 pub fn Galaxy.resolve_space_outcome(mut g: Galaxy, planet: u32, sb: bfspace.SpaceBattle) {
     let pi = planet.to_u64()
     if pi >= g.planets.len() { return }
@@ -426,13 +496,13 @@ pub fn Galaxy.resolve_space_outcome(mut g: Galaxy, planet: u32, sb: bfspace.Spac
     if !station_alive {
         g.planets[pi].defense_station = .None
     }
-    // Update each fleet at `planet` with surviving ships of its faction.
+    // Update each fleet at `planet` with ONLY the surviving ships tagged with that fleet's index.
     for fi in 0..g.fleets.len() {
         if g.fleets[fi].alive && g.fleets[fi].dest_planet.is_none() && g.fleets[fi].at_planet == planet {
-            let fac = g.fleets[fi].faction
+            let fleet_tag = fi.to_u32()
             let survivors: Vec<u32> = []
             for i in 0..sb.ships.len() {
-                if sb.is_live_at(i) && sb.ships[i].faction == fac {
+                if sb.is_live_at(i) && sb.ships[i].source_fleet == .Some(fleet_tag) {
                     let cls = sb.registry.ships[sb.ships[i].def.to_u64()].class
                     if cls != bfspace.ShipClass.Station && cls != bfspace.ShipClass.FighterSquadron {
                         survivors.push(sb.ships[i].def)
@@ -447,13 +517,27 @@ pub fn Galaxy.resolve_space_outcome(mut g: Galaxy, planet: u32, sb: bfspace.Spac
     }
 }
 
-/// Commits planetary ownership after a ground invasion battle concludes.
-pub fn Galaxy.resolve_ground_outcome(mut g: Galaxy, planet: u32, winner_faction: u32) {
+/// Commits planetary ownership and surviving garrison after a ground invasion concludes.
+/// - On successful defense (`winner_faction == old_owner`), preserves `surviving_units` as the garrison.
+/// - On capture (`winner_faction != old_owner`), transfers ownership and garrisons `surviving_units`.
+/// - In both cases, consumes embarked `ground_forces` from hostile invading fleets at `planet`.
+pub fn Galaxy.resolve_ground_outcome(mut g: Galaxy, planet: u32, winner_faction: u32, move surviving_units: Vec<u32>) {
     let pi = planet.to_u64()
-    if pi < g.planets.len() {
-        g.planets[pi].owner = winner_faction
-        g.planets[pi].garrison_units.clear()
+    if pi >= g.planets.len() { return }
+    let old_owner = g.planets[pi].owner
+    // Consume committed invasion troops from hostile orbiting fleets at `planet`.
+    for fi in 0..g.fleets.len() {
+        if g.fleets[fi].alive && g.fleets[fi].dest_planet.is_none() && g.fleets[fi].at_planet == planet {
+            if g.hostile(g.fleets[fi].faction, old_owner) {
+                g.fleets[fi].ground_forces.clear()
+                if g.fleets[fi].ships.len() == 0 {
+                    g.fleets[fi].alive = false
+                }
+            }
+        }
     }
+    g.planets[pi].owner = winner_faction
+    g.planets[pi].garrison_units = surviving_units
 }
 
 /// Canonical deterministic state hash of the strategic galaxy map.

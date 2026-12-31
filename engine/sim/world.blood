@@ -40,10 +40,22 @@ pub struct World {
     pub pos_z: Vec<f32>
     /// Radians about +Y; 0 faces +Z.
     pub yaw: Vec<f32>
+    /// Independent turret / weapon azimuth in radians; tracks aimed target separately from hull.
+    pub turret_yaw: Vec<f32>
+    /// Visual/kinematic barrel recoil in `[0, 1]`, bumped on fire and decaying each tick.
+    pub recoil: Vec<f32>
     pub health: Vec<f32>
     /// Ticks until the weapon may fire again.
     pub cooldown: Vec<u32>
     pub order: Vec<Order>
+    /// Optional facing to turn toward upon arriving at a `Move`/`AttackMove` destination.
+    pub arrive_facing: Vec<Option<f32>>
+    /// Autonomous combat engagement stance.
+    pub stance: Vec<Stance>
+    /// Combat experience points driving deterministic veterancy ranks (0..3).
+    pub xp: Vec<u32>
+    /// Suppression buildup in `[0, 1]` from incoming fire (slows foot units, reduced in cover).
+    pub suppression: Vec<f32>
     pub squad: Vec<u32>
     /// Position of the unit within its squad's formation.
     pub squad_slot: Vec<u32>
@@ -62,9 +74,15 @@ pub fn World.new(seed: u64, dt: f32) -> World {
         pos_y: []
         pos_z: []
         yaw: []
+        turret_yaw: []
+        recoil: []
         health: []
         cooldown: []
         order: []
+        arrive_facing: []
+        stance: []
+        xp: []
+        suppression: []
         squad: []
         squad_slot: []
         next_squad: 0
@@ -121,9 +139,15 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
         w.pos_y.push(0.0)
         w.pos_z.push(0.0)
         w.yaw.push(0.0)
+        w.turret_yaw.push(0.0)
+        w.recoil.push(0.0)
         w.health.push(0.0)
         w.cooldown.push(0)
         w.order.push(.Idle)
+        w.arrive_facing.push(.None)
+        w.stance.push(.Aggressive)
+        w.xp.push(0u32)
+        w.suppression.push(0.0)
         w.squad.push(NO_SQUAD)
         w.squad_slot.push(0)
     }
@@ -132,10 +156,17 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
     w.pos_x[i] = s.pos.x
     w.pos_y[i] = s.pos.y
     w.pos_z[i] = s.pos.z
-    w.yaw[i] = bfcore.wrap_angle(s.yaw)
+    let wrapped_yaw = bfcore.wrap_angle(s.yaw)
+    w.yaw[i] = wrapped_yaw
+    w.turret_yaw[i] = wrapped_yaw
+    w.recoil[i] = 0.0
     w.health[i] = registry.archetype(s.archetype.index).max_health
     w.cooldown[i] = 0
     w.order[i] = .Idle
+    w.arrive_facing[i] = .None
+    w.stance[i] = .Aggressive
+    w.xp[i] = 0u32
+    w.suppression[i] = 0.0
     w.squad[i] = s.squad
     w.squad_slot[i] = slot
     id
@@ -153,12 +184,24 @@ pub fn World.apply(mut w: World, command: Command) -> bool {
         .SetFacing { unit, yaw } => w.set_order(unit, .Face { yaw: bfcore.wrap_angle(yaw) }, yaw.is_finite()),
         .Stop { unit } => w.set_order(unit, .Idle, true),
         .CallSupport { .. } => false,
+        .MoveFacing { unit, to, yaw, attack } => {
+            let valid = to.x.is_finite() && to.y.is_finite() && yaw.is_finite()
+            let ord = if attack { Order.AttackMove { to } } else { Order.Move { to } }
+            if w.set_order(unit, ord, valid) {
+                w.arrive_facing[unit.index.to_u64()] = .Some(bfcore.wrap_angle(yaw))
+                true
+            } else {
+                false
+            }
+        },
     }
 }
 
 priv fn World.set_order(mut w: World, unit: bfcore.EntityId, order: Order, valid: bool) -> bool {
     if valid && w.slots.is_live(unit) {
-        w.order[unit.index.to_u64()] = order
+        let i = unit.index.to_u64()
+        w.order[i] = order
+        w.arrive_facing[i] = .None
         true
     } else {
         false
@@ -175,6 +218,15 @@ priv fn mix_order(h: u64, order: Order) -> u64 {
     }
 }
 
+/// Deterministic veterancy rank (`0..=3`) derived from accumulated combat XP.
+pub fn World.veterancy_level(w: World, index: u64) -> u8 {
+    let x = w.xp[index]
+    if x >= 500u32 { 3u8 }
+    else if x >= 250u32 { 2u8 }
+    else if x >= 100u32 { 1u8 }
+    else { 0u8 }
+}
+
 /// Folds the tick, RNG position and every live entity into `seed`, in slot order.
 pub fn World.hash(w: World, seed: u64) -> u64 {
     let rng = w.rng
@@ -189,9 +241,19 @@ pub fn World.hash(w: World, seed: u64) -> u64 {
             h = bfcore.mix_f32(h, w.pos_y[i])
             h = bfcore.mix_f32(h, w.pos_z[i])
             h = bfcore.mix_f32(h, w.yaw[i])
+            h = bfcore.mix_f32(h, w.turret_yaw[i])
+            h = bfcore.mix_f32(h, w.recoil[i])
             h = bfcore.mix_f32(h, w.health[i])
             h = bfcore.mix_u64(h, w.cooldown[i].to_u64())
             h = mix_order(h, w.order[i])
+            if w.arrive_facing[i] is .Some(af) {
+                h = bfcore.mix_f32(bfcore.mix_u64(h, 1), af)
+            } else {
+                h = bfcore.mix_u64(h, 0)
+            }
+            let st_tag: u64 = match w.stance[i] { .Aggressive => 0, .Defensive => 1, .HoldFire => 2 }
+            h = bfcore.mix_u64(bfcore.mix_u64(h, st_tag), w.xp[i].to_u64())
+            h = bfcore.mix_f32(h, w.suppression[i])
             h = bfcore.mix_u64(h, w.squad[i].to_u64())
             h = bfcore.mix_u64(h, w.squad_slot[i].to_u64())
         }

@@ -1,6 +1,8 @@
 // Generic procedural kitbash mesh generator + zero-dependency glTF 2.0 / GLB static mesh loader.
-// Vertex layout across all unit meshes: [px, py, pz, nx, ny, nz, partId] (7 floats = 28 bytes).
+// Vertex layout across all unit meshes: [px, py, pz, nx, ny, nz, u, v, partId] (9 floats = 36 bytes).
 // Normalized unit bounds: base at y = 0, top at y = 1, centered in X/Z, local +Z is forward.
+
+export const UNIT_VERTEX_FLOATS = 9;
 
 export interface UnitMeshGeometry {
   vertices: Float32Array;
@@ -30,6 +32,7 @@ function pushBox(
     return [x, y * cosX - z * sinX, y * sinX + z * cosX];
   };
 
+  const uvs: Array<[number, number]> = [[0, 0], [1, 0], [1, 1], [0, 1]];
   const faces: Array<{ n: [number, number, number]; corners: Array<[number, number, number]> }> = [
     { n: [0, 0, 1], corners: [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]] },
     { n: [0, 0, -1], corners: [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]] },
@@ -40,11 +43,13 @@ function pushBox(
   ];
 
   for (const face of faces) {
-    const baseIndex = vertices.length / 7;
+    const baseIndex = vertices.length / UNIT_VERTEX_FLOATS;
     const rn = rot(face.n[0], face.n[1], face.n[2]);
-    for (const [px, py, pz] of face.corners) {
+    for (let k = 0; k < face.corners.length; k++) {
+      const [px, py, pz] = face.corners[k]!;
       const rp = rot(px, py, pz);
-      vertices.push(cx + rp[0], cy + rp[1], cz + rp[2], rn[0], rn[1], rn[2], partId);
+      const [u, v] = uvs[k]!;
+      vertices.push(cx + rp[0], cy + rp[1], cz + rp[2], rn[0], rn[1], rn[2], u, v, partId);
     }
     indices.push(baseIndex, baseIndex + 1, baseIndex + 2, baseIndex, baseIndex + 2, baseIndex + 3);
   }
@@ -310,7 +315,7 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
           ? readVec3Accessor(jsonDoc, binView, prim.attributes.NORMAL)
           : null;
       const vCount = pos.length / 3;
-      const baseVertex = rawVerts.length / 7;
+      const baseVertex = rawVerts.length / UNIT_VERTEX_FLOATS;
       const partId = primCount % 3;
       primCount++;
 
@@ -327,7 +332,7 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
         const nx = norm ? norm[i * 3]! : 0;
         const ny = norm ? norm[i * 3 + 1]! : 1;
         const nz = norm ? norm[i * 3 + 2]! : 0;
-        rawVerts.push(px, py, pz, nx, ny, nz, partId);
+        rawVerts.push(px, py, pz, nx, ny, nz, 0, 0, partId);
       }
 
       if (prim.indices !== undefined) {
@@ -355,7 +360,7 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
   const sz = Math.max(maxZ - minZ, 1e-4);
 
   const vertices = new Float32Array(rawVerts.length);
-  for (let i = 0; i < rawVerts.length; i += 7) {
+  for (let i = 0; i < rawVerts.length; i += UNIT_VERTEX_FLOATS) {
     vertices[i] = (rawVerts[i]! - cx) / sx;
     vertices[i + 1] = (rawVerts[i + 1]! - minY) / sy;
     vertices[i + 2] = (rawVerts[i + 2]! - cz) / sz;
@@ -363,6 +368,8 @@ export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
     vertices[i + 4] = rawVerts[i + 4]!;
     vertices[i + 5] = rawVerts[i + 5]!;
     vertices[i + 6] = rawVerts[i + 6]!;
+    vertices[i + 7] = rawVerts[i + 7]!;
+    vertices[i + 8] = rawVerts[i + 8]!;
   }
 
   return { vertices, indices: new Uint32Array(rawIndices) };

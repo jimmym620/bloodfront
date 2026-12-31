@@ -1,8 +1,10 @@
 import { WebAudioRuntime } from './audio';
 import { DevBridgeClient } from './bridge';
 import { TacticalCamera } from './camera';
+import { parseGlbPbrAsset } from './gltf_pbr';
 import { TacticalHud } from './hud';
-import { parseGlbStaticMesh } from './meshes';
+import { LockstepClient } from './net';
+import { VisualParticleSystem } from './particles';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
 import { type AbilitySlotHud, type HudSnapshot, WasmSim, formatStateHash } from './wasm';
 
@@ -96,6 +98,7 @@ async function boot(): Promise<void> {
 
   const camera = new TacticalCamera(canvas);
   const audio = new WebAudioRuntime();
+  const particles = new VisualParticleSystem();
 
   let paused = false;
   let speedIdx = 1;
@@ -189,6 +192,35 @@ async function boot(): Promise<void> {
     },
   });
 
+  const lockstep = LockstepClient.maybeConnect(1, {
+    onJoined: (player, seed) => {
+      sim.reset(BigInt(seed));
+      sim.setPlayerFaction(player);
+      syncTerrainFull(false);
+    },
+    onTurnCommit: (_turn, commands) => {
+      for (const cmd of commands) {
+        if (cmd.kind === 'Move' && cmd.x !== undefined && cmd.z !== undefined) {
+          sim.orderMove(cmd.x, cmd.z, false);
+        } else if (cmd.kind === 'AttackMove' && cmd.x !== undefined && cmd.z !== undefined) {
+          sim.orderMove(cmd.x, cmd.z, true);
+        } else if (cmd.kind === 'Stop') {
+          sim.orderStop();
+        } else if (cmd.kind === 'SetFacing' && cmd.yaw !== undefined) {
+          sim.orderFacing(cmd.yaw);
+        } else if (cmd.kind === 'CallSupport' && cmd.x !== undefined && cmd.z !== undefined) {
+          sim.callSupport(cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
+        }
+      }
+      hudDirty = true;
+    },
+    onDesync: (turn, hashes) => {
+      console.error('[Bloodfront Lockstep Desync]', turn, hashes);
+    },
+    onToast: (msg) => hud.showToast(msg),
+  });
+  void lockstep;
+
   const syncTerrainFull = (reframeCamera: boolean): void => {
     cachedHeights = sim.readHeights();
     const stats = renderer.initTerrainChunks(sim, cachedHeights);
@@ -262,6 +294,7 @@ async function boot(): Promise<void> {
   const resetSim = (): void => {
     audio.unlock(sim);
     sim.reset();
+    particles.clear();
     lastHash = sim.stateHash();
     clearArmedModes();
     syncTerrainFull(false);
@@ -471,9 +504,10 @@ async function boot(): Promise<void> {
     }
     try {
       const buf = await file.arrayBuffer();
-      const geom = parseGlbStaticMesh(buf);
-      renderer.registerUnitMesh(0, geom);
-      hud.showToast(`Loaded glTF/GLB "${file.name}" onto TrackedArmor mesh`);
+      const asset = parseGlbPbrAsset(buf);
+      await renderer.registerPbrAsset(0, asset);
+      const texNote = asset.material.albedoImageBytes ? ' + PBR texture' : '';
+      hud.showToast(`Loaded glTF/GLB "${file.name}"${texNote} onto TrackedArmor`);
     } catch (err) {
       hud.showToast(`GLB error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
@@ -653,10 +687,12 @@ async function boot(): Promise<void> {
     }
     renderer.uploadUnitsAndOverlays(units.data, units.count, orderLines.data, orderLines.count, dragOverlay);
 
-    const vfx = sim.readVfx();
-    renderer.uploadVfx(vfx.data, vfx.count);
+    const simVfx = sim.readVfx();
+    particles.reactToSimVfx(simVfx.data, simVfx.count, dt);
+    const mergedVfx = particles.mergeWithSimVfx(simVfx.data, simVfx.count);
+    renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
 
-    renderer.render(camera.viewProj, camera.eye, nowMs * 0.001);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, nowMs * 0.001);
 
     // Refresh HUD at ~15 Hz or immediately on user input.
     if (hudDirty || nowMs - hudTimerMs >= 66) {

@@ -445,3 +445,98 @@ test "recording observational events never changes the state hash and captures c
     }
     assert total_events > 20 && a.events.len() == 0
 }
+
+test "moving onto an obstacle snaps to the nearest open cell instead of freezing forever" {
+    let t = field()
+    t.add_obstacle(bfcore.Aabb { min: v3(-6.0, 0.0, -6.0), max: v3(6.0, 4.0, 6.0) })
+    let b = battle_on(move t, 11)
+    let u = place(mut b, RUNNER, US, -24.0, 0.0, 0.0)
+    // Order right onto the solid center of the obstacle.
+    b.command(0, .Move { unit: u, to: v2(0.0, 0.0) })
+    b.run(400)
+    assert b.world.order[0] == bfsim.Order.Idle
+    assert b.world.ground_position(0).x > -12.0
+    assert b.terrain.cost[b.terrain.index_at(b.world.ground_position(0))] != 0
+}
+
+test "units see past four hidden hostiles and engage a visible fifth target" {
+    let t = field()
+    // Wall blocks sight toward -Z, leaving +Z open.
+    t.add_obstacle(bfcore.Aabb { min: v3(-4.0, 0.0, -14.0), max: v3(14.0, 6.0, -10.0) })
+    let b = battle_on(move t, 12)
+    let _ = place(mut b, CARRIER, US, 0.0, 0.0, 0.0)
+    // Four closer hostiles hidden behind the wall.
+    for k in 0u64..4 {
+        let _ = place(mut b, RUNNER, THEM, k.to_f32() * 2.0, -18.0, 0.0)
+    }
+    // Fifth hostile is farther away, in clear sight to +Z.
+    let _ = place(mut b, RUNNER, THEM, 0.0, 28.0, 0.0)
+    b.run(40)
+    assert b.stats.shots > 0
+}
+
+test "separation breaks identical-position ties and never pushes a unit into an obstacle" {
+    let t = field()
+    t.add_obstacle(bfcore.Aabb { min: v3(2.0, 0.0, -8.0), max: v3(10.0, 4.0, 8.0) })
+    let b = battle_on(move t, 13)
+    // Two runners spawned at the exact same spot right beside the obstacle wall.
+    let _ = place(mut b, RUNNER, US, 0.0, 0.0, 0.0)
+    let _ = place(mut b, RUNNER, US, 0.0, 0.0, 0.0)
+    b.run(20)
+    let p0 = b.world.ground_position(0)
+    let p1 = b.world.ground_position(1)
+    assert p0.dist(p1) > 0.2
+    assert b.terrain.cost[b.terrain.index_at(p0)] != 0
+    assert b.terrain.cost[b.terrain.index_at(p1)] != 0
+}
+
+test "state hash changes when any shot payload field or config changes" {
+    let a = battle_on(field(), 14)
+    let base = a.state_hash()
+    a.config.gravity = 12.0
+    assert a.state_hash() != base
+    a.config.gravity = 9.81
+    assert a.state_hash() == base
+
+    a.shots.push(Shot {
+        pos: v3(0.0, 10.0, 0.0), vel: v3(1.0, 0.0, 0.0), faction: 0
+        damage: 50.0, penetration: 40.0, blast_radius: 2.0, crater_radius: 1.0, crater_depth: 0.5
+        cargo: .Shell, age: 1
+    })
+    let h0 = a.state_hash()
+    a.shots[0].damage = 99.0
+    assert a.state_hash() != h0
+    a.shots[0].damage = 50.0
+    a.shots[0].penetration = 99.0
+    assert a.state_hash() != h0
+    a.shots[0].penetration = 40.0
+    a.shots[0].cargo = .Pod { archetype: 0, count: 2 }
+    assert a.state_hash() != h0
+}
+
+test "drag-facing MoveFacing turns the unit to the requested yaw on arrival" {
+    let b = battle_on(field(), 15)
+    let u = place(mut b, CARRIER, US, -10.0, 0.0, 0.0)
+    let target_yaw = 0.0 - std.f32.PI * 0.5
+    b.command(0, .MoveFacing { unit: u, to: v2(2.0, 0.0), yaw: target_yaw, attack: false })
+    b.run(400)
+    assert b.world.order[0] == bfsim.Order.Idle
+    assert b.world.ground_position(0).dist(v2(2.0, 0.0)) < 1.5
+    assert (b.world.yaw[0] - target_yaw).abs() < 0.05
+}
+
+test "large formation march shares coarse flow fields without cache thrash" {
+    let b = battle_on(field(), 16)
+    let sq = b.world.new_squad()
+    let leader = b.spawn(RUNNER, US, v2(-34.0, 0.0), 0.0, sq)
+    for k in 1u64..80 {
+        let row = (k / 10).to_f32()
+        let col = (k % 10).to_f32()
+        let _ = b.spawn(RUNNER, US, v2(-34.0 + col * 1.2, -10.0 + row * 1.2), 0.0, sq)
+    }
+    b.command(0, .Move { unit: leader, to: v2(24.0, 0.0) })
+    b.run(70)
+    // Shared 4-cell bucketing keeps flow fields built far below the 80-unit count.
+    assert b.world.ground_position(0).x > -29.0
+    assert b.flow_count() <= 16
+}

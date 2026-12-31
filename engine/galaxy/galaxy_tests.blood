@@ -70,7 +70,7 @@ test "full multi-theater escalation: galaxy fleet transit -> space battle -> orb
 
     // Spawn invasion fleet at p0 with 2 cruisers + embarked ground forces and send to p2.
     let fleet = g.spawn_fleet(rep.index, p0, [0, 0], [0, 0])
-    assert g.apply(.MoveFleet { fleet: fleet.index, to_planet: p2.index })
+    assert g.apply(.MoveFleet { faction: rep.index, fleet: fleet.index, to_planet: p2.index })
     g.run(8)
     assert g.fleets.len() == 2 // built ship spawned a new fleet at p0!
     let triggers = g.take_triggers()
@@ -78,7 +78,7 @@ test "full multi-theater escalation: galaxy fleet transit -> space battle -> orb
     assert triggers[0] == TheaterTrigger.SpaceBattle { planet: p2.index, attacker_faction: rep.index, defender_faction: sep.index }
 
     // Invasion blocked while hostile orbital station still holds orbit!
-    assert !g.apply(.LaunchInvasion { fleet: fleet.index, planet: p2.index })
+    assert !g.apply(.LaunchInvasion { faction: rep.index, fleet: fleet.index, planet: p2.index })
 
     // Escalate to live SpaceBattle + OrbitalTheater!
     let theater = bforbital.OrbitalTheater.new()
@@ -95,7 +95,7 @@ test "full multi-theater escalation: galaxy fleet transit -> space battle -> orb
     // Resolve space victory back onto the galaxy -> orbit is now clear -> launch planetary invasion!
     g.resolve_space_outcome(p2.index, sb)
     assert g.planets[p2.index.to_u64()].defense_station.is_none()
-    assert g.apply(.LaunchInvasion { fleet: fleet.index, planet: p2.index })
+    assert g.apply(.LaunchInvasion { faction: rep.index, fleet: fleet.index, planet: p2.index })
     let inv = g.take_triggers()
     assert inv.len() == 1 && inv[0] == TheaterTrigger.PlanetaryInvasion { planet: p2.index, attacker_faction: rep.index, defender_faction: sep.index }
 
@@ -106,9 +106,11 @@ test "full multi-theater escalation: galaxy fleet transit -> space battle -> orb
     ground.run(90)
     assert ground.stats.strikes == 1 && ground.stats.craters == 1 && ground.alive(sep.index) == 0
 
-    // Commit planetary conquest back onto the galaxy!
-    g.resolve_ground_outcome(p2.index, rep.index)
+    // Commit planetary conquest back onto the galaxy: landed survivors garrison p2, embarked troops consumed!
+    g.resolve_ground_outcome(p2.index, rep.index, [0])
     assert g.planets[p2.index.to_u64()].owner == rep.index
+    assert g.planets[p2.index.to_u64()].garrison_units.len() == 1
+    assert g.fleets[fleet.index.to_u64()].ground_forces.len() == 0
 }
 
 priv fn tiny_galaxy() -> Galaxy {
@@ -127,11 +129,64 @@ test "galaxy strategic ticks are deterministic for any tape-chosen build & move 
     let b = tiny_galaxy()
     let do_move = t.pick(2) == 1
     if do_move {
-        let _ = a.apply(.MoveFleet { fleet: 0, to_planet: 1 })
-        let _ = b.apply(.MoveFleet { fleet: 0, to_planet: 1 })
+        let _ = a.apply(.MoveFleet { faction: 0, fleet: 0, to_planet: 1 })
+        let _ = b.apply(.MoveFleet { faction: 0, fleet: 0, to_planet: 1 })
     }
     let ticks = 1 + t.pick(8)
     a.run(ticks)
     b.run(ticks)
     assert a.state_hash() == b.state_hash()
+}
+
+test "galaxy prevents ship duplication, negative build costs, garrison wipe on defense, and invalid fleet orders" {
+    let g = Galaxy.new()
+    let rep = g.add_faction("rep", 0, 300.0, 100.0)
+    let sep = g.add_faction("sep", 1, 300.0, 100.0)
+    let p0 = g.add_planet("P0", v2(0.0, 0.0), rep.index, 0.0, 0.0, [0, 0], .None, "p0")
+    let p1 = g.add_planet("P1", v2(20.0, 0.0), rep.index, 0.0, 0.0, [0, 0], .None, "p1")
+    let p2 = g.add_planet("P2", v2(40.0, 0.0), sep.index, 0.0, 0.0, [0], .None, "p2")
+    g.add_lane(p0, p1, 4)
+    g.add_lane(p1, p2, 4)
+
+    // 1. Negative build costs are rejected & BuildCatalog enforces authoritative price.
+    assert !g.apply(.QueueBuild { faction: rep.index, planet: p0.index, kind: .Ship { ship_def: 0 }, cost_credits: -1000.0, cost_alloys: 0.0, build_ticks: 1 })
+    assert g.treasuries[0].credits == 300.0
+    g.register_build(BuildSpec { kind: .Ship { ship_def: 0 }, cost_credits: 120.0, cost_alloys: 40.0, build_ticks: 3 })
+    // Even if caller passes 0.0, catalog price (120/40) is charged!
+    assert g.apply(.QueueBuild { faction: rep.index, planet: p0.index, kind: .Ship { ship_def: 0 }, cost_credits: 0.0, cost_alloys: 0.0, build_ticks: 1 })
+    assert g.treasuries[0].credits == 180.0 && g.treasuries[0].alloys == 60.0
+
+    // 2. Two same-faction fleets at p0 do NOT duplicate ships after space battle resolution!
+    let f_a = g.spawn_fleet(rep.index, p0, [0], [])
+    let f_b = g.spawn_fleet(rep.index, p0, [0], [])
+    let theater = bforbital.OrbitalTheater.new()
+    let strike = theater.add_support(bforbital.SupportDef {
+        payload: .Strike { damage: 100.0, penetration: 100.0, blast_radius: 4.0, crater_radius: 2.0, crater_depth: 1.0, altitude: 200.0, fall_speed: 200.0 }
+        delay_ticks: 5, cooldown_ticks: 100, min_dominance: 0.5
+    })
+    let sb = g.spawn_space_battle(p0.index, build_space_registry(strike), 3, 1.0 / 30.0)
+    g.resolve_space_outcome(p0.index, sb)
+    assert g.fleets[f_a.index.to_u64()].ships.len() == 1
+    assert g.fleets[f_b.index.to_u64()].ships.len() == 1
+
+    // 3. Unauthorized MoveFleet rejected; mid-flight redirect preserves remaining ticks instead of resetting!
+    assert !g.apply(.MoveFleet { faction: sep.index, fleet: f_a.index, to_planet: p1.index })
+    assert g.apply(.MoveFleet { faction: rep.index, fleet: f_a.index, to_planet: p1.index })
+    g.run(2) // 2 ticks left to p1
+    assert g.fleets[f_a.index.to_u64()].travel_remaining == 2
+    assert g.apply(.MoveFleet { faction: rep.index, fleet: f_a.index, to_planet: p2.index })
+    assert g.fleets[f_a.index.to_u64()].travel_remaining == 2 // still finishing hop to p1, then queued p2!
+
+    // 4. Relieving own blockaded planet sets defender_faction = blockader (never attacker == defender)!
+    let blockader = g.spawn_fleet(sep.index, p1, [0], [0])
+    let _ = blockader
+    g.run(2)
+    let trigs = g.take_triggers()
+    assert trigs.len() == 1
+    assert trigs[0] == TheaterTrigger.SpaceBattle { planet: p1.index, attacker_faction: rep.index, defender_faction: sep.index }
+
+    // 5. Winning a ground defense preserves surviving garrison!
+    g.resolve_ground_outcome(p1.index, rep.index, [0, 0])
+    assert g.planets[p1.index.to_u64()].owner == rep.index
+    assert g.planets[p1.index.to_u64()].garrison_units.len() == 2
 }

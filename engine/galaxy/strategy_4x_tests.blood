@@ -1,0 +1,56 @@
+namespace bfgalaxy
+
+test "4X diplomacy treaties, empire tech tree, upkeep, strategic AI, and replay command log" {
+    let g = Galaxy.new()
+    let a = g.add_faction("empire_a", 0, 400.0, 200.0)
+    let b = g.add_faction("empire_b", 1, 400.0, 200.0)
+    let p0 = g.add_planet("Capital A", v2(0.0, 0.0), a.index, 25.0, 10.0, [0], .None, "a")
+    let p1 = g.add_planet("Capital B", v2(40.0, 0.0), b.index, 25.0, 10.0, [0], .None, "b")
+    g.add_lane(p0, p1, 3)
+    g.register_build(BuildSpec { kind: .Ship { ship_def: 0 }, cost_credits: 100.0, cost_alloys: 40.0, build_ticks: 2 })
+    let _ = g.spawn_fleet(a.index, p0, [0], [0])
+
+    // 1. Diplomacy & Truce enforcement
+    let dip = DiplomacyMatrix.new(g)
+    assert dip.at_war(a.index, b.index)
+    assert dip.set_relation(a.index, b.index, .Truce, 10, 0)
+    assert !dip.at_war(a.index, b.index)
+    // Cannot break truce early!
+    assert !dip.set_relation(a.index, b.index, .War, 0, 5)
+    dip.step(10)
+    assert dip.relation(a.index, b.index) == Relation.Neutral
+    assert dip.set_relation(a.index, b.index, .War, 0, 10)
+    assert dip.at_war(a.index, b.index)
+
+    // 2. Strategic Empire Tech & Upkeep
+    let res = EmpireResearch.new(2)
+    let logistics = res.add_tech(EmpireTechDef {
+        name: "logistics", cost_credits: 80.0, cost_alloys: 20.0, research_ticks: 3
+        prereq: .None, economy_mult: 1.0, upkeep_mult: 0.5
+    })
+    assert res.start(mut g, a.index, logistics)
+    for _ in 0..3 { res.step() }
+    assert res.has_tech(a.index, logistics)
+    assert (res.upkeep_multiplier(a.index) - 0.5).abs() < 0.001
+
+    let credits_before = g.treasuries[0].credits
+    apply_upkeep(mut g, res, 10.0, 4.0)
+    // (1 ship * 10 + 1 garrison * 4) * 0.5 = 7.0 upkeep deducted!
+    assert (g.treasuries[0].credits - (credits_before - 7.0)).abs() < 0.01
+
+    // 3. Built-in 4X Strategic AI builds & moves fleets toward war enemy
+    let ai = GalaxyAi.new(a.index, 1)
+    let acts = ai.think(mut g, dip)
+    assert acts >= 2
+    assert g.planets[0].build_queue.len() == 1
+    assert g.fleets[0].dest_planet == .Some(p1.index)
+
+    // 4. StrategicCommandLog canonical binary encode/decode round-trip
+    let log = StrategicCommandLog.new()
+    log.push(2, .MoveFleet { faction: 0, fleet: 0, to_planet: 1 })
+    log.push(5, .QueueBuild { faction: 0, planet: 0, kind: .Ship { ship_def: 0 }, cost_credits: 100.0, cost_alloys: 40.0, build_ticks: 2 })
+    log.push(8, .LaunchInvasion { faction: 0, fleet: 0, planet: 1 })
+    let decoded = StrategicCommandLog.decode(log.encode())?
+    assert decoded.entries.len() == 3
+    assert decoded.encode() == log.encode()
+}

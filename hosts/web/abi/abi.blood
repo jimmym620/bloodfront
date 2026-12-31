@@ -510,11 +510,16 @@ pub fn order_stop(handle: u64) -> u32 {
 }
 
 /// Calls an orbital support slot for the active player faction (or faction 0 in spectator mode).
+/// Validates availability immediately so the HUD never reports a false dispatch.
 pub fn call_support(handle: u64, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
         let faction = if s.selection.player_faction == bfui.SPECTATOR { 0u32 } else { s.selection.player_faction }
         let tick = s.battle.world.tick
-        s.battle.command(tick, .CallSupport { faction, asset, slot, at: bfcore.Vec2 { x, y: z } })
+        let at = s.battle.terrain.clamp(bfcore.Vec2 { x, y: z })
+        if s.battle.theater.can_request(faction, asset, slot, at, tick).is_some() {
+            return 0u32
+        }
+        s.battle.command(tick, .CallSupport { faction, asset, slot, at })
         s.audio.trigger_ui(.UiOrder, 0.72)
         1u32
     } ?? 0

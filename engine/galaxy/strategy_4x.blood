@@ -1,0 +1,395 @@
+namespace bfgalaxy
+
+// General-purpose 4X / grand-strategy systems on top of `Galaxy`:
+// - Dynamic Diplomacy & Treaties (War / Neutral / Truce / Allied, peace cooldowns)
+// - Strategic Empire Tech Tree & Research Queues
+// - Fleet & Garrison Upkeep Economy
+// - Built-in Deterministic 4X Strategic AI (`GalaxyAi`)
+// - Canonical Binary `StrategicCommandLog` encode/decode for deterministic replays
+
+@derive(Copy, Eq, Show)
+pub enum Relation {
+    War
+    Neutral
+    Truce
+    Allied
+}
+
+@derive(Copy)
+pub struct Treaty {
+    pub relation: Relation
+    pub expires_tick: u64
+}
+
+pub struct DiplomacyMatrix {
+    pub factions: u64
+    /// Row-major `factions * factions` symmetric relation table.
+    pub table: Vec<Treaty>
+}
+
+pub fn DiplomacyMatrix.new(galaxy: Galaxy) -> DiplomacyMatrix {
+    let n = galaxy.factions.len()
+    let table: Vec<Treaty> = Vec.with_capacity(n * n)
+    for a in 0..n {
+        for b in 0..n {
+            let rel = if a == b {
+                Relation.Allied
+            } else if galaxy.hostile(a.to_u32(), b.to_u32()) {
+                Relation.War
+            } else {
+                Relation.Allied
+            }
+            table.push(Treaty { relation: rel, expires_tick: 0 })
+        }
+    }
+    DiplomacyMatrix { factions: n, table }
+}
+
+pub fn DiplomacyMatrix.relation(d: DiplomacyMatrix, a: u32, b: u32) -> Relation {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= d.factions || bi >= d.factions { return .Neutral }
+    d.table[ai * d.factions + bi].relation
+}
+
+pub fn DiplomacyMatrix.at_war(d: DiplomacyMatrix, a: u32, b: u32) -> bool {
+    d.relation(a, b) == Relation.War
+}
+
+/// Sets a symmetric treaty between factions `a` and `b`. Respects active `Truce` expiry
+/// when trying to declare `War` early.
+pub fn DiplomacyMatrix.set_relation(
+    mut d: DiplomacyMatrix,
+    a: u32,
+    b: u32,
+    relation: Relation,
+    duration_ticks: u64,
+    tick: u64,
+) -> bool {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= d.factions || bi >= d.factions || ai == bi { return false }
+    let cur = d.table[ai * d.factions + bi]
+    if relation == Relation.War && cur.relation == Relation.Truce && tick < cur.expires_tick {
+        return false
+    }
+    let exp = if duration_ticks > 0 { tick + duration_ticks } else { 0u64 }
+    let treaty = Treaty { relation, expires_tick: exp }
+    d.table[ai * d.factions + bi] = treaty
+    d.table[bi * d.factions + ai] = treaty
+    true
+}
+
+/// Expires elapsed `Truce` treaties back to `Neutral`.
+pub fn DiplomacyMatrix.step(mut d: DiplomacyMatrix, tick: u64) {
+    for i in 0..d.table.len() {
+        if d.table[i].relation == Relation.Truce && d.table[i].expires_tick > 0 && tick >= d.table[i].expires_tick {
+            d.table[i] = Treaty { relation: .Neutral, expires_tick: 0 }
+        }
+    }
+}
+
+/// Empire-level 4X technology definition.
+pub struct EmpireTechDef {
+    pub name: str
+    pub cost_credits: f32
+    pub cost_alloys: f32
+    pub research_ticks: u32
+    pub prereq: Option<u32>
+    pub economy_mult: f32
+    pub upkeep_mult: f32
+}
+
+pub struct EmpireResearch {
+    pub defs: Vec<EmpireTechDef>
+    pub completed: Vec<Vec<bool>>
+    pub active: Vec<Option<u32>>
+    pub remaining: Vec<u32>
+}
+
+pub fn EmpireResearch.new(factions: u64) -> EmpireResearch {
+    let completed: Vec<Vec<bool>> = Vec.with_capacity(factions)
+    for _ in 0..factions { completed.push([]) }
+    EmpireResearch {
+        defs: []
+        completed
+        active: Vec.filled(factions, .None)
+        remaining: Vec.filled(factions, 0u32)
+    }
+}
+
+pub fn EmpireResearch.add_tech(mut r: EmpireResearch, move def: EmpireTechDef) -> u32 {
+    r.defs.push(move def)
+    for fi in 0..r.completed.len() {
+        r.completed[fi].push(false)
+    }
+    (r.defs.len() - 1).to_u32()
+}
+
+pub fn EmpireResearch.has_tech(r: EmpireResearch, faction: u32, tech: u32) -> bool {
+    let fi = faction.to_u64()
+    let ti = tech.to_u64()
+    fi < r.completed.len() && ti < r.completed[fi].len() && r.completed[fi][ti]
+}
+
+pub fn EmpireResearch.start(mut r: EmpireResearch, mut g: Galaxy, faction: u32, tech: u32) -> bool {
+    let fi = faction.to_u64()
+    let ti = tech.to_u64()
+    if fi >= r.completed.len() || ti >= r.defs.len() || fi >= g.treasuries.len() { return false }
+    if r.completed[fi][ti] || r.active[fi].is_some() { return false }
+    if r.defs[ti].prereq is .Some(pre) {
+        if !r.has_tech(faction, pre) { return false }
+    }
+    let cc = r.defs[ti].cost_credits
+    let ca = r.defs[ti].cost_alloys
+    if g.treasuries[fi].credits < cc || g.treasuries[fi].alloys < ca { return false }
+    g.treasuries[fi].credits -= cc
+    g.treasuries[fi].alloys -= ca
+    r.active[fi] = .Some(tech)
+    r.remaining[fi] = std.num.max(1u32, r.defs[ti].research_ticks)
+    true
+}
+
+pub fn EmpireResearch.step(mut r: EmpireResearch) {
+    for fi in 0..r.active.len() {
+        if r.active[fi] is .Some(ti) {
+            if r.remaining[fi] > 1 {
+                r.remaining[fi] -= 1
+            } else {
+                r.completed[fi][ti.to_u64()] = true
+                r.active[fi] = .None
+                r.remaining[fi] = 0
+            }
+        }
+    }
+}
+
+pub fn EmpireResearch.upkeep_multiplier(r: EmpireResearch, faction: u32) -> f32 {
+    let mult: f32 = 1.0
+    let fi = faction.to_u64()
+    if fi >= r.completed.len() { return mult }
+    for ti in 0..r.defs.len() {
+        if r.completed[fi][ti] { mult *= r.defs[ti].upkeep_mult }
+    }
+    mult
+}
+
+/// Deducts per-ship & per-garrison upkeep from each faction's treasury (clamped at 0).
+pub fn apply_upkeep(mut g: Galaxy, research: EmpireResearch, ship_credits: f32, garrison_credits: f32) {
+    for fi in 0..g.treasuries.len() {
+        let mult = research.upkeep_multiplier(fi.to_u32())
+        let ships: u64 = 0
+        for f in g.fleets {
+            if f.alive && f.faction == fi.to_u32() { ships += f.ships.len() }
+        }
+        let garr: u64 = 0
+        for p in g.planets {
+            if p.owner == fi.to_u32() { garr += p.garrison_units.len() }
+        }
+        let due = (ships.to_f32() * ship_credits + garr.to_f32() * garrison_credits) * mult
+        g.treasuries[fi].credits = std.f32.max(0.0, g.treasuries[fi].credits - due)
+    }
+}
+
+/// Built-in deterministic 4X strategic AI for a faction:
+/// builds fleets from `build_catalog`, dispatches idle fleets toward hostile worlds, and
+/// launches invasions once enemy orbits are clear.
+@derive(Copy)
+pub struct GalaxyAi {
+    pub faction: u32
+    pub think_interval: u64
+    pub last_think: u64
+}
+
+pub fn GalaxyAi.new(faction: u32, think_interval: u64) -> GalaxyAi {
+    GalaxyAi { faction, think_interval: std.num.max(1u64, think_interval), last_think: 0 }
+}
+
+pub fn GalaxyAi.think(mut ai: GalaxyAi, mut g: Galaxy, diplomacy: DiplomacyMatrix) -> u64 {
+    if g.tick > 0 && g.tick < ai.last_think + ai.think_interval { return 0 }
+    ai.last_think = g.tick
+    let fac = ai.faction
+    let actions: u64 = 0
+
+    // 1. Queue ship production on owned idle worlds from the build catalog.
+    if g.build_catalog.len() > 0 {
+        let spec = g.build_catalog[0]
+        for pi in 0..g.planets.len() {
+            if g.planets[pi].owner == fac && g.planets[pi].build_queue.len() == 0 {
+                if g.apply(.QueueBuild {
+                    faction: fac, planet: pi.to_u32(), kind: spec.kind
+                    cost_credits: spec.cost_credits, cost_alloys: spec.cost_alloys, build_ticks: spec.build_ticks
+                }) {
+                    actions += 1
+                    break
+                }
+            }
+        }
+    }
+
+    // 2. Command idle fleets: invade if already orbiting a clear enemy world, else advance.
+    for fi in 0..g.fleets.len() {
+        if !g.fleets[fi].alive || g.fleets[fi].faction != fac || g.fleets[fi].dest_planet.is_some() {
+            continue
+        }
+        let here = g.fleets[fi].at_planet
+        if diplomacy.at_war(fac, g.planets[here.to_u64()].owner) && g.fleets[fi].ground_forces.len() > 0 {
+            if g.apply(.LaunchInvasion { faction: fac, fleet: fi.to_u32(), planet: here }) {
+                actions += 1
+                continue
+            }
+        }
+        // Find nearest hostile planet along hyperlanes.
+        let best_p: Option<u32> = .None
+        let best_hops: u64 = 1000000
+        for pi in 0..g.planets.len() {
+            if diplomacy.at_war(fac, g.planets[pi].owner) {
+                let path = g.shortest_path(here, pi.to_u32())
+                if path.len() > 0 && path.len() < best_hops {
+                    best_hops = path.len()
+                    best_p = .Some(pi.to_u32())
+                }
+            }
+        }
+        if best_p is .Some(target) {
+            if g.apply(.MoveFleet { faction: fac, fleet: fi.to_u32(), to_planet: target }) {
+                actions += 1
+            }
+        }
+    }
+    actions
+}
+
+// ============================================================================
+// Canonical Binary Replay Log for Strategic Commands
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct StampedStrategicCommand {
+    pub tick: u64
+    pub command: StrategicCommand
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadStrategicReplay { pub at: u64 }
+
+pub struct StrategicCommandLog {
+    pub entries: Vec<StampedStrategicCommand>
+    priv cursor: u64
+}
+
+pub fn StrategicCommandLog.new() -> StrategicCommandLog { StrategicCommandLog { entries: [], cursor: 0 } }
+
+pub fn StrategicCommandLog.push(mut log: StrategicCommandLog, tick: u64, command: StrategicCommand) {
+    log.entries.push(StampedStrategicCommand { tick, command })
+    loop (i: u64 = log.entries.len() - 1) {
+        if i == log.cursor || log.entries[i - 1].tick <= tick { break }
+        log.entries.swap(i - 1, i)
+        continue(i - 1)
+    }
+}
+
+pub fn StrategicCommandLog.next_due(mut log: StrategicCommandLog, tick: u64) -> Option<StrategicCommand> {
+    if log.cursor < log.entries.len() && log.entries[log.cursor].tick <= tick {
+        log.cursor += 1
+        .Some(log.entries[log.cursor - 1].command)
+    } else {
+        .None
+    }
+}
+
+pub fn StrategicCommandLog.encode(log: StrategicCommandLog) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + log.entries.len() * 32)
+    out.push_u64_le(log.entries.len())
+    for e in log.entries {
+        out.push_u64_le(e.tick)
+        match e.command {
+            .MoveFleet { faction, fleet, to_planet } => {
+                out.push_byte(0u8)
+                out.push_u32_le(faction)
+                out.push_u32_le(fleet)
+                out.push_u32_le(to_planet)
+            },
+            .QueueBuild { faction, planet, kind, cost_credits, cost_alloys, build_ticks } => {
+                out.push_byte(1u8)
+                out.push_u32_le(faction)
+                out.push_u32_le(planet)
+                match kind {
+                    .Ship { ship_def } => { out.push_byte(0u8); out.push_u32_le(ship_def) },
+                    .GroundUnit { archetype } => { out.push_byte(1u8); out.push_u32_le(archetype) },
+                    .OrbitalStation { ship_def } => { out.push_byte(2u8); out.push_u32_le(ship_def) },
+                }
+                out.push_u32_le(cost_credits.to_bits())
+                out.push_u32_le(cost_alloys.to_bits())
+                out.push_u32_le(build_ticks)
+            },
+            .LaunchInvasion { faction, fleet, planet } => {
+                out.push_byte(2u8)
+                out.push_u32_le(faction)
+                out.push_u32_le(fleet)
+                out.push_u32_le(planet)
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct StrReader { at: u64 }
+
+priv fn StrReader.u8(mut r: StrReader, b: [u8]) -> u8 fails { BadStrategicReplay } {
+    if r.at + 1 > b.len() { fail BadStrategicReplay { at: r.at } }
+    r.at += 1
+    b[r.at - 1]
+}
+priv fn StrReader.u32(mut r: StrReader, b: [u8]) -> u32 fails { BadStrategicReplay } {
+    if r.at + 4 > b.len() { fail BadStrategicReplay { at: r.at } }
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4)
+}
+priv fn StrReader.u64(mut r: StrReader, b: [u8]) -> u64 fails { BadStrategicReplay } {
+    if r.at + 8 > b.len() { fail BadStrategicReplay { at: r.at } }
+    r.at += 8
+    std.bytes.load_u64_le(b, r.at - 8)
+}
+
+pub fn StrategicCommandLog.decode(bytes: [u8]) -> StrategicCommandLog fails { BadStrategicReplay } {
+    let r = StrReader { at: 0 }
+    let count = r.u64(bytes)?
+    let log = StrategicCommandLog.new()
+    let last_tick: u64 = 0
+    for _ in 0..count {
+        let tick = r.u64(bytes)?
+        if tick < last_tick { fail BadStrategicReplay { at: r.at } }
+        last_tick = tick
+        let tag = r.u8(bytes)?
+        let cmd = if tag == 0u8 {
+            StrategicCommand.MoveFleet { faction: r.u32(bytes)?, fleet: r.u32(bytes)?, to_planet: r.u32(bytes)? }
+        } else if tag == 1u8 {
+            let faction = r.u32(bytes)?
+            let planet = r.u32(bytes)?
+            let ktag = r.u8(bytes)?
+            let id = r.u32(bytes)?
+            let kind = if ktag == 0u8 {
+                BuildKind.Ship { ship_def: id }
+            } else if ktag == 1u8 {
+                BuildKind.GroundUnit { archetype: id }
+            } else if ktag == 2u8 {
+                BuildKind.OrbitalStation { ship_def: id }
+            } else {
+                fail BadStrategicReplay { at: r.at - 5 }
+            }
+            let cc = std.f32.from_bits(r.u32(bytes)?)
+            let ca = std.f32.from_bits(r.u32(bytes)?)
+            let bt = r.u32(bytes)?
+            StrategicCommand.QueueBuild { faction, planet, kind, cost_credits: cc, cost_alloys: ca, build_ticks: bt }
+        } else if tag == 2u8 {
+            StrategicCommand.LaunchInvasion { faction: r.u32(bytes)?, fleet: r.u32(bytes)?, planet: r.u32(bytes)? }
+        } else {
+            fail BadStrategicReplay { at: r.at - 1 }
+        }
+        log.entries.push(StampedStrategicCommand { tick, command: cmd })
+    }
+    if r.at != bytes.len() { fail BadStrategicReplay { at: r.at } }
+    log
+}

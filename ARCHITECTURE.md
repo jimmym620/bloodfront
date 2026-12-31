@@ -4,7 +4,7 @@
 
 1. **Deterministic Simulation First**: Simulation state advances exclusively through `Battle.step()` consuming the tick-stamped command log, with fixed timestep (`dt`), a seeded deterministic RNG, and zero OS/GPU/wall-clock side effects (enforced by Blood’s `needs { ... }` effect system and `caps: []` on every engine package).
 2. **Coupled Multi-Theater Layers**: Support Ground Tactical (now), Orbital/Space Tactical (Phase 5), and Strategic Galaxy (Phase 5) on one shared ECS/replay/render core—without trying to simulate a 1:1 solar-system-to-foxhole coordinate space.
-3. **One Shader Model (WGSL)**: Keep rendering contracts in pure Blood (building on `pkg/gpu` patterns) and share a single WGSL 3D shader set across WebGPU (browser) and `wgpu-native` (native headless/windowed).
+3. **Canonical WGSL + Deterministic Diagnostic AOV Host**: Real-time 3D rendering uses the single WGSL PBR shader suite (`engine/render/shaders/tactical.wgsl` + `postfx.wgsl`) in `hosts/web` (WebGPU). For driver-independent headless CI, golden diffs, and exact pixel picking (`--aov`, `--pick`), `hosts/native` runs a pure-Blood deterministic software AOV rasterizer against the same `bfrender.RenderState` frame buffers (zero GPU driver variance across machines).
 4. **Agent-Native Verification**: Treat headless simulation metrics, deterministic replay hashes, AOV visual captures (`albedo`, `id`, `depth`, `los`), pixel picking, and self-describing catalogs as core engine modules, not afterthoughts.
 5. **Provider-Agnostic Agent Integration**: The Blood engine has zero LLM SDK dependencies. Agents across any provider (or T3 Code’s multi-provider router) interact via the JSON CLI, `engine-mcp`, and `SKILL.md`.
 
@@ -80,7 +80,7 @@ In Phases 1–4, `OrbitalTheater` is seeded from scenario configs. In Phase 5, `
 - **RTS Controls & Tactical HUD (`engine/ui`)**: `bfui.SelectionState` handles ray picking, screen-space box selection, control groups, and formation/drag-facing command generation (emitting standard `bfsim.Command` records). `bfui.HudSnapshot` serializes the selection card, minimap blips, and orbital ability bar as JSON.
 - **Procedural Audio (`engine/audio`)**: `bfaudio` synthesizes 11 deterministic stereo SFX clips via Blood's pure `audio` + `audio.sfx` packages and translates combat events into spatialized, equal-power-panned `AudioCue` records played by WebAudio.
 - **Web Host (`hosts/web`)**: Blood compiles to `wasm32-unknown` (`--emit cdylib`). Shared `HostSession` ABI behaviour lives in `hosts/web/abi`; each game or example adds thin `@export("bf_*")` wrappers plus `bf_create` (see `examples/skirmish_demo/web.blood`). The TypeScript WebGPU host uploads dirty terrain chunks and instance/VFX buffers, loads procedural kitbash or `.glb` static meshes, renders the data-driven HUD and radar minimap, plays WebAudio cues, and forwards RTS input into the command log.
-- **Native Host (`hosts/native`, Phase 3)**: Thin `wgpu-native` C-FFI adapter running the exact same `engine/render/shaders/tactical.wgsl` shaders for sub-second headless `--still`, `--aov`, and `--pick` CLI renders.
+- **Native Diagnostic Host (`hosts/native`, Phase 3)**: Deterministic pure-Blood software AOV rasterizer (`albedo`, `id`, `depth`, `los`) reading the exact same `bfrender.RenderState` frame buffers for sub-second, driver-independent headless `--still`, `--aov`, and `--pick` CLI checks. Visual WebGPU shader regressions are verified directly in `hosts/web`.
 
 ---
 

@@ -8,6 +8,11 @@ pub struct Rng {
 
 pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
 
+/// Exposes the raw 64-bit internal state for exact binary save/load snapshots.
+pub fn Rng.raw_state(r: Rng) -> u64 { r.state }
+/// Restores an `Rng` from a previously saved `raw_state()`.
+pub fn Rng.from_raw_state(state: u64) -> Rng { Rng { state } }
+
 @overflow(wrap)
 pub fn Rng.next_u64(mut r: Rng) -> u64 {
     r.state += 0x9e37_79b9_7f4a_7c15

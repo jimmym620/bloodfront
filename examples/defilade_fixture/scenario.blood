@@ -190,11 +190,11 @@ pub fn build(seed: u64) -> bfground.Battle {
     support(90, WEST, WEST_SHIP, SLOT_POD, -14.0, -16.0, mut b)
     // East asks for a rod while it holds a third of the orbit: refused as contested.
     support(300, EAST, EAST_SHIP, SLOT_ROD, -33.0, 8.0, mut b)
-    b.command(360, .FocusTarget { unit: west_tanks[1], target: east_tanks[1] })
+    b.command(200, .FocusTarget { unit: west_tanks[1], target: east_tanks[1] })
     // One west tank backs off its crest in reverse, front still toward the enemy.
-    b.command(420, .Move { unit: west_tanks[3], to: v2(-40.0, 42.0) })
-    b.command(480, .SetFacing { unit: west_tanks[0], yaw: east_facing + 0.4 })
-    b.command(520, .Stop { unit: west_tanks[1] })
+    b.command(220, .Move { unit: west_tanks[3], to: v2(-40.0, 42.0) })
+    b.command(260, .SetFacing { unit: west_tanks[0], yaw: east_facing + 0.4 })
+    b.command(280, .Stop { unit: west_tanks[1] })
     // By now East's air defense has driven the west ship off: the same call goes through.
     support(800, EAST, EAST_SHIP, SLOT_ROD, -33.0, 8.0, mut b)
     support(804, EAST, EAST_SHIP, SLOT_POD, -20.0, 22.0, mut b)

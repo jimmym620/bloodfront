@@ -146,3 +146,43 @@
 ### Exit Gate (met)
 - `./scripts/dag.sh` verifies all 15 workspace packages across strict acyclic layers with `caps: []` on every pure engine layer.
 - `blood check`, `blood lint` (0 findings), and `blood test` (**98 / 98 tests**, including `std.Tape` property tests in `bfspace` and `bfgalaxy`, plus an end-to-end Galaxy → Space → OrbitalTheater → Ground conquest integration test with zero changes to `engine/ground`) pass cleanly.
+
+---
+
+## Phase 6 — Godot-Class WebGPU 3D Graphics Pipeline ✅
+
+**Goal:** Elevate the WebGPU 3D renderer from clean tactical low-poly to modern PBR visuals with real-time shadows, textured/hierarchical glTF 2.0 assets, HDR bloom, skybox, terrain detail normals, and visual particles.
+
+### Deliverables
+- [x] **Real-time Directional Shadow Maps**: `2048×2048` `depth32float` shadow pass (dedicated uniform-only bind group) with 3×3 PCF soft filtering cast by terrain ridges, rigid obstacles, and units.
+- [x] **Cook-Torrance GGX PBR + Skybox + Terrain Detail Splatting**: Metallic/roughness PBR shading, procedural atmospheric sky dome with sun halo & horizon haze, and multi-octave fbm terrain detail normals & crater scorch (`engine/render/shaders/tactical.wgsl`).
+- [x] **Full glTF 2.0 / `.glb` PBR, Hierarchy & Animation Loader (`hosts/web/src/gltf_pbr.ts`)**: UVs (`TEXCOORD_0`), embedded PNG/JPEG albedo textures (`GPUTexture`), node hierarchies, and keyframe TRS animation clips.
+- [x] **HDR Post-Processing (`engine/render/shaders/postfx.wgsl`)**: `rgba16float` HDR render target, bright-pass extraction, 9-tap separable Gaussian bloom for tracers/explosions/orbital beams, vignette, and ACES filmic tonemapping.
+- [x] **Client-Side Visual Particle System (`hosts/web/src/particles.ts`)**: Sparks, embers, and billowing smoke driven by battle events with zero impact on simulation determinism. Verified live in Chrome WebGPU at 144 FPS with zero validation errors.
+
+---
+
+## Phase 7 — General-Purpose RTS Engine Systems, Scale, Fog of War, Save/Load & Audio v2 ✅
+
+**Goal:** Make Bloodfront a complete general-purpose RTS/4X engine (economy, base building, capture points, tech trees, 1,000+ unit scaling, Fog of War, animated turrets, built-in AI, binary save/load, and rich mixed audio).
+
+### Deliverables
+- [x] **General-Purpose RTS Economy, Buildings, Territory & Tech Trees (`engine/sim/rts.blood`)**: Caller-defined arbitrary resources, harvestable `ResourceNode`s, contestable `CapturePoint`s with Victory Points, buildable `StructureDef`s with production queues/supply caps/rally points, and stackable `TechDef` modifiers.
+- [x] **Uniform Spatial Hash Grid (`engine/ground/spatial.blood`)**: `O(1)` neighborhood queries replacing `O(n²)` separation, verified at 240+ live units.
+- [x] **Independent Turret Yaw, Recoil, Stances, Veterancy & Suppression (`engine/sim/world.blood`, `engine/ground/battle.blood`)**: Separate `turret_yaw` & decaying `recoil`, `Aggressive`/`Defensive`/`HoldFire` stances, XP veterancy ranks, and cover-mitigated suppression.
+- [x] **Fog of War & Shared Vision (`engine/ground/vision.blood`)**: Per-alliance `Unexplored`/`Explored`/`Visible` map with allied spotter requirement for indirect arcing fire.
+- [x] **Built-in Deterministic RTS Skirmish AI (`engine/ground/ai.blood`)**: Generic pure-Blood AI researching tech, training units, capturing points, retreating damaged units, and launching attack waves.
+- [x] **Full Binary Save / Load Snapshots (`engine/ground/snapshot.blood`)**: `Battle.save_snapshot()` / `Battle.load_snapshot()` verified with exact `state_hash()` equality and deterministic continuation tests.
+- [x] **Audio Engine v2 (`hosts/web/src/audio.ts`)**: Master/SFX/UI/Ambient mix buses, dynamics limiter, distance lowpass filter, procedural outdoor battlefield reverb send, and voice cap limiting.
+
+---
+
+## Phase 8 — 4X Grand-Strategy Systems, Replay Logs & Deterministic Lockstep Netcode ✅
+
+**Goal:** Flesh out general-purpose 4X strategic systems (diplomacy, empire tech, upkeep, built-in 4X AI, canonical replay logs for all theaters), remediate all Opus audit findings, and ship deterministic lockstep multiplayer transport.
+
+### Deliverables
+- [x] **4X Diplomacy, Empire Tech, Upkeep & Built-in Strategic AI (`engine/galaxy/strategy_4x.blood`)**: Symmetric `DiplomacyMatrix` (`War`/`Neutral`/`Truce`/`Allied` with enforced truce durations), `EmpireResearch` tech tree, fleet/garrison upkeep economy, and deterministic `GalaxyAi`.
+- [x] **Canonical Replay Logs for All Theaters (`engine/space/log.blood`, `engine/galaxy/strategy_4x.blood`)**: Binary `SpaceCommandLog` and `StrategicCommandLog` encode/decode round-trip parity.
+- [x] **Deterministic Lockstep Multiplayer Transport (`tools/net/lockstep-relay.ts`, `hosts/web/src/net.ts`)**: Turn-buffered WebSocket lockstep room relay exchanging ordered commands per turn with live `state_hash()` desync detection.
+- [x] **Full Audit Hardening & CI**: Fixed all 17 Opus P0 findings across MCP stdio queueing, WS bridge localhost/origin/token security, hot-reload WASM + relay, DAG top-level `caps: []` parsing, shared coarse flow-field bucketing, obstacle goal snapping, target acquisition, safe separation, complete `state_hash`, galaxy fleet ownership/pricing/garrisons, and space weapon range/hangar reserves/generational theater sync, plus `.github/workflows/ci.yml`.

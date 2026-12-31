@@ -115,13 +115,140 @@ export function decideHeuristic(
   };
 }
 
-if (import.meta.main) {
-  const input = await new Response(Bun.stdin.stream()).text();
-  if (!input.trim()) {
-    console.error('usage: echo "<HudSnapshot JSON>" | bun tools/ai-commander/commander.ts');
-    process.exit(2);
+export interface MapBounds {
+  originX: number;
+  originZ: number;
+  worldWidth: number;
+  worldDepth: number;
+}
+
+const DEFAULT_BOUNDS: MapBounds = { originX: -63, originZ: -63, worldWidth: 126, worldDepth: 126 };
+
+export async function decideWithOptionalLlm(
+  snap: HudSnapshot,
+  bounds: MapBounds = DEFAULT_BOUNDS,
+): Promise<CommanderDecision> {
+  const url = process.env.AI_COMMANDER_URL;
+  const model = process.env.AI_COMMANDER_MODEL;
+  if (!url || !model) {
+    return decideHeuristic(snap, bounds.originX, bounds.originZ, bounds.worldWidth, bounds.worldDepth);
   }
-  const snap = JSON.parse(input) as HudSnapshot;
-  const decision = decideHeuristic(snap);
-  console.log(JSON.stringify(decision));
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (process.env.AI_COMMANDER_API_KEY) {
+      headers.Authorization = `Bearer ${process.env.AI_COMMANDER_API_KEY}`;
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a tactical RTS commander. Return JSON with fields: command ("AttackMove"|"Move"|"CallSupport"|"Hold"), x, z, asset, slot, reason.',
+          },
+          { role: 'user', content: JSON.stringify({ bounds, snap }) },
+        ],
+      }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const body = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    const text = body.choices?.[0]?.message?.content;
+    if (text) {
+      const parsed = JSON.parse(text) as CommanderDecision;
+      if (parsed && typeof parsed.command === 'string') return parsed;
+    }
+  } catch (err) {
+    console.error(`[ai-commander] LLM call failed, falling back to heuristic: ${String(err)}`);
+  }
+  return decideHeuristic(snap, bounds.originX, bounds.originZ, bounds.worldWidth, bounds.worldDepth);
+}
+
+function parseBoundsArg(raw: string | undefined): MapBounds {
+  if (!raw) return DEFAULT_BOUNDS;
+  const parts = raw.split(',').map(Number);
+  if (parts.length === 4 && parts.every(Number.isFinite)) {
+    return { originX: parts[0]!, originZ: parts[1]!, worldWidth: parts[2]!, worldDepth: parts[3]! };
+  }
+  return DEFAULT_BOUNDS;
+}
+
+async function runWsLoop(wsUrl: string, bounds: MapBounds, intervalMs: number): Promise<void> {
+  const ws = new WebSocket(wsUrl);
+  let seq = 0;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'hello', role: 'ai-commander' }));
+    timer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'get_state', requestId: `ai-${++seq}` }));
+      }
+    }, intervalMs);
+  };
+
+  ws.onmessage = async (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+      if (msg.type === 'reply' && typeof msg.requestId === 'string' && msg.requestId.startsWith('ai-')) {
+        const hud = msg.hud as HudSnapshot | undefined;
+        if (!hud) return;
+        const decision = await decideWithOptionalLlm(hud, bounds);
+        if (decision.command !== 'Hold' && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'send_command',
+              command: decision.command,
+              x: decision.x,
+              z: decision.z,
+              asset: decision.asset,
+              slot: decision.slot,
+            }),
+          );
+          console.log(JSON.stringify(decision));
+        }
+      }
+    } catch {
+      // ignore malformed messages
+    }
+  };
+
+  ws.onclose = () => {
+    if (timer) clearInterval(timer);
+    process.exit(0);
+  };
+}
+
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  let wsUrl = '';
+  let boundsRaw: string | undefined;
+  let intervalMs = 1500;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === '--ws' && i + 1 < argv.length) wsUrl = argv[++i]!;
+    else if (a === '--bounds' && i + 1 < argv.length) boundsRaw = argv[++i]!;
+    else if (a === '--interval-ms' && i + 1 < argv.length) intervalMs = Math.max(200, Number(argv[++i]!));
+  }
+  const bounds = parseBoundsArg(boundsRaw);
+
+  if (wsUrl) {
+    await runWsLoop(wsUrl, bounds, intervalMs);
+  } else {
+    const input = await new Response(Bun.stdin.stream()).text();
+    if (!input.trim()) {
+      console.error(
+        'usage: echo "<HudSnapshot JSON>" | bun tools/ai-commander/commander.ts [--bounds ox,oz,w,d]\n' +
+          '   or: bun tools/ai-commander/commander.ts --ws ws://127.0.0.1:7337?token=... [--interval-ms 1500]',
+      );
+      process.exit(2);
+    }
+    const snap = JSON.parse(input) as HudSnapshot;
+    const decision = await decideWithOptionalLlm(snap, bounds);
+    console.log(JSON.stringify(decision));
+  }
 }

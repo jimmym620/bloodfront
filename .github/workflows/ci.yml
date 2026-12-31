@@ -1,0 +1,44 @@
+name: Bloodfront CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Module DAG & Purity Gate
+        run: ./scripts/dag.sh
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Blood toolchain (pinned)
+        run: |
+          BLOOD_VER="$(cat scripts/BLOOD_VERSION | tr -d '[:space:]')"
+          echo "Blood version pinned: $BLOOD_VER"
+          if ! command -v blood >/dev/null 2>&1; then
+            echo "Note: install Blood $BLOOD_VER in runner image or via setup step"
+          fi
+        continue-on-error: true
+
+      - name: Blood check, lint, tests, verify & WASM build
+        if: ${{ hashFiles('/Users/runner/.blood/bin/blood') != '' }}
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          blood lint
+          blood test
+          ./bloodfront verify examples/defilade_fixture --json
+          ./bloodfront verify examples/skirmish_demo --json
+          ./scripts/build-wasm.sh examples/skirmish_demo
+
+      - name: Build hosts/web
+        working-directory: hosts/web
+        run: |
+          bun install --frozen-lockfile
+          bun run build

@@ -8,7 +8,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { parseGlbStaticMesh } from '../hosts/web/src/meshes';
+import { UNIT_VERTEX_FLOATS, parseGlbStaticMesh } from '../hosts/web/src/meshes';
 
 const GLB_MAGIC = 0x46546c67;
 const CHUNK_JSON = 0x4e4f534a;
@@ -105,7 +105,7 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
   if (errors.length === 0) {
     try {
       const geom = parseGlbStaticMesh(ab);
-      vertices = Math.floor(geom.vertices.length / 7);
+      vertices = Math.floor(geom.vertices.length / UNIT_VERTEX_FLOATS);
       triangles = Math.floor(geom.indices.length / 3);
       if (triangles > maxTris) {
         errors.push(`Triangle count ${triangles} exceeds budget ${maxTris}`);

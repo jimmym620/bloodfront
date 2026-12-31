@@ -6,8 +6,8 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 
 ## Vision
 
-- **Ground-first, multi-theater by architecture**: Deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, flow-field pathfinding, directional armor, squads, and orbital fire support) coupled to an explicit `OrbitalTheater` bridge for Space/Orbital and Strategic Galaxy campaigns.
-- **WebGPU-first + Deterministic Native Headless AOVs**: Canonical WGSL 3D shaders in `engine/render/shaders/tactical.wgsl` power the 60+ FPS browser WebGPU runtime (`hosts/web`) alongside a pure-Blood sub-15 ms deterministic 4-AOV rasterizer (`hosts/native`) for pixel-exact agent QA.
+- **General-purpose RTS & 4X foundation**: Deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, shared flow-fields, spatial hash grid, Fog of War, directional armor, independent turrets, squads, arbitrary resources/buildings/production queues/capture points/tech trees, built-in skirmish AI, binary save/load snapshots) plus optional Space/Orbital and 4X Grand-Strategy layers (diplomacy, treaties, empire tech, upkeep, strategic AI).
+- **WebGPU PBR + Deterministic Diagnostic Native AOVs**: Canonical WGSL PBR shaders (`tactical.wgsl` + `postfx.wgsl`) power the 144 FPS browser WebGPU runtime (`hosts/web`) with 2048×2048 PCF shadows, atmospheric skybox, HDR bloom + ACES tonemapping, visual particles, and glTF 2.0 PBR assets, alongside a pure-Blood deterministic software 4-AOV rasterizer (`hosts/native`) for driver-independent pixel-exact agent QA.
 - **Agent-native & provider-agnostic**: Pure fixed-tick simulation with zero hidden scene YAML/GUIDs, 200-seed balance sweeps, `std.Tape` property tests, `--set key=value` live tuning, deterministic `albedo`/`id`/`depth`/`los` captures, exact pixel picking, a self-describing JSON catalog, and `engine-mcp` (`tools/mcp`).
 - **Pure engine repo**: `bloodfront` contains only reusable engine subsystems, host adapters, agent tooling, and minimal verification fixtures (`examples/`). Actual games live in standalone repositories scaffolded with `./bloodfront new`.
 
@@ -45,20 +45,20 @@ Create a standalone external game repo:
 | Path | Package | What it holds |
 |---|---|---|
 | `engine/core` | `bfcore` | Vectors, `Mat4`, `Quat`, boxes, seeded RNG, FNV-1a hashing, generational entity handles |
-| `engine/sim` | `bfsim` | SoA `World`, caller-supplied `Registry`, `Command` log and replay encoding |
-| `engine/orbital` | `bforbital` | `OrbitalTheater`: assets, support slots, dominance, return fire |
-| `engine/ground` | `bfground` | Terrain, craters, LOS/defilade, flow fields, steering, ballistics, armor, `Battle` |
-| `engine/space` | `bfspace` | 2.5D/3D fleet combat, 4-arc directional shields, destructible hardpoints, fighters, `OrbitalTheater` sync |
-| `engine/galaxy` | `bfgalaxy` | Star-lane graph, planets, economy/production, fleets, multi-theater invasion triggers |
-| `engine/render` | `bfrender` | `VisualRegistry`, `16x16` `ChunkGrid`, `RenderState`, VFX emitters, LOS/order overlays, canonical WGSL |
+| `engine/sim` | `bfsim` | SoA `World` (turrets, stances, XP, suppression), caller-supplied `Registry`, `RtsState` (resources, buildings, capture points, tech tree), `CommandLog` |
+| `engine/orbital` | `bforbital` | `OrbitalTheater`: off-map assets, support slots, dominance, return fire |
+| `engine/ground` | `bfground` | Terrain, craters, LOS/defilade, shared flow fields, `SpatialGrid`, `VisionMap` (Fog of War), steering, ballistics, armor, `SkirmishAi`, binary `save_snapshot`/`load_snapshot`, `Battle` |
+| `engine/space` | `bfspace` | 2.5D/3D fleet combat, 4-arc directional shields, destructible hardpoints, finite hangars, `SpaceCommandLog`, `OrbitalTheater` sync |
+| `engine/galaxy` | `bfgalaxy` | Strategic 4X map graph, economy/build catalog, fleets, `DiplomacyMatrix`, `EmpireResearch`, upkeep, `GalaxyAi`, `StrategicCommandLog` |
+| `engine/render` | `bfrender` | `VisualRegistry`, `16x16` `ChunkGrid`, `RenderState`, VFX emitters, LOS/order overlays, PBR + shadow + HDR bloom WGSL |
 | `engine/ui` | `bfui` | Ray pick, box select, control groups, drag-facing command builders, JSON `HudSnapshot` |
 | `engine/audio` | `bfaudio` | 11 procedural stereo SFX clips (`pkg/audio` + `audio.sfx`) and spatial `AudioMixer` |
 | `engine/qa` | `bfqa` | Invariants, telemetry, replay verification, `--set` param overrides, golden PNG diff, `EngineCatalog` |
-| `hosts/native` | `bfnative` | Deterministic headless 3D AOV rasterizer (`albedo`/`id`/`depth`/`los`), pixel pick, entity inspect |
-| `hosts/web` | `bfweb` (`abi/`) | WebGPU + WebAudio browser runtime, procedural kitbash + glTF/GLB loader, live WS bridge |
-| `tools/cli`, `tools/mcp`, `tools/ai-commander` | `bfcli` | `bloodfront` JSON CLI, `bloodfront new` scaffolder, `engine-mcp` stdio server, optional AI commander sidecar |
-| `examples/` | `defilade_fixture`, `skirmish_demo` | Minimal engine verification & Phase 2 showcase scenarios |
+| `hosts/native` | `bfnative` | Deterministic diagnostic CPU 3D AOV rasterizer (`albedo`/`id`/`depth`/`los`), pixel pick, entity inspect |
+| `hosts/web` | `bfweb` (`abi/`) | WebGPU PBR + Shadow + Bloom runtime, glTF 2.0 PBR loader, visual particles, Audio v2 mix buses, lockstep client, authenticated WS bridge |
+| `tools/` | `bfcli` | `bloodfront` JSON CLI, `bloodfront new` scaffolder, hardened `engine-mcp` stdio server, `tools/net/lockstep-relay.ts`, optional AI commander sidecar |
+| `examples/` | `defilade_fixture`, `skirmish_demo` | Minimal engine verification & showcase scenarios |
 
 ## Status
 
-**Phases 0–5 Complete** — Full multi-theater Bloodfront engine: pure ground core (`bfcore`/`bfsim`/`bforbital`/`bfground`), 3D WebGPU/WebAudio RTS runtime (`bfrender`/`bfui`/`bfaudio`/`hosts/web`), deterministic headless AOV capture & `engine-mcp` (`bfqa`/`bfnative`/`tools/mcp`), standalone SDK packaging (`scripts/dag.sh`, `bloodfront new`, GLB validator), and space/orbital + strategic galaxy layers (`bfspace`/`bfgalaxy`) coupled directly to `OrbitalTheater` with zero ground rewrites. See [PLAN.md](PLAN.md).
+**Phases 0–8 Complete** — General-purpose 3D RTS & 4X Bloodfront engine: pure deterministic ground/RTS core (economy, buildings, capture points, tech trees, Fog of War, spatial grid, independent turrets, built-in skirmish AI, binary save/load), Godot-class WebGPU PBR/shadows/skybox/bloom/glTF 2.0 graphics & Audio v2 runtime, 4X grand-strategy layer (diplomacy, empire tech, upkeep, strategic AI), space/orbital theater, deterministic lockstep multiplayer relay, and hardened agent-native CLI/AOV/MCP tooling. See [PLAN.md](PLAN.md).

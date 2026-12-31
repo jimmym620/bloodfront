@@ -98,6 +98,46 @@ pub fn Terrain.cell_center(t: Terrain, index: u64) -> bfcore.Vec2 {
     bfcore.Vec2 { x: t.world_x(index % t.width), y: t.world_z(index / t.width) }
 }
 
+/// Returns `p` clamped to the field if its cell is walkable, or the center of the nearest
+/// walkable cell (within a 12-cell search radius). Returns `.None` only if no open cell exists nearby.
+pub fn Terrain.nearest_open(t: Terrain, p: bfcore.Vec2) -> Option<bfcore.Vec2> {
+    let clamped = t.clamp(p)
+    let c = t.cell_at(clamped)
+    if t.cost[t.index(c.0, c.1)] != 0 { return .Some(clamped) }
+    let cx = c.0.to_i64()
+    let cz = c.1.to_i64()
+    let w = t.width.to_i64()
+    let d = t.depth.to_i64()
+    for radius in 1i64..13 {
+        let best_idx: u64 = 0
+        let best_dist2: i64 = 1000000000
+        let found = false
+        for dz in (0 - radius)..(radius + 1) {
+            let z = cz + dz
+            if z >= 0 && z < d {
+                for dx in (0 - radius)..(radius + 1) {
+                    if dx.abs() == radius || dz.abs() == radius {
+                        let x = cx + dx
+                        if x >= 0 && x < w {
+                            let idx = z.to_u64() * t.width + x.to_u64()
+                            if t.cost[idx] != 0 {
+                                let d2 = dx * dx + dz * dz
+                                if !found || d2 < best_dist2 || (d2 == best_dist2 && idx < best_idx) {
+                                    found = true
+                                    best_dist2 = d2
+                                    best_idx = idx
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if found { return .Some(t.cell_center(best_idx)) }
+    }
+    .None
+}
+
 /// Bilinear ground height at world `(x, z)`; positions off the field read its edge.
 pub fn Terrain.height_at(t: Terrain, x: f32, z: f32) -> f32 {
     let gx = std.f32.clamp((x - t.origin.x) / t.cell, 0.0, (t.width - 1).to_f32())

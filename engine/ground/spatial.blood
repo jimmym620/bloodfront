@@ -1,0 +1,105 @@
+namespace bfground
+
+// Uniform 2D spatial hash grid for O(1) radius queries (separation, blast splash, target
+// proximity, capture-point presence). Deterministic insertion & query order: entities are
+// inserted in slot index order, so queries visit slots in a reproducible sequence.
+
+pub struct SpatialGrid {
+    pub origin: bfcore.Vec2
+    pub cell_size: f32
+    pub cols: u64
+    pub rows: u64
+    /// Starting offset into `entries` for each cell (`cols * rows + 1` elements).
+    pub offsets: Vec<u64>
+    /// Flat list of live entity slot indices grouped by cell.
+    pub entries: Vec<u64>
+    priv counts: Vec<u64>
+    priv cursors: Vec<u64>
+}
+
+pub fn SpatialGrid.new(terrain: Terrain, cell_size: f32) -> SpatialGrid {
+    let cs = std.f32.max(2.0, cell_size)
+    let span_x = (terrain.width - 1).to_f32() * terrain.cell
+    let span_z = (terrain.depth - 1).to_f32() * terrain.cell
+    let cols = std.num.max(1u64, (span_x / cs).ceil().to_u64() + 1)
+    let rows = std.num.max(1u64, (span_z / cs).ceil().to_u64() + 1)
+    let total = cols * rows
+    SpatialGrid {
+        origin: terrain.origin
+        cell_size: cs
+        cols
+        rows
+        offsets: Vec.filled(total + 1, 0u64)
+        entries: []
+        counts: Vec.filled(total, 0u64)
+        cursors: Vec.filled(total, 0u64)
+    }
+}
+
+priv fn SpatialGrid.coord_x(g: SpatialGrid, x: f32) -> u64 {
+    let raw = ((x - g.origin.x) / g.cell_size).floor()
+    if raw <= 0.0 { 0u64 } else { std.num.min(raw.to_u64(), g.cols - 1) }
+}
+
+priv fn SpatialGrid.coord_z(g: SpatialGrid, z: f32) -> u64 {
+    let raw = ((z - g.origin.y) / g.cell_size).floor()
+    if raw <= 0.0 { 0u64 } else { std.num.min(raw.to_u64(), g.rows - 1) }
+}
+
+/// Rebuilds the grid in O(N) counting-sort passes over all live entities in `world`.
+pub fn SpatialGrid.rebuild(mut g: SpatialGrid, world: bfsim.World) {
+    let total = g.cols * g.rows
+    for c in 0..total {
+        g.counts[c] = 0
+    }
+    let live: u64 = 0
+    for i in 0..world.capacity() {
+        if world.is_live_at(i) {
+            let cell = g.coord_z(world.pos_z[i]) * g.cols + g.coord_x(world.pos_x[i])
+            g.counts[cell] += 1
+            live += 1
+        }
+    }
+    let acc: u64 = 0
+    for c in 0..total {
+        g.offsets[c] = acc
+        g.cursors[c] = acc
+        acc += g.counts[c]
+    }
+    g.offsets[total] = acc
+    g.entries.clear()
+    g.entries.reserve(live)
+    for _ in 0..live {
+        g.entries.push(0u64)
+    }
+    for i in 0..world.capacity() {
+        if world.is_live_at(i) {
+            let cell = g.coord_z(world.pos_z[i]) * g.cols + g.coord_x(world.pos_x[i])
+            let dst = g.cursors[cell]
+            g.entries[dst] = i
+            g.cursors[cell] = dst + 1
+        }
+    }
+}
+
+/// Appends every live entity slot index whose spatial cell overlaps the square
+/// `[center.x - radius, center.x + radius] x [center.y - radius, center.y + radius]`.
+pub fn SpatialGrid.query_box(g: SpatialGrid, center: bfcore.Vec2, radius: f32, mut out: Vec<u64>) {
+    out.clear()
+    if !(radius >= 0.0) { return }
+    let min_x = g.coord_x(center.x - radius)
+    let max_x = g.coord_x(center.x + radius)
+    let min_z = g.coord_z(center.y - radius)
+    let max_z = g.coord_z(center.y + radius)
+    for cz in min_z..(max_z + 1) {
+        let row_base = cz * g.cols
+        for cx in min_x..(max_x + 1) {
+            let cell = row_base + cx
+            let start = g.offsets[cell]
+            let end = g.offsets[cell + 1]
+            for k in start..end {
+                out.push(g.entries[k])
+            }
+        }
+    }
+}

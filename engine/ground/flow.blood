@@ -26,8 +26,8 @@ priv fn neighbour(t: Terrain, cell: u64, n: u64) -> Option<u64> {
 
 /// Dijkstra outward from the goal cell over the 8-connected grid. Equal-cost ties resolve
 /// by cell index, so the same terrain always yields the same field.
-/// A closed cell beside open ground still gets a cost, so a unit shoved into one can walk
-/// out; no route ever passes through it.
+/// A closed goal cell leaves the field unreachable (`Battle` snaps movement goals to
+/// `Terrain.nearest_open` before requesting a field).
 pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
     let goal_cell = t.index_at(goal)
     let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)

@@ -158,10 +158,9 @@ pub fn OrbitalTheater.dominance(t: OrbitalTheater, faction: u32, tick: u64) -> f
     if total > 0.0 { own / total } else { 0.0 }
 }
 
-/// Accepts or refuses a support call. An accepted call starts the slot's cooldown and
-/// releases its payload `delay_ticks` later, even if the asset is lost in between.
-pub fn OrbitalTheater.request(
-    mut t: OrbitalTheater,
+/// Checks whether a support call would be accepted right now, without mutating state.
+pub fn OrbitalTheater.can_request(
+    t: OrbitalTheater,
     faction: u32,
     asset: u32,
     slot: u32,
@@ -180,6 +179,26 @@ pub fn OrbitalTheater.request(
     if tick < held.ready_tick { return .Some(.Cooldown) }
     let def = t.supports[held.support.index.to_u64()]
     if t.dominance(faction, tick) < def.min_dominance { return .Some(.Contested) }
+    .None
+}
+
+/// Accepts or refuses a support call. An accepted call starts the slot's cooldown and
+/// releases its payload `delay_ticks` later, even if the asset is lost in between.
+pub fn OrbitalTheater.request(
+    mut t: OrbitalTheater,
+    faction: u32,
+    asset: u32,
+    slot: u32,
+    at: bfcore.Vec2,
+    tick: u64,
+) -> Option<Refusal> {
+    if t.can_request(faction, asset, slot, at, tick) is .Some(refusal) {
+        return .Some(refusal)
+    }
+    let a = asset.to_u64()
+    let s = slot.to_u64()
+    let held = t.assets[a].slots[s]
+    let def = t.supports[held.support.index.to_u64()]
     t.assets[a].slots[s].ready_tick = tick + def.cooldown_ticks.to_u64()
     t.pending.push(Pending {
         release_tick: tick + def.delay_ticks.to_u64()
