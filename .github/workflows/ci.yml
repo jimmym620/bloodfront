@@ -21,6 +21,7 @@ jobs:
     env:
       BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
       BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
+      LLVM_VERSION: 19.1.7
     steps:
       - uses: actions/checkout@v4
 
@@ -68,15 +69,25 @@ jobs:
             --checksums ~/blood-dist/SHA256SUMS.txt
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure clang and wasm-ld
+      - name: Cache portable LLVM (clang + wasm-ld)
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-bin
+          key: llvm-${{ env.LLVM_VERSION }}-linux-x86_64-v1
+
+      - name: Install portable clang and wasm-ld (no sudo)
         run: |
-          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
-            if [ "$(id -u)" -eq 0 ]; then
-              apt-get update && apt-get install -y --no-install-recommends clang lld
-            elif command -v sudo >/dev/null 2>&1; then
-              sudo -n apt-get update && sudo -n apt-get install -y --no-install-recommends clang lld
-            fi
+          if command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
+            echo "Using system clang and wasm-ld"
+            exit 0
           fi
+          if [ ! -x "$HOME/llvm-bin/bin/clang" ] || [ ! -x "$HOME/llvm-bin/bin/wasm-ld" ]; then
+            mkdir -p "$HOME/llvm-bin"
+            url="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/LLVM-${LLVM_VERSION}-Linux-X64.tar.xz"
+            curl -fsSL --retry 3 "$url" | tar -xJ --strip-components=1 -C "$HOME/llvm-bin"
+          fi
+          echo "$HOME/llvm-bin/bin" >> "$GITHUB_PATH"
 
       - name: Check toolchain
         run: ./scripts/setup.sh
