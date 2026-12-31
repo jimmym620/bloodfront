@@ -1,6 +1,6 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** Phase 4 (Standalone SDK Packaging & External Game Scaffolding) *(Phases 0–3 Complete)*
+> **Current Phase:** Phase 5 (Space / Orbital Layer & Strategic Galaxy Map) *(Phases 0–4 Complete)*
 > **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
@@ -119,18 +119,18 @@
 
 ---
 
-## Phase 4 — Standalone SDK Packaging & External Game Scaffolding (1 week)
+## Phase 4 — Standalone SDK Packaging & External Game Scaffolding ✅
 
 **Goal:** Make Bloodfront effortless to consume from any external game repository (yours or your friend's Star Wars RTS).
 
 ### Deliverables
-- [ ] Automated DAG check script (`scripts/dag.sh`, inspired by Bloodshot) guaranteeing `engine/*` never imports `examples/*` and layer dependencies stay strictly acyclic.
-- [ ] `bloodfront new <game-name>` scaffolding a clean external RTS/4X project repo pre-wired with Bloodfront dependency, `AGENTS.md`, `SKILL.md`, starter archetype registry, sample map, and web build pipeline.
-- [ ] Asset ingestion validator (glTF/GLB scale/orientation/triangle-budget checks + procedural kitbash helpers).
-- [ ] Verified setup docs for macOS Apple Silicon, Linux x64, and Windows via WSL2 + browser WebGPU.
+- [x] Automated DAG check script (`scripts/dag.sh`) verifying strict acyclic downward layer dependencies across every workspace package, `caps: []` on all pure engine layers, and zero forbidden OS/host/tool imports inside pure engine sources.
+- [x] `./bloodfront new <dir> [--name <pkg>]` (`tools/scaffold.ts`) scaffolding a self-contained standalone external RTS/4X repository with vendored Bloodfront SDK (`vendor/bloodfront/` + `scripts/sync-engine.sh`), `AGENTS.md`, `SKILL.md`, starter archetype/map/orbital scenario, CLI/AOV runner, and `./scripts/build-web.sh` WASM/WebGPU pipeline.
+- [x] Asset ingestion validator (`./bloodfront validate-asset <file.glb> [--max-tris N] [--json]`, `scripts/validate-asset.ts`) checking GLB 2.0 header/chunks, `POSITION`/`NORMAL` attributes, triangle budget, finite bounds, and grounding/scale sanity.
+- [x] Cross-platform setup documentation (`docs/SETUP.md` + updated `README.md`) covering macOS Apple Silicon, Linux x64/arm64, Windows WSL2 + browser WebGPU, and external game scaffolding.
 
-### Exit Gate
-- A brand-new external game repository created with `bloodfront new` builds to WebGPU, passes headless QA + MCP inspection, and requires zero edits to the Bloodfront engine repo.
+### Exit Gate (met)
+- A brand-new external game created via `./bloodfront new /tmp/bf-ext-test-game` passes `blood check`, `blood test .` (85 tests), headless `sim`, headless 4-AOV `capture`, and `./scripts/build-web.sh` WASM + WebGPU build with zero edits to the Bloodfront engine repo.
 
 ---
 

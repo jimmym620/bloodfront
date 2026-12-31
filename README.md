@@ -6,41 +6,57 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 
 ## Vision
 
-- **Ground-first, multi-theater by architecture**: Start with deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, flow-field pathfinding, directional armor, squads, and orbital fire support) with a first-class `OrbitalTheater` contract that later plugs directly into live space/orbital combat and a strategic galaxy layer.
-- **WebGPU-first + Native headless**: One set of WGSL 3D shaders runs in the browser via `wasm32-unknown` + WebGPU for instant sharing/playtesting, and natively via `wgpu-native` for fast headless visual QA.
-- **Agent-native & provider-agnostic**: Pure fixed-tick simulation with zero hidden scene YAML/GUIDs, headless 1,000x battle/economy runners, `std/tape` repro shrinking, programmatic `--still` / `--aov` / `--pick` visual inspection, a structured JSON CLI, and a thin MCP server (`engine-mcp`) built for multi-provider workflows in T3 Code or any coding agent.
-- **Pure engine repo**: `bloodfront` contains only reusable engine subsystems, host adapters, agent tooling (`cli`/`mcp`/`skills`), and tiny smoke-test examples (`examples/`). Actual games live in their own external repositories and import Bloodfront as a dependency/SDK.
+- **Ground-first, multi-theater by architecture**: Deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, flow-field pathfinding, directional armor, squads, and orbital fire support) coupled to an explicit `OrbitalTheater` bridge for Space/Orbital and Strategic Galaxy campaigns.
+- **WebGPU-first + Deterministic Native Headless AOVs**: Canonical WGSL 3D shaders in `engine/render/shaders/tactical.wgsl` power the 60+ FPS browser WebGPU runtime (`hosts/web`) alongside a pure-Blood sub-15 ms deterministic 4-AOV rasterizer (`hosts/native`) for pixel-exact agent QA.
+- **Agent-native & provider-agnostic**: Pure fixed-tick simulation with zero hidden scene YAML/GUIDs, 200-seed balance sweeps, `std.Tape` property tests, `--set key=value` live tuning, deterministic `albedo`/`id`/`depth`/`los` captures, exact pixel picking, a self-describing JSON catalog, and `engine-mcp` (`tools/mcp`).
+- **Pure engine repo**: `bloodfront` contains only reusable engine subsystems, host adapters, agent tooling, and minimal verification fixtures (`examples/`). Actual games live in standalone repositories scaffolded with `./bloodfront new`.
 
 ## Documents
 
 - [PLAN.md](PLAN.md) — Phased roadmap (Phases 0–5), deliverables, and exit gates.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Module DAG, simulation & rendering architecture, `OrbitalTheater` contract, and multi-provider/T3 Code integration design.
-- [AGENTS.md](AGENTS.md) — Working rules, invariants, and multi-provider agent workflow for this repository.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Module DAG, simulation/rendering/audio architecture, `OrbitalTheater` contract, and MCP integration.
+- [docs/SETUP.md](docs/SETUP.md) — Cross-platform setup for macOS Apple Silicon, Linux x64/arm64, and Windows WSL2 + browser WebGPU.
+- [skills/bloodfront/SKILL.md](skills/bloodfront/SKILL.md) — Agent inner-loop and multi-provider T3 Code workflow.
+- [AGENTS.md](AGENTS.md) — Hard invariants and engineering rules for this repository.
 
 ## Quick Start
 
 ```sh
 ./scripts/setup.sh          # Verifies Blood 0.0.28 + wasm-ld
+./scripts/dag.sh            # Verifies strict acyclic layer DAG & engine purity
 blood check && blood lint && blood test
-./bloodfront sim examples/defilade_fixture --ticks 1200 --metrics json   # headless run: telemetry + state hash
-./bloodfront verify examples/defilade_fixture                            # replay determinism + invariants + tests
-./scripts/build-wasm.sh     # Builds the fixture to hosts/web/public/bloodfront_sim.wasm (~38 KB gzipped)
-cd hosts/web && bun install && bun run dev
+./bloodfront sim examples/skirmish_demo --ticks 1200 --metrics json
+./bloodfront verify examples/skirmish_demo
+./bloodfront capture examples/skirmish_demo --tick 120 --cam overview --out /tmp/bf-aov --json
+./bloodfront catalog
+./scripts/build-wasm.sh examples/skirmish_demo
+(cd hosts/web && bun install && bun run dev)
+```
+
+Create a standalone external game repo:
+
+```sh
+./bloodfront new ../my-rts-game
+./bloodfront validate-asset ../my-rts-game/assets/unit.glb --max-tris 12000 --json
 ```
 
 ## Layout
 
 | Path | Package | What it holds |
 |---|---|---|
-| `engine/core` | `bfcore` | Vectors, boxes, seeded RNG, FNV-1a hashing, generational entity handles |
+| `engine/core` | `bfcore` | Vectors, `Mat4`, `Quat`, boxes, seeded RNG, FNV-1a hashing, generational entity handles |
 | `engine/sim` | `bfsim` | SoA `World`, caller-supplied `Registry`, `Command` log and replay encoding |
 | `engine/orbital` | `bforbital` | `OrbitalTheater`: assets, support slots, dominance, return fire |
 | `engine/ground` | `bfground` | Terrain, craters, LOS/defilade, flow fields, steering, ballistics, armor, `Battle` |
-| `engine/qa` | `bfqa` | Invariants, telemetry, replay verification |
-| `hosts/web` | `bfweb` (`abi/`) | WebGPU host and the shared WebAssembly ABI |
-| `tools/cli` | `bfcli` | The `bloodfront` command line |
-| `examples/defilade_fixture` | `defilade_fixture` | Two-ridge test battle that exercises every engine feature |
+| `engine/render` | `bfrender` | `VisualRegistry`, `16x16` `ChunkGrid`, `RenderState`, VFX emitters, LOS/order overlays, canonical WGSL |
+| `engine/ui` | `bfui` | Ray pick, box select, control groups, drag-facing command builders, JSON `HudSnapshot` |
+| `engine/audio` | `bfaudio` | 11 procedural stereo SFX clips (`pkg/audio` + `audio.sfx`) and spatial `AudioMixer` |
+| `engine/qa` | `bfqa` | Invariants, telemetry, replay verification, `--set` param overrides, golden PNG diff, `EngineCatalog` |
+| `hosts/native` | `bfnative` | Deterministic headless 3D AOV rasterizer (`albedo`/`id`/`depth`/`los`), pixel pick, entity inspect |
+| `hosts/web` | `bfweb` (`abi/`) | WebGPU + WebAudio browser runtime, procedural kitbash + glTF/GLB loader, live WS bridge |
+| `tools/cli`, `tools/mcp` | `bfcli` | `bloodfront` JSON CLI, `bloodfront new` scaffolder, and `engine-mcp` stdio server |
+| `examples/` | `defilade_fixture`, `skirmish_demo` | Minimal engine verification & Phase 2 showcase scenarios |
 
 ## Status
 
-**Phase 1 Complete** — a generic, data-driven ground engine core: registries, command log and replays, heightfield terrain with craters, line-of-sight and hull-down defilade, flow-field movement, physical ballistics with directional armor, and an `OrbitalTheater` with strikes, drop pods and return fire. The fixture battle runs 1,200 ticks headless in about 5 ms with identical native and WASM state hashes. Up next: **Phase 2 (3D WebGPU renderer, controls and audio)**. See [PLAN.md](PLAN.md).
+**Phases 0–4 Complete** — Pure ground engine core, 3D WebGPU/WebAudio RTS runtime, deterministic headless AOV capture & `engine-mcp`, and standalone external game scaffolding (`bloodfront new`, `scripts/dag.sh`, GLB asset validator). Up next: **Phase 5 (Space/Orbital Fleet Combat & Strategic Galaxy Map)**. See [PLAN.md](PLAN.md).

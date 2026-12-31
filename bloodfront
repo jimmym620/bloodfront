@@ -7,6 +7,8 @@
 #   bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
 #   bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
 #   bloodfront catalog [query]
+#   bloodfront new <directory> [--name <pkg>]
+#   bloodfront validate-asset <file.glb> [--max-tris N] [--json]
 #
 # <target> is the directory of a game or example package whose `main` hands its scenario to
 # tools/cli (see examples/skirmish_demo/main.blood). This launcher builds that program
@@ -16,13 +18,20 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
 [ $# -ge 1 ] || usage
 command="$1"
 shift 1
+
+# Standalone tooling commands that do not need a scenario binary
+if [ "$command" = "new" ]; then
+  exec bun "$root/tools/scaffold.ts" "$@"
+elif [ "$command" = "validate-asset" ]; then
+  exec bun "$root/scripts/validate-asset.ts" "$@"
+fi
 
 # `catalog` works standalone without naming a scenario target.
 if [ "$command" = "catalog" ]; then
