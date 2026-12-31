@@ -46,7 +46,7 @@ engine/qa                     (scenario runner, telemetry, invariants, AOV/golde
 
 Ground and orbit affect each other at runtime, but the package dependency points one way: `engine/ground` imports `engine/orbital`. The theater hands the battle `Release` records (payloads arriving this tick) and the battle calls `return_fire` on the theater; `engine/orbital` knows nothing about terrain or units, so `engine/space` can drive it later without touching ground code.
 
-Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfrender`, `bfui`, `bfaudio`, `bfqa`, `bfweb` (`hosts/web/abi`), `bfcli` (`tools/cli`).
+Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfspace`, `bfgalaxy`, `bfrender`, `bfui`, `bfaudio`, `bfqa`, `bfnative` (`hosts/native`), `bfweb` (`hosts/web/abi`), `bfcli` (`tools/cli`).
 
 ---
 

@@ -1,0 +1,106 @@
+namespace bfspace
+
+// Data-driven space/orbital fleet combat primitives (capital ships, directional 4-arc
+// shields, destructible hardpoints, fighter squadrons, orbital defense stations).
+// Zero hardcoded ship or faction names: callers register everything via `SpaceRegistry`.
+
+@derive(Copy, Eq, Show)
+pub struct ShipDefId { pub index: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum ShipClass { Capital, Escort, FighterSquadron, Station }
+
+@derive(Copy, Eq, Show)
+pub enum HardpointKind {
+    TurretBattery
+    ShieldGenerator
+    EngineBank
+    HangarBay
+    OrbitalWeapon
+}
+
+/// Four-arc directional shields around a ship's hull.
+@derive(Copy, Eq, Show)
+pub enum ShieldArc { Fore, Port, Starboard, Aft }
+
+@derive(Copy)
+pub struct ShieldProfile {
+    pub fore: f32
+    pub port: f32
+    pub starboard: f32
+    pub aft: f32
+    /// Shield hitpoints regenerated per second per arc while a `ShieldGenerator` lives.
+    pub regen_per_sec: f32
+}
+
+@derive(Copy)
+pub struct HardpointDef {
+    pub kind: HardpointKind
+    pub max_health: f32
+    pub damage: f32
+    pub range: f32
+    pub cooldown_ticks: u32
+    /// True if this weapon tracks small agile `FighterSquadron` targets without penalty.
+    pub anti_fighter: bool
+    /// Optional orbital support payload this hardpoint enables on the ground theater.
+    pub support: Option<bforbital.SupportId>
+    /// Optional fighter archetype spawned by a `HangarBay` hardpoint.
+    pub launches: Option<ShipDefId>
+}
+
+pub struct ShipDef {
+    pub class: ShipClass
+    pub max_hull: f32
+    pub shields: ShieldProfile
+    pub speed: f32
+    pub turn_rate: f32
+    pub radius: f32
+    /// Weight contributed to `OrbitalTheater` dominance while alive on station.
+    pub orbital_strength: f32
+    pub hardpoints: Vec<HardpointDef>
+}
+
+pub struct SpaceRegistry {
+    pub ships: Vec<ShipDef>
+    pub ship_names: Vec<str>
+    pub factions: Vec<bfsim.FactionDef>
+    pub faction_names: Vec<str>
+}
+
+pub fn SpaceRegistry.new() -> SpaceRegistry {
+    SpaceRegistry {
+        ships: []
+        ship_names: []
+        factions: []
+        faction_names: []
+    }
+}
+
+pub fn SpaceRegistry.add_ship(mut r: SpaceRegistry, name: str, move def: ShipDef) -> ShipDefId {
+    r.ships.push(move def)
+    r.ship_names.push(name.clone())
+    ShipDefId { index: (r.ships.len() - 1).to_u32() }
+}
+
+pub fn SpaceRegistry.add_faction(mut r: SpaceRegistry, name: str, def: bfsim.FactionDef) -> bfsim.FactionId {
+    r.factions.push(def)
+    r.faction_names.push(name.clone())
+    bfsim.FactionId { index: (r.factions.len() - 1).to_u32() }
+}
+
+pub fn SpaceRegistry.hostile(r: SpaceRegistry, a: u32, b: u32) -> bool {
+    a.to_u64() < r.factions.len() && b.to_u64() < r.factions.len() && r.factions[a.to_u64()].alliance != r.factions[b.to_u64()].alliance
+}
+
+/// Classifies which shield arc faces an incoming strike travelling along `travel`.
+pub fn shield_arc_hit(ship_yaw: f32, travel: bfcore.Vec3) -> ShieldArc {
+    let incoming = bfcore.Vec2 { x: 0.0 - travel.x, y: 0.0 - travel.z }.normalized()
+    let fwd = bfcore.forward(ship_yaw)
+    let right = bfcore.Vec2 { x: fwd.y, y: 0.0 - fwd.x }
+    let f = incoming.dot(fwd)
+    let r = incoming.dot(right)
+    if f >= 0.55 { .Fore }
+    else if f <= -0.55 { .Aft }
+    else if r >= 0.0 { .Starboard }
+    else { .Port }
+}

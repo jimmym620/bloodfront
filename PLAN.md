@@ -1,6 +1,6 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** Phase 5 (Space / Orbital Layer & Strategic Galaxy Map) *(Phases 0–4 Complete)*
+> **Current Phase:** All Phases 0–5 Complete (Engine Core, WebGPU/Audio Runtime, Agent QA/MCP, SDK Packaging, Space & Galaxy Multi-Theater)
 > **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
@@ -134,11 +134,15 @@
 
 ---
 
-## Phase 5 — Space / Orbital Layer & Strategic Galaxy Map (Future — Zero Ground Rewrite)
+## Phase 5 — Space / Orbital Layer & Strategic Galaxy Map (Zero Ground Rewrite) ✅
 
 **Goal:** Complete the *Stellaris* + *Empire at War* + *Defilade* multi-theater vision.
 
 ### Deliverables
-- [ ] **`engine/space`**: 2.5D/3D fleet combat (capital ships, directional shields, destructible hardpoints, fighter squadrons, orbital defense stations) feeding directly into `OrbitalTheater` so orbital control dynamically unlocks/denies bombardments and reinforcements on the ground.
-- [ ] **`engine/galaxy`**: Star-lane graph, planets, fleet movement, economy/production, planetary invasion triggers bridging Strategic → Orbital → Ground battles.
-- [ ] *(Optional later sidecar)* **In-Game AI Commander**: External provider-agnostic sidecar translating high-level strategic/tactical intent into deterministic engine commands without touching the pure Blood core.
+- [x] **`engine/space` (`bfspace`)**: 2.5D/3D fleet combat (capital ships, escorts, 4-arc directional shields `Fore`/`Port`/`Starboard`/`Aft` with generator-gated regen, destructible hardpoints `TurretBattery`/`ShieldGenerator`/`EngineBank`/`HangarBay`/`OrbitalWeapon`, launched fighter squadrons, orbital defense stations) with bidirectional `SpaceBattle.sync_with_theater(...)` feeding directly into `bforbital.OrbitalTheater` (zero rewrites to `engine/ground`).
+- [x] **`engine/galaxy` (`bfgalaxy`)**: Star-lane hyperlane graph with Dijkstra routing, planets, faction treasuries & production queues, strategic fleet movement, and multi-theater triggers (`TheaterTrigger.SpaceBattle`, `TheaterTrigger.PlanetaryInvasion`) bridging Strategic → Space/Orbital → Ground battles end-to-end.
+- [x] **Optional External In-Game AI Commander Sidecar (`tools/ai-commander/commander.ts`)**: Provider-agnostic sidecar outside the pure Blood core translating JSON radar/HUD state into deterministic tactical commands (`AttackMove`, `Move`, `CallSupport`).
+
+### Exit Gate (met)
+- `./scripts/dag.sh` verifies all 15 workspace packages across strict acyclic layers with `caps: []` on every pure engine layer.
+- `blood check`, `blood lint` (0 findings), and `blood test` (**98 / 98 tests**, including `std.Tape` property tests in `bfspace` and `bfgalaxy`, plus an end-to-end Galaxy → Space → OrbitalTheater → Ground conquest integration test with zero changes to `engine/ground`) pass cleanly.

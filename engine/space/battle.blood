@@ -1,0 +1,469 @@
+namespace bfspace
+
+// Deterministic 2.5D/3D space/orbital fleet battle simulation and bidirectional
+// `OrbitalTheater` bridge (zero changes required inside `engine/ground`).
+
+@derive(Copy, Eq, Show)
+pub enum SpaceOrder {
+    Hold
+    Move { to: bfcore.Vec3 }
+    Attack { target: bfcore.EntityId, focus_hardpoint: Option<u32> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpaceCommand {
+    Move { ship: bfcore.EntityId, to: bfcore.Vec3 }
+    Attack { ship: bfcore.EntityId, target: bfcore.EntityId, focus_hardpoint: Option<u32> }
+    Hold { ship: bfcore.EntityId }
+}
+
+@derive(Copy)
+pub struct HardpointState {
+    pub health: f32
+    pub cooldown: u32
+}
+
+pub struct Ship {
+    pub id: bfcore.EntityId
+    pub def: u32
+    pub faction: u32
+    pub pos: bfcore.Vec3
+    pub yaw: f32
+    pub hull: f32
+    pub shield_fore: f32
+    pub shield_port: f32
+    pub shield_starboard: f32
+    pub shield_aft: f32
+    pub order: SpaceOrder
+    pub hardpoints: Vec<HardpointState>
+    /// Linked `OrbitalTheater` asset index, when synced with a ground battle.
+    pub theater_asset: Option<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpaceStats {
+    pub shots: u64
+    pub shield_absorbed: u64
+    pub hardpoints_destroyed: u64
+    pub ships_destroyed: u64
+    pub squadrons_launched: u64
+}
+
+pub struct SpaceBattle {
+    pub registry: SpaceRegistry
+    pub tick: u64
+    pub dt: f32
+    pub rng: bfcore.Rng
+    pub slots: bfcore.Slots
+    pub ships: Vec<Ship>
+    pub stats: SpaceStats
+    priv live_flags: Vec<bool>
+}
+
+pub fn SpaceBattle.new(move registry: SpaceRegistry, seed: u64, dt: f32) -> SpaceBattle {
+    SpaceBattle {
+        registry
+        tick: 0
+        dt
+        rng: bfcore.Rng.new(seed)
+        slots: bfcore.Slots.new()
+        ships: []
+        stats: SpaceStats { shots: 0, shield_absorbed: 0, hardpoints_destroyed: 0, ships_destroyed: 0, squadrons_launched: 0 }
+        live_flags: []
+    }
+}
+
+pub fn SpaceBattle.spawn(
+    mut b: SpaceBattle,
+    def_id: ShipDefId,
+    faction: bfsim.FactionId,
+    pos: bfcore.Vec3,
+    yaw: f32,
+) -> bfcore.EntityId {
+    let id = b.slots.alloc()
+    let idx = id.index.to_u64()
+    let def = b.registry.ships[def_id.index.to_u64()]
+    let hps: Vec<HardpointState> = Vec.with_capacity(def.hardpoints.len())
+    for hp in def.hardpoints {
+        hps.push(HardpointState { health: hp.max_health, cooldown: 0 })
+    }
+    let ship = Ship {
+        id
+        def: def_id.index
+        faction: faction.index
+        pos
+        yaw: bfcore.wrap_angle(yaw)
+        hull: def.max_hull
+        shield_fore: def.shields.fore
+        shield_port: def.shields.port
+        shield_starboard: def.shields.starboard
+        shield_aft: def.shields.aft
+        order: .Hold
+        hardpoints: hps
+        theater_asset: .None
+    }
+    if idx == b.ships.len() {
+        b.ships.push(move ship)
+        b.live_flags.push(true)
+    } else {
+        b.ships[idx] = move ship
+        b.live_flags[idx] = true
+    }
+    id
+}
+
+pub fn SpaceBattle.is_live_at(b: SpaceBattle, idx: u64) -> bool {
+    idx < b.live_flags.len() && b.live_flags[idx]
+}
+
+pub fn SpaceBattle.index_of(b: SpaceBattle, id: bfcore.EntityId) -> Option<u64> {
+    if b.slots.is_live(id) { .Some(id.index.to_u64()) } else { .None }
+}
+
+pub fn SpaceBattle.alive(b: SpaceBattle, faction: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.ships.len() {
+        if b.is_live_at(i) && b.ships[i].faction == faction { n += 1 }
+    }
+    n
+}
+
+pub fn SpaceBattle.apply(mut b: SpaceBattle, cmd: SpaceCommand) -> bool {
+    match cmd {
+        .Move { ship, to } => {
+            if !to.is_finite() { return false }
+            let .Some(i) = b.index_of(ship) else { return false }
+            b.ships[i].order = .Move { to }
+            true
+        },
+        .Attack { ship, target, focus_hardpoint } => {
+            let .Some(i) = b.index_of(ship) else { return false }
+            if b.index_of(target).is_none() || ship == target { return false }
+            b.ships[i].order = .Attack { target, focus_hardpoint }
+            true
+        },
+        .Hold { ship } => {
+            let .Some(i) = b.index_of(ship) else { return false }
+            b.ships[i].order = .Hold
+            true
+        },
+    }
+}
+
+priv fn has_live_hardpoint(b: SpaceBattle, ship_idx: u64, kind: HardpointKind) -> bool {
+    let def = b.registry.ships[b.ships[ship_idx].def.to_u64()]
+    for k in 0..def.hardpoints.len() {
+        if def.hardpoints[k].kind == kind && b.ships[ship_idx].hardpoints[k].health > 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn engine_factor(b: SpaceBattle, ship_idx: u64) -> f32 {
+    let def = b.registry.ships[b.ships[ship_idx].def.to_u64()]
+    let total: u32 = 0
+    let alive: u32 = 0
+    for k in 0..def.hardpoints.len() {
+        if def.hardpoints[k].kind == HardpointKind.EngineBank {
+            total += 1
+            if b.ships[ship_idx].hardpoints[k].health > 0.0 { alive += 1 }
+        }
+    }
+    if total == 0 { 1.0 } else { 0.35 + 0.65 * (alive.to_f32() / total.to_f32()) }
+}
+
+priv fn SpaceBattle.regen_shields(mut b: SpaceBattle, i: u64) {
+    let def = b.registry.ships[b.ships[i].def.to_u64()]
+    if def.shields.regen_per_sec <= 0.0 { return }
+    // If the ship has ShieldGenerator hardpoints, at least one must remain intact to recharge.
+    let has_gen_slot = false
+    for hp in def.hardpoints {
+        if hp.kind == HardpointKind.ShieldGenerator { has_gen_slot = true }
+    }
+    if has_gen_slot && !has_live_hardpoint(b, i, .ShieldGenerator) { return }
+    let gain = def.shields.regen_per_sec * b.dt
+    b.ships[i].shield_fore = std.f32.min(def.shields.fore, b.ships[i].shield_fore + gain)
+    b.ships[i].shield_port = std.f32.min(def.shields.port, b.ships[i].shield_port + gain)
+    b.ships[i].shield_starboard = std.f32.min(def.shields.starboard, b.ships[i].shield_starboard + gain)
+    b.ships[i].shield_aft = std.f32.min(def.shields.aft, b.ships[i].shield_aft + gain)
+}
+
+priv fn SpaceBattle.damage_ship(
+    mut b: SpaceBattle,
+    target_idx: u64,
+    damage: f32,
+    travel: bfcore.Vec3,
+    focus_hp: Option<u32>,
+) {
+    if !b.is_live_at(target_idx) || damage <= 0.0 { return }
+    let arc = shield_arc_hit(b.ships[target_idx].yaw, travel)
+    let rem = damage
+    match arc {
+        .Fore => {
+            let abs = std.f32.min(b.ships[target_idx].shield_fore, rem)
+            b.ships[target_idx].shield_fore -= abs
+            rem -= abs
+            if abs > 0.0 { b.stats.shield_absorbed += 1 }
+        },
+        .Port => {
+            let abs = std.f32.min(b.ships[target_idx].shield_port, rem)
+            b.ships[target_idx].shield_port -= abs
+            rem -= abs
+            if abs > 0.0 { b.stats.shield_absorbed += 1 }
+        },
+        .Starboard => {
+            let abs = std.f32.min(b.ships[target_idx].shield_starboard, rem)
+            b.ships[target_idx].shield_starboard -= abs
+            rem -= abs
+            if abs > 0.0 { b.stats.shield_absorbed += 1 }
+        },
+        .Aft => {
+            let abs = std.f32.min(b.ships[target_idx].shield_aft, rem)
+            b.ships[target_idx].shield_aft -= abs
+            rem -= abs
+            if abs > 0.0 { b.stats.shield_absorbed += 1 }
+        },
+    }
+    if rem <= 0.0 { return }
+
+    // Apply bleed-through to focused (or first live) hardpoint AND to ship hull.
+    let hp_count = b.ships[target_idx].hardpoints.len()
+    let hit_hp: Option<u64> = if focus_hp is .Some(fh) {
+        let fi = fh.to_u64()
+        if fi < hp_count && b.ships[target_idx].hardpoints[fi].health > 0.0 { .Some(fi) } else { .None }
+    } else {
+        let first: Option<u64> = .None
+        for k in 0..hp_count {
+            if b.ships[target_idx].hardpoints[k].health > 0.0 {
+                first = .Some(k)
+                break
+            }
+        }
+        first
+    }
+    if hit_hp is .Some(k) {
+        let prev = b.ships[target_idx].hardpoints[k].health
+        b.ships[target_idx].hardpoints[k].health = std.f32.max(0.0, prev - rem * 0.85)
+        if prev > 0.0 && b.ships[target_idx].hardpoints[k].health <= 0.0 {
+            b.stats.hardpoints_destroyed += 1
+        }
+    }
+
+    b.ships[target_idx].hull = std.f32.max(0.0, b.ships[target_idx].hull - rem)
+    if b.ships[target_idx].hull <= 0.0 {
+        let id = b.ships[target_idx].id
+        if b.slots.release(id) {
+            b.live_flags[target_idx] = false
+            b.stats.ships_destroyed += 1
+        }
+    }
+}
+
+priv fn SpaceBattle.find_target(b: SpaceBattle, i: u64, range: f32) -> Option<(u64, Option<u32>)> {
+    let my_fac = b.ships[i].faction
+    let my_pos = b.ships[i].pos
+    match b.ships[i].order {
+        .Attack { target, focus_hardpoint } => {
+            if b.index_of(target) is .Some(j) {
+                if b.registry.hostile(my_fac, b.ships[j].faction) && my_pos.sub(b.ships[j].pos).len() <= range {
+                    return .Some((j, focus_hardpoint))
+                }
+            }
+        },
+        .Hold | .Move { .. } => (),
+    }
+    let best: Option<u64> = .None
+    let best_d: f32 = range + 1.0
+    for j in 0..b.ships.len() {
+        if b.is_live_at(j) && b.registry.hostile(my_fac, b.ships[j].faction) {
+            let d = my_pos.sub(b.ships[j].pos).len()
+            if d <= range && d < best_d {
+                best_d = d
+                best = .Some(j)
+            }
+        }
+    }
+    if best is .Some(j) { .Some((j, .None)) } else { .None }
+}
+
+priv fn SpaceBattle.move_ship(mut b: SpaceBattle, i: u64) {
+    let def = b.registry.ships[b.ships[i].def.to_u64()]
+    if def.speed <= 0.0 || def.class == ShipClass.Station { return }
+    let goal_opt: Option<bfcore.Vec3> = match b.ships[i].order {
+        .Hold => .None,
+        .Move { to } => .Some(to),
+        .Attack { target, .. } => {
+            if b.index_of(target) is .Some(j) {
+                .Some(b.ships[j].pos)
+            } else {
+                b.ships[i].order = .Hold
+                .None
+            }
+        },
+    }
+    let .Some(goal) = goal_opt else { return }
+    let delta = goal.sub(b.ships[i].pos)
+    let dist = delta.len()
+    let stop_dist = match b.ships[i].order {
+        .Attack { .. } => std.f32.max(def.radius * 3.0, 45.0),
+        .Move { .. } | .Hold => std.f32.max(def.radius, 2.0),
+    }
+    if dist <= stop_dist {
+        if b.ships[i].order is .Move { .. } { b.ships[i].order = .Hold }
+        return
+    }
+    let ef = engine_factor(b, i)
+    let desired_yaw = bfcore.yaw_of(delta.ground())
+    b.ships[i].yaw = bfcore.turn_toward(b.ships[i].yaw, desired_yaw, def.turn_rate * ef * b.dt)
+    let step_len = std.f32.min(dist - stop_dist, def.speed * ef * b.dt)
+    let dir = delta.normalized()
+    b.ships[i].pos = b.ships[i].pos.add(dir.scale(step_len))
+}
+
+/// Advances the space fleet battle by one fixed tick.
+pub fn SpaceBattle.step(mut b: SpaceBattle) {
+    let cap = b.ships.len()
+    let pending_launches: Vec<(ShipDefId, u32, bfcore.Vec3, f32)> = []
+
+    for i in 0..cap {
+        if b.is_live_at(i) {
+            b.regen_shields(i)
+            b.move_ship(i)
+            let def_idx = b.ships[i].def.to_u64()
+            let hp_n = b.registry.ships[def_idx].hardpoints.len()
+            for k in 0..hp_n {
+                if b.ships[i].hardpoints[k].health > 0.0 {
+                    if b.ships[i].hardpoints[k].cooldown > 0 {
+                        b.ships[i].hardpoints[k].cooldown -= 1
+                    } else {
+                        let hp_def = b.registry.ships[def_idx].hardpoints[k]
+                        if hp_def.kind == HardpointKind.HangarBay {
+                            if hp_def.launches is .Some(sq_def) {
+                                // Launch fighter squadron if any enemy exists in theater.
+                                if b.find_target(i, 10000.0).is_some() {
+                                    let fwd = bfcore.forward(b.ships[i].yaw).scale(b.registry.ships[def_idx].radius + 6.0)
+                                    let spawn_p = bfcore.Vec3 {
+                                        x: b.ships[i].pos.x + fwd.x
+                                        y: b.ships[i].pos.y + 3.0
+                                        z: b.ships[i].pos.z + fwd.y
+                                    }
+                                    pending_launches.push((sq_def, b.ships[i].faction, spawn_p, b.ships[i].yaw))
+                                    b.ships[i].hardpoints[k].cooldown = std.num.max(1u32, hp_def.cooldown_ticks)
+                                }
+                            }
+                        } else if hp_def.damage > 0.0 && hp_def.range > 0.0 {
+                            if b.find_target(i, hp_def.range) is .Some(hit) {
+                                let j = hit.0
+                                let t_class = b.registry.ships[b.ships[j].def.to_u64()].class
+                                let eff = if t_class == ShipClass.FighterSquadron && !hp_def.anti_fighter { 0.35 } else { 1.0 }
+                                let travel = b.ships[j].pos.sub(b.ships[i].pos).normalized()
+                                b.damage_ship(j, hp_def.damage * eff, travel, hit.1)
+                                b.stats.shots += 1
+                                b.ships[i].hardpoints[k].cooldown = std.num.max(1u32, hp_def.cooldown_ticks)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for launch in pending_launches {
+        let _ = b.spawn(launch.0, bfsim.FactionId { index: launch.1 }, launch.2, launch.3)
+        b.stats.squadrons_launched += 1
+    }
+
+    b.tick += 1
+}
+
+pub fn SpaceBattle.run(mut b: SpaceBattle, ticks: u64) {
+    for _ in 0..ticks {
+        b.step()
+    }
+}
+
+/// Orbital dominance share (0 to 1) of `faction` based on live ships' `orbital_strength`.
+pub fn SpaceBattle.orbital_dominance(b: SpaceBattle, faction: u32) -> f32 {
+    let own: f32 = 0.0
+    let total: f32 = 0.0
+    for i in 0..b.ships.len() {
+        if b.is_live_at(i) {
+            let s = b.registry.ships[b.ships[i].def.to_u64()].orbital_strength
+            total += s
+            if b.ships[i].faction == faction { own += s }
+        }
+    }
+    if total > 0.0 { own / total } else { 0.0 }
+}
+
+/// Bidirectional bridge between a live `SpaceBattle` and a ground battle's `bforbital.OrbitalTheater`:
+/// 1. Registers any newly spawned orbital-capable ships as `OrbitalTheater` assets.
+/// 2. Syncs ground-to-orbit AA return fire damage FROM `theater` back onto ships in `SpaceBattle`.
+/// 3. Syncs ship hull / destroyed status / live `OrbitalWeapon` hardpoints FROM `SpaceBattle` into `theater`.
+pub fn SpaceBattle.sync_with_theater(mut b: SpaceBattle, mut theater: bforbital.OrbitalTheater, ground_tick: u64) {
+    for i in 0..b.ships.len() {
+        let def_idx = b.ships[i].def.to_u64()
+        let def = b.registry.ships[def_idx]
+        if def.orbital_strength <= 0.0 { continue }
+
+        if b.ships[i].theater_asset is .Some(asset_idx) {
+            let a = asset_idx.to_u64()
+            if a < theater.assets.len() {
+                if !b.is_live_at(i) {
+                    theater.assets[a].health = 0.0
+                } else {
+                    // Ground AA damage applied to theater asset feeds back to ship hull!
+                    if theater.assets[a].health < b.ships[i].hull {
+                        b.ships[i].hull = theater.assets[a].health
+                        if b.ships[i].hull <= 0.0 {
+                            let _ = b.slots.release(b.ships[i].id)
+                            b.live_flags[i] = false
+                            b.stats.ships_destroyed += 1
+                        }
+                    } else {
+                        theater.assets[a].health = b.ships[i].hull
+                    }
+                    // If the ship had OrbitalWeapon hardpoints and all were destroyed, withdraw its fire support.
+                    let had_orb_wpn = false
+                    for hp in def.hardpoints {
+                        if hp.kind == HardpointKind.OrbitalWeapon { had_orb_wpn = true }
+                    }
+                    if had_orb_wpn && !has_live_hardpoint(b, i, .OrbitalWeapon) {
+                        theater.assets[a].away_until = ground_tick + 1000000
+                    }
+                }
+            }
+        } else if b.is_live_at(i) {
+            let slots: Vec<bforbital.SupportId> = []
+            for hp in def.hardpoints {
+                if hp.support is .Some(sid) {
+                    slots.push(sid)
+                }
+            }
+            let asset_idx = theater.add_asset(b.ships[i].faction, def.max_hull, def.orbital_strength, slots)
+            theater.assets[asset_idx.to_u64()].health = b.ships[i].hull
+            b.ships[i].theater_asset = .Some(asset_idx)
+        }
+    }
+}
+
+/// Canonical deterministic state hash of the entire space battle.
+pub fn SpaceBattle.state_hash(b: SpaceBattle) -> u64 {
+    let rng = b.rng
+    let h = bfcore.mix_u64(bfcore.mix_u64(bfcore.FNV_OFFSET, b.tick), rng.next_u64())
+    for i in 0..b.ships.len() {
+        if b.is_live_at(i) {
+            let s = b.ships[i]
+            h = bfcore.mix_u64(h, s.id.raw())
+            h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, s.pos.x), s.pos.y), s.pos.z)
+            h = bfcore.mix_f32(bfcore.mix_f32(h, s.yaw), s.hull)
+            h = bfcore.mix_f32(bfcore.mix_f32(h, s.shield_fore), s.shield_port)
+            h = bfcore.mix_f32(bfcore.mix_f32(h, s.shield_starboard), s.shield_aft)
+            for hp in s.hardpoints {
+                h = bfcore.mix_f32(bfcore.mix_u64(h, hp.cooldown.to_u64()), hp.health)
+            }
+        }
+    }
+    h
+}

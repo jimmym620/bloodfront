@@ -1,0 +1,137 @@
+namespace bfgalaxy
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+
+priv fn build_space_registry(strike_id: bforbital.SupportId) -> bfspace.SpaceRegistry {
+    let r = bfspace.SpaceRegistry.new()
+    let _ = r.add_faction("republic", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("separatist", bfsim.FactionDef { alliance: 1 })
+    // 0: Capital cruiser with orbital strike hardpoint
+    let _ = r.add_ship("cruiser", bfspace.ShipDef {
+        class: .Capital
+        max_hull: 500.0
+        shields: bfspace.ShieldProfile { fore: 150.0, port: 100.0, starboard: 100.0, aft: 60.0, regen_per_sec: 6.0 }
+        speed: 9.0, turn_rate: 0.7, radius: 16.0, orbital_strength: 3.0
+        hardpoints: [
+            bfspace.HardpointDef { kind: .TurretBattery, max_health: 120.0, damage: 70.0, range: 160.0, cooldown_ticks: 18, anti_fighter: true, support: .None, launches: .None }
+            bfspace.HardpointDef { kind: .OrbitalWeapon, max_health: 100.0, damage: 0.0, range: 0.0, cooldown_ticks: 0, anti_fighter: false, support: .Some(strike_id), launches: .None }
+        ]
+    })
+    // 1: Orbital defense station
+    let _ = r.add_ship("defense_station", bfspace.ShipDef {
+        class: .Station
+        max_hull: 260.0
+        shields: bfspace.ShieldProfile { fore: 60.0, port: 60.0, starboard: 60.0, aft: 60.0, regen_per_sec: 2.0 }
+        speed: 0.0, turn_rate: 0.0, radius: 20.0, orbital_strength: 2.0
+        hardpoints: [
+            bfspace.HardpointDef { kind: .TurretBattery, max_health: 80.0, damage: 25.0, range: 140.0, cooldown_ticks: 28, anti_fighter: true, support: .None, launches: .None }
+        ]
+    })
+    r
+}
+
+priv fn build_ground_battle(move theater: bforbital.OrbitalTheater, seed: u64) -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let arm = r.add_armor("plate", bfsim.ArmorDef { front: 80.0, side: 40.0, rear: 20.0, top: 15.0 })
+    let gun = r.add_weapon("blaster", bfsim.WeaponDef {
+        trajectory: .Direct, range: 60.0, min_range: 0.0, muzzle_speed: 200.0, cooldown_ticks: 25
+        damage: 45.0, penetration: 90.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.01, orbit_damage: 0.0
+    })
+    let walker = r.add_archetype("walker", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 180.0, speed: 5.0, reverse_speed: 2.0, turn_rate: 1.5, radius: 1.5
+        hull_height: 1.0, eye_height: 2.2, size: bfcore.Vec3 { x: 3.0, y: 2.2, z: 5.0 }, sight_range: 70.0
+        armor: arm, weapon: .Some(gun)
+    })
+    let f0 = r.add_faction("republic", bfsim.FactionDef { alliance: 0 })
+    let f1 = r.add_faction("separatist", bfsim.FactionDef { alliance: 1 })
+    let terr = bfground.Terrain.flat(24, 24, 2.0, v2(-23.0, -23.0), 0.0)
+    let b = bfground.Battle.new(move r, move terr, move theater, seed, 1.0 / 30.0, bfground.Config.default())
+    let _ = b.spawn(walker, f0, v2(-14.0, 0.0), 1.57, bfsim.NO_SQUAD)
+    let _ = b.spawn(walker, f1, v2(14.0, 0.0), -1.57, bfsim.NO_SQUAD)
+    b
+}
+
+test "full multi-theater escalation: galaxy fleet transit -> space battle -> orbital theater -> ground conquest" {
+    let g = Galaxy.new()
+    let rep = g.add_faction("republic", 0, 500.0, 250.0)
+    let sep = g.add_faction("separatist", 1, 400.0, 200.0)
+
+    let p0 = g.add_planet("Core World", v2(0.0, 0.0), rep.index, 20.0, 10.0, [0], .None, "core")
+    let p1 = g.add_planet("Waypoint", v2(30.0, 10.0), rep.index, 10.0, 5.0, [], .None, "waypoint")
+    let p2 = g.add_planet("Fortress World", v2(65.0, 0.0), sep.index, 25.0, 15.0, [0, 0], .Some(1u32), "fortress")
+    g.add_lane(p0, p1, 3)
+    g.add_lane(p1, p2, 4)
+
+    // Verify shortest path & economy/production.
+    let path = g.shortest_path(p0.index, p2.index)
+    assert path.len() == 2 && path[0] == p1.index && path[1] == p2.index
+    assert g.apply(.QueueBuild { faction: rep.index, planet: p0.index, kind: .Ship { ship_def: 0 }, cost_credits: 100.0, cost_alloys: 50.0, build_ticks: 2 })
+
+    // Spawn invasion fleet at p0 with 2 cruisers + embarked ground forces and send to p2.
+    let fleet = g.spawn_fleet(rep.index, p0, [0, 0], [0, 0])
+    assert g.apply(.MoveFleet { fleet: fleet.index, to_planet: p2.index })
+    g.run(8)
+    assert g.fleets.len() == 2 // built ship spawned a new fleet at p0!
+    let triggers = g.take_triggers()
+    assert triggers.len() == 1
+    assert triggers[0] == TheaterTrigger.SpaceBattle { planet: p2.index, attacker_faction: rep.index, defender_faction: sep.index }
+
+    // Invasion blocked while hostile orbital station still holds orbit!
+    assert !g.apply(.LaunchInvasion { fleet: fleet.index, planet: p2.index })
+
+    // Escalate to live SpaceBattle + OrbitalTheater!
+    let theater = bforbital.OrbitalTheater.new()
+    let strike = theater.add_support(bforbital.SupportDef {
+        payload: .Strike { damage: 500.0, penetration: 400.0, blast_radius: 10.0, crater_radius: 6.0, crater_depth: 3.0, altitude: 250.0, fall_speed: 250.0 }
+        delay_ticks: 5, cooldown_ticks: 200, min_dominance: 0.6
+    })
+    let sb = g.spawn_space_battle(p2.index, build_space_registry(strike), 11, 1.0 / 30.0)
+    sb.sync_with_theater(mut theater, 0)
+    sb.run(220)
+    sb.sync_with_theater(mut theater, 220)
+    assert sb.alive(sep.index) == 0 && theater.dominance(rep.index, 220) == 1.0
+
+    // Resolve space victory back onto the galaxy -> orbit is now clear -> launch planetary invasion!
+    g.resolve_space_outcome(p2.index, sb)
+    assert g.planets[p2.index.to_u64()].defense_station.is_none()
+    assert g.apply(.LaunchInvasion { fleet: fleet.index, planet: p2.index })
+    let inv = g.take_triggers()
+    assert inv.len() == 1 && inv[0] == TheaterTrigger.PlanetaryInvasion { planet: p2.index, attacker_faction: rep.index, defender_faction: sep.index }
+
+    // Hand the live OrbitalTheater straight into `bfground.Battle` with ZERO ground rewrites!
+    let ground = build_ground_battle(move theater, 9)
+    // Call orbital bombardment directly on the enemy defender!
+    ground.command(0, .CallSupport { faction: rep.index, asset: 1, slot: 0, at: v2(14.0, 0.0) })
+    ground.run(90)
+    assert ground.stats.strikes == 1 && ground.stats.craters == 1 && ground.alive(sep.index) == 0
+
+    // Commit planetary conquest back onto the galaxy!
+    g.resolve_ground_outcome(p2.index, rep.index)
+    assert g.planets[p2.index.to_u64()].owner == rep.index
+}
+
+priv fn tiny_galaxy() -> Galaxy {
+    let g = Galaxy.new()
+    let f0 = g.add_faction("a", 0, 300.0, 150.0)
+    let f1 = g.add_faction("b", 1, 300.0, 150.0)
+    let p0 = g.add_planet("P0", v2(0.0, 0.0), f0.index, 10.0, 5.0, [], .None, "p0")
+    let p1 = g.add_planet("P1", v2(20.0, 0.0), f1.index, 10.0, 5.0, [], .None, "p1")
+    g.add_lane(p0, p1, 3)
+    let _ = g.spawn_fleet(f0.index, p0, [0], [0])
+    g
+}
+
+test "galaxy strategic ticks are deterministic for any tape-chosen build & move order" (seed: u64, mut t: std.Tape) {
+    let a = tiny_galaxy()
+    let b = tiny_galaxy()
+    let do_move = t.pick(2) == 1
+    if do_move {
+        let _ = a.apply(.MoveFleet { fleet: 0, to_planet: 1 })
+        let _ = b.apply(.MoveFleet { fleet: 0, to_planet: 1 })
+    }
+    let ticks = 1 + t.pick(8)
+    a.run(ticks)
+    b.run(ticks)
+    assert a.state_hash() == b.state_hash()
+}
