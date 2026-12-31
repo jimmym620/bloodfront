@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Builds a scenario to hosts/web/public/bloodfront_sim.wasm and smoke-tests its exports.
-# Usage: scripts/build-wasm.sh [package-dir]   (default: examples/defilade_fixture)
-# The package must export the bf_* ABI; see examples/defilade_fixture/web.blood.
+# Usage: scripts/build-wasm.sh [package-dir]   (default: examples/skirmish_demo)
+# The package must export the bf_* ABI; see examples/skirmish_demo/web.blood.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$root/scripts/setup.sh"
 cd "$root"
 
-target="${1:-examples/defilade_fixture}"
+target="${1:-examples/skirmish_demo}"
 out="hosts/web/public/bloodfront_sim.wasm"
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
@@ -77,6 +77,31 @@ const assert = require("node:assert/strict");
     assert.ok(heights.every(Number.isFinite));
     assert.ok(heights.some((h, i) => h !== heightsBefore[i]), "a new terrain version must change heights");
   }
+
+  // Phase 2 ABI smoke checks: chunked terrain, rich render units, HUD JSON, procedural audio.
+  const chunks = w.bf_chunk_count(a);
+  assert.ok(chunks >= 1, "chunked terrain must expose at least one chunk");
+  const infoPtr = w.blood_alloc(7 * 4, 4) >>> 0;
+  assert.equal(w.bf_chunk_info(a, 0, infoPtr, 7), 7);
+  const cinfo = new Uint32Array(w.memory.buffer, infoPtr, 7);
+  const vFloats = cinfo[5] * 9;
+  const vPtr = alloc(vFloats);
+  assert.equal(w.bf_write_chunk_vertices(a, 0, vPtr, vFloats), vFloats);
+  w.blood_free(infoPtr, 7 * 4);
+  w.blood_free(vPtr, vFloats * 4);
+
+  const hudLen = w.bf_hud_json_len(a);
+  assert.ok(hudLen > 20, "HUD JSON must be non-empty");
+  const hudPtr = w.blood_alloc(hudLen, 4) >>> 0;
+  assert.equal(w.bf_write_hud_json(a, hudPtr, hudLen), hudLen);
+  const hudJson = new TextDecoder().decode(new Uint8Array(w.memory.buffer, hudPtr, hudLen));
+  const parsed = JSON.parse(hudJson);
+  assert.equal(parsed.tick, ticks);
+  w.blood_free(hudPtr, hudLen);
+
+  assert.ok(w.bf_audio_sample_rate() >= 16000 && w.bf_audio_sfx_count() >= 1);
+  const sfxLen = w.bf_audio_sfx_len(a, 9);
+  assert.ok(sfxLen > 500, "procedural audio clip must synthesize samples");
 
   assert.equal(w.bf_destroy(a), 1);
   assert.equal(w.bf_destroy(a), 0);

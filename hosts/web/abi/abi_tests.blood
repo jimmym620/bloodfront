@@ -59,3 +59,42 @@ test "handle lifecycle, grid description and buffers" {
     assert unit_count(handle) == 0 && grid_width(handle) == 0 && cell_size(handle) == 0.0
     assert write_heights(handle, mut heights.items.slice_mut(0, 15)) == 0
 }
+
+test "phase 2 chunked terrain, rich render units, selection, hud json, and audio bank" {
+    let handle = adopt(small(12))
+    assert handle != 0
+    assert chunk_count(handle) == 1
+    let info: Vec<u32> = Vec.filled(7, 0u32)
+    assert chunk_info(handle, 0, mut info) == 7
+    assert info[4] == 1 && info[5] == 15
+    let verts: Vec<f32> = Vec.filled(15 * bfrender.TERRAIN_VERTEX_FLOATS, 0.0f32)
+    assert write_chunk_vertices(handle, 0, mut verts) == (15 * bfrender.TERRAIN_VERTEX_FLOATS).to_u32()
+    assert chunk_info(handle, 0, mut info) == 7 && info[4] == 0
+
+    // Select unit at (0, 1.5, 0) via ray pick (spectator mode so faction 1 is commandable).
+    assert set_player_faction(handle, bfui.SPECTATOR) == 1
+    let picked = pick_unit(handle, 0.0, 20.0, 0.0, 0.0, -1.0, 0.0, 0, 0)
+    assert picked != 0
+    assert order_move(handle, 1.0, 2.0, 1, 0, 0.0) == 1
+    assert control_group(handle, 1, 1, 0) == 1
+
+    let runits: Vec<f32> = Vec.filled(2 * RENDER_UNIT_STRIDE, 0.0f32)
+    assert write_render_units(handle, mut runits) == 2
+
+    let hud_len = hud_json_len(handle)
+    assert hud_len > 20
+    let hud_buf: Vec<u8> = Vec.filled(hud_len.to_u64(), 0u8)
+    assert write_hud_json(handle, mut hud_buf) == hud_len
+
+    assert audio_sample_rate() == bfaudio.SAMPLE_RATE
+    assert audio_sfx_count() == bfaudio.SFX_COUNT
+    let sfx_len = audio_sfx_len(handle, 9)
+    assert sfx_len > 1000
+    let pcm: Vec<f32> = Vec.filled(sfx_len.to_u64(), 0.0f32)
+    assert write_audio_sfx(handle, 9, mut pcm) == sfx_len
+    let cues: Vec<f32> = Vec.filled(16 * bfaudio.AUDIO_CUE_FLOATS, 0.0f32)
+    assert audio_cue_count(handle) >= 2
+    assert drain_audio_cues(handle, mut cues) >= 2
+
+    assert destroy(handle) == 1
+}

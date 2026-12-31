@@ -1,0 +1,369 @@
+// Generic procedural kitbash mesh generator + zero-dependency glTF 2.0 / GLB static mesh loader.
+// Vertex layout across all unit meshes: [px, py, pz, nx, ny, nz, partId] (7 floats = 28 bytes).
+// Normalized unit bounds: base at y = 0, top at y = 1, centered in X/Z, local +Z is forward.
+
+export interface UnitMeshGeometry {
+  vertices: Float32Array;
+  indices: Uint32Array;
+}
+
+function pushBox(
+  vertices: number[],
+  indices: number[],
+  cx: number,
+  cy: number,
+  cz: number,
+  sx: number,
+  sy: number,
+  sz: number,
+  partId: number,
+  tiltX = 0,
+): void {
+  const hx = sx * 0.5;
+  const hy = sy * 0.5;
+  const hz = sz * 0.5;
+  const cosX = Math.cos(tiltX);
+  const sinX = Math.sin(tiltX);
+
+  const rot = (x: number, y: number, z: number): [number, number, number] => {
+    if (tiltX === 0) return [x, y, z];
+    return [x, y * cosX - z * sinX, y * sinX + z * cosX];
+  };
+
+  const faces: Array<{ n: [number, number, number]; corners: Array<[number, number, number]> }> = [
+    { n: [0, 0, 1], corners: [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]] },
+    { n: [0, 0, -1], corners: [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]] },
+    { n: [1, 0, 0], corners: [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]] },
+    { n: [-1, 0, 0], corners: [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]] },
+    { n: [0, 1, 0], corners: [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]] },
+    { n: [0, -1, 0], corners: [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]] },
+  ];
+
+  for (const face of faces) {
+    const baseIndex = vertices.length / 7;
+    const rn = rot(face.n[0], face.n[1], face.n[2]);
+    for (const [px, py, pz] of face.corners) {
+      const rp = rot(px, py, pz);
+      vertices.push(cx + rp[0], cy + rp[1], cz + rp[2], rn[0], rn[1], rn[2], partId);
+    }
+    indices.push(baseIndex, baseIndex + 1, baseIndex + 2, baseIndex, baseIndex + 2, baseIndex + 3);
+  }
+}
+
+/** MeshKind 0: Armored tracked hull with side sponsons, beveled turret, and heavy direct cannon. */
+export function buildTrackedArmorMesh(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  // Track sponsons (part 3)
+  pushBox(v, idx, -0.42, 0.16, 0.0, 0.18, 0.32, 1.04, 3.0);
+  pushBox(v, idx, 0.42, 0.16, 0.0, 0.18, 0.32, 1.04, 3.0);
+  // Sloped main armored chassis (part 0)
+  pushBox(v, idx, 0.0, 0.32, -0.02, 0.72, 0.38, 0.96, 0.0);
+  // Upper turret + commander cupola (part 1)
+  pushBox(v, idx, 0.0, 0.70, -0.06, 0.56, 0.36, 0.58, 1.0);
+  pushBox(v, idx, -0.12, 0.93, -0.12, 0.18, 0.12, 0.18, 1.0);
+  // Forward cannon barrel + muzzle brake + bright glacis chevron (part 2)
+  pushBox(v, idx, 0.0, 0.72, 0.50, 0.11, 0.10, 0.74, 2.0);
+  pushBox(v, idx, 0.0, 0.72, 0.88, 0.16, 0.14, 0.12, 2.0);
+  pushBox(v, idx, 0.0, 0.52, 0.42, 0.48, 0.06, 0.14, 2.0);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/** MeshKind 1: Four-trooper tactical squad formation with helmets, armor vests, and ground chevron. */
+export function buildSquadTrooperMesh(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  const troopers: Array<[number, number, number]> = [
+    [0.0, 0.28, 1.0],
+    [-0.42, -0.22, 0.0],
+    [0.42, -0.22, 0.0],
+    [0.0, -0.45, 3.0],
+  ];
+  for (const [tx, tz, part] of troopers) {
+    // Torso & legs
+    pushBox(v, idx, tx, 0.38, tz, 0.28, 0.64, 0.24, part);
+    // Helmet
+    pushBox(v, idx, tx, 0.84, tz, 0.22, 0.24, 0.22, 1.0);
+    // Forward weapon silhouette
+    pushBox(v, idx, tx + 0.12, 0.52, tz + 0.18, 0.07, 0.07, 0.34, 2.0);
+  }
+  // Ground directional chevron
+  pushBox(v, idx, 0.0, 0.04, 0.54, 0.58, 0.06, 0.14, 2.0);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/** MeshKind 2: Indirect artillery carrier with elevated mortar/howitzer barrel. */
+export function buildArtilleryCarrierMesh(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  // Tracks (part 3)
+  pushBox(v, idx, -0.40, 0.16, 0.0, 0.16, 0.30, 0.98, 3.0);
+  pushBox(v, idx, 0.40, 0.16, 0.0, 0.16, 0.30, 0.98, 3.0);
+  // Flat carrier deck + forward cab (part 0)
+  pushBox(v, idx, 0.0, 0.30, 0.0, 0.72, 0.32, 0.92, 0.0);
+  pushBox(v, idx, 0.0, 0.54, 0.24, 0.62, 0.22, 0.34, 1.0);
+  // Rear breech cradle (part 1)
+  pushBox(v, idx, 0.0, 0.58, -0.18, 0.44, 0.28, 0.40, 1.0);
+  // Steeply elevated indirect-fire barrel (part 2)
+  pushBox(v, idx, 0.0, 0.86, 0.06, 0.15, 0.15, 0.84, 2.0, -0.78);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/** MeshKind 3: Orbital defense / radar emplacement with heavy bastion base and skyward array. */
+export function buildEmplacementMesh(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  // Heavy cruciform foundation (part 3)
+  pushBox(v, idx, 0.0, 0.14, 0.0, 1.02, 0.28, 0.64, 3.0);
+  pushBox(v, idx, 0.0, 0.14, 0.0, 0.64, 0.28, 1.02, 3.0);
+  // Armored turret pedestal (part 0)
+  pushBox(v, idx, 0.0, 0.42, 0.0, 0.68, 0.34, 0.68, 0.0);
+  // Rotating emitter yoke (part 1)
+  pushBox(v, idx, -0.24, 0.68, 0.0, 0.12, 0.30, 0.28, 1.0);
+  pushBox(v, idx, 0.24, 0.68, 0.0, 0.12, 0.30, 0.28, 1.0);
+  // Skyward glowing ion dish / twin emitter core (part 2)
+  pushBox(v, idx, 0.0, 0.82, 0.0, 0.42, 0.14, 0.42, 2.0, -0.25);
+  pushBox(v, idx, 0.0, 0.96, -0.04, 0.14, 0.26, 0.14, 2.0, -0.25);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/** MeshKind 4: Fast low-profile recon scout hull with wheel pods and twin autocannon mast. */
+export function buildScoutVehicleMesh(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  // 4 armored wheel pods (part 3)
+  for (const sx of [-0.42, 0.42]) {
+    for (const sz of [-0.32, 0.32]) {
+      pushBox(v, idx, sx, 0.18, sz, 0.16, 0.36, 0.28, 3.0);
+    }
+  }
+  // Low sleek wedge chassis (part 0)
+  pushBox(v, idx, 0.0, 0.36, 0.0, 0.72, 0.34, 0.96, 0.0);
+  // Compact sensor turret (part 1)
+  pushBox(v, idx, 0.0, 0.66, -0.06, 0.42, 0.28, 0.46, 1.0);
+  // Twin light autocannons + sensor bar (part 2)
+  pushBox(v, idx, -0.10, 0.68, 0.36, 0.07, 0.07, 0.56, 2.0);
+  pushBox(v, idx, 0.10, 0.68, 0.36, 0.07, 0.07, 0.56, 2.0);
+  pushBox(v, idx, 0.0, 0.86, -0.10, 0.30, 0.08, 0.12, 2.0);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/** Unit cube centered at origin with unit side length (for rigid obstacle boxes). */
+export function buildUnitCubeMesh(): { vertices: Float32Array; indices: Uint16Array } {
+  const v: number[] = [];
+  const idx: number[] = [];
+  const faces: Array<{ n: [number, number, number]; corners: Array<[number, number, number]> }> = [
+    { n: [0, 0, 1], corners: [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]] },
+    { n: [0, 0, -1], corners: [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]] },
+    { n: [1, 0, 0], corners: [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]] },
+    { n: [-1, 0, 0], corners: [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]] },
+    { n: [0, 1, 0], corners: [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]] },
+    { n: [0, -1, 0], corners: [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]] },
+  ];
+  for (const f of faces) {
+    const base = v.length / 6;
+    for (const [px, py, pz] of f.corners) {
+      v.push(px, py, pz, f.n[0], f.n[1], f.n[2]);
+    }
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+  return { vertices: new Float32Array(v), indices: new Uint16Array(idx) };
+}
+
+// ============================================================================
+// Zero-Dependency glTF 2.0 / GLB Static Mesh Loader
+// ============================================================================
+
+interface GltfAccessor {
+  bufferView?: number;
+  byteOffset?: number;
+  componentType: number;
+  count: number;
+  type: string;
+}
+
+interface GltfBufferView {
+  buffer: number;
+  byteOffset?: number;
+  byteLength: number;
+  byteStride?: number;
+}
+
+interface GltfPrimitive {
+  attributes: { POSITION?: number; NORMAL?: number };
+  indices?: number;
+  mode?: number;
+}
+
+interface GltfDocument {
+  accessors?: GltfAccessor[];
+  bufferViews?: GltfBufferView[];
+  meshes?: Array<{ primitives?: GltfPrimitive[] }>;
+}
+
+const GLB_MAGIC = 0x46546c67; // "glTF"
+const CHUNK_JSON = 0x4e4f534a;
+const CHUNK_BIN = 0x004e4942;
+
+function readVec3Accessor(
+  doc: GltfDocument,
+  bin: DataView,
+  accessorIndex: number,
+): Float32Array {
+  const acc = doc.accessors?.[accessorIndex];
+  if (!acc || acc.bufferView === undefined) {
+    throw new Error(`glTF accessor ${accessorIndex} has no bufferView.`);
+  }
+  const bv = doc.bufferViews?.[acc.bufferView];
+  if (!bv) throw new Error(`glTF missing bufferView ${acc.bufferView}.`);
+  const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const stride = bv.byteStride ?? 12;
+  const out = new Float32Array(acc.count * 3);
+  for (let i = 0; i < acc.count; i++) {
+    const off = base + i * stride;
+    out[i * 3] = bin.getFloat32(off, true);
+    out[i * 3 + 1] = bin.getFloat32(off + 4, true);
+    out[i * 3 + 2] = bin.getFloat32(off + 8, true);
+  }
+  return out;
+}
+
+function readIndexAccessor(
+  doc: GltfDocument,
+  bin: DataView,
+  accessorIndex: number,
+): Uint32Array {
+  const acc = doc.accessors?.[accessorIndex];
+  if (!acc || acc.bufferView === undefined) {
+    throw new Error(`glTF index accessor ${accessorIndex} has no bufferView.`);
+  }
+  const bv = doc.bufferViews?.[acc.bufferView];
+  if (!bv) throw new Error(`glTF missing bufferView ${acc.bufferView}.`);
+  const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const out = new Uint32Array(acc.count);
+  for (let i = 0; i < acc.count; i++) {
+    if (acc.componentType === 5121) {
+      out[i] = bin.getUint8(base + i);
+    } else if (acc.componentType === 5123) {
+      out[i] = bin.getUint16(base + i * 2, true);
+    } else if (acc.componentType === 5125) {
+      out[i] = bin.getUint32(base + i * 4, true);
+    } else {
+      throw new Error(`Unsupported glTF index componentType ${acc.componentType}.`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses a binary glTF 2.0 (`.glb`) static mesh into Bloodfront's normalized
+ * `[px, py, pz, nx, ny, nz, partId]` layout (base at y = 0, unit bounding size).
+ */
+export function parseGlbStaticMesh(arrayBuffer: ArrayBuffer): UnitMeshGeometry {
+  const dv = new DataView(arrayBuffer);
+  if (dv.byteLength < 20 || dv.getUint32(0, true) !== GLB_MAGIC) {
+    throw new Error('Not a valid GLB 2.0 binary file (invalid magic header).');
+  }
+  const version = dv.getUint32(4, true);
+  if (version !== 2) {
+    throw new Error(`Unsupported GLB version ${version} (expected 2).`);
+  }
+
+  let jsonDoc: GltfDocument | null = null;
+  let binView: DataView | null = null;
+  let offset = 12;
+  while (offset + 8 <= dv.byteLength) {
+    const chunkLen = dv.getUint32(offset, true);
+    const chunkType = dv.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (dataStart + chunkLen > dv.byteLength) break;
+    if (chunkType === CHUNK_JSON) {
+      const text = new TextDecoder().decode(new Uint8Array(arrayBuffer, dataStart, chunkLen));
+      jsonDoc = JSON.parse(text) as GltfDocument;
+    } else if (chunkType === CHUNK_BIN) {
+      binView = new DataView(arrayBuffer, dataStart, chunkLen);
+    }
+    offset = dataStart + chunkLen;
+  }
+
+  if (!jsonDoc || !binView || !jsonDoc.meshes || jsonDoc.meshes.length === 0) {
+    throw new Error('GLB file contains no mesh data.');
+  }
+
+  const rawVerts: number[] = [];
+  const rawIndices: number[] = [];
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+
+  let primCount = 0;
+  for (const mesh of jsonDoc.meshes) {
+    for (const prim of mesh.primitives ?? []) {
+      if (prim.attributes.POSITION === undefined) continue;
+      if (prim.mode !== undefined && prim.mode !== 4) continue; // TRIANGLES only
+      const pos = readVec3Accessor(jsonDoc, binView, prim.attributes.POSITION);
+      const norm =
+        prim.attributes.NORMAL !== undefined
+          ? readVec3Accessor(jsonDoc, binView, prim.attributes.NORMAL)
+          : null;
+      const vCount = pos.length / 3;
+      const baseVertex = rawVerts.length / 7;
+      const partId = primCount % 3;
+      primCount++;
+
+      for (let i = 0; i < vCount; i++) {
+        const px = pos[i * 3]!;
+        const py = pos[i * 3 + 1]!;
+        const pz = pos[i * 3 + 2]!;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+        const nx = norm ? norm[i * 3]! : 0;
+        const ny = norm ? norm[i * 3 + 1]! : 1;
+        const nz = norm ? norm[i * 3 + 2]! : 0;
+        rawVerts.push(px, py, pz, nx, ny, nz, partId);
+      }
+
+      if (prim.indices !== undefined) {
+        const idx = readIndexAccessor(jsonDoc, binView, prim.indices);
+        for (let i = 0; i < idx.length; i++) {
+          rawIndices.push(baseVertex + idx[i]!);
+        }
+      } else {
+        for (let i = 0; i < vCount; i++) {
+          rawIndices.push(baseVertex + i);
+        }
+      }
+    }
+  }
+
+  if (rawVerts.length === 0 || rawIndices.length === 0) {
+    throw new Error('GLB file contained no triangle primitives.');
+  }
+
+  // Normalize so model sits on y = 0, centered in X/Z, within unit bounding box.
+  const cx = (minX + maxX) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const sx = Math.max(maxX - minX, 1e-4);
+  const sy = Math.max(maxY - minY, 1e-4);
+  const sz = Math.max(maxZ - minZ, 1e-4);
+
+  const vertices = new Float32Array(rawVerts.length);
+  for (let i = 0; i < rawVerts.length; i += 7) {
+    vertices[i] = (rawVerts[i]! - cx) / sx;
+    vertices[i + 1] = (rawVerts[i + 1]! - minY) / sy;
+    vertices[i + 2] = (rawVerts[i + 2]! - cz) / sz;
+    vertices[i + 3] = rawVerts[i + 3]!;
+    vertices[i + 4] = rawVerts[i + 4]!;
+    vertices[i + 5] = rawVerts[i + 5]!;
+    vertices[i + 6] = rawVerts[i + 6]!;
+  }
+
+  return { vertices, indices: new Uint32Array(rawIndices) };
+}

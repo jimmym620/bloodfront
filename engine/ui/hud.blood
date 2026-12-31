@@ -1,0 +1,268 @@
+namespace bfui
+
+// Data-driven tactical HUD snapshot (selection card, minimap/radar blips, orbital/ability bar).
+// Serialized as JSON via `@derive(std.Json)` so web/native/MCP hosts stay thin and generic.
+
+pub struct AbilityMeta {
+    pub asset: u32
+    pub slot: u32
+    pub label: str
+    pub hotkey: str
+}
+
+@derive(std.Json)
+pub struct SelectedUnitCard {
+    pub entity_raw: u64
+    pub archetype: str
+    pub faction: str
+    pub faction_index: u32
+    pub health: f64
+    pub max_health: f64
+    pub armor_front: f64
+    pub armor_side: f64
+    pub armor_rear: f64
+    pub armor_top: f64
+    pub weapon: str
+    pub cooldown_remaining: u32
+    pub cooldown_total: u32
+    pub order: str
+    pub cover_pct: u32
+    pub on_foot: bool
+}
+
+@derive(std.Json)
+pub struct AbilitySlotHud {
+    pub asset: u32
+    pub slot: u32
+    pub label: str
+    pub hotkey: str
+    pub payload_kind: str
+    pub ready: bool
+    pub cooldown_remaining: u64
+    pub cooldown_total: u32
+    pub min_dominance: f64
+    pub dominance_ok: bool
+    pub asset_status: str
+    pub asset_health: f64
+    pub asset_max_health: f64
+}
+
+@derive(std.Json)
+pub struct FactionHud {
+    pub index: u32
+    pub name: str
+    pub alive: u64
+    pub orbital_dominance: f64
+}
+
+@derive(Copy, std.Json)
+pub struct MinimapBlip {
+    pub nx: f64
+    pub nz: f64
+    pub faction: u32
+    pub selected: bool
+    pub on_foot: bool
+}
+
+@derive(std.Json)
+pub struct HudSnapshot {
+    pub tick: u64
+    pub player_faction: u32
+    pub selected_count: u64
+    pub primary: Option<SelectedUnitCard>
+    pub factions: Vec<FactionHud>
+    pub abilities: Vec<AbilitySlotHud>
+    pub blips: Vec<MinimapBlip>
+    pub control_groups: Vec<u32>
+}
+
+priv fn order_label(o: bfsim.Order) -> str {
+    match o {
+        .Idle => "HOLD",
+        .Move { .. } => "MOVE",
+        .AttackMove { .. } => "ATTACK-MOVE",
+        .Focus { .. } => "ENGAGE",
+        .Face { .. } => "FACE",
+    }
+}
+
+priv fn find_meta(metas: [AbilityMeta], asset: u32, slot: u32) -> Option<u64> {
+    for i in 0..metas.len() {
+        if metas[i].asset == asset && metas[i].slot == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn slot_selected(slots: [u64], slot: u64) -> bool {
+    for s in slots {
+        if s == slot { return true }
+    }
+    false
+}
+
+/// Builds a complete tactical HUD snapshot for the current battle & selection state.
+pub fn build_hud_snapshot(
+    battle: bfground.Battle,
+    selection: SelectionState,
+    ability_metas: [AbilityMeta],
+) -> HudSnapshot {
+    let tick = battle.world.tick
+    let sel_slots = selection.selected_slots(battle.world)
+
+    // Primary selection card.
+    let primary: Option<SelectedUnitCard> = if sel_slots.len() > 0 {
+        let i = sel_slots[0]
+        let arch_idx = battle.world.archetype[i]
+        let fac_idx = battle.world.faction[i]
+        let def = battle.registry.archetype(arch_idx)
+        let arm = battle.registry.armor(def.armor)
+        let weapon_name = if def.weapon is .Some(wid) {
+            battle.registry.weapon_names[wid.index.to_u64()].clone()
+        } else {
+            "none"
+        }
+        let cd_total: u32 = if def.weapon is .Some(wid) {
+            battle.registry.weapon(wid).cooldown_ticks
+        } else {
+            0u32
+        }
+        let cover_pct = battle.terrain.cover[battle.terrain.index_at(battle.world.ground_position(i))].to_u32()
+        .Some(SelectedUnitCard {
+            entity_raw: battle.world.id_at(i).raw()
+            archetype: battle.registry.archetype_names[arch_idx.to_u64()].clone()
+            faction: battle.registry.faction_names[fac_idx.to_u64()].clone()
+            faction_index: fac_idx
+            health: battle.world.health[i].to_f64()
+            max_health: def.max_health.to_f64()
+            armor_front: arm.front.to_f64()
+            armor_side: arm.side.to_f64()
+            armor_rear: arm.rear.to_f64()
+            armor_top: arm.top.to_f64()
+            weapon: weapon_name
+            cooldown_remaining: battle.world.cooldown[i]
+            cooldown_total: cd_total
+            order: order_label(battle.world.order[i])
+            cover_pct
+            on_foot: def.locomotion == bfsim.Locomotion.Foot
+        })
+    } else {
+        .None
+    }
+
+    // Factions telemetry & orbital dominance.
+    let factions: Vec<FactionHud> = []
+    for f in 0..battle.registry.factions.len() {
+        factions.push(FactionHud {
+            index: f.to_u32()
+            name: battle.registry.faction_names[f].clone()
+            alive: battle.alive(f.to_u32())
+            orbital_dominance: battle.theater.dominance(f.to_u32(), tick).to_f64()
+        })
+    }
+
+    // Orbital / ability slots bound to active player faction (or faction 0 in spectator mode).
+    let active_faction = if selection.player_faction == SPECTATOR { 0u32 } else { selection.player_faction }
+    let active_dom = battle.theater.dominance(active_faction, tick)
+    let abilities: Vec<AbilitySlotHud> = []
+    let hotkey_num: u64 = 1
+    for a_idx in 0..battle.theater.assets.len() {
+        let asset = battle.theater.assets[a_idx]
+        if asset.faction == active_faction {
+            let status = if asset.health <= 0.0 {
+                "destroyed"
+            } else if tick < asset.away_until {
+                "withdrawn"
+            } else {
+                "on_station"
+            }
+            let on_station = battle.theater.on_station(a_idx.to_u32(), tick)
+            for s_idx in 0..asset.slots.len() {
+                let held = asset.slots[s_idx]
+                let def = battle.theater.supports[held.support.index.to_u64()]
+                let payload_kind = match def.payload {
+                    .Strike { .. } => "strike",
+                    .DropPod { .. } => "drop_pod",
+                }
+                let default_label = match def.payload {
+                    .Strike { .. } => "ORBITAL STRIKE",
+                    .DropPod { .. } => "DROP POD",
+                }
+                let default_hotkey = "F$hotkey_num"
+                hotkey_num += 1
+                let label = if find_meta(ability_metas, a_idx.to_u32(), s_idx.to_u32()) is .Some(m) {
+                    ability_metas[m].label.clone()
+                } else {
+                    default_label
+                }
+                let hotkey = if find_meta(ability_metas, a_idx.to_u32(), s_idx.to_u32()) is .Some(m) {
+                    ability_metas[m].hotkey.clone()
+                } else {
+                    default_hotkey
+                }
+                let cd_rem = if tick < held.ready_tick { held.ready_tick - tick } else { 0u64 }
+                let dom_ok = active_dom >= def.min_dominance
+                let ready = on_station && cd_rem == 0 && dom_ok
+                abilities.push(AbilitySlotHud {
+                    asset: a_idx.to_u32()
+                    slot: s_idx.to_u32()
+                    label
+                    hotkey
+                    payload_kind
+                    ready
+                    cooldown_remaining: cd_rem
+                    cooldown_total: def.cooldown_ticks
+                    min_dominance: def.min_dominance.to_f64()
+                    dominance_ok: dom_ok
+                    asset_status: status.clone()
+                    asset_health: asset.health.to_f64()
+                    asset_max_health: asset.max_health.to_f64()
+                })
+            }
+        }
+    }
+
+    // Minimap normalized blips.
+    let blips: Vec<MinimapBlip> = []
+    let span_x = std.f32.max(1.0, (battle.terrain.width - 1).to_f32() * battle.terrain.cell)
+    let span_z = std.f32.max(1.0, (battle.terrain.depth - 1).to_f32() * battle.terrain.cell)
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            let nx = std.f32.clamp((battle.world.pos_x[i] - battle.terrain.origin.x) / span_x, 0.0, 1.0)
+            let nz = std.f32.clamp((battle.world.pos_z[i] - battle.terrain.origin.y) / span_z, 0.0, 1.0)
+            let def = battle.registry.archetype(battle.world.archetype[i])
+            blips.push(MinimapBlip {
+                nx: nx.to_f64()
+                nz: nz.to_f64()
+                faction: battle.world.faction[i]
+                selected: slot_selected(sel_slots, i)
+                on_foot: def.locomotion == bfsim.Locomotion.Foot
+            })
+        }
+    }
+
+    let control_groups: Vec<u32> = []
+    for g in 0..selection.groups.len() {
+        control_groups.push(selection.groups[g].len().to_u32())
+    }
+
+    HudSnapshot {
+        tick
+        player_faction: selection.player_faction
+        selected_count: sel_slots.len()
+        primary
+        factions
+        abilities
+        blips
+        control_groups
+    }
+}
+
+pub fn hud_snapshot_json(
+    battle: bfground.Battle,
+    selection: SelectionState,
+    ability_metas: [AbilityMeta],
+) -> str {
+    std.json.encode(build_hud_snapshot(battle, selection, ability_metas))
+}

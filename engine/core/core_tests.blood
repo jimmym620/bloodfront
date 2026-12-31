@@ -77,3 +77,35 @@ test "rng stays uniform for any tape-chosen seed" (seed: u64, mut t: std.Tape) {
     }
     assert sum > 900.0 && sum < 1100.0
 }
+
+test "quat yaw matches forward convention and slerp preserves unit length" {
+    let q = Quat.from_yaw(std.f32.PI * 0.5)
+    let r = q.rotate(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert (r.x - 1.0).abs() < 0.0001 && r.y.abs() < 0.0001 && r.z.abs() < 0.0001
+    let m = q.to_mat4()
+    let rm = m.transform_vec(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    assert rm.sub(r).len() < 0.0001
+    let mid = Quat.slerp(Quat.identity(), q, 0.5)
+    assert (mid.norm_sq() - 1.0).abs() < 0.0001
+}
+
+test "mat4 perspective look_at inverse and unproject roundtrip" {
+    let eye = Vec3 { x: 20.0, y: 30.0, z: 40.0 }
+    let target = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    let vp = Mat4.perspective_zo(0.75, 16.0 / 9.0, 0.5, 500.0).mul(Mat4.look_at(eye, target, Vec3 { x: 0.0, y: 1.0, z: 0.0 }))
+    let .Some(inv) = vp.inverse() else { assert false; return }
+    let id = vp.mul(inv)
+    assert (id.m[0] - 1.0).abs() < 0.001 && (id.m[5] - 1.0).abs() < 0.001 && (id.m[10] - 1.0).abs() < 0.001 && (id.m[15] - 1.0).abs() < 0.001
+    let ray = unproject_ray(inv, 0.0, 0.0)
+    let to_target = target.sub(eye).normalized()
+    assert ray.1.dot(to_target) > 0.999
+}
+
+test "quat rotation preserves vector length for any tape angle" (seed: u64, mut t: std.Tape) {
+    let raw = t.pick(628)
+    let angle = (raw.to_f32() - 314.0) * 0.01
+    let q = Quat.from_axis_angle(Vec3 { x: 1.0, y: 2.0, z: -1.0 }, angle)
+    let v = Vec3 { x: 3.0, y: -4.0, z: 5.0 }
+    let rv = q.rotate(v)
+    assert (rv.len() - v.len()).abs() < 0.001
+}

@@ -3,18 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Bloodfront // Defilade Core</title>
+    <title>Bloodfront // Tactical Engine Runtime</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <canvas id="viewport" aria-label="Bloodfront 3D Tactical Viewport"></canvas>
+    <div id="select-marquee" class="select-marquee hidden"></div>
 
     <div id="hud" class="hud" aria-live="polite">
+      <!-- Top-left: Telemetry & Faction Switcher -->
       <section class="panel panel-telemetry">
         <header class="badge-row">
           <div class="title-badge">
             <span class="title-accent"></span>
-            <span class="title-text">BLOODFRONT // DEFILADE CORE</span>
+            <span class="title-text">BLOODFRONT // RUNTIME</span>
           </div>
           <span id="status-pill" class="status-pill status-live">
             <span class="status-dot"></span>
@@ -40,43 +42,84 @@
             <dd id="tel-hash">0000000000000000</dd>
           </div>
         </dl>
+
+        <div id="faction-switcher" class="faction-switcher" aria-label="Active Command Faction"></div>
       </section>
 
-      <section class="panel panel-controls" aria-label="Simulation Controls">
+      <!-- Top-center: Mode & Toast Banners -->
+      <div class="top-banners">
+        <div id="mode-banner" class="mode-banner hidden"></div>
+        <div id="toast-banner" class="toast-banner hidden"></div>
+      </div>
+
+      <!-- Top-right: Sim, Overlay & Audio Controls -->
+      <section class="panel panel-controls" aria-label="Simulation and Overlay Controls">
         <button id="btn-play" class="ctrl-btn ctrl-btn-primary" type="button" title="Toggle Play/Pause (Space)">
           <span id="btn-play-label">PAUSE</span>
           <kbd>Space</kbd>
         </button>
         <button id="btn-step" class="ctrl-btn" type="button" title="Advance 1 Tick (.)">
-          <span>STEP +1</span>
+          <span>+1</span>
           <kbd>.</kbd>
         </button>
+        <button id="btn-speed" class="ctrl-btn" type="button" title="Cycle Simulation Speed">
+          <span id="btn-speed-label">1x</span>
+        </button>
         <button id="btn-reset-sim" class="ctrl-btn" type="button" title="Reset Simulation (Shift+R)">
-          <span>RESET SIM</span>
+          <span>RESET</span>
           <kbd>⇧R</kbd>
         </button>
-        <button id="btn-grid" class="ctrl-btn" type="button" title="Cycle Contour / Wireframe / Clean (G)">
+        <button id="btn-grid" class="ctrl-btn" type="button" title="Cycle Contours / Wireframe / Clean (G)">
           <span id="btn-grid-label">CONTOURS</span>
           <kbd>G</kbd>
         </button>
+        <button id="btn-los" class="ctrl-btn" type="button" title="Toggle LOS / Defilade Overlay (L)">
+          <span>LOS</span>
+          <kbd>L</kbd>
+        </button>
+        <button id="btn-orders" class="ctrl-btn active" type="button" title="Toggle Order Lines Overlay (O)">
+          <span>ORDERS</span>
+          <kbd>O</kbd>
+        </button>
+        <button id="btn-audio" class="ctrl-btn active" type="button" title="Toggle Procedural Audio (M)">
+          <span id="btn-audio-label">AUDIO</span>
+          <kbd>M</kbd>
+        </button>
       </section>
 
+      <!-- Bottom-left: Interactive Tactical Minimap / Radar -->
+      <section class="panel panel-minimap" aria-label="Tactical Radar Minimap">
+        <div class="subpanel-header">
+          <span>TACTICAL RADAR</span>
+          <span class="subpanel-hint">LMB Pan · RMB Move</span>
+        </div>
+        <canvas id="minimap-canvas" width="196" height="156"></canvas>
+      </section>
+
+      <!-- Bottom-center: Data-Driven Selection Card -->
+      <section id="selection-card" class="panel panel-selection" aria-label="Selected Unit Card"></section>
+
+      <!-- Bottom-right: Orbital Dominance & Ability Bar -->
+      <section class="panel panel-orbital" aria-label="Orbital Support Bar">
+        <div id="orbital-status" class="orbital-status"></div>
+        <div id="ability-slots" class="ability-slots"></div>
+      </section>
+
+      <!-- Bottom subtle controls hint strip -->
       <footer class="panel panel-hints">
-        <span><kbd>WASD</kbd> / <kbd>MMB</kbd> Pan</span>
+        <span><kbd>LMB</kbd> Select / Box</span>
         <span class="hint-sep">·</span>
-        <span><kbd>RMB</kbd> / <kbd>Q</kbd><kbd>E</kbd> Orbit</span>
+        <span><kbd>RMB</kbd> Move / Drag Facing</span>
         <span class="hint-sep">·</span>
-        <span><kbd>Scroll</kbd> Zoom</span>
+        <span><kbd>Ctrl+1-9</kbd> Groups</span>
         <span class="hint-sep">·</span>
-        <span><kbd>R</kbd> Reset Cam</span>
+        <span><kbd>WASD</kbd>/<kbd>MMB</kbd> Pan</span>
         <span class="hint-sep">·</span>
-        <span><kbd>Space</kbd> Pause</span>
+        <span><kbd>Q</kbd><kbd>E</kbd>/<kbd>Alt+LMB</kbd> Orbit</span>
         <span class="hint-sep">·</span>
-        <span><kbd>.</kbd> Step</span>
+        <span><kbd>F</kbd> Focus</span>
         <span class="hint-sep">·</span>
-        <span><kbd>⇧R</kbd> Reset Sim</span>
-        <span class="hint-sep">·</span>
-        <span><kbd>G</kbd> Grid</span>
+        <span>Drop <kbd>.glb</kbd> Mesh</span>
       </footer>
     </div>
 

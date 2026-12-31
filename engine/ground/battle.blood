@@ -78,6 +78,20 @@ pub struct Stats {
     pub rejected: u64
 }
 
+/// Observational event emitted during `Battle.step()` when `record_events` is enabled.
+/// Drives VFX emitters and procedural audio without affecting simulation state or hashes.
+@derive(Copy, Show)
+pub enum Event {
+    Fired { from: bfcore.Vec3, dir: bfcore.Vec3, faction: u32, arcing: bool, heavy: bool }
+    Impact { at: bfcore.Vec3, normal: bfcore.Vec3, faction: u32, blast_radius: f32, hit_unit: bool, deflected: bool }
+    Crater { at: bfcore.Vec3, radius: f32, depth: f32 }
+    Killed { at: bfcore.Vec3, faction: u32, vehicle: bool }
+    OrbitalStrike { at: bfcore.Vec3, faction: u32, altitude: f32 }
+    DropPod { at: bfcore.Vec3, faction: u32, altitude: f32 }
+    PodLanded { at: bfcore.Vec3, faction: u32, count: u32 }
+    OrbitFire { from: bfcore.Vec3, faction: u32, hit: bool }
+}
+
 /// A ground battle: caller-supplied definitions, the entity world, the terrain it is fought
 /// on and the orbital theater above it. `step` is the only thing that advances it.
 pub struct Battle {
@@ -89,6 +103,9 @@ pub struct Battle {
     pub config: Config
     pub shots: Vec<Shot>
     pub stats: Stats
+    /// When true, `step` appends observational `Event` records to `events` for VFX/audio hosts.
+    pub record_events: bool
+    pub events: Vec<Event>
     /// Per slot: the unit is busy shooting until this tick.
     priv engaged_until: Vec<u64>
     priv flows: Vec<FlowField>
@@ -116,11 +133,27 @@ pub fn Battle.new(
             shots: 0, hits: 0, hits_front: 0, hits_side: 0, hits_rear: 0, hits_top: 0, kills: 0, craters: 0
             strikes: 0, pods: 0, pod_units: 0, orbit_shots: 0, orbit_hits: 0, commands: 0, rejected: 0
         }
+        record_events: false
+        events: []
         engaged_until: []
         flows: []
         flow_next: 0
         releases: []
     }
+}
+
+priv fn Battle.emit(mut b: Battle, event: Event) {
+    if b.record_events { b.events.push(event) }
+}
+
+/// Drains recorded observational events into a new `Vec`.
+pub fn Battle.take_events(mut b: Battle) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for e in b.events {
+        out.push(e)
+    }
+    b.events.clear()
+    out
 }
 
 /// Places a unit on the ground at `at` (snapped onto the field).
@@ -229,6 +262,7 @@ priv fn Battle.receive_support(mut b: Battle) {
                     cargo: .Shell, age: 0
                 })
                 b.stats.strikes += 1
+                b.emit(.OrbitalStrike { at: ground, faction: r.faction, altitude })
             },
             .DropPod { archetype, count, altitude, fall_speed } => {
                 b.shots.push(Shot {
@@ -238,6 +272,7 @@ priv fn Battle.receive_support(mut b: Battle) {
                     crater_depth: 0.0, cargo: .Pod { archetype, count }, age: 0
                 })
                 b.stats.pods += 1
+                b.emit(.DropPod { at: ground, faction: r.faction, altitude })
             },
         }
     }
@@ -314,9 +349,9 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64) {
         // Ground-to-orbit weapons engage whatever hostile asset is on station.
         let .Some(asset) = b.theater.first_target(tick) { f => b.registry.hostile(f, faction) } else { return }
         b.stats.orbit_shots += 1
-        if b.theater.return_fire(asset, weapon.orbit_damage, tick) != bforbital.ReturnFire.Missed {
-            b.stats.orbit_hits += 1
-        }
+        let hit = b.theater.return_fire(asset, weapon.orbit_damage, tick) != bforbital.ReturnFire.Missed
+        if hit { b.stats.orbit_hits += 1 }
+        b.emit(.OrbitFire { from: raised(b.world.position(i), def.eye_height), faction, hit })
         b.world.cooldown[i] = weapon.cooldown_ticks
         return
     }
@@ -326,9 +361,10 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64) {
     let .Some(vel) = launch_velocity(muzzle, aim, weapon.muzzle_speed, b.config.gravity, high) else { return }
     let yaw_error = b.world.rng.range_f32(0.0 - weapon.dispersion, weapon.dispersion)
     let pitch_error = b.world.rng.range_f32(0.0 - weapon.dispersion, weapon.dispersion)
+    let shot_vel = deflect(vel, yaw_error, pitch_error)
     b.shots.push(Shot {
         pos: muzzle
-        vel: deflect(vel, yaw_error, pitch_error)
+        vel: shot_vel
         faction
         damage: weapon.damage
         penetration: weapon.penetration
@@ -339,6 +375,7 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64) {
         age: 0
     })
     b.stats.shots += 1
+    b.emit(.Fired { from: muzzle, dir: shot_vel.normalized(), faction, arcing: high, heavy: weapon.damage >= 40.0 })
     b.world.cooldown[i] = weapon.cooldown_ticks
     b.engaged_until[i] = tick + weapon.cooldown_ticks.to_u64() + b.config.acquire_ticks.to_u64() + 1
 }
@@ -466,11 +503,13 @@ priv fn Battle.ground_units(mut b: Battle) {
 }
 
 /// Applies a hit to unit `j`: the arc it lands on, what gets through the plate, and (for
-/// units on foot) what the cell's cover absorbs.
-priv fn Battle.damage(mut b: Battle, j: u64, damage: f32, penetration: f32, travel: bfcore.Vec3) -> Facing {
+/// units on foot) what the cell's cover absorbs. Returns `(facing, deflected)`.
+priv fn Battle.damage(mut b: Battle, j: u64, damage: f32, penetration: f32, travel: bfcore.Vec3) -> (Facing, bool) {
     let def = b.registry.archetype(b.world.archetype[j])
     let facing = facing_hit(b.world.yaw[j], travel)
-    let through = penetrating_damage(damage, penetration, thickness(b.registry.armor(def.armor), facing))
+    let plate = thickness(b.registry.armor(def.armor), facing)
+    let through = penetrating_damage(damage, penetration, plate)
+    let deflected = penetration < plate * 0.75
     let taken = if def.locomotion == bfsim.Locomotion.Foot {
         through * (1.0 - b.terrain.cover_at(b.world.ground_position(j)))
     } else {
@@ -478,9 +517,14 @@ priv fn Battle.damage(mut b: Battle, j: u64, damage: f32, penetration: f32, trav
     }
     b.world.health[j] = b.world.health[j] - taken
     if b.world.health[j] <= 0.0 {
-        if b.world.despawn(b.world.id_at(j)) { b.stats.kills += 1 }
+        let pos = b.world.position(j)
+        let faction = b.world.faction[j]
+        if b.world.despawn(b.world.id_at(j)) {
+            b.stats.kills += 1
+            b.emit(.Killed { at: pos, faction, vehicle: def.locomotion == bfsim.Locomotion.Vehicle })
+        }
     }
-    facing
+    (facing, deflected)
 }
 
 priv fn Battle.land_pod(mut b: Battle, faction: u32, archetype: u32, count: u32, at: bfcore.Vec2) {
@@ -502,19 +546,31 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
     match shot.cargo {
         .Pod { archetype, count } => {
             b.land_pod(shot.faction, archetype, count, at.ground())
+            b.emit(.PodLanded { at, faction: shot.faction, count })
             return
         },
         .Shell => (),
     }
+    let deflected = false
     if struck != NOBODY {
         b.stats.hits += 1
-        match b.damage(struck, shot.damage, shot.penetration, travel) {
+        let res = b.damage(struck, shot.damage, shot.penetration, travel)
+        deflected = res.1
+        match res.0 {
             .Front => b.stats.hits_front += 1,
             .Side => b.stats.hits_side += 1,
             .Rear => b.stats.hits_rear += 1,
             .Top => b.stats.hits_top += 1,
         }
     }
+    b.emit(.Impact {
+        at
+        normal: bfcore.Vec3 { x: 0.0 - travel.x, y: 0.0 - travel.y, z: 0.0 - travel.z }.normalized()
+        faction: shot.faction
+        blast_radius: shot.blast_radius
+        hit_unit: struck != NOBODY
+        deflected
+    })
     if shot.blast_radius > 0.0 {
         for j in 0..b.world.capacity() {
             if j != struck && b.world.is_live_at(j) && b.registry.hostile(shot.faction, b.world.faction[j]) {
@@ -530,7 +586,10 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
     // A burst digs only if its crater reaches the ground: not when it goes off high on an obstacle.
     let reaches_ground = at.y < b.terrain.height_at(at.x, at.z) + shot.crater_radius
     if shot.crater_radius > 0.0 && reaches_ground && b.terrain.contains(at.ground()) {
-        if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth) > 0 { b.stats.craters += 1 }
+        if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth) > 0 {
+            b.stats.craters += 1
+            b.emit(.Crater { at, radius: shot.crater_radius, depth: shot.crater_depth })
+        }
     }
 }
 

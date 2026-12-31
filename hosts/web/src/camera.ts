@@ -7,10 +7,10 @@ export interface CameraPose {
   distance: number;
 }
 
-const MIN_PITCH = 0.22; // ~12.6 deg above horizon
-const MAX_PITCH = 1.42; // ~81.3 deg (nearly top-down)
-const MIN_DISTANCE = 16;
-const MAX_DISTANCE = 280;
+const MIN_PITCH = 0.24;
+const MAX_PITCH = 1.44;
+const MIN_DISTANCE = 18;
+const MAX_DISTANCE = 310;
 const DAMPING = 14;
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -21,9 +21,6 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-/**
- * Right-handed perspective projection mapped to WebGPU NDC Z in [0, 1].
- */
 function perspectiveZO(fovY: number, aspect: number, near: number, far: number, out: Float32Array): void {
   const f = 1.0 / Math.tan(fovY * 0.5);
   const nf = 1.0 / (near - far);
@@ -56,7 +53,6 @@ function lookAt(
   zy /= zLen;
   zz /= zLen;
 
-  // up = (0, 1, 0), x = normalize(cross(up, z))
   let xx = zz;
   let xy = 0;
   let xz = -zx;
@@ -68,7 +64,6 @@ function lookAt(
   xx /= xLen;
   xz /= xLen;
 
-  // y = cross(z, x)
   const yx = zy * xz - zz * xy;
   const yy = zz * xx - zx * xz;
   const yz = zx * xy - zy * xx;
@@ -93,34 +88,88 @@ function lookAt(
 
 function multiplyMat4(a: Float32Array, b: Float32Array, out: Float32Array): void {
   for (let col = 0; col < 4; col++) {
-    const b0 = b[col * 4];
-    const b1 = b[col * 4 + 1];
-    const b2 = b[col * 4 + 2];
-    const b3 = b[col * 4 + 3];
-    out[col * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
-    out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
-    out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
-    out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    const b0 = b[col * 4]!;
+    const b1 = b[col * 4 + 1]!;
+    const b2 = b[col * 4 + 2]!;
+    const b3 = b[col * 4 + 3]!;
+    out[col * 4] = a[0]! * b0 + a[4]! * b1 + a[8]! * b2 + a[12]! * b3;
+    out[col * 4 + 1] = a[1]! * b0 + a[5]! * b1 + a[9]! * b2 + a[13]! * b3;
+    out[col * 4 + 2] = a[2]! * b0 + a[6]! * b1 + a[10]! * b2 + a[14]! * b3;
+    out[col * 4 + 3] = a[3]! * b0 + a[7]! * b1 + a[11]! * b2 + a[15]! * b3;
   }
+}
+
+function invertMat4(m: Float32Array, out: Float32Array): boolean {
+  const m00 = m[0]!, m01 = m[1]!, m02 = m[2]!, m03 = m[3]!;
+  const m10 = m[4]!, m11 = m[5]!, m12 = m[6]!, m13 = m[7]!;
+  const m20 = m[8]!, m21 = m[9]!, m22 = m[10]!, m23 = m[11]!;
+  const m30 = m[12]!, m31 = m[13]!, m32 = m[14]!, m33 = m[15]!;
+
+  const b00 = m00 * m11 - m01 * m10;
+  const b01 = m00 * m12 - m02 * m10;
+  const b02 = m00 * m13 - m03 * m10;
+  const b03 = m01 * m12 - m02 * m11;
+  const b04 = m01 * m13 - m03 * m11;
+  const b05 = m02 * m13 - m03 * m12;
+  const b06 = m20 * m31 - m21 * m30;
+  const b07 = m20 * m32 - m22 * m30;
+  const b08 = m20 * m33 - m23 * m30;
+  const b09 = m21 * m32 - m22 * m31;
+  const b10 = m21 * m33 - m23 * m31;
+  const b11 = m22 * m33 - m23 * m32;
+
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (Math.abs(det) < 1e-8) return false;
+  det = 1.0 / det;
+
+  out[0] = (m11 * b11 - m12 * b10 + m13 * b09) * det;
+  out[1] = (m02 * b10 - m01 * b11 - m03 * b09) * det;
+  out[2] = (m31 * b05 - m32 * b04 + m33 * b03) * det;
+  out[3] = (m22 * b04 - m21 * b05 - m23 * b03) * det;
+  out[4] = (m12 * b08 - m10 * b11 - m13 * b07) * det;
+  out[5] = (m00 * b11 - m02 * b08 + m03 * b07) * det;
+  out[6] = (m32 * b02 - m30 * b05 - m33 * b01) * det;
+  out[7] = (m20 * b05 - m22 * b02 + m23 * b01) * det;
+  out[8] = (m10 * b10 - m11 * b08 + m13 * b06) * det;
+  out[9] = (m01 * b08 - m00 * b10 - m03 * b06) * det;
+  out[10] = (m30 * b04 - m31 * b02 + m33 * b00) * det;
+  out[11] = (m21 * b02 - m20 * b04 - m23 * b00) * det;
+  out[12] = (m11 * b07 - m10 * b09 - m12 * b06) * det;
+  out[13] = (m00 * b09 - m01 * b07 + m02 * b06) * det;
+  out[14] = (m31 * b01 - m30 * b03 - m32 * b00) * det;
+  out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * det;
+  return true;
+}
+
+function transformPoint(m: Float32Array, x: number, y: number, z: number): [number, number, number] {
+  const rx = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+  const ry = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+  const rz = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+  const rw = m[3]! * x + m[7]! * y + m[11]! * z + m[15]!;
+  if (Math.abs(rw) > 1e-6) {
+    return [rx / rw, ry / rw, rz / rw];
+  }
+  return [rx, ry, rz];
 }
 
 export class TacticalCamera {
   private defaultPose: CameraPose = {
-    targetX: 63,
+    targetX: 0,
     targetY: 4,
-    targetZ: 63,
-    yaw: -0.66, // dramatic 3/4 diagonal framing
-    pitch: 0.62, // ~35.5 deg elevated tactical angle
-    distance: 132,
+    targetZ: 0,
+    yaw: -0.62,
+    pitch: 0.64,
+    distance: 145,
   };
 
   private current: CameraPose = { ...this.defaultPose };
   private desired: CameraPose = { ...this.defaultPose };
 
-  private minBoundX = -40;
-  private maxBoundX = 166;
-  private minBoundZ = -40;
-  private maxBoundZ = 166;
+  private minBoundX = -90;
+  private maxBoundX = 90;
+  private minBoundZ = -80;
+  private maxBoundZ = 80;
+  private heightSampler: ((x: number, z: number) => number) | null = null;
 
   private readonly keys = new Set<string>();
   private dragMode: 'none' | 'pan' | 'orbit' = 'none';
@@ -130,6 +179,7 @@ export class TacticalCamera {
   private readonly projMat = new Float32Array(16);
   private readonly viewMat = new Float32Array(16);
   public readonly viewProj = new Float32Array(16);
+  public readonly invViewProj = new Float32Array(16);
   public readonly eye = new Float32Array(3);
 
   private readonly canvas: HTMLCanvasElement;
@@ -140,7 +190,6 @@ export class TacticalCamera {
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
   private readonly onPointerUpBound: (e: PointerEvent) => void;
   private readonly onWheelBound: (e: WheelEvent) => void;
-  private readonly onContextMenuBound: (e: MouseEvent) => void;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -157,13 +206,15 @@ export class TacticalCamera {
       this.dragMode = 'none';
     };
     this.onPointerDownBound = (e) => {
+      // Middle-mouse drag: pan (or Shift+MMB = orbit). Alt+LMB drag = orbit.
+      // LMB and RMB stay free for RTS selection & tactical commands!
       if (e.button === 1) {
         e.preventDefault();
-        this.dragMode = 'pan';
+        this.dragMode = e.shiftKey ? 'orbit' : 'pan';
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
         this.canvas.setPointerCapture(e.pointerId);
-      } else if (e.button === 2) {
+      } else if (e.button === 0 && e.altKey) {
         e.preventDefault();
         this.dragMode = 'orbit';
         this.lastPointerX = e.clientX;
@@ -199,9 +250,6 @@ export class TacticalCamera {
       const factor = Math.exp(e.deltaY * 0.0011);
       this.desired.distance = clamp(this.desired.distance * factor, MIN_DISTANCE, MAX_DISTANCE);
     };
-    this.onContextMenuBound = (e) => {
-      e.preventDefault();
-    };
 
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
@@ -211,23 +259,38 @@ export class TacticalCamera {
     canvas.addEventListener('pointerup', this.onPointerUpBound);
     canvas.addEventListener('pointercancel', this.onPointerUpBound);
     canvas.addEventListener('wheel', this.onWheelBound, { passive: false });
-    canvas.addEventListener('contextmenu', this.onContextMenuBound);
   }
 
-  public configureBounds(centerX: number, centerY: number, centerZ: number, span: number): void {
-    const pad = span * 0.35;
-    this.minBoundX = centerX - span * 0.5 - pad;
-    this.maxBoundX = centerX + span * 0.5 + pad;
-    this.minBoundZ = centerZ - span * 0.5 - pad;
-    this.maxBoundZ = centerZ + span * 0.5 + pad;
+  public isDragging(): boolean {
+    return this.dragMode !== 'none';
+  }
 
+  public setHeightSampler(fn: (x: number, z: number) => number): void {
+    this.heightSampler = fn;
+  }
+
+  public configureBounds(
+    centerX: number,
+    centerY: number,
+    centerZ: number,
+    spanX: number,
+    spanZ: number,
+  ): void {
+    const padX = spanX * 0.3;
+    const padZ = spanZ * 0.3;
+    this.minBoundX = centerX - spanX * 0.5 - padX;
+    this.maxBoundX = centerX + spanX * 0.5 + padX;
+    this.minBoundZ = centerZ - spanZ * 0.5 - padZ;
+    this.maxBoundZ = centerZ + spanZ * 0.5 + padZ;
+
+    const maxSpan = Math.max(spanX, spanZ);
     this.defaultPose = {
       targetX: centerX,
       targetY: centerY,
       targetZ: centerZ,
-      yaw: -0.68,
-      pitch: 0.62,
-      distance: clamp(span * 1.04, 48, 220),
+      yaw: -0.62,
+      pitch: 0.64,
+      distance: clamp(maxSpan * 0.96, 52, 230),
     };
 
     this.current = { ...this.defaultPose };
@@ -238,18 +301,112 @@ export class TacticalCamera {
     this.desired = { ...this.defaultPose };
   }
 
+  public focusWorld(x: number, y: number, z: number, zoomDistance?: number): void {
+    this.desired.targetX = clamp(x, this.minBoundX, this.maxBoundX);
+    this.desired.targetY = y;
+    this.desired.targetZ = clamp(z, this.minBoundZ, this.maxBoundZ);
+    if (zoomDistance !== undefined) {
+      this.desired.distance = clamp(zoomDistance, MIN_DISTANCE, MAX_DISTANCE);
+    }
+  }
+
+  public getRightAxis(): [number, number, number] {
+    return [Math.cos(this.current.yaw), 0, -Math.sin(this.current.yaw)];
+  }
+
   private panLocal(rightDelta: number, forwardDelta: number): void {
-    // Camera eye sits at (+sin(yaw), +sin(pitch), +cos(yaw)) relative to target.
-    // Screen-right in XZ plane is (+cos(yaw), -sin(yaw)).
-    // Screen-forward (into screen) in XZ plane is (-sin(yaw), -cos(yaw)).
     const cosY = Math.cos(this.desired.yaw);
     const sinY = Math.sin(this.desired.yaw);
-
     const dx = cosY * rightDelta - sinY * forwardDelta;
     const dz = -sinY * rightDelta - cosY * forwardDelta;
-
     this.desired.targetX = clamp(this.desired.targetX + dx, this.minBoundX, this.maxBoundX);
     this.desired.targetZ = clamp(this.desired.targetZ + dz, this.minBoundZ, this.maxBoundZ);
+  }
+
+  public clientToNdc(clientX: number, clientY: number): [number, number] {
+    const rect = this.canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+    return [nx, ny];
+  }
+
+  /** Unprojects screen coordinates to a world ray `(origin, unitDir)`. */
+  public screenToRay(clientX: number, clientY: number): { origin: [number, number, number]; dir: [number, number, number] } {
+    const [nx, ny] = this.clientToNdc(clientX, clientY);
+    return this.ndcToRay(nx, ny);
+  }
+
+  public ndcToRay(ndcX: number, ndcY: number): { origin: [number, number, number]; dir: [number, number, number] } {
+    const near = transformPoint(this.invViewProj, ndcX, ndcY, 0.0);
+    const far = transformPoint(this.invViewProj, ndcX, ndcY, 1.0);
+    const dx = far[0] - near[0];
+    const dy = far[1] - near[1];
+    const dz = far[2] - near[2];
+    const len = Math.hypot(dx, dy, dz) || 1;
+    return { origin: near, dir: [dx / len, dy / len, dz / len] };
+  }
+
+  /** Intersects a world ray against the 3D terrain heightfield (with y = 0 fallback). */
+  public raycastGround(
+    origin: [number, number, number],
+    dir: [number, number, number],
+  ): [number, number, number] | null {
+    if (!this.heightSampler) {
+      if (Math.abs(dir[1]) < 1e-4) return null;
+      const t = -origin[1] / dir[1];
+      if (t <= 0) return null;
+      return [origin[0] + dir[0] * t, 0, origin[2] + dir[2] * t];
+    }
+
+    const maxDist = 600;
+    const step = 2.0;
+    let prevT = 0;
+    for (let t = step; t <= maxDist; t += step) {
+      const px = origin[0] + dir[0] * t;
+      const py = origin[1] + dir[1] * t;
+      const pz = origin[2] + dir[2] * t;
+      const h = this.heightSampler(px, pz);
+      if (py <= h) {
+        let lo = prevT;
+        let hi = t;
+        for (let k = 0; k < 8; k++) {
+          const mid = (lo + hi) * 0.5;
+          const mx = origin[0] + dir[0] * mid;
+          const my = origin[1] + dir[1] * mid;
+          const mz = origin[2] + dir[2] * mid;
+          if (my <= this.heightSampler(mx, mz)) hi = mid;
+          else lo = mid;
+        }
+        const hitX = origin[0] + dir[0] * hi;
+        const hitZ = origin[2] + dir[2] * hi;
+        return [hitX, this.heightSampler(hitX, hitZ), hitZ];
+      }
+      prevT = t;
+    }
+    return null;
+  }
+
+  /** Returns the 4 viewport corners projected onto the ground for minimap frustum rendering. */
+  public getGroundFrustumCorners(): Array<[number, number]> {
+    const corners: Array<[number, number]> = [
+      [-1, 1],
+      [1, 1],
+      [1, -1],
+      [-1, -1],
+    ];
+    const out: Array<[number, number]> = [];
+    for (const [nx, ny] of corners) {
+      const ray = this.ndcToRay(nx, ny);
+      const hit = this.raycastGround(ray.origin, ray.dir);
+      if (hit) {
+        out.push([hit[0], hit[2]]);
+      } else {
+        const t = Math.abs(ray.dir[1]) > 1e-3 ? -ray.origin[1] / ray.dir[1] : 220;
+        const clampedT = clamp(t > 0 ? t : 220, 10, 320);
+        out.push([ray.origin[0] + ray.dir[0] * clampedT, ray.origin[2] + ray.dir[2] * clampedT]);
+      }
+    }
+    return out;
   }
 
   public update(dt: number, aspect: number): void {
@@ -276,6 +433,12 @@ export class TacticalCamera {
       this.desired.yaw += orbitInput * 1.45 * safeDt;
     }
 
+    // Terrain-aware target elevation tracking
+    if (this.heightSampler) {
+      const groundY = this.heightSampler(this.desired.targetX, this.desired.targetZ);
+      this.desired.targetY = lerp(this.desired.targetY, groundY + 1.5, 1 - Math.exp(-8 * safeDt));
+    }
+
     const alpha = 1 - Math.exp(-DAMPING * safeDt);
     this.current.targetX = lerp(this.current.targetX, this.desired.targetX, alpha);
     this.current.targetY = lerp(this.current.targetY, this.desired.targetY, alpha);
@@ -297,7 +460,7 @@ export class TacticalCamera {
     this.eye[1] = eyeY;
     this.eye[2] = eyeZ;
 
-    perspectiveZO((42 * Math.PI) / 180, aspect, 0.5, 900, this.projMat);
+    perspectiveZO((42 * Math.PI) / 180, aspect, 0.5, 950, this.projMat);
     lookAt(
       eyeX,
       eyeY,
@@ -308,6 +471,7 @@ export class TacticalCamera {
       this.viewMat,
     );
     multiplyMat4(this.projMat, this.viewMat, this.viewProj);
+    invertMat4(this.viewProj, this.invViewProj);
   }
 
   public destroy(): void {
@@ -319,6 +483,5 @@ export class TacticalCamera {
     this.canvas.removeEventListener('pointerup', this.onPointerUpBound);
     this.canvas.removeEventListener('pointercancel', this.onPointerUpBound);
     this.canvas.removeEventListener('wheel', this.onWheelBound);
-    this.canvas.removeEventListener('contextmenu', this.onContextMenuBound);
   }
 }

@@ -1,0 +1,360 @@
+namespace bfui
+
+// Generic RTS selection, control groups, screen/ray picking, and command construction.
+// Produces standard `bfsim.Command` records so player interaction replays deterministically.
+
+/// Player faction value meaning spectator / unrestricted selection of any faction.
+pub const SPECTATOR: u32 = std.u32.MAX
+pub const CONTROL_GROUPS: u64 = 10
+
+pub struct SelectionState {
+    pub player_faction: u32
+    pub selected: Vec<bfcore.EntityId>
+    pub hovered: bfcore.EntityId
+    pub groups: Vec<Vec<bfcore.EntityId>>
+}
+
+pub fn SelectionState.new(player_faction: u32) -> SelectionState {
+    let groups: Vec<Vec<bfcore.EntityId>> = []
+    for _ in 0..CONTROL_GROUPS {
+        groups.push([])
+    }
+    SelectionState {
+        player_faction
+        selected: []
+        hovered: bfcore.EntityId.none()
+        groups
+    }
+}
+
+priv fn contains_id(list: [bfcore.EntityId], id: bfcore.EntityId) -> bool {
+    for x in list {
+        if x == id { return true }
+    }
+    false
+}
+
+priv fn SelectionState.can_command(s: SelectionState, faction: u32) -> bool {
+    s.player_faction == SPECTATOR || s.player_faction == faction
+}
+
+/// Drops dead or stale entity handles from selection, hover, and every control group.
+pub fn SelectionState.prune(mut s: SelectionState, world: bfsim.World) {
+    let kept: u64 = 0
+    for i in 0..s.selected.len() {
+        let id = s.selected[i]
+        if world.index_of(id).is_some() {
+            s.selected[kept] = id
+            kept += 1
+        }
+    }
+    s.selected.truncate(kept)
+    if world.index_of(s.hovered).is_none() {
+        s.hovered = bfcore.EntityId.none()
+    }
+    for g in 0..s.groups.len() {
+        let gk: u64 = 0
+        for i in 0..s.groups[g].len() {
+            let id = s.groups[g][i]
+            if world.index_of(id).is_some() {
+                s.groups[g][gk] = id
+                gk += 1
+            }
+        }
+        s.groups[g].truncate(gk)
+    }
+}
+
+/// Slot indices of currently selected live units (for `bfrender.write_unit_instances`).
+pub fn SelectionState.selected_slots(s: SelectionState, world: bfsim.World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in s.selected {
+        if world.index_of(id) is .Some(slot) {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+pub fn SelectionState.hovered_slot(s: SelectionState, world: bfsim.World) -> u64 {
+    world.index_of(s.hovered) ?? std.u64.MAX
+}
+
+pub fn SelectionState.clear(mut s: SelectionState) {
+    s.selected.clear()
+}
+
+/// How a single-unit click modifies the active selection.
+@derive(Copy, Eq, Show)
+pub enum SelectMode { Replace, Toggle }
+
+/// Selects a single entity (or its whole squad when `include_squad` is true).
+pub fn SelectionState.select_unit(
+    mut s: SelectionState,
+    world: bfsim.World,
+    id: bfcore.EntityId,
+    mode: SelectMode,
+    include_squad: bool,
+) {
+    let toggle = mode == SelectMode.Toggle
+    let .Some(slot) = world.index_of(id) else {
+        if !toggle { s.selected.clear() }
+        return
+    }
+    if !toggle { s.selected.clear() }
+    let squad = world.squad[slot]
+    let candidates: Vec<bfcore.EntityId> = []
+    if include_squad && squad != bfsim.NO_SQUAD {
+        for m in world.squad_members(squad) {
+            candidates.push(world.id_at(m))
+        }
+    } else {
+        candidates.push(id)
+    }
+    if toggle && contains_id(s.selected, id) {
+        let kept: u64 = 0
+        for i in 0..s.selected.len() {
+            if !contains_id(candidates, s.selected[i]) {
+                s.selected[kept] = s.selected[i]
+                kept += 1
+            }
+        }
+        s.selected.truncate(kept)
+    } else {
+        for c in candidates {
+            if !contains_id(s.selected, c) {
+                s.selected.push(c)
+            }
+        }
+    }
+}
+
+/// Selects all live units of the same archetype and faction as `id` (double-click behavior).
+pub fn SelectionState.select_same_archetype(mut s: SelectionState, world: bfsim.World, id: bfcore.EntityId) {
+    let .Some(slot) = world.index_of(id) else { return }
+    let arch = world.archetype[slot]
+    let fac = world.faction[slot]
+    s.selected.clear()
+    for i in 0..world.capacity() {
+        if world.is_live_at(i) && world.archetype[i] == arch && world.faction[i] == fac {
+            s.selected.push(world.id_at(i))
+        }
+    }
+}
+
+/// Picks the closest live unit hit by a world ray `(origin, dir)` within `max_dist`,
+/// using a generous hit cylinder (`radius + pad`, `eye_height + 0.4`) for comfortable RTS clicking.
+pub fn pick_unit_ray(
+    battle: bfground.Battle,
+    origin: bfcore.Vec3,
+    dir: bfcore.Vec3,
+    max_dist: f32,
+) -> Option<bfcore.EntityId> {
+    let end = origin.add(dir.normalized().scale(max_dist))
+    let best_t: f32 = 2.0
+    let best_id: Option<bfcore.EntityId> = .None
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            let def = battle.registry.archetype(battle.world.archetype[i])
+            let pad = std.f32.max(0.75, def.radius * 0.45)
+            if bfground.cylinder_hit(origin, end, battle.world.position(i), def.radius + pad, def.eye_height + 0.45) is .Some(t) {
+                if t < best_t {
+                    best_t = t
+                    best_id = .Some(battle.world.id_at(i))
+                }
+            }
+        }
+    }
+    best_id
+}
+
+/// Selects units whose projected screen NDC coordinates fall inside `[min_x..max_x] x [min_y..max_y]`.
+/// Prefers `player_faction` units when any fall inside the box; falls back to all units if none match.
+pub fn SelectionState.select_screen_box(
+    mut s: SelectionState,
+    battle: bfground.Battle,
+    view_proj: bfcore.Mat4,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    additive: bool,
+) -> u64 {
+    let lo_x = std.f32.min(min_x, max_x)
+    let hi_x = std.f32.max(min_x, max_x)
+    let lo_y = std.f32.min(min_y, max_y)
+    let hi_y = std.f32.max(min_y, max_y)
+    let friendly: Vec<bfcore.EntityId> = []
+    let all: Vec<bfcore.EntityId> = []
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            let def = battle.registry.archetype(battle.world.archetype[i])
+            let center = bfcore.Vec3 {
+                x: battle.world.pos_x[i]
+                y: battle.world.pos_y[i] + def.hull_height
+                z: battle.world.pos_z[i]
+            }
+            let clip = view_proj.transform_point(center)
+            if clip.z >= 0.0 && clip.z <= 1.0 && clip.x >= lo_x && clip.x <= hi_x && clip.y >= lo_y && clip.y <= hi_y {
+                let id = battle.world.id_at(i)
+                all.push(id)
+                if s.can_command(battle.world.faction[i]) {
+                    friendly.push(id)
+                }
+            }
+        }
+    }
+    let chosen = if friendly.len() > 0 { friendly } else { all }
+    if !additive { s.selected.clear() }
+    for id in chosen {
+        if !contains_id(s.selected, id) {
+            s.selected.push(id)
+        }
+    }
+    s.selected.len()
+}
+
+/// Assigns the current selection to control group `group` (`0..9`).
+pub fn SelectionState.assign_group(mut s: SelectionState, group: u64) {
+    if group >= s.groups.len() { return }
+    s.groups[group].clear()
+    for id in s.selected {
+        s.groups[group].push(id)
+    }
+}
+
+/// Recalls control group `group` into the active selection. Returns number selected.
+pub fn SelectionState.recall_group(mut s: SelectionState, world: bfsim.World, group: u64, additive: bool) -> u64 {
+    if group >= s.groups.len() { return 0 }
+    if !additive { s.selected.clear() }
+    for id in s.groups[group] {
+        if world.index_of(id).is_some() && !contains_id(s.selected, id) {
+            s.selected.push(id)
+        }
+    }
+    s.selected.len()
+}
+
+/// World-space centroid of the current selection, or `.None` if empty.
+pub fn SelectionState.centroid(s: SelectionState, world: bfsim.World) -> Option<bfcore.Vec3> {
+    let sum = bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let n: u64 = 0
+    for id in s.selected {
+        if world.index_of(id) is .Some(slot) {
+            sum = sum.add(world.position(slot))
+            n += 1
+        }
+    }
+    if n == 0 { .None } else { .Some(sum.scale(1.0 / n.to_f32())) }
+}
+
+priv fn contains_u32(list: [u32], val: u32) -> bool {
+    for x in list {
+        if x == val { return true }
+    }
+    false
+}
+
+/// Builds `Move` or `AttackMove` commands for all commandable units in the current selection.
+/// Squads emit a single order (the engine places members in squad formation); multiple solo
+/// units spread into a line/box formation facing `facing_override` (or travel direction).
+pub fn SelectionState.build_move_commands(
+    s: SelectionState,
+    battle: bfground.Battle,
+    to: bfcore.Vec2,
+    attack: bool,
+    facing_override: Option<f32>,
+) -> Vec<bfsim.Command> {
+    let out: Vec<bfsim.Command> = []
+    if !(to.x.is_finite() && to.y.is_finite()) { return out }
+    let goal = battle.terrain.clamp(to)
+    let seen_squads: Vec<u32> = []
+    let leaders: Vec<bfcore.EntityId> = []
+    let centre = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    for id in s.selected {
+        if battle.world.index_of(id) is .Some(slot) {
+            if s.can_command(battle.world.faction[slot]) {
+                let sq = battle.world.squad[slot]
+                if sq != bfsim.NO_SQUAD {
+                    if !contains_u32(seen_squads, sq) {
+                        seen_squads.push(sq)
+                        leaders.push(id)
+                        centre = centre.add(battle.world.ground_position(slot))
+                    }
+                } else {
+                    leaders.push(id)
+                    centre = centre.add(battle.world.ground_position(slot))
+                }
+            }
+        }
+    }
+    if leaders.len() == 0 { return out }
+    let mean = centre.scale(1.0 / leaders.len().to_f32())
+    let heading = facing_override ?? bfcore.yaw_of(goal.sub(mean))
+    let spacing = std.f32.max(5.0, battle.config.formation_spacing * 2.2)
+    let total = leaders.len().to_u32()
+    for k in 0..leaders.len() {
+        let spot = if total > 1 {
+            let offset = bfground.formation_offset(k.to_u32(), total, spacing).rotated(heading)
+            battle.terrain.clamp(goal.add(offset))
+        } else {
+            goal
+        }
+        if attack {
+            out.push(.AttackMove { unit: leaders[k], to: spot })
+        } else {
+            out.push(.Move { unit: leaders[k], to: spot })
+        }
+    }
+    out
+}
+
+pub fn SelectionState.build_focus_commands(
+    s: SelectionState,
+    battle: bfground.Battle,
+    target: bfcore.EntityId,
+) -> Vec<bfsim.Command> {
+    let out: Vec<bfsim.Command> = []
+    let .Some(tslot) = battle.world.index_of(target) else { return out }
+    let target_faction = battle.world.faction[tslot]
+    for id in s.selected {
+        if battle.world.index_of(id) is .Some(slot) {
+            if s.can_command(battle.world.faction[slot]) && battle.registry.hostile(battle.world.faction[slot], target_faction) {
+                out.push(.FocusTarget { unit: id, target })
+            }
+        }
+    }
+    out
+}
+
+pub fn SelectionState.build_facing_commands(
+    s: SelectionState,
+    battle: bfground.Battle,
+    yaw: f32,
+) -> Vec<bfsim.Command> {
+    let out: Vec<bfsim.Command> = []
+    if !yaw.is_finite() { return out }
+    for id in s.selected {
+        if battle.world.index_of(id) is .Some(slot) {
+            if s.can_command(battle.world.faction[slot]) {
+                out.push(.SetFacing { unit: id, yaw })
+            }
+        }
+    }
+    out
+}
+
+pub fn SelectionState.build_stop_commands(
+    s: SelectionState,
+    battle: bfground.Battle,
+) -> Vec<bfsim.Command> {
+    let out: Vec<bfsim.Command> = []
+    for id in s.selected {
+        if battle.world.index_of(id) is .Some(slot) {
+            if s.can_command(battle.world.faction[slot]) {
+                out.push(.Stop { unit: id })
+            }
+        }
+    }
+    out
+}

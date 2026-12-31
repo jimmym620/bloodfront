@@ -429,3 +429,19 @@ test "a command changes the outcome only from the tick it is stamped for" {
     b.run(100)
     assert a.state_hash() != b.state_hash()
 }
+
+test "recording observational events never changes the state hash and captures combat" {
+    let a = skirmish(77)
+    let b = skirmish(77)
+    b.record_events = true
+    let total_events: u64 = 0
+    for _ in 0..12 {
+        a.run(50)
+        b.run(50)
+        assert a.state_hash() == b.state_hash()
+        let evs = b.take_events()
+        total_events += evs.len()
+        assert b.events.len() == 0
+    }
+    assert total_events > 20 && a.events.len() == 0
+}

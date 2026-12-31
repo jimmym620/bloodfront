@@ -1,98 +1,180 @@
 namespace bfweb
 
-// The browser host's view of a battle. A battle lives in `std.hot` behind an opaque `u64`
-// handle; every function answers 0 for an invalid or destroyed handle instead of trapping.
+// The browser (and generic interactive host) view of a battle.
+// A `HostSession` lives in `std.hot` behind an opaque `u64` handle and composes:
+//   - `bfground.Battle` (deterministic simulation with observational event recording)
+//   - `bfrender.RenderState` (chunked terrain dirtiness, visual styles, VFX emitters)
+//   - `bfui.SelectionState` + `AbilityMeta` (RTS selection, control groups, HUD JSON)
+//   - `bfaudio.AudioMixer` + lazily synthesized `audio.Buffer` procedural SFX bank
 //
 // Blood 0.0.28 exports only the `@export`s of the package being built, so the WebAssembly
 // symbols themselves (`bf_create`, `bf_step`, ...) are one-line wrappers in the game or
-// example that is compiled to `.wasm`; see `examples/defilade_fixture/web.blood`. The
-// behaviour lives here, shared by every game.
+// example compiled to `.wasm`; see `examples/skirmish_demo/web.blood`.
 
-/// Floats per unit written by `write_instances`:
-/// `[x, y, z, yaw, size_x, size_y, size_z, meta]`, where `meta` is
-/// `faction index * 2 + (1 if the unit is on foot, 0 if it is a vehicle)`.
+/// Legacy 8-float unit stride written by `write_instances`.
 pub const INSTANCE_STRIDE: u64 = 8
 
-/// Hands a battle to the host. Returns its handle, or 0 if it could not be stored.
+/// Rich 16-float unit stride written by `write_render_units`.
+pub const RENDER_UNIT_STRIDE: u64 = bfrender.UNIT_INSTANCE_FLOATS
+
+pub struct HostSession {
+    pub battle: bfground.Battle
+    pub render: bfrender.RenderState
+    pub selection: bfui.SelectionState
+    pub ability_metas: Vec<bfui.AbilityMeta>
+    pub audio: bfaudio.AudioMixer
+    priv hud_bytes: Vec<u8>
+    priv sfx_bank: Vec<Option<audio.Buffer>>
+    priv scratch_f32: Vec<f32>
+    priv scratch_u8: Vec<u8>
+}
+
+priv fn make_session(
+    move battle: bfground.Battle,
+    move visuals: bfrender.VisualRegistry,
+    move ability_metas: Vec<bfui.AbilityMeta>,
+    player_faction: u32,
+) -> HostSession {
+    battle.record_events = true
+    let render = bfrender.RenderState.new(battle, move visuals)
+    let bank: Vec<Option<audio.Buffer>> = []
+    for _ in 0u32..bfaudio.SFX_COUNT {
+        bank.push(.None)
+    }
+    HostSession {
+        battle
+        render
+        selection: bfui.SelectionState.new(player_faction)
+        ability_metas
+        audio: bfaudio.AudioMixer.new(0xbf_a0d1_0001u64)
+        hud_bytes: []
+        sfx_bank: bank
+        scratch_f32: []
+        scratch_u8: []
+    }
+}
+
+priv fn ensure_f32(mut v: Vec<f32>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0.0)
+        }
+    }
+}
+
+priv fn ensure_u8(mut v: Vec<u8>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0u8)
+        }
+    }
+}
+
+/// Hands a battle to the host with automatically derived visual defaults.
 pub fn adopt(move battle: bfground.Battle) -> u64 {
-    match std.hot.try_box_new(move battle) {
+    let vis = bfrender.VisualRegistry.default_for(battle.registry)
+    adopt_styled(move battle, move vis, [], 0u32)
+}
+
+/// Hands a battle with custom visual styles, ability metadata, and starting player faction.
+pub fn adopt_styled(
+    move battle: bfground.Battle,
+    move visuals: bfrender.VisualRegistry,
+    move ability_metas: Vec<bfui.AbilityMeta>,
+    player_faction: u32,
+) -> u64 {
+    let session = make_session(move battle, move visuals, move ability_metas, player_faction)
+    match std.hot.try_box_new(move session) {
         .Ok(handle) => handle,
         .Err(_) => 0,
     }
 }
 
 pub fn destroy(handle: u64) -> u32 {
-    if std.hot.try_box_drop<bfground.Battle>(handle) { 1 } else { 0 }
+    if std.hot.try_box_drop<HostSession>(handle) { 1 } else { 0 }
 }
 
-/// Advances `steps` ticks and returns the state hash.
+/// Advances `steps` ticks, pipes combat events into VFX & procedural audio, prunes dead
+/// selections, and returns the canonical simulation state hash.
 pub fn step(handle: u64, steps: u32) -> u64 {
-    std.hot.try_with_box_mut<bfground.Battle, u64>(handle) { b =>
-        b.run(steps.to_u64())
-        b.state_hash()
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        let count = steps.to_u64()
+        s.battle.run(count)
+        let evs = s.battle.take_events()
+        s.render.advance(mut s.battle, evs, s.battle.world.dt * count.to_f32())
+        s.audio.ingest_events(evs)
+        s.selection.prune(s.battle.world)
+        s.battle.state_hash()
+    } ?? 0
+}
+
+/// Advances render VFX emitter lifetimes without advancing simulation ticks.
+pub fn step_vfx(handle: u64, dt_sec: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if dt_sec > 0.0 && dt_sec.is_finite() {
+            s.render.advance(mut s.battle, [], dt_sec)
+        }
+        s.render.vfx_count(s.battle).to_u32()
     } ?? 0
 }
 
 pub fn tick(handle: u64) -> u64 {
-    std.hot.try_with_box<bfground.Battle, u64>(handle) { b => b.world.tick } ?? 0
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.battle.world.tick } ?? 0
 }
 
 pub fn state_hash(handle: u64) -> u64 {
-    std.hot.try_with_box<bfground.Battle, u64>(handle) { b => b.state_hash() } ?? 0
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.battle.state_hash() } ?? 0
 }
 
-/// Heightfield samples along X and along Z.
 pub fn grid_width(handle: u64) -> u32 {
-    std.hot.try_with_box<bfground.Battle, u32>(handle) { b => b.terrain.width.to_u32() } ?? 0
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.terrain.width.to_u32() } ?? 0
 }
 
 pub fn grid_depth(handle: u64) -> u32 {
-    std.hot.try_with_box<bfground.Battle, u32>(handle) { b => b.terrain.depth.to_u32() } ?? 0
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.terrain.depth.to_u32() } ?? 0
 }
 
 pub fn cell_size(handle: u64) -> f32 {
-    std.hot.try_with_box<bfground.Battle, f32>(handle) { b => b.terrain.cell } ?? 0.0
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.cell } ?? 0.0
 }
 
-/// World X and Z of heightfield sample `(0, 0)`.
 pub fn origin_x(handle: u64) -> f32 {
-    std.hot.try_with_box<bfground.Battle, f32>(handle) { b => b.terrain.origin.x } ?? 0.0
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.origin.x } ?? 0.0
 }
 
 pub fn origin_z(handle: u64) -> f32 {
-    std.hot.try_with_box<bfground.Battle, f32>(handle) { b => b.terrain.origin.y } ?? 0.0
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.origin.y } ?? 0.0
 }
 
-/// Changes whenever a height changes (craters): the host re-reads heights when it moves.
 pub fn terrain_version(handle: u64) -> u64 {
-    std.hot.try_with_box<bfground.Battle, u64>(handle) { b => b.terrain.version } ?? 0
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.battle.terrain.version } ?? 0
 }
 
-/// Live units: how many instances `write_instances` writes.
 pub fn unit_count(handle: u64) -> u32 {
-    std.hot.try_with_box<bfground.Battle, u32>(handle) { b => b.world.live_count().to_u32() } ?? 0
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.world.live_count().to_u32() } ?? 0
 }
 
-/// Writes the heightmap row-major (`z * width + x`). Returns floats written, or 0 if `out`
-/// is too small.
+/// Writes the full heightmap row-major (`z * width + x`).
 pub fn write_heights(handle: u64, mut out: [f32]) -> u32 {
-    std.hot.try_with_box<bfground.Battle, u32>(handle) { b =>
-        let count = b.terrain.heights.len()
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let count = s.battle.terrain.heights.len()
         if out.len() < count {
             0u32
         } else {
             for i in 0..count {
-                out[i] = b.terrain.heights[i]
+                out[i] = s.battle.terrain.heights[i]
             }
             count.to_u32()
         }
     } ?? 0
 }
 
-/// Writes `INSTANCE_STRIDE` floats per live unit, in slot order. Returns units written, or
-/// 0 if `out` is too small.
+/// Legacy 8-float instance writer kept for backwards compatibility with Phase 1 tests.
 pub fn write_instances(handle: u64, mut out: [f32]) -> u32 {
-    std.hot.try_with_box<bfground.Battle, u32>(handle) { b =>
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let b = s.battle
         if out.len() < b.world.live_count() * INSTANCE_STRIDE {
             0u32
         } else {
@@ -115,5 +197,416 @@ pub fn write_instances(handle: u64, mut out: [f32]) -> u32 {
             }
             written.to_u32()
         }
+    } ?? 0
+}
+
+// ============================================================================
+// Phase 2: Chunked Terrain, Rich RenderFrame, VFX, Obstacles & Debug Overlays
+// ============================================================================
+
+pub fn chunk_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.chunks.chunks.len().to_u32() } ?? 0
+}
+
+/// Writes 7 `u32` fields for `chunk`:
+/// `[min_x, min_z, max_x, max_z, dirty (0|1), vertex_count, index_count]`.
+pub fn chunk_info(handle: u64, chunk: u32, mut out: [u32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let idx = chunk.to_u64()
+        if idx >= s.render.chunks.chunks.len() || out.len() < 7 {
+            0u32
+        } else {
+            let c = s.render.chunks.chunks[idx]
+            out[0] = c.min_x.to_u32()
+            out[1] = c.min_z.to_u32()
+            out[2] = c.max_x.to_u32()
+            out[3] = c.max_z.to_u32()
+            out[4] = if c.dirty { 1u32 } else { 0u32 }
+            out[5] = c.vertex_count().to_u32()
+            out[6] = c.index_count().to_u32()
+            7u32
+        }
+    } ?? 0
+}
+
+/// Writes 9-float chunk vertices (`[px, py, pz, nx, ny, nz, gx, gz, scorch]`) and marks chunk clean.
+pub fn write_chunk_vertices(handle: u64, chunk: u32, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let idx = chunk.to_u64()
+        if idx >= s.render.chunks.chunks.len() { return 0u32 }
+        let need = s.render.chunks.chunks[idx].vertex_count() * bfrender.TERRAIN_VERTEX_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let written = s.render.chunks.write_chunk_vertices(s.battle.terrain, idx, mut s.scratch_f32)
+        if written > 0 {
+            for k in 0..written {
+                out[k] = s.scratch_f32[k]
+            }
+            s.render.chunks.clear_dirty(idx)
+        }
+        written.to_u32()
+    } ?? 0
+}
+
+pub fn obstacle_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.terrain.obstacles.len().to_u32() } ?? 0
+}
+
+pub fn write_obstacles(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.battle.terrain.obstacles.len() * bfrender.OBSTACLE_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let count = bfrender.write_obstacles(s.battle.terrain, mut s.scratch_f32)
+        for k in 0..(count * bfrender.OBSTACLE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+/// Writes 16-float rich unit instances including faction RGB, HP fraction, mesh kind, and flags.
+pub fn write_render_units(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.battle.world.live_count() * bfrender.UNIT_INSTANCE_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let sel = s.selection.selected_slots(s.battle.world)
+        let hov = s.selection.hovered_slot(s.battle.world)
+        let count = s.render.write_unit_instances(s.battle, sel, hov, mut s.scratch_f32)
+        for k in 0..(count * bfrender.UNIT_INSTANCE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+pub fn vfx_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.vfx_count(s.battle).to_u32() } ?? 0
+}
+
+pub fn write_vfx(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.render.vfx_count(s.battle) * bfrender.VFX_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let count = s.render.write_vfx(s.battle, mut s.scratch_f32)
+        for k in 0..(count * bfrender.VFX_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+pub fn order_line_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => bfrender.order_line_count(s.battle).to_u32() } ?? 0
+}
+
+pub fn write_order_lines(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = bfrender.order_line_count(s.battle) * bfrender.OVERLAY_LINE_FLOATS
+        if out.len() < need { return 0u32 }
+        ensure_f32(mut s.scratch_f32, need)
+        let count = bfrender.write_order_lines(s.battle, mut s.scratch_f32)
+        for k in 0..(count * bfrender.OVERLAY_LINE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+/// Writes `width * depth` LOS/defilade overlay bytes for the primary selected unit (or first live unit).
+pub fn write_los_overlay(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let need = s.battle.terrain.width * s.battle.terrain.depth
+        if out.len() < need { return 0u32 }
+        ensure_u8(mut s.scratch_u8, need)
+        let sel = s.selection.selected_slots(s.battle.world)
+        let viewer: u64 = if sel.len() > 0 {
+            sel[0]
+        } else {
+            let found = std.u64.MAX
+            for i in 0..s.battle.world.capacity() {
+                if s.battle.world.is_live_at(i) {
+                    found = i
+                    break
+                }
+            }
+            found
+        }
+        let count = bfrender.write_los_overlay(s.battle, viewer, mut s.scratch_u8)
+        for k in 0..count {
+            out[k] = s.scratch_u8[k]
+        }
+        count.to_u32()
+    } ?? 0
+}
+
+// ============================================================================
+// Phase 2: RTS Controls, Selection, Control Groups, Orders & Tactical HUD
+// ============================================================================
+
+pub fn set_player_faction(handle: u64, faction: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.selection.player_faction = faction
+        s.selection.clear()
+        1u32
+    } ?? 0
+}
+
+/// Ray-picks a unit along `(origin, dir)`. Updates selection and returns the picked entity raw ID (or 0).
+pub fn pick_unit(
+    handle: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    toggle: u32,
+    same_type: u32,
+) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        let origin = bfcore.Vec3 { x: ox, y: oy, z: oz }
+        let dir = bfcore.Vec3 { x: dx, y: dy, z: dz }
+        match bfui.pick_unit_ray(s.battle, origin, dir, 600.0) {
+            .Some(id) => {
+                if same_type != 0 {
+                    s.selection.select_same_archetype(s.battle.world, id)
+                } else {
+                    s.selection.select_unit(s.battle.world, id, if toggle != 0 { .Toggle } else { .Replace }, true)
+                }
+                s.audio.trigger_ui(.UiSelect, 0.55)
+                id.raw()
+            },
+            .None => {
+                if toggle == 0 { s.selection.clear() }
+                0u64
+            },
+        }
+    } ?? 0
+}
+
+/// Updates the hovered entity along a world ray; returns hovered entity raw ID (or 0).
+pub fn hover_unit(handle: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        let origin = bfcore.Vec3 { x: ox, y: oy, z: oz }
+        let dir = bfcore.Vec3 { x: dx, y: dy, z: dz }
+        match bfui.pick_unit_ray(s.battle, origin, dir, 600.0) {
+            .Some(id) => {
+                s.selection.hovered = id
+                id.raw()
+            },
+            .None => {
+                s.selection.hovered = bfcore.EntityId.none()
+                0u64
+            },
+        }
+    } ?? 0
+}
+
+/// Box-selects units using a 16-float column-major `viewProj` matrix and NDC bounds.
+pub fn select_box(
+    handle: u64,
+    vp: [f32],
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    additive: u32,
+) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if vp.len() < 16 { return 0u32 }
+        let m: [f32; 16] = [0.0; 16]
+        for i in 0u64..16 {
+            m[i] = vp[i]
+        }
+        let n = s.selection.select_screen_box(s.battle, bfcore.Mat4 { m }, min_x, min_y, max_x, max_y, additive != 0)
+        if n > 0 { s.audio.trigger_ui(.UiSelect, 0.55) }
+        n.to_u32()
+    } ?? 0
+}
+
+/// Assigns (`assign != 0`) or recalls (`assign == 0`) control group `group` (`0..9`).
+pub fn control_group(handle: u64, group: u32, assign: u32, additive: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if assign != 0 {
+            s.selection.assign_group(group.to_u64())
+            s.audio.trigger_ui(.UiSelect, 0.5)
+            s.selection.selected.len().to_u32()
+        } else {
+            let n = s.selection.recall_group(s.battle.world, group.to_u64(), additive != 0)
+            if n > 0 { s.audio.trigger_ui(.UiSelect, 0.55) }
+            n.to_u32()
+        }
+    } ?? 0
+}
+
+/// Writes `[x, y, z]` of the current selection's world centroid into `out`. Returns 1 if non-empty.
+pub fn selection_center(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        if out.len() < 3 { return 0u32 }
+        match s.selection.centroid(s.battle.world) {
+            .Some(c) => {
+                out[0] = c.x
+                out[1] = c.y
+                out[2] = c.z
+                1u32
+            },
+            .None => 0u32,
+        }
+    } ?? 0
+}
+
+/// Issues `Move` or `AttackMove` commands for the current selection. Returns commands filed.
+pub fn order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let facing: Option<f32> = if has_facing != 0 && yaw.is_finite() { .Some(yaw) } else { .None }
+        let cmds = s.selection.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, facing)
+        let tick = s.battle.world.tick
+        for cmd in cmds {
+            s.battle.command(tick, cmd)
+        }
+        if cmds.len() > 0 { s.audio.trigger_ui(.UiOrder, 0.62) }
+        cmds.len().to_u32()
+    } ?? 0
+}
+
+pub fn order_focus(handle: u64, target_raw: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let target = bfcore.EntityId.from_raw(target_raw)
+        let cmds = s.selection.build_focus_commands(s.battle, target)
+        let tick = s.battle.world.tick
+        for cmd in cmds {
+            s.battle.command(tick, cmd)
+        }
+        if cmds.len() > 0 { s.audio.trigger_ui(.UiOrder, 0.65) }
+        cmds.len().to_u32()
+    } ?? 0
+}
+
+pub fn order_facing(handle: u64, yaw: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = s.selection.build_facing_commands(s.battle, yaw)
+        let tick = s.battle.world.tick
+        for cmd in cmds {
+            s.battle.command(tick, cmd)
+        }
+        if cmds.len() > 0 { s.audio.trigger_ui(.UiOrder, 0.58) }
+        cmds.len().to_u32()
+    } ?? 0
+}
+
+pub fn order_stop(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cmds = s.selection.build_stop_commands(s.battle)
+        let tick = s.battle.world.tick
+        for cmd in cmds {
+            s.battle.command(tick, cmd)
+        }
+        if cmds.len() > 0 { s.audio.trigger_ui(.UiSelect, 0.52) }
+        cmds.len().to_u32()
+    } ?? 0
+}
+
+/// Calls an orbital support slot for the active player faction (or faction 0 in spectator mode).
+pub fn call_support(handle: u64, asset: u32, slot: u32, x: f32, z: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let faction = if s.selection.player_faction == bfui.SPECTATOR { 0u32 } else { s.selection.player_faction }
+        let tick = s.battle.world.tick
+        s.battle.command(tick, .CallSupport { faction, asset, slot, at: bfcore.Vec2 { x, y: z } })
+        s.audio.trigger_ui(.UiOrder, 0.72)
+        1u32
+    } ?? 0
+}
+
+/// Refreshes the cached HUD JSON snapshot and returns its byte length.
+pub fn hud_json_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let json = bfui.hud_snapshot_json(s.battle, s.selection, s.ability_metas)
+        s.hud_bytes = std.bytes.of_str(json)
+        s.hud_bytes.len().to_u32()
+    } ?? 0
+}
+
+/// Copies the cached HUD JSON bytes into `out`.
+pub fn write_hud_json(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.hud_bytes.len()
+        if out.len() < n {
+            0u32
+        } else {
+            for i in 0..n {
+                out[i] = s.hud_bytes[i]
+            }
+            n.to_u32()
+        }
+    } ?? 0
+}
+
+// ============================================================================
+// Phase 2: Procedural Audio Bank & Spatial Cue Stream
+// ============================================================================
+
+pub fn audio_sample_rate() -> u32 { bfaudio.SAMPLE_RATE }
+pub fn audio_sfx_count() -> u32 { bfaudio.SFX_COUNT }
+
+priv fn HostSession.ensure_sfx(mut s: HostSession, kind: u32) -> bool {
+    let idx = kind.to_u64()
+    if idx >= s.sfx_bank.len() { return false }
+    if s.sfx_bank[idx].is_none() {
+        let .Some(k) = bfaudio.SfxKind.from_index(kind) else { return false }
+        s.sfx_bank[idx] = .Some(bfaudio.synthesize(k))
+    }
+    true
+}
+
+/// Returns the number of interleaved stereo `f32` samples for procedural clip `kind`.
+pub fn audio_sfx_len(handle: u64, kind: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !s.ensure_sfx(kind) { return 0u32 }
+        match s.sfx_bank[kind.to_u64()] {
+            .Some(buf) => buf.samples.len().to_u32(),
+            .None => 0u32,
+        }
+    } ?? 0
+}
+
+/// Writes interleaved stereo `f32` PCM samples for procedural clip `kind` into `out`.
+pub fn write_audio_sfx(handle: u64, kind: u32, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !s.ensure_sfx(kind) { return 0u32 }
+        match s.sfx_bank[kind.to_u64()] {
+            .Some(buf) => {
+                let n = buf.samples.len()
+                if out.len() < n {
+                    0u32
+                } else {
+                    for i in 0..n {
+                        out[i] = buf.samples[i]
+                    }
+                    n.to_u32()
+                }
+            },
+            .None => 0u32,
+        }
+    } ?? 0
+}
+
+pub fn audio_cue_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.audio.cues.len().to_u32() } ?? 0
+}
+
+pub fn drain_audio_cues(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let cap_cues = out.len() / bfaudio.AUDIO_CUE_FLOATS
+        let need = std.num.min(s.audio.cues.len(), cap_cues) * bfaudio.AUDIO_CUE_FLOATS
+        ensure_f32(mut s.scratch_f32, need)
+        let count = s.audio.drain_cues(mut s.scratch_f32)
+        let copy_n = std.num.min(count, cap_cues)
+        for k in 0..(copy_n * bfaudio.AUDIO_CUE_FLOATS) {
+            out[k] = s.scratch_f32[k]
+        }
+        copy_n.to_u32()
     } ?? 0
 }

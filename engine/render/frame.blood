@@ -1,0 +1,550 @@
+namespace bfrender
+
+// Pure Blood `RenderFrame` snapshot & deterministic VFX emitter state.
+// Projects `bfground.Battle` into tightly packed, WebGPU-aligned buffers consumed by
+// `hosts/web` (and `hosts/native` in Phase 3) with zero GPU dependencies inside Blood.
+
+/// Floats per unit instance (64 bytes = 4 x vec4<f32>):
+/// `[x, y, z, yaw, sx, sy, sz, hp_frac, r, g, b, mesh_kind, acc_r, acc_g, acc_b, flags]`
+pub const UNIT_INSTANCE_FLOATS: u64 = 16
+
+/// Unit instance flag bits packed into float slot 15.
+pub const FLAG_SELECTED: u32 = 1u32
+pub const FLAG_HOVERED: u32 = 2u32
+pub const FLAG_HULL_DOWN: u32 = 4u32
+pub const FLAG_ON_FOOT: u32 = 8u32
+pub const FLAG_FIRING: u32 = 16u32
+
+/// Floats per rigid obstacle box (32 bytes = 2 x vec4<f32>):
+/// `[cx, cy, cz, sx, sy, sz, 0, 0]`
+pub const OBSTACLE_FLOATS: u64 = 8
+
+/// Floats per VFX primitive (48 bytes = 3 x vec4<f32>):
+/// `[ax, ay, az, bx, by, bz, r, g, b, alpha, radius, kind]`
+pub const VFX_FLOATS: u64 = 12
+
+/// Floats per tactical overlay line segment (40 bytes):
+/// `[ax, ay, az, bx, by, bz, r, g, b, alpha]`
+pub const OVERLAY_LINE_FLOATS: u64 = 10
+
+/// VFX primitive kinds rendered by `tactical.wgsl`.
+pub const VFX_TRACER: f32 = 0.0
+pub const VFX_MUZZLE: f32 = 1.0
+pub const VFX_EXPLOSION: f32 = 2.0
+pub const VFX_SHOCK_RING: f32 = 3.0
+pub const VFX_SHIELD_RIPPLE: f32 = 4.0
+pub const VFX_DROP_TRAIL: f32 = 5.0
+pub const VFX_SKY_BEAM: f32 = 6.0
+
+@derive(Copy)
+pub struct VfxEmitter {
+    pub a: bfcore.Vec3
+    pub b: bfcore.Vec3
+    pub color: Rgb
+    pub start_radius: f32
+    pub end_radius: f32
+    pub kind: f32
+    pub age: f32
+    pub lifetime: f32
+}
+
+/// Persistent renderer-side state derived from a battle: chunked terrain dirtiness, visual
+/// registry, and active VFX particles/beams.
+pub struct RenderState {
+    pub visuals: VisualRegistry
+    pub chunks: ChunkGrid
+    pub emitters: Vec<VfxEmitter>
+    pub max_emitters: u64
+}
+
+pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) -> RenderState {
+    RenderState {
+        visuals
+        chunks: ChunkGrid.new(battle.terrain)
+        emitters: []
+        max_emitters: 512
+    }
+}
+
+priv fn RenderState.push_emitter(mut r: RenderState, e: VfxEmitter) {
+    if r.emitters.len() < r.max_emitters {
+        r.emitters.push(e)
+    }
+}
+
+/// Ingests observational `bfground.Event`s emitted during the latest simulation step(s) and
+/// advances active VFX emitter lifetimes by `dt_sec`.
+pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, events: [bfground.Event], dt_sec: f32) {
+    let _ = r.chunks.sync_terrain(mut battle.terrain)
+
+    // Age and compact existing emitters.
+    let kept: u64 = 0
+    for i in 0..r.emitters.len() {
+        let e = r.emitters[i]
+        let next_age = e.age + dt_sec
+        if next_age < e.lifetime {
+            r.emitters[kept] = VfxEmitter { age: next_age, ..e }
+            kept += 1
+        }
+    }
+    r.emitters.truncate(kept)
+
+    // Spawn new emitters for each battle event.
+    for ev in events {
+        match ev {
+            .Fired { from, dir, faction, arcing, heavy } => {
+                let col = r.visuals.faction_style(faction).accent
+                let flash_r = if heavy { 1.45 } else { 0.65 }
+                let flash_life = if arcing { 0.22 } else { 0.14 }
+                r.push_emitter(VfxEmitter {
+                    a: from
+                    b: from.add(dir.scale(if heavy { 2.4 } else { 1.2 }))
+                    color: Rgb.new(1.0, 0.86, 0.45)
+                    start_radius: flash_r
+                    end_radius: flash_r * 0.25
+                    kind: VFX_MUZZLE
+                    age: 0.0
+                    lifetime: flash_life
+                })
+                if heavy {
+                    // Subtle muzzle smoke/blast puff.
+                    r.push_emitter(VfxEmitter {
+                        a: from.add(dir.scale(0.8))
+                        b: from.add(dir.scale(0.8))
+                        color: Rgb.new(col.r * 0.4 + 0.5, col.g * 0.4 + 0.5, col.b * 0.4 + 0.5)
+                        start_radius: 0.5
+                        end_radius: 2.4
+                        kind: VFX_SHOCK_RING
+                        age: 0.0
+                        lifetime: 0.35
+                    })
+                }
+            },
+            .Impact { at, normal, faction, blast_radius, hit_unit, deflected } => {
+                let accent = r.visuals.faction_style(faction).accent
+                if deflected && hit_unit {
+                    // Deflected armor / shield ripple ring!
+                    r.push_emitter(VfxEmitter {
+                        a: at
+                        b: at.add(normal)
+                        color: Rgb.new(0.42, 0.92, 1.0)
+                        start_radius: 0.6
+                        end_radius: 3.4
+                        kind: VFX_SHIELD_RIPPLE
+                        age: 0.0
+                        lifetime: 0.48
+                    })
+                } else if blast_radius > 0.0 {
+                    // Explosive fireball + ground shockwave ring.
+                    let rad = std.f32.max(2.0, blast_radius)
+                    r.push_emitter(VfxEmitter {
+                        a: at
+                        b: bfcore.Vec3 { x: at.x, y: at.y + rad * 0.65, z: at.z }
+                        color: Rgb.new(1.0, 0.54, 0.16)
+                        start_radius: rad * 0.35
+                        end_radius: rad * 1.05
+                        kind: VFX_EXPLOSION
+                        age: 0.0
+                        lifetime: 0.72
+                    })
+                    r.push_emitter(VfxEmitter {
+                        a: bfcore.Vec3 { x: at.x, y: at.y + 0.25, z: at.z }
+                        b: bfcore.Vec3 { x: at.x, y: at.y + 0.25, z: at.z }
+                        color: Rgb.new(1.0, 0.78, 0.42)
+                        start_radius: 0.8
+                        end_radius: rad * 1.5
+                        kind: VFX_SHOCK_RING
+                        age: 0.0
+                        lifetime: 0.68
+                    })
+                } else {
+                    r.push_emitter(VfxEmitter {
+                        a: at
+                        b: at.add(normal.scale(1.2))
+                        color: if hit_unit { Rgb.new(1.0, 0.74, 0.28) } else { accent }
+                        start_radius: 0.55
+                        end_radius: 1.4
+                        kind: VFX_EXPLOSION
+                        age: 0.0
+                        lifetime: 0.24
+                    })
+                }
+            },
+            .Crater { at, radius, depth } => {
+                // Dark dust & seismic ring on crater formation.
+                let r_eff = std.f32.max(radius, depth * 1.5)
+                r.push_emitter(VfxEmitter {
+                    a: bfcore.Vec3 { x: at.x, y: at.y + 0.3, z: at.z }
+                    b: bfcore.Vec3 { x: at.x, y: at.y + 0.3, z: at.z }
+                    color: Rgb.new(0.86, 0.68, 0.48)
+                    start_radius: r_eff * 0.4
+                    end_radius: r_eff * 1.8
+                    kind: VFX_SHOCK_RING
+                    age: 0.0
+                    lifetime: 1.05
+                })
+            },
+            .Killed { at, faction, vehicle } => {
+                let col = r.visuals.faction_style(faction).accent
+                let sz = if vehicle { 4.2 } else { 1.4 }
+                r.push_emitter(VfxEmitter {
+                    a: bfcore.Vec3 { x: at.x, y: at.y + 0.8, z: at.z }
+                    b: bfcore.Vec3 { x: at.x, y: at.y + sz, z: at.z }
+                    color: Rgb.new(1.0, 0.42, 0.14)
+                    start_radius: sz * 0.35
+                    end_radius: sz * 1.25
+                    kind: VFX_EXPLOSION
+                    age: 0.0
+                    lifetime: if vehicle { 0.95 } else { 0.38 }
+                })
+                if vehicle {
+                    r.push_emitter(VfxEmitter {
+                        a: bfcore.Vec3 { x: at.x, y: at.y + 0.3, z: at.z }
+                        b: bfcore.Vec3 { x: at.x, y: at.y + 0.3, z: at.z }
+                        color: col
+                        start_radius: 1.0
+                        end_radius: 6.5
+                        kind: VFX_SHOCK_RING
+                        age: 0.0
+                        lifetime: 0.85
+                    })
+                }
+            },
+            .OrbitalStrike { at, faction, altitude } => {
+                let col = r.visuals.faction_style(faction).accent
+                let top = bfcore.Vec3 { x: at.x, y: at.y + std.f32.min(altitude, 180.0), z: at.z }
+                r.push_emitter(VfxEmitter {
+                    a: at
+                    b: top
+                    color: Rgb.new(1.0, 0.72, 0.32)
+                    start_radius: 2.2
+                    end_radius: 0.25
+                    kind: VFX_SKY_BEAM
+                    age: 0.0
+                    lifetime: 1.45
+                })
+                r.push_emitter(VfxEmitter {
+                    a: bfcore.Vec3 { x: at.x, y: at.y + 0.35, z: at.z }
+                    b: bfcore.Vec3 { x: at.x, y: at.y + 0.35, z: at.z }
+                    color: col
+                    start_radius: 9.0
+                    end_radius: 1.5
+                    kind: VFX_SHOCK_RING
+                    age: 0.0
+                    lifetime: 1.2
+                })
+            },
+            .DropPod { at, faction, altitude } => {
+                let col = r.visuals.faction_style(faction).accent
+                let top = bfcore.Vec3 { x: at.x, y: at.y + std.f32.min(altitude, 160.0), z: at.z }
+                r.push_emitter(VfxEmitter {
+                    a: at
+                    b: top
+                    color: col
+                    start_radius: 1.1
+                    end_radius: 0.2
+                    kind: VFX_DROP_TRAIL
+                    age: 0.0
+                    lifetime: 1.4
+                })
+            },
+            .PodLanded { at, faction, count } => {
+                let col = r.visuals.faction_style(faction).accent
+                let rad = 2.5 + count.to_f32() * 0.65
+                r.push_emitter(VfxEmitter {
+                    a: bfcore.Vec3 { x: at.x, y: at.y + 0.25, z: at.z }
+                    b: bfcore.Vec3 { x: at.x, y: at.y + 0.25, z: at.z }
+                    color: col
+                    start_radius: 0.8
+                    end_radius: rad
+                    kind: VFX_SHOCK_RING
+                    age: 0.0
+                    lifetime: 0.75
+                })
+            },
+            .OrbitFire { from, faction, hit } => {
+                let col = if hit { Rgb.new(0.45, 0.96, 1.0) } else { r.visuals.faction_style(faction).accent }
+                let sky = bfcore.Vec3 { x: from.x, y: from.y + 160.0, z: from.z }
+                r.push_emitter(VfxEmitter {
+                    a: from
+                    b: sky
+                    color: col
+                    start_radius: 0.95
+                    end_radius: 0.12
+                    kind: VFX_SKY_BEAM
+                    age: 0.0
+                    lifetime: 0.45
+                })
+            },
+        }
+    }
+}
+
+priv fn contains_slot(slots: [u64], slot: u64) -> bool {
+    for s in slots {
+        if s == slot { return true }
+    }
+    false
+}
+
+/// Writes `UNIT_INSTANCE_FLOATS` floats per live unit into `out`.
+/// Returns units written, or 0 if `out` is too small.
+pub fn RenderState.write_unit_instances(
+    r: RenderState,
+    battle: bfground.Battle,
+    selected_slots: [u64],
+    hovered_slot: u64,
+    mut out: [f32],
+) -> u64 {
+    let live = battle.world.live_count()
+    if out.len() < live * UNIT_INSTANCE_FLOATS { return 0 }
+    let written: u64 = 0
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            let def = battle.registry.archetype(battle.world.archetype[i])
+            let a_style = r.visuals.archetype_style(battle.world.archetype[i])
+            let f_style = r.visuals.faction_style(battle.world.faction[i])
+            let flags: u32 = 0
+            if contains_slot(selected_slots, i) { flags = flags | FLAG_SELECTED }
+            if i == hovered_slot { flags = flags | FLAG_HOVERED }
+            if def.locomotion == bfsim.Locomotion.Foot {
+                flags = flags | FLAG_ON_FOOT
+                if battle.terrain.cover_at(battle.world.ground_position(i)) >= 0.2 {
+                    flags = flags | FLAG_HULL_DOWN
+                }
+            }
+            if battle.world.cooldown[i] > 0 {
+                if def.weapon is .Some(wid) {
+                    let w = battle.registry.weapon(wid)
+                    if w.cooldown_ticks > 4 && battle.world.cooldown[i] + 4 >= w.cooldown_ticks {
+                        flags = flags | FLAG_FIRING
+                    }
+                }
+            }
+            let hp_frac = std.f32.clamp(battle.world.health[i] / def.max_health, 0.0, 1.0)
+            let at = written * UNIT_INSTANCE_FLOATS
+            out[at] = battle.world.pos_x[i]
+            out[at + 1] = battle.world.pos_y[i]
+            out[at + 2] = battle.world.pos_z[i]
+            out[at + 3] = battle.world.yaw[i]
+            out[at + 4] = def.size.x * a_style.scale_bias.x
+            out[at + 5] = def.size.y * a_style.scale_bias.y
+            out[at + 6] = def.size.z * a_style.scale_bias.z
+            out[at + 7] = hp_frac
+            out[at + 8] = f_style.primary.r
+            out[at + 9] = f_style.primary.g
+            out[at + 10] = f_style.primary.b
+            out[at + 11] = a_style.mesh.code().to_f32()
+            out[at + 12] = f_style.accent.r
+            out[at + 13] = f_style.accent.g
+            out[at + 14] = f_style.accent.b
+            out[at + 15] = flags.to_f32()
+            written += 1
+        }
+    }
+    written
+}
+
+/// Writes `OBSTACLE_FLOATS` per rigid obstacle box in `battle.terrain.obstacles`.
+pub fn write_obstacles(terrain: bfground.Terrain, mut out: [f32]) -> u64 {
+    let count = terrain.obstacles.len()
+    if out.len() < count * OBSTACLE_FLOATS { return 0 }
+    for i in 0..count {
+        let b = terrain.obstacles[i].bounds
+        let at = i * OBSTACLE_FLOATS
+        out[at] = (b.min.x + b.max.x) * 0.5
+        out[at + 1] = (b.min.y + b.max.y) * 0.5
+        out[at + 2] = (b.min.z + b.max.z) * 0.5
+        out[at + 3] = b.max.x - b.min.x
+        out[at + 4] = b.max.y - b.min.y
+        out[at + 5] = b.max.z - b.min.z
+        out[at + 6] = 0.0
+        out[at + 7] = 0.0
+    }
+    count
+}
+
+/// Total VFX primitives that `write_vfx` will emit (active shots + persistent emitters).
+pub fn RenderState.vfx_count(r: RenderState, battle: bfground.Battle) -> u64 {
+    battle.shots.len() + r.emitters.len()
+}
+
+/// Writes `VFX_FLOATS` per active shot tracer/trail and VFX emitter into `out`.
+pub fn RenderState.write_vfx(r: RenderState, battle: bfground.Battle, mut out: [f32]) -> u64 {
+    let total = r.vfx_count(battle)
+    if out.len() < total * VFX_FLOATS { return 0 }
+    let written: u64 = 0
+    // Live projectiles as glowing tracers / drop-pod reentry trails.
+    for s in battle.shots {
+        let f_col = r.visuals.faction_style(s.faction).accent
+        let is_pod = match s.cargo {
+            .Pod { .. } => true,
+            .Shell => false,
+        }
+        let tail_len = if is_pod { 16.0 } else if s.crater_radius >= 5.0 { 22.0 } else { 5.5 }
+        let dir = s.vel.normalized()
+        let tail = s.pos.sub(dir.scale(tail_len))
+        let at = written * VFX_FLOATS
+        out[at] = tail.x
+        out[at + 1] = tail.y
+        out[at + 2] = tail.z
+        out[at + 3] = s.pos.x
+        out[at + 4] = s.pos.y
+        out[at + 5] = s.pos.z
+        if is_pod {
+            out[at + 6] = f_col.r
+            out[at + 7] = f_col.g
+            out[at + 8] = f_col.b
+            out[at + 9] = 0.95
+            out[at + 10] = 0.95
+            out[at + 11] = VFX_DROP_TRAIL
+        } else if s.crater_radius >= 5.0 {
+            out[at + 6] = 1.0
+            out[at + 7] = 0.82
+            out[at + 8] = 0.38
+            out[at + 9] = 1.0
+            out[at + 10] = 1.35
+            out[at + 11] = VFX_SKY_BEAM
+        } else {
+            out[at + 6] = f_col.r * 0.45 + 0.55
+            out[at + 7] = f_col.g * 0.45 + 0.55
+            out[at + 8] = f_col.b * 0.45 + 0.55
+            out[at + 9] = 0.96
+            out[at + 10] = if s.blast_radius > 0.0 { 0.42 } else { 0.22 }
+            out[at + 11] = VFX_TRACER
+        }
+        written += 1
+    }
+    // Persistent VFX emitters.
+    for e in r.emitters {
+        let t = std.f32.clamp(e.age / std.f32.max(e.lifetime, 0.001), 0.0, 1.0)
+        let alpha = (1.0 - t) * (1.0 - t * 0.35)
+        let radius = std.f32.lerp(e.start_radius, e.end_radius, t)
+        let pos = e.a.lerp(e.b, if e.kind == VFX_EXPLOSION { t } else { 0.0 })
+        let at = written * VFX_FLOATS
+        out[at] = pos.x
+        out[at + 1] = pos.y
+        out[at + 2] = pos.z
+        out[at + 3] = e.b.x
+        out[at + 4] = e.b.y
+        out[at + 5] = e.b.z
+        out[at + 6] = e.color.r
+        out[at + 7] = e.color.g
+        out[at + 8] = e.color.b
+        out[at + 9] = alpha
+        out[at + 10] = radius
+        out[at + 11] = e.kind
+        written += 1
+    }
+    written
+}
+
+/// Computes a per-cell LOS / defilade visibility map from the eye of unit at `viewer_slot`
+/// into `out` (`width * depth` bytes):
+/// - `0` = out of sight range or `Hidden`
+/// - `128` = `HullDown` (defilade cover: turret/eye visible, hull shielded)
+/// - `255` = `Exposed` (hull in full view)
+/// Uses a reference target hull height of `1.0m` and eye height of `2.2m` (generic vehicle profile).
+pub fn write_los_overlay(battle: bfground.Battle, viewer_slot: u64, mut out: [u8]) -> u64 {
+    let t = battle.terrain
+    let count = t.width * t.depth
+    if out.len() < count { return 0 }
+    for i in 0..count {
+        out[i] = 0u8
+    }
+    if !battle.world.is_live_at(viewer_slot) { return count }
+    let def = battle.registry.archetype(battle.world.archetype[viewer_slot])
+    let range = def.sight_range
+    if range <= 0.0 { return count }
+    let pos = battle.world.position(viewer_slot)
+    let eye = bfcore.Vec3 { x: pos.x, y: pos.y + def.eye_height, z: pos.z }
+    let range_sq = range * range
+    for iz in 0..t.depth {
+        let wz = t.world_z(iz)
+        let dz = wz - pos.z
+        if dz * dz <= range_sq {
+            for ix in 0..t.width {
+                let wx = t.world_x(ix)
+                let dx = wx - pos.x
+                if dx * dx + dz * dz <= range_sq {
+                    let idx = iz * t.width + ix
+                    let ground = bfcore.Vec3 { x: wx, y: t.heights[idx], z: wz }
+                    let exp = t.exposure(eye, ground, 1.0, 2.2)
+                    out[idx] = match exp {
+                        .Hidden => 0u8,
+                        .HullDown => 128u8,
+                        .Exposed => 255u8,
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Counts how many order debug lines `write_order_lines` will emit.
+pub fn order_line_count(battle: bfground.Battle) -> u64 {
+    let n: u64 = 0
+    for i in 0..battle.world.capacity() {
+        if battle.world.is_live_at(i) {
+            match battle.world.order[i] {
+                .Idle => (),
+                .Move { .. } | .AttackMove { .. } | .Focus { .. } | .Face { .. } => n += 1,
+            }
+        }
+    }
+    n
+}
+
+/// Writes `OVERLAY_LINE_FLOATS` per active unit order line (`Move`, `AttackMove`, `Focus`, `Face`).
+pub fn write_order_lines(battle: bfground.Battle, mut out: [f32]) -> u64 {
+    let max_lines = out.len() / OVERLAY_LINE_FLOATS
+    let written: u64 = 0
+    for i in 0..battle.world.capacity() {
+        if written >= max_lines { break }
+        if battle.world.is_live_at(i) {
+            let start = bfcore.Vec3 { x: battle.world.pos_x[i], y: battle.world.pos_y[i] + 0.5, z: battle.world.pos_z[i] }
+            match battle.world.order[i] {
+                .Idle => (),
+                .Move { to } => {
+                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.height_at(to.x, to.y) + 0.5, z: to.y }
+                    let at = written * OVERLAY_LINE_FLOATS
+                    out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
+                    out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
+                    out[at + 6] = 0.30; out[at + 7] = 0.88; out[at + 8] = 0.58; out[at + 9] = 0.85
+                    written += 1
+                },
+                .AttackMove { to } => {
+                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.height_at(to.x, to.y) + 0.5, z: to.y }
+                    let at = written * OVERLAY_LINE_FLOATS
+                    out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
+                    out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
+                    out[at + 6] = 1.0; out[at + 7] = 0.44; out[at + 8] = 0.24; out[at + 9] = 0.88
+                    written += 1
+                },
+                .Focus { target } => {
+                    if battle.world.index_of(target) is .Some(j) {
+                        let end = bfcore.Vec3 { x: battle.world.pos_x[j], y: battle.world.pos_y[j] + 1.2, z: battle.world.pos_z[j] }
+                        let at = written * OVERLAY_LINE_FLOATS
+                        out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
+                        out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
+                        out[at + 6] = 1.0; out[at + 7] = 0.24; out[at + 8] = 0.28; out[at + 9] = 0.95
+                        written += 1
+                    }
+                },
+                .Face { yaw } => {
+                    let fwd = bfcore.forward(yaw).scale(6.0)
+                    let ex = start.x + fwd.x
+                    let ez = start.z + fwd.y
+                    let end = bfcore.Vec3 { x: ex, y: battle.terrain.height_at(ex, ez) + 0.5, z: ez }
+                    let at = written * OVERLAY_LINE_FLOATS
+                    out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
+                    out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
+                    out[at + 6] = 0.42; out[at + 7] = 0.82; out[at + 8] = 1.0; out[at + 9] = 0.85
+                    written += 1
+                },
+            }
+        }
+    }
+    written
+}

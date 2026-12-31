@@ -1,0 +1,153 @@
+namespace bfaudio
+
+// Procedural tactical SFX synthesizer built directly on Blood's pure `audio` and `audio.sfx`
+// packages. Synthesizes stereo PCM clips deterministically in Blood (CPU or WASM) so hosts
+// simply upload the resulting Float32 buffers into WebAudio (or native audio) with zero DSP
+// duplication.
+
+/// Sample rate for procedural SFX clips (24 kHz: fast synthesis, crisp playback via WebAudio resampler).
+pub const SAMPLE_RATE: u32 = 24000u32
+
+/// Total built-in procedural SFX clips.
+pub const SFX_COUNT: u32 = 11u32
+
+/// Generic tactical audio cue categories (zero game-specific names).
+@derive(Copy, Eq, Show)
+pub enum SfxKind {
+    HeavyFire
+    LightFire
+    IndirectFire
+    HeavyExplosion
+    ArmorDeflect
+    LightImpact
+    OrbitalStrike
+    DropPodLand
+    SkyBeamFire
+    UiSelect
+    UiOrder
+}
+
+pub fn SfxKind.index(k: SfxKind) -> u32 {
+    match k {
+        .HeavyFire => 0u32,
+        .LightFire => 1u32,
+        .IndirectFire => 2u32,
+        .HeavyExplosion => 3u32,
+        .ArmorDeflect => 4u32,
+        .LightImpact => 5u32,
+        .OrbitalStrike => 6u32,
+        .DropPodLand => 7u32,
+        .SkyBeamFire => 8u32,
+        .UiSelect => 9u32,
+        .UiOrder => 10u32,
+    }
+}
+
+pub fn SfxKind.from_index(idx: u32) -> Option<SfxKind> {
+    if idx == 0 { .Some(.HeavyFire) }
+    else if idx == 1 { .Some(.LightFire) }
+    else if idx == 2 { .Some(.IndirectFire) }
+    else if idx == 3 { .Some(.HeavyExplosion) }
+    else if idx == 4 { .Some(.ArmorDeflect) }
+    else if idx == 5 { .Some(.LightImpact) }
+    else if idx == 6 { .Some(.OrbitalStrike) }
+    else if idx == 7 { .Some(.DropPodLand) }
+    else if idx == 8 { .Some(.SkyBeamFire) }
+    else if idx == 9 { .Some(.UiSelect) }
+    else if idx == 10 { .Some(.UiOrder) }
+    else { .None }
+}
+
+/// Normalizes a stereo buffer so its peak stays cleanly below `ceiling` without clipping.
+priv fn peak_normalize(mut buf: audio.Buffer, ceiling: f32) {
+    let peak: f32 = 0.0
+    for s in buf.samples {
+        let a = s.abs()
+        if a > peak { peak = a }
+    }
+    if peak > 0.0001 && peak > ceiling {
+        let scale = ceiling / peak
+        for i in 0..buf.samples.len() {
+            buf.samples[i] = buf.samples[i] * scale
+        }
+    }
+}
+
+/// Synthesizes one deterministic stereo `audio.Buffer` for `kind` using `audio.sfx.Track`.
+pub fn synthesize(kind: SfxKind) -> audio.Buffer {
+    let buf = match kind {
+        .HeavyFire => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(420.0), SAMPLE_RATE)
+            tr.sub_lock(0, 145.0, 38.0, 220.0, 0.90)
+            tr.stamp_thunk(audio.ms_to_ns(4.0), 0.0, 0.85)
+            tr.sweep(audio.ms_to_ns(12.0), 260.0, 920.0, 140.0, 1.4, -0.1, 0.1, 0.45)
+            tr.strike(audio.ms_to_ns(8.0), .Metal, 180.0, 90.0, 0.55, 0.0, 0.30)
+            tr.to_buffer()
+        },
+        .LightFire => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(130.0), SAMPLE_RATE)
+            tr.tap(0, 1650.0, 0.25, 38.0, 0.72, 0.0, 0.75)
+            tr.brush(audio.ms_to_ns(4.0), 75.0, 2200.0, 0.0, 0.42)
+            tr.to_buffer()
+        },
+        .IndirectFire => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(480.0), SAMPLE_RATE)
+            tr.sub_lock(0, 110.0, 52.0, 180.0, 0.85)
+            tr.whoosh(audio.ms_to_ns(20.0), 360.0, 240.0, 740.0, -0.15, 0.15, .Accent)
+            tr.to_buffer()
+        },
+        .HeavyExplosion => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(950.0), SAMPLE_RATE)
+            tr.add_cinema_impact(0.02, 0.92, -3.0)
+            tr.sub_lock(audio.ms_to_ns(15.0), 95.0, 28.0, 480.0, 0.95)
+            tr.sweep(audio.ms_to_ns(40.0), 650.0, 420.0, 65.0, 0.9, -0.25, 0.25, 0.55)
+            tr.to_buffer()
+        },
+        .ArmorDeflect => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(360.0), SAMPLE_RATE)
+            tr.strike(0, .Metal, 1420.0, 240.0, 0.85, -0.12, 0.78)
+            tr.glide_tone(audio.ms_to_ns(10.0), 220.0, 2100.0, 780.0, -0.2, 0.25, 0.42)
+            tr.to_buffer()
+        },
+        .LightImpact => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(160.0), SAMPLE_RATE)
+            tr.tap(0, 540.0, 0.35, 60.0, 0.65, 0.0, 0.68)
+            tr.strike(audio.ms_to_ns(4.0), .Wood, 320.0, 80.0, 0.45, 0.0, 0.35)
+            tr.to_buffer()
+        },
+        .OrbitalStrike => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(1150.0), SAMPLE_RATE)
+            tr.glide_tone(0, 280.0, 1480.0, 95.0, 0.0, 0.0, 0.62)
+            tr.add_cinema_impact(0.18, 0.78, -2.0)
+            tr.sub_lock(audio.ms_to_ns(160.0), 120.0, 24.0, 750.0, 1.0)
+            tr.to_buffer()
+        },
+        .DropPodLand => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(620.0), SAMPLE_RATE)
+            tr.whoosh(0, 240.0, 980.0, 180.0, -0.2, 0.2, .Hero)
+            tr.stamp_thunk(audio.ms_to_ns(200.0), 0.0, 0.95)
+            tr.sub_lock(audio.ms_to_ns(200.0), 105.0, 34.0, 280.0, 0.85)
+            tr.to_buffer()
+        },
+        .SkyBeamFire => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(420.0), SAMPLE_RATE)
+            tr.glide_tone(0, 260.0, 320.0, 1560.0, 0.0, 0.0, 0.62)
+            tr.chime(audio.ms_to_ns(15.0), 880.0, 240.0, 0.45, 0.0, 0.42)
+            tr.to_buffer()
+        },
+        .UiSelect => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(95.0), SAMPLE_RATE)
+            tr.mouse_click(0, 0.0, 0.65)
+            tr.tap(audio.ms_to_ns(6.0), 1280.0, 0.85, 42.0, 0.2, 0.0, 0.35)
+            tr.to_buffer()
+        },
+        .UiOrder => {
+            let tr = audio.sfx.Track.new(audio.ms_to_ns(210.0), SAMPLE_RATE)
+            tr.chime(0, audio.sfx.HARMONIC_D5, 95.0, 0.25, -0.1, 0.48)
+            tr.chime(audio.ms_to_ns(55.0), audio.sfx.HARMONIC_A5, 130.0, 0.25, 0.1, 0.56)
+            tr.to_buffer()
+        },
+    }
+    peak_normalize(mut buf, 0.92)
+    buf
+}

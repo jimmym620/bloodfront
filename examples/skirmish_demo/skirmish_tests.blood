@@ -1,0 +1,26 @@
+namespace skirmish_demo
+
+test "skirmish demo runs deterministically with zero invariant problems and active multi-domain combat" {
+    let v = bfqa.verify(NAME, 1, 900, 100, build)
+    assert v.ok && v.failures.len() == 0
+    let b = build(1)
+    b.run(900)
+    let m = bfqa.metrics(NAME, 1, b)
+    assert m.problems.len() == 0
+    assert m.shots > 30 && m.hits > 10 && m.kills > 0
+    assert m.craters >= 2 && m.orbital_strikes >= 1 && m.drop_pods >= 1 && m.orbit_shots >= 1
+}
+
+test "skirmish demo web ABI supports rectangular chunked terrain and styled HUD" {
+    let h = bf_create(7)
+    assert h != 0
+    assert bf_grid_width(h) == 80 && bf_grid_depth(h) == 64
+    assert bf_chunk_count(h) == 20
+    assert bf_obstacle_count(h) == 3
+    let hash = bf_step(h, 90)
+    assert hash != 0 && bf_tick(h) == 90
+    assert bf_vfx_count(h) > 0
+    let hlen = bf_hud_json_len(h)
+    assert hlen > 100
+    assert bf_destroy(h) == 1
+}

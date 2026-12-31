@@ -1,0 +1,60 @@
+namespace bfaudio
+
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+test "every procedural sfx clip synthesizes finite non-silent stereo audio within headroom" {
+    for idx in 0u32..SFX_COUNT {
+        let .Some(kind) = SfxKind.from_index(idx) else { assert false; return }
+        let buf = synthesize(kind)
+        assert buf.sample_rate == SAMPLE_RATE
+        assert buf.frames() > 500
+        assert buf.all_finite()
+        let peak: f32 = 0.0
+        for s in buf.samples {
+            peak = std.f32.max(peak, s.abs())
+        }
+        assert peak > 0.02 && peak <= 0.93
+    }
+}
+
+test "spatial gains pan left/right and attenuate smoothly to zero beyond max_dist" {
+    let listener = v3(0.0, 20.0, 0.0)
+    let right = v3(1.0, 0.0, 0.0)
+    let g_right = spatial_gains(listener, right, v3(30.0, 0.0, 0.0), 1.0, 25.0, 200.0)
+    let g_left = spatial_gains(listener, right, v3(-30.0, 0.0, 0.0), 1.0, 25.0, 200.0)
+    let g_far = spatial_gains(listener, right, v3(500.0, 0.0, 0.0), 1.0, 25.0, 200.0)
+    assert g_right.1 > g_right.0 && g_left.0 > g_left.1
+    assert g_far.0 == 0.0 && g_far.1 == 0.0
+}
+
+test "mixer ingests battle events into bounded deterministic cue buffers" (seed: u64, mut t: std.Tape) {
+    let m1 = AudioMixer.new(seed)
+    let m2 = AudioMixer.new(seed)
+    let evs: Vec<bfground.Event> = []
+    for _ in 0..t.pick(20) {
+        let p = v3(t.pick(50).to_f32(), 0.0, t.pick(50).to_f32())
+        let k = t.pick(5)
+        if k == 0 {
+            evs.push(.Fired { from: p, dir: v3(0.0, 0.0, 1.0), faction: 0, arcing: false, heavy: true })
+        } else if k == 1 {
+            evs.push(.Impact { at: p, normal: v3(0.0, 1.0, 0.0), faction: 0, blast_radius: 5.0, hit_unit: true, deflected: false })
+        } else if k == 2 {
+            evs.push(.Impact { at: p, normal: v3(0.0, 1.0, 0.0), faction: 0, blast_radius: 0.0, hit_unit: true, deflected: true })
+        } else if k == 3 {
+            evs.push(.OrbitalStrike { at: p, faction: 0, altitude: 200.0 })
+        } else {
+            evs.push(.OrbitFire { from: p, faction: 1, hit: true })
+        }
+    }
+    m1.ingest_events(evs)
+    m2.ingest_events(evs)
+    assert m1.cues.len() <= m1.max_cues_per_frame
+    let out1 = Vec.filled(m1.max_cues_per_frame * AUDIO_CUE_FLOATS, 0.0f32)
+    let out2 = Vec.filled(m2.max_cues_per_frame * AUDIO_CUE_FLOATS, 0.0f32)
+    let n1 = m1.drain_cues(mut out1)
+    let n2 = m2.drain_cues(mut out2)
+    assert n1 == n2 && m1.cues.len() == 0
+    for i in 0..(n1 * AUDIO_CUE_FLOATS) {
+        assert out1[i] == out2[i]
+    }
+}

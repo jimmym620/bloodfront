@@ -1,6 +1,6 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** Phase 2 (3D WebGPU Engine Renderer, Controls & Audio Runtime) *(Phases 0–1 Complete)*
+> **Current Phase:** Phase 3 (Agent-Native Visual QA, Hot Reload & MCP / T3 Code Integration) *(Phases 0–2 Complete)*
 > **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
@@ -65,24 +65,33 @@
 
 ---
 
-## Phase 2 — 3D WebGPU Engine Renderer, Controls & Audio Runtime (1–2 weeks)
+## Phase 2 — 3D WebGPU Engine Renderer, Controls & Audio Runtime ✅
 
 **Goal:** Build the reusable 3D RTS rendering, input/selection, HUD, and procedural audio runtime (`engine/render`, `engine/ui`, `engine/audio`, `hosts/web`), validated by a minimal showcase example.
 
 ### Deliverables
-- [ ] **`engine/render` + `hosts/web`**:
-  - Pure `RenderFrame` snapshot/diff produced by Blood (aligned to `pkg/gpu` conventions), consumed by the thin WebGPU host.
-  - Chunked heightmap terrain mesh with local crater dirty-rebuilds and tactical contour/elevation readability.
-  - Generic instanced 3D mesh/archetype renderer + procedural kitbash primitives + glTF/GLB static mesh loader so external games can drop in custom unit models.
-  - Generic VFX emitters: tracers/beams, muzzle flashes, explosions/dust, shield ripples, sky-beam & drop-pod trails, plus toggleable LOS/defilade & order debug overlays.
-- [ ] **Generic RTS Controls & `engine/ui`**:
-  - Reusable RTS camera controller (pan, orbit, zoom, terrain-aware focus), raycast click/box-select, control groups, right-click move/attack-move/drag-facing emitting standard `Command` records.
-  - Data-driven tactical HUD primitives: selection card, minimap/radar, ability/orbital bar bound to game-defined commands.
-- [ ] **`engine/audio`**:
-  - Reusable procedural SFX synth/mix graph on `pkg/audio` + `pkg/audio/sfx` piped to WebAudio.
+- [x] **`engine/core` transforms**: Column-major `Mat4` (WebGPU `[0, 1]` perspective, look-at, inverse, ray unproject) and `Quat` (axis-angle, yaw, slerp, rotation) deferred from Phase 1.
+- [x] **`engine/ground` observational events**: Zero-hash-impact `Battle.events` (`Fired`, `Impact`, `Crater`, `Killed`, `OrbitalStrike`, `DropPod`, `PodLanded`, `OrbitFire`) gated by `record_events: bool` for VFX and audio runtimes.
+- [x] **`engine/render` + `hosts/web`**:
+  - Pure `RenderState` / `RenderFrame` snapshot buffers (`bfrender`, aligned to `pkg/gpu` `WEBGPU_COPY_ALIGN`) and data-driven `VisualRegistry` (zero hardcoded units/factions).
+  - Chunked heightmap terrain (`16x16` quad chunks, arbitrary rectangular `width x depth`) with local crater dirty-rebuilds, crater scorch depth shading, and tactical contour/elevation/wireframe modes.
+  - Generic instanced 3D mesh renderer bucketed by `MeshKind`, 5 procedural kitbash primitives (`TrackedArmor`, `SquadTrooper`, `ArtilleryCarrier`, `Emplacement`, `ScoutVehicle`), and zero-dependency glTF 2.0 / `.glb` static mesh loader (`parseGlbStaticMesh` + drag-and-drop viewport loading).
+  - Shared canonical WGSL shader suite in `engine/render/shaders/tactical.wgsl`.
+  - Generic VFX emitters (`MuzzleFlash`, `TracerBeam`, `Explosion`, `ShockRing`, `ShieldRipple`, `DropTrail`, `SkyBeam`) plus toggleable LOS/defilade terrain heatmap (`L`) and order lines (`O`) debug overlays.
+- [x] **Generic RTS Controls & `engine/ui`**:
+  - Terrain-aware RTS camera (`WASD`/MMB pan, `Q`/`E`/Alt+LMB orbit, scroll zoom, `F` focus-on-selection, terrain heightfield raycasting).
+  - Raycast click/double-click/box-select (`bfui.SelectionState`), control groups (`Ctrl+1..9` / `1..9`), right-click move/attack-move/focus/drag-facing emitting standard `bfsim.Command` records.
+  - Data-driven tactical HUD (`bfui.HudSnapshot` JSON): selection card with directional armor diamond, interactive radar minimap with camera frustum, faction command switcher, and orbital dominance/ability bar.
+- [x] **`engine/audio`**:
+  - Reusable procedural SFX synth & spatial mix graph (`bfaudio`) built on Blood's pure `audio` + `audio.sfx` packages (11 stereo clips + distance-attenuated equal-power stereo cues) piped to WebAudio in `hosts/web`.
+- [x] **`examples/skirmish_demo`**:
+  - Rectangular `80x64` multi-ridge showcase scenario declaring 5 archetypes, 2 styled factions, 3 fortifications, and orbital support purely via engine APIs; works headless (`./bloodfront sim|verify examples/skirmish_demo`) and via `./scripts/build-wasm.sh`.
 
-### Exit Gate
-- An external game or `examples/skirmish_demo` can declare units, terrain, and abilities purely via engine APIs and run at 60 FPS in desktop WebGPU browsers with selection, orders, craters, orbital strikes, and procedural audio.
+### Exit Gate (met)
+- `blood check`, `blood lint` (0 findings), and `blood test` (90 tests, including `std.Tape` property tests in every engine package) pass cleanly.
+- `./bloodfront sim` and `./bloodfront verify` pass for both `examples/defilade_fixture` (byte-identical Phase 1 hashes) and `examples/skirmish_demo` (~6 ms for 1,200 ticks, zero problems).
+- `./scripts/build-wasm.sh` compiles both fixtures to zero-import WASM (`~112 KB` gzipped including procedural audio) and passes all smoke tests; `hosts/web` builds cleanly (`tsc --noEmit && vite build`).
+- Verified live in WebGPU browser with selection, orders, LOS overlay, craters, orbital strikes, and procedural audio.
 
 ---
 
