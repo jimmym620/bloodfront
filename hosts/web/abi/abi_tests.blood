@@ -1,0 +1,61 @@
+namespace bfweb
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+
+/// A vehicle and a foot unit of faction 1 on a 3 x 5 field.
+priv fn small(seed: u64) -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let skin = r.add_armor("skin", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let truck = r.add_archetype("truck", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 10.0, speed: 2.0, reverse_speed: 1.0, turn_rate: 3.0, radius: 0.5
+        hull_height: 1.0, eye_height: 1.8, size: bfcore.Vec3 { x: 2.0, y: 3.0, z: 4.0 }, sight_range: 20.0
+        armor: skin, weapon: .None
+    })
+    let scout = r.add_archetype("scout", bfsim.ArchetypeDef { locomotion: .Foot, ..r.archetypes[0] })
+    let _ = r.add_faction("zero", bfsim.FactionDef { alliance: 0 })
+    let one = r.add_faction("one", bfsim.FactionDef { alliance: 1 })
+    let terrain = bfground.Terrain.flat(3, 5, 2.0, v2(-2.0, -4.0), 1.5)
+    let b = bfground.Battle.new(move r, move terrain, bforbital.OrbitalTheater.new(), seed, 0.1, bfground.Config.default())
+    let gone = b.spawn(truck, one, v2(-2.0, -4.0), 0.0, bfsim.NO_SQUAD)
+    let mover = b.spawn(truck, one, v2(0.0, 0.0), 0.5, bfsim.NO_SQUAD)
+    let _ = b.spawn(scout, one, v2(2.0, 4.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.world.despawn(gone)
+    b.command(0, .Move { unit: mover, to: v2(0.0, 4.0) })
+    b
+}
+
+test "handle lifecycle, grid description and buffers" {
+    let handle = adopt(small(9))
+    assert handle != 0
+    assert grid_width(handle) == 3 && grid_depth(handle) == 5 && cell_size(handle) == 2.0
+    assert origin_x(handle) == -2.0 && origin_z(handle) == -4.0
+    assert unit_count(handle) == 2 && tick(handle) == 0 && terrain_version(handle) == 0
+
+    let heights: Vec<f32> = Vec.filled(15, -1.0)
+    assert write_heights(handle, mut heights.items.slice_mut(0, 15)) == 15
+    assert heights[0] == 1.5 && heights[14] == 1.5
+    assert write_heights(handle, mut heights.items.slice_mut(0, 14)) == 0
+
+    // Dead slots are skipped: the two live units come out packed.
+    let instances: Vec<f32> = Vec.filled(16, -1.0)
+    assert write_instances(handle, mut instances.items.slice_mut(0, 16)) == 2
+    assert instances[0] == 0.0 && instances[1] == 1.5 && instances[2] == 0.0 && instances[3] == 0.5
+    assert instances[4] == 2.0 && instances[5] == 3.0 && instances[6] == 4.0
+    // Faction 1: a vehicle is meta 2, a unit on foot meta 3.
+    assert instances[7] == 2.0 && instances[15] == 3.0
+    assert write_instances(handle, mut instances.items.slice_mut(0, 15)) == 0
+
+    let hash = step(handle, 10)
+    assert hash != 0 && state_hash(handle) == hash && tick(handle) == 10
+    let reference = small(9)
+    reference.run(10)
+    assert hash == reference.state_hash()
+    assert write_instances(handle, mut instances.items.slice_mut(0, 16)) == 2
+    assert instances[2] > 0.5
+
+    assert destroy(handle) == 1
+    assert destroy(handle) == 0 && destroy(0) == 0
+    assert step(handle, 1) == 0 && tick(handle) == 0 && state_hash(handle) == 0
+    assert unit_count(handle) == 0 && grid_width(handle) == 0 && cell_size(handle) == 0.0
+    assert write_heights(handle, mut heights.items.slice_mut(0, 15)) == 0
+}

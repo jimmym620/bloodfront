@@ -7,6 +7,7 @@ pub struct Vec2 {
     pub y: f32
 }
 
+/// World vector: `x` east, `y` up, `z` north.
 @derive(Copy, Eq, Show)
 pub struct Vec3 {
     pub x: f32
@@ -17,13 +18,39 @@ pub struct Vec3 {
 pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
 pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
 pub fn Vec2.scale(a: Vec2, s: f32) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
-pub fn Vec2.len(a: Vec2) -> f32 { (a.x * a.x + a.y * a.y).sqrt() }
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+pub fn Vec2.len_sq(a: Vec2) -> f32 { a.dot(a) }
+pub fn Vec2.len(a: Vec2) -> f32 { a.len_sq().sqrt() }
+pub fn Vec2.dist(a: Vec2, b: Vec2) -> f32 { a.sub(b).len() }
+
+/// Unit vector along `a`, or zero when `a` is too short to have a direction.
+pub fn Vec2.normalized(a: Vec2) -> Vec2 {
+    let l = a.len()
+    if l > 0.000001 { a.scale(1.0 / l) } else { Vec2 { x: 0.0, y: 0.0 } }
+}
+
+/// Rotates a local offset (`x` right, `y` forward) into the ground plane for a unit facing `yaw`.
+pub fn Vec2.rotated(a: Vec2, yaw: f32) -> Vec2 {
+    let s = yaw.sin()
+    let c = yaw.cos()
+    Vec2 { x: a.x * c + a.y * s, y: a.y * c - a.x * s }
+}
 
 pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
 pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
 pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
 pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
 pub fn Vec3.len(a: Vec3) -> f32 { a.dot(a).sqrt() }
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 { a.add(b.sub(a).scale(t)) }
+/// The ground-plane part: world `(x, z)`.
+pub fn Vec3.ground(a: Vec3) -> Vec2 { Vec2 { x: a.x, y: a.z } }
+pub fn Vec3.is_finite(a: Vec3) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() }
+
+/// Ground-plane forward of a unit facing `yaw`: yaw 0 faces +Z, positive yaw turns toward +X.
+pub fn forward(yaw: f32) -> Vec2 { Vec2 { x: yaw.sin(), y: yaw.cos() } }
+
+/// Yaw that faces along ground direction `d`.
+pub fn yaw_of(d: Vec2) -> f32 { std.f32.atan2(d.x, d.y) }
 
 /// Wraps an angle in radians into `[-PI, PI)`.
 pub fn wrap_angle(a: f32) -> f32 {
@@ -39,4 +66,35 @@ pub fn wrap_angle(a: f32) -> f32 {
 pub fn turn_toward(yaw: f32, target: f32, max_delta: f32) -> f32 {
     let diff = wrap_angle(target - yaw)
     wrap_angle(yaw + std.f32.clamp(diff, 0.0 - max_delta, max_delta))
+}
+
+/// Axis-aligned box in world space.
+@derive(Copy, Eq, Show)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+pub fn Aabb.contains(b: Aabb, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Clips the parametric range `[lo, hi]` of a segment against one slab. Returns `hi < lo` on a miss.
+priv fn clip_slab(start: f32, delta: f32, min: f32, max: f32, lo: f32, hi: f32) -> (f32, f32) {
+    if delta.abs() < 0.0000001 {
+        if start < min || start > max { (1.0, 0.0) } else { (lo, hi) }
+    } else {
+        let a = (min - start) / delta
+        let b = (max - start) / delta
+        (std.f32.max(lo, std.f32.min(a, b)), std.f32.min(hi, std.f32.max(a, b)))
+    }
+}
+
+/// Where the segment `a -> b` first touches the box, as a fraction in `[0, 1]` of the way along.
+pub fn Aabb.segment_hit(b: Aabb, from: Vec3, to: Vec3) -> Option<f32> {
+    let d = to.sub(from)
+    let x = clip_slab(from.x, d.x, b.min.x, b.max.x, 0.0, 1.0)
+    let y = clip_slab(from.y, d.y, b.min.y, b.max.y, x.0, x.1)
+    let z = clip_slab(from.z, d.z, b.min.z, b.max.z, y.0, y.1)
+    if z.0 <= z.1 { .Some(z.0) } else { .None }
 }

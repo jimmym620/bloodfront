@@ -1,0 +1,260 @@
+namespace bfground
+
+/// Rigid box on the map (a bunker, a wall, a wreck): blocks sight, shots and movement.
+@derive(Copy)
+pub struct Obstacle {
+    pub bounds: bfcore.Aabb
+}
+
+/// Inclusive range of grid cells.
+@derive(Copy, Eq, Show)
+pub struct CellRect {
+    pub min_x: u64
+    pub min_z: u64
+    pub max_x: u64
+    pub max_z: u64
+}
+
+/// Uniform heightfield. Sample `(ix, iz)` sits at world
+/// `(origin.x + ix * cell, origin.y + iz * cell)` and is stored row-major at
+/// `iz * width + ix`. Each sample also owns the cell around it: its cover and movement cost.
+pub struct Terrain {
+    pub width: u64
+    pub depth: u64
+    /// Metres between neighbouring samples.
+    pub cell: f32
+    /// World `(x, z)` of sample `(0, 0)`.
+    pub origin: bfcore.Vec2
+    pub heights: Vec<f32>
+    /// Percent (0 to 100) of incoming damage the cell absorbs for units on foot.
+    pub cover: Vec<u8>
+    /// Movement cost multiplier of the cell; 0 means nothing can enter it.
+    pub cost: Vec<u8>
+    pub obstacles: Vec<Obstacle>
+    /// Largest height difference between neighbouring samples that units can cross.
+    pub max_climb: f32
+    /// Bumped whenever a height changes.
+    pub version: u64
+    /// Bumped whenever a change can alter a route: flow fields older than this are stale.
+    pub nav_version: u64
+    priv dirty: Option<CellRect>
+}
+
+/// A level field of `width` x `depth` samples (each at least 2).
+pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, height: f32) -> Terrain
+    requires width >= 2 && depth >= 2 && cell > 0.0
+{
+    Terrain {
+        width
+        depth
+        cell
+        origin
+        heights: Vec.filled(width * depth, height)
+        cover: Vec.filled(width * depth, 0u8)
+        cost: Vec.filled(width * depth, 1u8)
+        obstacles: []
+        max_climb: 1000000.0
+        version: 0
+        nav_version: 0
+        dirty: .None
+    }
+}
+
+pub fn Terrain.index(t: Terrain, ix: u64, iz: u64) -> u64 { iz * t.width + ix }
+pub fn Terrain.world_x(t: Terrain, ix: u64) -> f32 { t.origin.x + ix.to_f32() * t.cell }
+pub fn Terrain.world_z(t: Terrain, iz: u64) -> f32 { t.origin.y + iz.to_f32() * t.cell }
+
+/// Far corner of the field: world `(x, z)` of the last sample.
+pub fn Terrain.far_corner(t: Terrain) -> bfcore.Vec2 {
+    bfcore.Vec2 { x: t.world_x(t.width - 1), y: t.world_z(t.depth - 1) }
+}
+
+/// The nearest point on the field.
+pub fn Terrain.clamp(t: Terrain, p: bfcore.Vec2) -> bfcore.Vec2 {
+    let far = t.far_corner()
+    bfcore.Vec2 { x: std.f32.clamp(p.x, t.origin.x, far.x), y: std.f32.clamp(p.y, t.origin.y, far.y) }
+}
+
+pub fn Terrain.contains(t: Terrain, p: bfcore.Vec2) -> bool {
+    let far = t.far_corner()
+    p.x >= t.origin.x && p.x <= far.x && p.y >= t.origin.y && p.y <= far.y
+}
+
+priv fn nearest(v: f32, origin: f32, cell: f32, count: u64) -> u64 {
+    std.num.min(std.f32.max(0.0, (v - origin) / cell + 0.5).to_u64(), count - 1)
+}
+
+/// Grid coordinates of the sample nearest to `p`; points off the field snap to its edge.
+pub fn Terrain.cell_at(t: Terrain, p: bfcore.Vec2) -> (u64, u64) {
+    (nearest(p.x, t.origin.x, t.cell, t.width), nearest(p.y, t.origin.y, t.cell, t.depth))
+}
+
+pub fn Terrain.index_at(t: Terrain, p: bfcore.Vec2) -> u64 {
+    let c = t.cell_at(p)
+    t.index(c.0, c.1)
+}
+
+pub fn Terrain.cell_center(t: Terrain, index: u64) -> bfcore.Vec2 {
+    bfcore.Vec2 { x: t.world_x(index % t.width), y: t.world_z(index / t.width) }
+}
+
+/// Bilinear ground height at world `(x, z)`; positions off the field read its edge.
+pub fn Terrain.height_at(t: Terrain, x: f32, z: f32) -> f32 {
+    let gx = std.f32.clamp((x - t.origin.x) / t.cell, 0.0, (t.width - 1).to_f32())
+    let gz = std.f32.clamp((z - t.origin.y) / t.cell, 0.0, (t.depth - 1).to_f32())
+    let ix = std.num.min(gx.to_u64(), t.width - 2)
+    let iz = std.num.min(gz.to_u64(), t.depth - 2)
+    let fx = gx - ix.to_f32()
+    let fz = gz - iz.to_f32()
+    let at = iz * t.width + ix
+    let near = std.f32.lerp(t.heights[at], t.heights[at + 1], fx)
+    let far = std.f32.lerp(t.heights[at + t.width], t.heights[at + t.width + 1], fx)
+    std.f32.lerp(near, far, fz)
+}
+
+/// The point on the ground under `p`.
+pub fn Terrain.on_ground(t: Terrain, p: bfcore.Vec2) -> bfcore.Vec3 {
+    bfcore.Vec3 { x: p.x, y: t.height_at(p.x, p.y), z: p.y }
+}
+
+priv fn Terrain.mark_dirty(mut t: Terrain, r: CellRect) {
+    t.dirty = if t.dirty is .Some(d) {
+        .Some(CellRect {
+            min_x: std.num.min(d.min_x, r.min_x)
+            min_z: std.num.min(d.min_z, r.min_z)
+            max_x: std.num.max(d.max_x, r.max_x)
+            max_z: std.num.max(d.max_z, r.max_z)
+        })
+    } else {
+        .Some(r)
+    }
+}
+
+/// Cells whose heights changed since the last call, for hosts that rebuild terrain meshes.
+pub fn Terrain.take_dirty(mut t: Terrain) -> Option<CellRect> {
+    let d = t.dirty
+    t.dirty = .None
+    d
+}
+
+pub fn Terrain.set_height(mut t: Terrain, ix: u64, iz: u64, height: f32) {
+    t.heights[t.index(ix, iz)] = height
+    t.version += 1
+    t.nav_version += 1
+    t.mark_dirty(CellRect { min_x: ix, min_z: iz, max_x: ix, max_z: iz })
+}
+
+pub fn Terrain.set_cover(mut t: Terrain, ix: u64, iz: u64, percent: u8) {
+    t.cover[t.index(ix, iz)] = std.num.min(percent, 100u8)
+}
+
+pub fn Terrain.cover_at(t: Terrain, p: bfcore.Vec2) -> f32 {
+    t.cover[t.index_at(p)].to_f32() / 100.0
+}
+
+/// Sets the movement cost multiplier of a cell; 0 closes it.
+pub fn Terrain.set_cost(mut t: Terrain, ix: u64, iz: u64, cost: u8) {
+    t.cost[t.index(ix, iz)] = cost
+    t.nav_version += 1
+}
+
+/// Adds a rigid box and closes every cell whose sample lies inside its footprint.
+pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb) {
+    t.obstacles.push(Obstacle { bounds })
+    for iz in 0..t.depth {
+        let z = t.world_z(iz)
+        if z >= bounds.min.z && z <= bounds.max.z {
+            for ix in 0..t.width {
+                let x = t.world_x(ix)
+                if x >= bounds.min.x && x <= bounds.max.x { t.cost[t.index(ix, iz)] = 0 }
+            }
+        }
+    }
+    t.nav_version += 1
+}
+
+priv fn Terrain.too_steep(t: Terrain, a: u64, b: u64) -> bool {
+    (t.heights[a] - t.heights[b]).abs() > t.max_climb
+}
+
+/// Cost of stepping from cell `from` into neighbouring cell `to` (8-connected), or `.None`
+/// when the step is closed: `to` is shut, the climb is too steep, or a diagonal would cut
+/// the corner of a closed cell.
+pub fn Terrain.step_cost(t: Terrain, from: u64, to: u64) -> Option<u32> {
+    if t.cost[to] == 0 || t.too_steep(from, to) { return .None }
+    let fx = from % t.width
+    let tx = to % t.width
+    let diagonal = fx != tx && from / t.width != to / t.width
+    if diagonal {
+        let side_a = (from / t.width) * t.width + tx
+        let side_b = (to / t.width) * t.width + fx
+        if t.cost[side_a] == 0 || t.cost[side_b] == 0 || t.too_steep(from, side_a) || t.too_steep(from, side_b) {
+            return .None
+        }
+        .Some(14 * t.cost[to].to_u32())
+    } else {
+        .Some(10 * t.cost[to].to_u32())
+    }
+}
+
+/// Counts steep steps to the east and north of every cell in `r`: a cheap signature that
+/// changes when digging opens or closes a route.
+priv fn Terrain.steep_count(t: Terrain, r: CellRect) -> u64 {
+    let n: u64 = 0
+    for iz in r.min_z..=r.max_z {
+        for ix in r.min_x..=r.max_x {
+            let at = t.index(ix, iz)
+            if ix + 1 < t.width && t.too_steep(at, at + 1) { n += ix * 3 + iz * 5 + 1 }
+            if iz + 1 < t.depth && t.too_steep(at, at + t.width) { n += ix * 7 + iz * 11 + 1 }
+            if ix + 1 < t.width && iz + 1 < t.depth && t.too_steep(at, at + t.width + 1) { n += ix * 13 + iz * 17 + 1 }
+            if ix > 0 && iz + 1 < t.depth && t.too_steep(at, at + t.width - 1) { n += ix * 19 + iz * 23 + 1 }
+        }
+    }
+    n
+}
+
+/// Digs a bowl into the ground: `depth` metres at `center`, fading smoothly to nothing at
+/// `radius`. Returns how many samples moved. Routes are re-planned only if the dig made a
+/// step too steep to cross (or opened one).
+pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f32) -> u64 {
+    if !(radius > 0.0 && depth > 0.0 && center.x.is_finite() && center.y.is_finite()) { return 0 }
+    let lo = t.cell_at(bfcore.Vec2 { x: center.x - radius, y: center.y - radius })
+    let hi = t.cell_at(bfcore.Vec2 { x: center.x + radius, y: center.y + radius })
+    let around = CellRect {
+        min_x: if lo.0 > 0 { lo.0 - 1 } else { 0 }
+        min_z: if lo.1 > 0 { lo.1 - 1 } else { 0 }
+        max_x: hi.0
+        max_z: hi.1
+    }
+    let steep_before = t.steep_count(around)
+    let moved: u64 = 0
+    for iz in lo.1..=hi.1 {
+        for ix in lo.0..=hi.0 {
+            let d = bfcore.Vec2 { x: t.world_x(ix), y: t.world_z(iz) }.dist(center) / radius
+            if d < 1.0 {
+                let fall = 1.0 - d * d
+                let at = t.index(ix, iz)
+                t.heights[at] = t.heights[at] - depth * fall * fall
+                moved += 1
+            }
+        }
+    }
+    if moved > 0 {
+        t.version += 1
+        t.mark_dirty(CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 })
+        if t.steep_count(around) != steep_before { t.nav_version += 1 }
+    }
+    moved
+}
+
+/// Folds everything a battle can change, plus the grid shape, into `seed`.
+pub fn Terrain.hash(t: Terrain, seed: u64) -> u64 {
+    let h = bfcore.mix_u64(bfcore.mix_u64(seed, t.width), t.depth)
+    for height in t.heights {
+        h = bfcore.mix_f32(h, height)
+    }
+    for c in t.cost {
+        h = bfcore.mix_u64(h, c.to_u64())
+    }
+    bfcore.mix_u64(h, t.obstacles.len())
+}

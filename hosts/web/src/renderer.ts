@@ -435,12 +435,11 @@ export class WebGpuRenderer {
     heights: Float32Array,
     gridSize: number,
     cellSize: number,
-    centeredOrigin: boolean,
+    originX: number,
+    originZ: number,
   ): TerrainStats {
     this.cellSize = cellSize;
     const span = (gridSize - 1) * cellSize;
-    const originX = centeredOrigin ? -span * 0.5 : 0;
-    const originZ = centeredOrigin ? -span * 0.5 : 0;
 
     let minH = Number.POSITIVE_INFINITY;
     let maxH = Number.NEGATIVE_INFINITY;

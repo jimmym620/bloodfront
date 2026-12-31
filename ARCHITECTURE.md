@@ -2,7 +2,7 @@
 
 ## 1. Design Goals
 
-1. **Deterministic Simulation First**: Simulation state advances exclusively through `step(world, commands, tick)` with fixed timestep (`dt`), deterministic RNG (`std/tape`), and zero OS/GPU/wall-clock side effects (enforced by Blood’s `needs { ... }` effect system).
+1. **Deterministic Simulation First**: Simulation state advances exclusively through `Battle.step()` consuming the tick-stamped command log, with fixed timestep (`dt`), a seeded deterministic RNG, and zero OS/GPU/wall-clock side effects (enforced by Blood’s `needs { ... }` effect system and `caps: []` on every engine package).
 2. **Coupled Multi-Theater Layers**: Support Ground Tactical (now), Orbital/Space Tactical (Phase 5), and Strategic Galaxy (Phase 5) on one shared ECS/replay/render core—without trying to simulate a 1:1 solar-system-to-foxhole coordinate space.
 3. **One Shader Model (WGSL)**: Keep rendering contracts in pure Blood (building on `pkg/gpu` patterns) and share a single WGSL 3D shader set across WebGPU (browser) and `wgpu-native` (native headless/windowed).
 4. **Agent-Native Verification**: Treat headless simulation metrics, deterministic replay hashes, AOV visual captures (`albedo`, `id`, `depth`, `los`), pixel picking, and self-describing catalogs as core engine modules, not afterthoughts.
@@ -31,45 +31,52 @@ engine/qa                     (scenario runner, telemetry, invariants, AOV/golde
    └──► engine/ui             (tactical HUD, selection/order overlays, minimap layout)
           │
           ▼
-   engine/ground  ◄───► engine/orbital   (heightmap/LOS/flow-field/ballistics + OrbitalTheater)
-          │                    │
-          └────────┬───────────┘
-                   ▼
-             engine/sim                  (std/soa world, archetype registries, command log, fixed tick, hash)
-                   │
-                   ▼
-             engine/core                 (math, std/slot_map handles, std/arena, std/tape RNG)
+   engine/ground               (heightmap/LOS/flow-field/ballistics + the Battle tick loop)
+          │
+          ├──────────────► engine/orbital   (OrbitalTheater contract)
+          ▼                      │
+   engine/sim                    │          (SoA world, registries, command log, state hash)
+          │                      │
+          └──────────┬───────────┘
+                     ▼
+               engine/core                  (math, generational handles, seeded RNG, hashing)
 ```
 
 > **Hard Rule:** Nothing in `engine/core`, `engine/sim`, `engine/ground`, or `engine/orbital` may import GPU, audio, filesystem, network, or wall-clock services directly.
+
+Ground and orbit affect each other at runtime, but the package dependency points one way: `engine/ground` imports `engine/orbital`. The theater hands the battle `Release` records (payloads arriving this tick) and the battle calls `return_fire` on the theater; `engine/orbital` knows nothing about terrain or units, so `engine/space` can drive it later without touching ground code.
+
+Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfqa`, `bfweb` (`hosts/web/abi`), `bfcli` (`tools/cli`).
 
 ---
 
 ## 3. Core Subsystems
 
 ### 3.1 Simulation Core (`engine/core`, `engine/sim`)
-- **Storage**: Generational entity IDs (`std/slot_map`) indexing struct-of-arrays tables (`std/soa`) for positions, velocities, health/armor, weapon cooldowns, squad links, and spatial cells. Per-tick scratch allocations use `std/arena`.
-- **Command Log**: All player, AI, and agent inputs enter as typed `Command` records stamped with a target tick (`Move`, `AttackMove`, `SetFacing`, `FocusTarget`, `CallOrbitalStrike`, `CallDropPod`).
-- **Determinism**: Every tick hashes canonical simulation state so replay regressions and cross-target drift (`macos-arm64` vs `wasm32`) are caught immediately in `blood test`.
+- **Storage**: `World` keeps one `Vec` column per component (position, yaw, health, cooldown, order, squad), indexed by slot. Generational `EntityId` handles come from `bfcore.Slots`; a slot keeps its index for life and freed slots are reused last-freed-first, so iteration order and handle values are the same on every run.
+- **Registries**: `Registry` holds every archetype, weapon, armor and faction definition the caller registers, with `problems()` validating them. The engine names no unit: systems read definitions by id.
+- **Command Log**: All player, AI, and agent inputs enter as typed `Command` records stamped with a target tick (`Move`, `AttackMove`, `FocusTarget`, `SetFacing`, `Stop`, `CallSupport`). `CommandLog.encode` / `decode` give the canonical replay bytes; seed + log is the whole replay.
+- **Determinism**: `Battle.state_hash()` folds entities, RNG position, theater, terrain and shells in flight into one FNV-1a hash, so replay regressions and cross-target drift (`macos-arm64` vs `wasm32`) are caught in `blood test` and `bloodfront verify`.
 
 ### 3.2 Ground Combat (`engine/ground`)
-- **Terrain**: Uniform 2D heightfield (`f32` grid, e.g. 256×256 or 512×512) + per-cell surface/cover/passability metadata + modular rigid obstacles (bunkers, walls, wreckage).
-- **Defilade & Line-of-Sight**: Fast 2D DDA heightfield raymarching + obstacle AABB tests, separating **hull elevation** from **turret/eye elevation** so hull-down positions behind ridges provide genuine physical protection.
-- **Craters**: Explosive impacts deform heightfield cells in-place, flagging affected terrain render chunks and flow-field regions dirty.
-- **Movement**: 2D grid flow-field pathfinding for group navigation + local separation/steering, supporting both infantry squads (formation leader + soldier slots) and vehicles (turn radius, reverse-to-cover).
-- **Ballistics & Armor**: Physical projectile integration (direct fire, arcing artillery/mortars, vertical orbital rods) resolved against terrain height, obstacles, and directional armor arcs (`front`, `side`, `rear`, `top`).
+- **Terrain**: Uniform 2D heightfield (`f32` grid of any width, depth, cell size and origin) + per-cell cover and movement cost + rigid obstacle boxes (bunkers, walls, wreckage).
+- **Defilade & Line-of-Sight**: 2D DDA walk over the grid lines a sightline crosses + obstacle box tests. `Exposure` separates **hull height** from **turret/eye height**: a `HullDown` target shows only its top, so most shells aimed at it strike the crest or sail over.
+- **Craters**: Explosive impacts deform heightfield samples in place, bump `version`, record a dirty rectangle for render hosts, and bump `nav_version` only when the dig opens or closes a route (so flow fields are rebuilt only when needed).
+- **Movement**: Dijkstra flow fields shared by everything heading for the same cell, a straight-line shortcut near the goal, pairwise separation, squad formation slots, foot steering and turn-radius vehicle steering with reverse-to-cover.
+- **Ballistics & Armor**: Shells integrate under gravity each tick (flat direct fire, lobbed indirect fire, vertical orbital payloads) and are resolved against terrain, obstacles and unit hit cylinders; hits land on a directional armor arc (`front`, `side`, `rear`, `top`) and blast damage fades with distance.
+- **Battle**: `Battle.step()` is the fixed-tick loop: due commands, orbital releases, fire control, movement, shells in flight.
 
 ### 3.3 The Multi-Theater Bridge (`engine/orbital`)
 Even while only Ground Combat is implemented, ground battles depend on an explicit `OrbitalTheater` state contract:
-- Orbiting ships & faction orbital dominance
-- Active support slots (orbital bombardment, drop-pod reinforcements, orbital recon/jamming)
-- Ground-to-orbit return fire (planetary AA / ion cannons damaging or driving off orbiting ships)
+- Orbiting assets & faction orbital dominance (share of strength on station)
+- Support slots with delays, cooldowns and a dominance requirement; payloads are orbital strikes or drop pods today
+- Ground-to-orbit return fire (planetary AA / ion cannons damaging, driving off or destroying orbiting assets)
 
 In Phases 1–4, `OrbitalTheater` is seeded from scenario configs. In Phase 5, `engine/space` drives the exact same struct live, allowing seamless escalation across Strategic Galaxy → Space/Orbital → Ground without rewriting ground combat.
 
 ### 3.4 Rendering & Audio (`engine/render`, `engine/audio`, `hosts/*`)
 - **Pure Frame Spec**: Each frame, `engine/render` projects `SimWorld` into flat, tightly packed instance/vertex/uniform buffers and pass descriptors (aligned with `pkg/gpu` alignment/ring-buffer rules).
-- **Web Host (`hosts/web`)**: Blood compiles to `wasm32-unknown` (`--emit cdylib`). A minimal TypeScript WebGPU shim uploads dirty terrain chunks and instance buffers, dispatches the WGSL passes, plays WebAudio buffers generated by `engine/audio`, and forwards normalized pointer/keyboard input into the command queue.
+- **Web Host (`hosts/web`)**: Blood compiles to `wasm32-unknown` (`--emit cdylib`). The `bf_*` ABI behaviour lives in `hosts/web/abi`; because Blood 0.0.28 exports only the built package's own `@export`s, each game or example adds one-line export wrappers plus its own `bf_create` (see `examples/defilade_fixture/web.blood`). A minimal TypeScript WebGPU shim uploads dirty terrain chunks and instance buffers, dispatches the WGSL passes, plays WebAudio buffers generated by `engine/audio`, and forwards normalized pointer/keyboard input into the command queue.
 - **Native Host (`hosts/native`, Phase 3)**: Thin `wgpu-native` C-FFI adapter running the exact same WGSL shaders for sub-second headless `--still`, `--aov`, and `--pick` CLI renders (no browser startup overhead during agent loops).
 - **AOV Passes**: Standard `albedo` color buffer plus `entity_id` (32-bit exact entity handle), `depth`, and `los` (sightline/defilade heatmap) buffers for deterministic visual QA.
 

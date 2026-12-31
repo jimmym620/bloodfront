@@ -1,0 +1,46 @@
+namespace defilade_fixture
+
+// The WebAssembly ABI of this fixture, as `hosts/web` expects it. `bf_create` builds the
+// scenario; every other symbol forwards to the shared host code in `hosts/web/abi`.
+
+@export("bf_create")
+pub fn bf_create(seed: u64) -> u64 { bfweb.adopt(build(seed)) }
+
+@export("bf_destroy")
+pub fn bf_destroy(handle: u64) -> u32 { bfweb.destroy(handle) }
+
+@export("bf_step")
+pub fn bf_step(handle: u64, steps: u32) -> u64 { bfweb.step(handle, steps) }
+
+@export("bf_tick")
+pub fn bf_tick(handle: u64) -> u64 { bfweb.tick(handle) }
+
+@export("bf_state_hash")
+pub fn bf_state_hash(handle: u64) -> u64 { bfweb.state_hash(handle) }
+
+@export("bf_grid_width")
+pub fn bf_grid_width(handle: u64) -> u32 { bfweb.grid_width(handle) }
+
+@export("bf_grid_depth")
+pub fn bf_grid_depth(handle: u64) -> u32 { bfweb.grid_depth(handle) }
+
+@export("bf_cell_size")
+pub fn bf_cell_size(handle: u64) -> f32 { bfweb.cell_size(handle) }
+
+@export("bf_origin_x")
+pub fn bf_origin_x(handle: u64) -> f32 { bfweb.origin_x(handle) }
+
+@export("bf_origin_z")
+pub fn bf_origin_z(handle: u64) -> f32 { bfweb.origin_z(handle) }
+
+@export("bf_terrain_version")
+pub fn bf_terrain_version(handle: u64) -> u64 { bfweb.terrain_version(handle) }
+
+@export("bf_unit_count")
+pub fn bf_unit_count(handle: u64) -> u32 { bfweb.unit_count(handle) }
+
+@export("bf_write_heights")
+pub fn bf_write_heights(handle: u64, mut out: [f32]) -> u32 { bfweb.write_heights(handle, mut out) }
+
+@export("bf_write_instances")
+pub fn bf_write_instances(handle: u64, mut out: [f32]) -> u32 { bfweb.write_instances(handle, mut out) }

@@ -1,0 +1,184 @@
+namespace bfqa
+
+// Headless checks over a ground battle: invariants, telemetry and replay determinism.
+// Everything here is pure, so the same checks run in `blood test`, the CLI and CI.
+
+/// Fixed-width lower-case hex, the form state hashes are reported in.
+pub fn hash_hex(hash: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_hex(hash, 16, .Lower)
+    out.to_str() ?? ""
+}
+
+/// Lists every broken invariant in the battle's current state; empty when it is sound.
+/// Covers non-finite values, units off the field or off the ground, health out of range,
+/// dangling registry ids and orbital assets out of range.
+pub fn problems(b: bfground.Battle) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..b.terrain.heights.len() {
+        if !b.terrain.heights[i].is_finite() { out.push("terrain: height $i is not finite") }
+    }
+    let w = b.world
+    for i in 0..w.capacity() {
+        if w.is_live_at(i) {
+            let p = w.position(i)
+            if !(p.is_finite() && w.yaw[i].is_finite() && w.health[i].is_finite()) {
+                out.push("unit $i: position, yaw or health is not finite")
+            } else {
+                if !b.terrain.contains(p.ground()) { out.push("unit $i: off the field") }
+                if p.y != b.terrain.height_at(p.x, p.z) { out.push("unit $i: not on the ground") }
+                if w.yaw[i] < 0.0 - std.f32.PI || w.yaw[i] >= std.f32.PI { out.push("unit $i: yaw outside [-PI, PI)") }
+            }
+            if w.archetype[i].to_u64() >= b.registry.archetypes.len() {
+                out.push("unit $i: unknown archetype")
+            } else if !(w.health[i] > 0.0 && w.health[i] <= b.registry.archetype(w.archetype[i]).max_health) {
+                out.push("unit $i: health outside (0, max_health]")
+            }
+            if w.faction[i].to_u64() >= b.registry.factions.len() { out.push("unit $i: unknown faction") }
+        }
+    }
+    for i in 0..b.shots.len() {
+        if !(b.shots[i].pos.is_finite() && b.shots[i].vel.is_finite()) { out.push("shot $i: not finite") }
+    }
+    for i in 0..b.theater.assets.len() {
+        let a = b.theater.assets[i]
+        if !(a.health >= 0.0 && a.health <= a.max_health) { out.push("orbital asset $i: health out of range") }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct FactionReport {
+    pub faction: str
+    pub alive: u64
+    /// Share of the orbit the faction holds, 0 to 1.
+    pub orbital_dominance: f64
+}
+
+/// Telemetry of one headless run. Field names are the JSON keys.
+@derive(std.Json)
+pub struct Metrics {
+    pub scenario: str
+    pub seed: u64
+    pub ticks: u64
+    pub state_hash: str
+    /// Wall-clock milliseconds the run took; the runner fills it in.
+    pub elapsed_ms: f64
+    pub factions: Vec<FactionReport>
+    pub units_alive: u64
+    pub shots_in_flight: u64
+    pub shots: u64
+    pub hits: u64
+    pub hits_front: u64
+    pub hits_side: u64
+    pub hits_rear: u64
+    pub hits_top: u64
+    pub kills: u64
+    pub craters: u64
+    pub terrain_version: u64
+    pub orbital_strikes: u64
+    pub drop_pods: u64
+    pub drop_pod_units: u64
+    pub orbit_shots: u64
+    pub orbit_hits: u64
+    pub commands: u64
+    pub commands_rejected: u64
+    pub problems: Vec<str>
+}
+
+pub fn metrics(scenario: str, seed: u64, b: bfground.Battle) -> Metrics {
+    let factions: Vec<FactionReport> = []
+    for f in 0..b.registry.factions.len() {
+        factions.push(FactionReport {
+            faction: b.registry.faction_names[f].clone()
+            alive: b.alive(f.to_u32())
+            orbital_dominance: b.theater.dominance(f.to_u32(), b.world.tick).to_f64()
+        })
+    }
+    Metrics {
+        scenario: scenario.clone()
+        seed
+        ticks: b.world.tick
+        state_hash: hash_hex(b.state_hash())
+        elapsed_ms: 0.0
+        factions
+        units_alive: b.world.live_count()
+        shots_in_flight: b.shots.len()
+        shots: b.stats.shots
+        hits: b.stats.hits
+        hits_front: b.stats.hits_front
+        hits_side: b.stats.hits_side
+        hits_rear: b.stats.hits_rear
+        hits_top: b.stats.hits_top
+        kills: b.stats.kills
+        craters: b.stats.craters
+        terrain_version: b.terrain.version
+        orbital_strikes: b.stats.strikes
+        drop_pods: b.stats.pods
+        drop_pod_units: b.stats.pod_units
+        orbit_shots: b.stats.orbit_shots
+        orbit_hits: b.stats.orbit_hits
+        commands: b.stats.commands
+        commands_rejected: b.stats.rejected
+        problems: problems(b)
+    }
+}
+
+/// Outcome of a determinism check.
+@derive(std.Json)
+pub struct Verdict {
+    pub scenario: str
+    pub seed: u64
+    pub ticks: u64
+    /// Points at which the two runs' hashes were compared.
+    pub checkpoints: u64
+    pub state_hash: str
+    pub ok: bool
+    pub failures: Vec<str>
+}
+
+/// Builds the scenario twice from the same seed, plays the second copy from the first
+/// copy's encoded command log, and compares state hashes every `every` ticks while
+/// checking invariants. Any drift, undecodable replay or broken invariant fails it.
+pub fn verify(scenario: str, seed: u64, ticks: u64, every: u64, build: u64 -> bfground.Battle) -> Verdict
+    requires every >= 1
+{
+    let a = build(seed)
+    let b = build(seed)
+    let failures: Vec<str> = []
+    for p in a.registry.problems() {
+        failures.push("registry: $p")
+    }
+    let bytes = a.log.encode()
+    match try bfsim.CommandLog.decode(bytes) {
+        .Ok(log) => {
+            if log.encode() != bytes { failures.push("replay: command log does not re-encode to the same bytes") }
+            b.log = move log
+        },
+        .Err(e) => failures.push("replay: command log does not decode (byte ${e.at})"),
+    }
+    let checkpoints: u64 = 0
+    let done: u64 = 0
+    while done < ticks && failures.len() == 0 {
+        let chunk = std.num.min(every, ticks - done)
+        a.run(chunk)
+        b.run(chunk)
+        done += chunk
+        checkpoints += 1
+        if a.state_hash() != b.state_hash() {
+            failures.push("determinism: hashes differ at tick $done (${hash_hex(a.state_hash())} vs ${hash_hex(b.state_hash())})")
+        }
+        for p in problems(a) {
+            failures.push("tick $done: $p")
+        }
+    }
+    Verdict {
+        scenario: scenario.clone()
+        seed
+        ticks: done
+        checkpoints
+        state_hash: hash_hex(a.state_hash())
+        ok: failures.len() == 0
+        failures
+    }
+}

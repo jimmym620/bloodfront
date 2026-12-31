@@ -31,3 +31,49 @@ test "vector math" {
     let w = Vec3 { x: 1.0, y: 2.0, z: 2.0 }
     assert w.len() == 3.0
 }
+
+test "rotation and yaw agree on the forward convention" {
+    let f = forward(0.5)
+    assert (yaw_of(f) - 0.5).abs() < 0.00001
+    let r = Vec2 { x: 0.0, y: 2.0 }.rotated(0.5)
+    assert (r.x - f.x * 2.0).abs() < 0.00001 && (r.y - f.y * 2.0).abs() < 0.00001
+    let right = Vec2 { x: 1.0, y: 0.0 }.rotated(0.0)
+    assert right.x == 1.0 && right.y == 0.0
+    assert Vec2 { x: 0.0, y: 0.0 }.normalized().len() == 0.0
+}
+
+test "segment against box" {
+    let b = Aabb { min: Vec3 { x: -1.0, y: 0.0, z: -1.0 }, max: Vec3 { x: 1.0, y: 2.0, z: 1.0 } }
+    let hit = b.segment_hit(Vec3 { x: -3.0, y: 1.0, z: 0.0 }, Vec3 { x: 3.0, y: 1.0, z: 0.0 })
+    assert (hit ?? 9.0) > 0.33 && (hit ?? 9.0) < 0.34
+    assert b.segment_hit(Vec3 { x: -3.0, y: 3.0, z: 0.0 }, Vec3 { x: 3.0, y: 3.0, z: 0.0 }).is_none()
+    assert b.segment_hit(Vec3 { x: -3.0, y: 1.0, z: 0.0 }, Vec3 { x: -2.0, y: 1.0, z: 0.0 }).is_none()
+    assert b.segment_hit(Vec3 { x: 0.0, y: 9.0, z: 0.0 }, Vec3 { x: 0.0, y: 1.0, z: 0.0 }).is_some()
+    assert b.contains(Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+}
+
+test "handles go stale when their slot is reused" {
+    let s = Slots.new()
+    let a = s.alloc()
+    let b = s.alloc()
+    assert s.live_count() == 2 && s.is_live(a) && s.is_live(b)
+    assert EntityId.from_raw(b.raw()) == b
+    assert s.release(a)
+    assert !s.release(a) && !s.is_live(a)
+    let c = s.alloc()
+    assert c.index == a.index && c.generation == a.generation + 1
+    assert !s.is_live(a) && s.is_live(c) && s.capacity() == 2
+    assert s.id_at(0) == c
+    assert !s.is_live(EntityId.none()) && EntityId.none().is_none()
+}
+
+test "rng stays uniform for any tape-chosen seed" (seed: u64, mut t: std.Tape) {
+    let r = Rng.new(t.pick_any())
+    let sum: f32 = 0.0
+    for _ in 0..2000 {
+        let x = r.next_f32()
+        assert x >= 0.0 && x < 1.0
+        sum += x
+    }
+    assert sum > 900.0 && sum < 1100.0
+}

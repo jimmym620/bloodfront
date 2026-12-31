@@ -1,0 +1,326 @@
+namespace bfground
+
+priv fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+/// 41 x 41 samples, 2 m apart, spanning -40..40 on both axes.
+priv fn field() -> Terrain { Terrain.flat(41, 41, 2.0, v2(-40.0, -40.0), 0.0) }
+
+/// A 6 m ridge running north-south along `x = 0`, sloping to nothing 8 m either side.
+priv fn ridge() -> Terrain {
+    let t = field()
+    for iz in 0..t.depth {
+        for ix in 0..t.width {
+            let rise = 6.0 * std.f32.max(0.0, 1.0 - t.world_x(ix).abs() / 8.0)
+            t.set_height(ix, iz, rise)
+        }
+    }
+    t
+}
+
+test "bilinear height hits samples exactly and clamps off the field" {
+    let t = ridge()
+    for iz in 0..t.depth {
+        for ix in 0..t.width {
+            assert t.height_at(t.world_x(ix), t.world_z(iz)) == t.heights[t.index(ix, iz)]
+        }
+    }
+    assert t.height_at(0.0, 0.0) == 6.0 && t.height_at(1.0, 0.0) == 5.25
+    assert t.height_at(-500.0, 900.0) == t.height_at(-40.0, 40.0)
+    assert t.cell_at(v2(-1000.0, 1000.0)) == (0, 40)
+    assert t.cell_at(v2(0.9, -0.9)) == (20, 20) && t.cell_at(v2(1.1, 0.0)) == (21, 20)
+    assert t.contains(v2(40.0, -40.0)) && !t.contains(v2(40.1, 0.0))
+    assert t.clamp(v2(99.0, -99.0)) == v2(40.0, -40.0)
+}
+
+test "a ridge blocks sight between the valleys and a crest sees both" {
+    let t = ridge()
+    let west = v3(-20.0, 2.0, 0.0)
+    let east = v3(20.0, 2.0, 0.0)
+    assert !t.sight_clear(west, east)
+    let hit = t.ground_hit(west, east) ?? 9.0
+    // The 2 m sightline meets the western slope where the ridge is 2 m high.
+    assert (hit * 40.0 - 20.0 + 5.33).abs() < 0.1
+    assert t.sight_clear(v3(0.0, 8.0, 0.0), west) && t.sight_clear(v3(0.0, 8.0, 0.0), east)
+    assert t.sight_clear(west, v3(-20.0, 2.0, 30.0))
+    assert t.sight_clear(v3(-20.0, 7.0, 5.0), v3(20.0, 7.0, -5.0))
+    assert t.ground_hit(v3(-20.0, -1.0, 0.0), east) == Option.Some(0.0)
+    // Sightlines that start or end off the field still resolve.
+    assert !t.sight_clear(v3(-90.0, 2.0, 0.0), v3(90.0, 2.0, 0.0))
+    assert t.sight_clear(v3(-90.0, 2.0, 0.0), v3(-90.0, 2.0, 90.0))
+}
+
+test "hull-down: a vehicle behind a crest shows its turret but not its hull" {
+    let t = ridge()
+    let eye = v3(30.0, 2.2, 0.0)
+    // 2 m behind the crest, the ground is 4.5 m high and the crest 6 m.
+    let behind_crest = t.on_ground(v2(-2.0, 0.0))
+    assert t.exposure(eye, behind_crest, 1.0, 2.4) == Exposure.HullDown
+    assert t.exposure(eye, t.on_ground(v2(0.0, 0.0)), 1.0, 2.4) == Exposure.Exposed
+    assert t.exposure(eye, t.on_ground(v2(4.0, 0.0)), 1.0, 2.4) == Exposure.Exposed
+    assert t.exposure(eye, t.on_ground(v2(-12.0, 0.0)), 1.0, 2.4) == Exposure.Hidden
+    // The same spot seen from its own side is in the open.
+    assert t.exposure(v3(-30.0, 2.2, 0.0), behind_crest, 1.0, 2.4) == Exposure.Exposed
+}
+
+test "sight is symmetric for equal heights on any terrain" (seed: u64, mut tape: std.Tape) {
+    let t = field()
+    for _ in 0..40 {
+        t.set_height(tape.pick(41), tape.pick(41), tape.pick(12).to_f32())
+    }
+    for _ in 0..30 {
+        let a = t.on_ground(v2(tape.pick(80).to_f32() - 40.0, tape.pick(80).to_f32() - 40.0))
+        let b = t.on_ground(v2(tape.pick(80).to_f32() - 40.0, tape.pick(80).to_f32() - 40.0))
+        let high_a = v3(a.x, a.y + 30.0, a.z)
+        let high_b = v3(b.x, b.y + 30.0, b.z)
+        // Both ends 30 m up clear every 11 m peak.
+        assert t.sight_clear(high_a, high_b) && t.sight_clear(high_b, high_a)
+        let hit = t.first_hit(v3(a.x, a.y + 1.5, a.z), v3(b.x, b.y + 1.5, b.z))
+        if hit is .Some(at) { assert at >= 0.0 && at <= 1.0 }
+    }
+}
+
+test "obstacles block sight and close their cells" {
+    let t = field()
+    t.add_obstacle(bfcore.Aabb { min: v3(-1.0, 0.0, -5.0), max: v3(1.0, 4.0, 5.0) })
+    assert !t.sight_clear(v3(-10.0, 2.0, 0.0), v3(10.0, 2.0, 0.0))
+    assert t.sight_clear(v3(-10.0, 5.0, 0.0), v3(10.0, 5.0, 0.0))
+    assert t.sight_clear(v3(-10.0, 2.0, 8.0), v3(10.0, 2.0, 8.0))
+    assert t.cost[t.index_at(v2(0.0, 0.0))] == 0 && t.cost[t.index_at(v2(0.0, 6.0))] == 1
+    assert t.nav_version == 1
+}
+
+test "craters dig a smooth bowl, flag the dirty cells and leave the rest alone" {
+    let t = field()
+    let before = t.hash(bfcore.FNV_OFFSET)
+    assert t.crater(v2(0.0, 0.0), 0.0, 2.0) == 0 && t.crater(v2(0.0, 0.0), 5.0, 0.0) == 0
+    assert t.take_dirty().is_none() && t.version == 0
+    let moved = t.crater(v2(0.0, 0.0), 5.0, 2.0)
+    assert moved == 21
+    assert t.height_at(0.0, 0.0) == -2.0
+    assert t.height_at(2.0, 0.0) < 0.0 && t.height_at(2.0, 0.0) > -2.0
+    assert t.height_at(6.0, 0.0) == 0.0 && t.height_at(0.0, -6.0) == 0.0
+    assert t.version == 1 && t.hash(bfcore.FNV_OFFSET) != before
+    assert t.take_dirty() == Option.Some(CellRect { min_x: 18, min_z: 18, max_x: 23, max_z: 23 })
+    assert t.take_dirty().is_none()
+    // A crater at the very corner stays inside the grid.
+    assert t.crater(v2(-40.0, -40.0), 5.0, 1.0) > 0
+    for h in t.heights {
+        assert h.is_finite() && h <= 0.0 && h >= -2.0
+    }
+}
+
+test "craters re-plan routes only when they make ground too steep to cross" {
+    let t = field()
+    t.max_climb = 1.5
+    let nav = t.nav_version
+    assert t.crater(v2(10.0, 10.0), 6.0, 1.0) > 0
+    assert t.nav_version == nav
+    assert t.crater(v2(-10.0, -10.0), 4.0, 6.0) > 0
+    assert t.nav_version == nav + 1
+    let pit = t.index_at(v2(-10.0, -10.0))
+    assert t.step_cost(pit + 1, pit).is_none() && t.step_cost(pit, pit + 1).is_none()
+}
+
+/// A wall across the field at `x = 0` with one gap at `z = 30`.
+priv fn walled() -> Terrain {
+    let t = field()
+    t.add_obstacle(bfcore.Aabb { min: v3(-1.0, 0.0, -41.0), max: v3(1.0, 5.0, 27.0) })
+    t.add_obstacle(bfcore.Aabb { min: v3(-1.0, 0.0, 33.0), max: v3(1.0, 5.0, 41.0) })
+    t
+}
+
+/// Follows the field from `from`; returns the steps taken to reach the goal cell.
+priv fn walk(f: FlowField, t: Terrain, from: bfcore.Vec2) -> Option<u64> {
+    loop (cell: u64 = t.index_at(from), steps: u64 = 0) {
+        if cell == f.goal { break .Some(steps) }
+        if steps > t.width * t.depth { break .None }
+        let .Some(next) = f.next_cell(t, cell) else { break .None }
+        assert t.cost[next] != 0 && f.cost[next] < f.cost[cell]
+        continue(next, steps + 1)
+    }
+}
+
+test "flow field routes through the gap in a wall" {
+    let t = walled()
+    let f = FlowField.build(t, v2(30.0, -30.0))
+    assert f.cost[f.goal] == 0 && f.nav_version == t.nav_version
+    assert f.reachable(t, v2(-30.0, -30.0))
+    // A closed cell beside open ground keeps a cost, so a unit shoved into it can walk out,
+    // but no route passes through it.
+    assert f.reachable(t, v2(0.0, 0.0)) && t.step_cost(t.index_at(v2(-2.0, 0.0)), t.index_at(v2(0.0, 0.0))).is_none()
+    // Straight across is 30 cells; the detour through the gap is far longer.
+    let steps = walk(f, t, v2(-30.0, -30.0)) ?? 0
+    assert steps >= 60
+    assert (walk(f, t, v2(30.0, 30.0)) ?? 0) == 30
+    assert f.direction(t, v2(30.0, -30.0)).is_none()
+    let d = f.direction(t, v2(-30.0, -30.0)) ?? v2(0.0, 0.0)
+    assert (d.len() - 1.0).abs() < 0.0001 && d.y > 0.0
+}
+
+test "straight lines are walkable only over open, gentle ground" {
+    let t = walled()
+    assert t.walkable_line(v2(-30.0, -30.0), v2(-10.0, 12.0))
+    assert !t.walkable_line(v2(-10.0, 0.0), v2(10.0, 0.0))
+    assert t.walkable_line(v2(-10.0, 30.0), v2(10.0, 30.0))
+    let steep = ridge()
+    steep.max_climb = 1.0
+    assert !steep.walkable_line(v2(-12.0, 0.0), v2(12.0, 0.0))
+    assert steep.walkable_line(v2(-12.0, 0.0), v2(-12.0, 20.0))
+}
+
+test "sealing the gap makes the far side unreachable" {
+    let t = walled()
+    t.add_obstacle(bfcore.Aabb { min: v3(-1.0, 0.0, 27.0), max: v3(1.0, 5.0, 33.0) })
+    let f = FlowField.build(t, v2(30.0, -30.0))
+    assert !f.reachable(t, v2(-30.0, -30.0)) && f.reachable(t, v2(30.0, 30.0))
+    assert f.direction(t, v2(-30.0, -30.0)).is_none()
+    // A goal inside a closed cell is reachable from nowhere.
+    let shut = FlowField.build(t, v2(0.0, 0.0))
+    assert !shut.reachable(t, v2(10.0, 0.0))
+}
+
+test "every reachable cell walks downhill to the goal on any terrain" (seed: u64, mut tape: std.Tape) {
+    let t = Terrain.flat(16, 16, 2.0, v2(0.0, 0.0), 0.0)
+    t.max_climb = 2.0
+    for _ in 0..tape.pick(60) {
+        t.set_cost(tape.pick(16), tape.pick(16), tape.pick(4).to_u8())
+    }
+    for _ in 0..tape.pick(30) {
+        t.set_height(tape.pick(16), tape.pick(16), tape.pick(6).to_f32())
+    }
+    let f = FlowField.build(t, v2(tape.pick(30).to_f32(), tape.pick(30).to_f32()))
+    for cell in 0..t.width * t.depth {
+        if f.cost[cell] != UNREACHABLE {
+            assert walk(f, t, t.cell_center(cell)).is_some()
+        } else {
+            assert f.next_cell(t, cell).is_none()
+        }
+    }
+    assert FlowField.build(t, t.cell_center(f.goal)).cost == f.cost
+}
+
+test "formation slots are distinct, centred and evenly spaced" {
+    let sum = v2(0.0, 0.0)
+    for a in 0u32..9 {
+        let p = formation_offset(a, 9, 3.0)
+        sum = sum.add(p)
+        for b in 0u32..a {
+            assert p.dist(formation_offset(b, 9, 3.0)) >= 2.999
+        }
+    }
+    assert sum.len() < 0.001
+    assert formation_offset(0, 1, 3.0) == v2(0.0, 0.0)
+    // The first slot leads: front row, left end.
+    assert formation_offset(0, 4, 2.0) == v2(-1.0, 1.0) && formation_offset(3, 4, 2.0) == v2(1.0, -1.0)
+}
+
+priv fn mover(locomotion: bfsim.Locomotion) -> bfsim.ArchetypeDef {
+    bfsim.ArchetypeDef {
+        locomotion, max_health: 100.0, speed: 6.0, reverse_speed: 3.0, turn_rate: 1.0, radius: 1.5
+        hull_height: 1.0, eye_height: 2.4, size: v3(2.0, 2.4, 4.0), sight_range: 60.0
+        armor: bfsim.ArmorId { index: 0 }, weapon: .None
+    }
+}
+
+test "vehicles turn along a radius, foot units go straight" {
+    let dt: f32 = 0.1
+    let east = v2(1.0, 0.0)
+    let foot = step_foot(v2(0.0, 0.0), 0.0, east, mover(.Foot), dt)
+    assert (foot.pos.x - 0.6).abs() < 0.0001 && foot.pos.y == 0.0 && (foot.yaw - 0.1).abs() < 0.0001
+
+    let m = Motion { pos: v2(0.0, 0.0), yaw: 0.0 }
+    let pivoting = step_vehicle(m.pos, m.yaw, east, 50.0, 6.0, mover(.Vehicle), dt)
+    assert (pivoting.yaw - 0.1).abs() < 0.0001 && pivoting.pos.len() < 0.01
+    for _ in 0..60 {
+        let next = step_vehicle(m.pos, m.yaw, east, 50.0, 6.0, mover(.Vehicle), dt)
+        assert bfcore.wrap_angle(next.yaw - m.yaw).abs() <= 0.1001
+        assert next.pos.dist(m.pos) <= 0.6001
+        m = next
+    }
+    assert (m.yaw - std.f32.PI * 0.5).abs() < 0.001 && m.pos.x > 20.0
+    // The turn swept it north of the line before it straightened out.
+    assert m.pos.y > 0.5
+}
+
+test "vehicles reverse to a close goal behind them and keep their front forward" {
+    let dt: f32 = 0.1
+    let south = v2(0.0, -1.0)
+    let back = step_vehicle(v2(0.0, 0.0), 0.0, south, 4.0, 6.0, mover(.Vehicle), dt)
+    assert back.yaw.abs() < 0.00001 && (back.pos.y + 0.3).abs() < 0.0001 && back.pos.x.abs() < 0.0001
+    // Too far to reverse: it turns around instead.
+    let turn = step_vehicle(v2(0.0, 0.0), 0.0, south, 40.0, 6.0, mover(.Vehicle), dt)
+    assert turn.yaw != 0.0 && turn.pos.len() < 0.01
+    let no_reverse = bfsim.ArchetypeDef { reverse_speed: 0.0, ..mover(.Vehicle) }
+    assert step_vehicle(v2(0.0, 0.0), 0.0, south, 4.0, 6.0, no_reverse, dt).yaw != 0.0
+}
+
+/// Flies a shell until it comes back down to `floor`; returns where.
+priv fn land(from: bfcore.Vec3, vel: bfcore.Vec3, floor: f32) -> (bfcore.Vec3, f32) {
+    loop (p: bfcore.Vec3 = from, v: bfcore.Vec3 = vel, peak: f32 = from.y, n: u64 = 0) {
+        let next = fly(p, v, 9.81, 1.0 / 240.0)
+        if (next.0.y <= floor && next.1.y < 0.0) || n > 100000 { break (next.0, peak) }
+        continue(next.0, next.1, std.f32.max(peak, next.0.y), n + 1)
+    }
+}
+
+test "direct and arcing launches both land on the target" {
+    let from = v3(0.0, 2.0, 0.0)
+    let to = v3(60.0, 0.0, 80.0)
+    let flat = launch_velocity(from, to, 120.0, 9.81, false) ?? v3(0.0, 0.0, 0.0)
+    let lob = launch_velocity(from, to, 120.0, 9.81, true) ?? v3(0.0, 0.0, 0.0)
+    assert (flat.len() - 120.0).abs() < 0.01 && (lob.len() - 120.0).abs() < 0.01
+    let flat_end = land(from, flat, 0.0)
+    let lob_end = land(from, lob, 0.0)
+    assert flat_end.0.ground().dist(to.ground()) < 1.0
+    assert lob_end.0.ground().dist(to.ground()) < 4.0
+    // The lob climbs far above the flat shot: it clears cover the flat shot cannot.
+    assert flat_end.1 < 12.0 && lob_end.1 > 500.0
+    assert launch_velocity(from, v3(5000.0, 0.0, 0.0), 120.0, 9.81, false).is_none()
+    let down = launch_velocity(v3(0.0, 50.0, 0.0), v3(0.0, 0.0, 0.0), 80.0, 9.81, false) ?? from
+    assert down == v3(0.0, -80.0, 0.0)
+}
+
+test "deflection keeps speed and turns by the error" {
+    let v = v3(0.0, 0.0, 100.0)
+    let right = deflect(v, 0.1, 0.0)
+    assert (right.len() - 100.0).abs() < 0.001 && right.x > 9.9 && right.y.abs() < 0.001
+    let up = deflect(v, 0.0, 0.05)
+    assert up.y > 4.9 && up.x.abs() < 0.001 && (up.len() - 100.0).abs() < 0.001
+    assert deflect(v, 0.0, 0.0).sub(v).len() < 0.001
+}
+
+test "shells strike an upright cylinder from the side and from above" {
+    let base = v3(10.0, 1.0, 0.0)
+    let side = cylinder_hit(v3(0.0, 2.0, 0.0), v3(20.0, 2.0, 0.0), base, 2.0, 3.0) ?? 9.0
+    assert (side - 0.4).abs() < 0.001
+    assert cylinder_hit(v3(0.0, 5.0, 0.0), v3(20.0, 5.0, 0.0), base, 2.0, 3.0).is_none()
+    assert cylinder_hit(v3(0.0, 2.0, 3.0), v3(20.0, 2.0, 3.0), base, 2.0, 3.0).is_none()
+    assert cylinder_hit(v3(0.0, 2.0, 0.0), v3(7.0, 2.0, 0.0), base, 2.0, 3.0).is_none()
+    // Straight down: enters through the roof at height 4.
+    let top = cylinder_hit(v3(10.5, 24.0, 0.0), v3(10.5, -16.0, 0.0), base, 2.0, 3.0) ?? 9.0
+    assert (top - 0.5).abs() < 0.001
+    // A plunging shell that crosses the footprint above the roof, then drops in.
+    let plunge = cylinder_hit(v3(6.0, 10.0, 0.0), v3(11.0, 0.0, 0.0), base, 2.0, 3.0) ?? 9.0
+    assert (plunge - 0.6).abs() < 0.001
+}
+
+test "armor arcs follow the hull facing and plunging fire hits the top" {
+    // Target faces north (+Z). A shell travelling south meets its front.
+    assert facing_hit(0.0, v3(0.0, 0.0, -100.0)) == Facing.Front
+    assert facing_hit(0.0, v3(0.0, 0.0, 100.0)) == Facing.Rear
+    assert facing_hit(0.0, v3(100.0, 0.0, 0.0)) == Facing.Side
+    assert facing_hit(0.0, v3(-100.0, -20.0, 0.0)) == Facing.Side
+    assert facing_hit(0.0, v3(0.0, -100.0, -30.0)) == Facing.Top
+    assert facing_hit(0.0, v3(0.0, -100.0, 0.0)) == Facing.Top
+    // Turning the hull to face east turns the arcs with it.
+    assert facing_hit(std.f32.PI * 0.5, v3(-100.0, 0.0, 0.0)) == Facing.Front
+    assert facing_hit(std.f32.PI * 0.5, v3(0.0, 0.0, -100.0)) == Facing.Side
+    let plate = bfsim.ArmorDef { front: 100.0, side: 50.0, rear: 25.0, top: 15.0 }
+    assert thickness(plate, .Front) == 100.0 && thickness(plate, .Side) == 50.0
+    assert thickness(plate, .Rear) == 25.0 && thickness(plate, .Top) == 15.0
+    // The same 60-penetration shell bounces off the front, wounds the side and guts the rear.
+    assert (penetrating_damage(80.0, 60.0, 100.0) - 16.0).abs() < 0.001
+    assert penetrating_damage(80.0, 60.0, 50.0) == 80.0 && penetrating_damage(80.0, 60.0, 25.0) == 80.0
+    assert penetrating_damage(80.0, 40.0, 100.0) == 0.0 && penetrating_damage(80.0, 75.0, 100.0) == 40.0
+}

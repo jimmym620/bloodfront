@@ -1,6 +1,6 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** Phase 1 (Pure Ground Simulation Core — "Defilade Core") *(Phase 0 Complete)*
+> **Current Phase:** Phase 2 (3D WebGPU Engine Renderer, Controls & Audio Runtime) *(Phases 0–1 Complete)*
 > **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
@@ -31,29 +31,37 @@
 
 ---
 
-## Phase 1 — Pure Ground Engine Core ("Defilade Core", 1–2 weeks)
+## Phase 1 — Pure Ground Engine Core ("Defilade Core") ✅
 
 **Goal:** Replace the Phase 0 hardcoded spike with generic, data-driven, deterministic ground-combat engine primitives (zero GPU dependencies, zero hardcoded factions/units, full headless verification).
 
 ### Deliverables
-- [ ] **`engine/core`**: Deterministic math (`Vec2`, `Vec3`, `Mat4`, `Quat`), seeded deterministic RNG (`std/tape`), generational handles (`std/slot_map`), frame scratch allocator (`std/arena`).
-- [ ] **`engine/sim`**: Generic SoA entity/component tables (`std/soa`), fixed-timestep loop (`step(world, commands, tick)`), generic command stream (move, attack-move, focus-target, facing, ability/orbital trigger), archetype/registry tables (unit, weapon, armor, faction definitions supplied by caller), canonical replay serialization & state hash.
-- [ ] **`engine/ground`**:
-  - Generic 2D heightfield (`f32` grid) + cover/passability cells + modular rigid obstacles + live crater deformation API.
-  - Fast 2D DDA heightfield line-of-sight & hull-down / defilade elevation queries (separating hull vs turret/eye height).
-  - Flow-field pathfinding + generic squad formation & vehicle steering solvers.
-  - Physical ballistic projectile solver (direct fire, arcing indirect fire, vertical orbital trajectories) + directional armor arc resolver (`front` / `side` / `rear` / `top`).
-- [ ] **`engine/orbital`**:
-  - Generic `OrbitalTheater` contract (support slots, strike/drop-pod payloads, cooldowns, orbital control state, ground-to-orbit return fire hooks) that games populate from configs now and from `engine/space` in Phase 5.
-- [ ] **`engine/qa` + CLI v1 (`tools/cli`)**:
-  - `bloodfront sim <example-or-game> --ticks N --metrics json` (headless sim runner emitting generic telemetry & state hash).
-  - `bloodfront verify <target>` (replay determinism check + `std/tape` property tests).
-  - Minimal `examples/defilade_fixture` proving hull-down defilade LOS, craters, flow-fields, directional armor, and orbital support end-to-end.
+- [x] **`engine/core`**: Deterministic math (`Vec2`, `Vec3`, `Aabb` with segment tests, yaw helpers), seeded splitmix64 `Rng`, FNV-1a state hashing, generational `EntityId` handles with a deterministic `Slots` allocator.
+  - *Deferred:* `Mat4` / `Quat` move to Phase 2 with the renderer, their first user. `Slots` is hand-written instead of `std.SlotMap` because SoA columns need slot indices that never move; per-tick scratch is reused `Vec`s rather than an arena.
+- [x] **`engine/sim`**: SoA entity columns (`World`), caller-supplied `Registry` (archetype, weapon, armor, faction definitions with validation), typed `Command` stream (`Move`, `AttackMove`, `FocusTarget`, `SetFacing`, `Stop`, `CallSupport`), tick-ordered `CommandLog` with canonical byte encoding for replays, and the entity state hash.
+- [x] **`engine/ground`**:
+  - Generic 2D heightfield (`f32` grid) + per-cell cover and movement cost + rigid obstacles + live crater deformation with dirty rectangles and terrain/navigation versions.
+  - 2D DDA heightfield line-of-sight plus `Exposure` (`Hidden` / `HullDown` / `Exposed`), separating hull height from turret/eye height.
+  - Dijkstra flow fields (8-connected, climb-limited, no corner cutting), squad formation slots, foot and turn-radius vehicle steering with reverse-to-cover.
+  - Ballistic solver (flat direct fire, lobbed indirect fire, vertical orbital payloads), shell-vs-unit and shell-vs-terrain collision, and the directional armor resolver (`front` / `side` / `rear` / `top`).
+  - `Battle`: the fixed-tick loop `step()` composing commands, orbital releases, fire control, movement and shells in flight, with a canonical `state_hash()`.
+- [x] **`engine/orbital`**:
+  - Generic `OrbitalTheater` contract (assets, support slots, strike / drop-pod payloads, delays and cooldowns, orbital dominance, withdrawal and ground-to-orbit return fire) that games populate from configs now and from `engine/space` in Phase 5.
+- [x] **`engine/qa` + CLI v1 (`tools/cli`)**:
+  - `./bloodfront sim <example-or-game> --ticks N --metrics json` (headless runner emitting telemetry and the state hash).
+  - `./bloodfront verify <target>` (replay determinism from the encoded command log + invariants, then the target's `blood test` suite with its `std.Tape` property tests).
+  - `examples/defilade_fixture` proving hull-down defilade LOS, craters, flow fields, directional armor and orbital support end-to-end; it also supplies the `bf_*` WebAssembly ABI that `hosts/web` renders (shared host code in `hosts/web/abi`).
 
-### Exit Gate
-- `engine/*` contains zero hardcoded game units/factions (all supplied via archetype registries).
-- `bloodfront sim examples/defilade_fixture --ticks 1200 --metrics json` completes headless in <100ms on CPU with byte-identical replay hashes.
-- Automated `blood test` suite proves defilade LOS, flow-field reachability, crater deformation, directional armor, and zero NaN / out-of-bounds invariants.
+### Exit Gate (met)
+- `engine/*` contains zero hardcoded game units/factions (all supplied via registries; test-only definitions live in `*_tests.blood`).
+- `./bloodfront sim examples/defilade_fixture --ticks 1200 --metrics json` completes in about 5 ms on CPU (gate: <100 ms) with byte-identical replay hashes, and the native and `wasm32` builds agree on the hash.
+- `blood check`, `blood lint` and `blood test` (74 tests) pass: defilade LOS, flow-field reachability, crater deformation, directional armor, orbital support, and zero NaN / out-of-bounds invariants, with `std.Tape` property tests in `engine/core`, `engine/sim`, `engine/orbital` and `engine/ground`.
+
+### Known limits carried forward
+- Fire control and unit separation scan all units (`O(n^2)`): fine for hundreds of units, needs a spatial grid before thousands.
+- Turrets are not modelled separately from hulls: a unit fires in any direction, while armor arcs follow the hull's facing.
+- Blast and direct hits harm hostile factions only (no friendly fire).
+- `hosts/web` still draws square heightfields only and re-meshes the whole terrain when a crater lands; chunked dirty rebuilds are Phase 2.
 
 ---
 

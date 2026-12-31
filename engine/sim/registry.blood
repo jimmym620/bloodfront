@@ -1,0 +1,186 @@
+namespace bfsim
+
+// Every unit, weapon, armor and faction a game uses is data the caller registers here.
+// The engine names none of them: systems read definitions back by id.
+
+@derive(Copy, Eq, Show)
+pub struct ArchetypeId { pub index: u32 }
+@derive(Copy, Eq, Show)
+pub struct WeaponId { pub index: u32 }
+@derive(Copy, Eq, Show)
+pub struct ArmorId { pub index: u32 }
+@derive(Copy, Eq, Show)
+pub struct FactionId { pub index: u32 }
+
+/// How a unit moves: `Foot` turns freely on the spot, `Vehicle` steers along a turn radius
+/// and can reverse.
+@derive(Copy, Eq, Show)
+pub enum Locomotion { Foot, Vehicle }
+
+/// `Direct` shells fly the flat solution and need a sightline; `Arcing` shells lob over cover.
+@derive(Copy, Eq, Show)
+pub enum Trajectory { Direct, Arcing }
+
+/// Armor thickness per arc, in the same unit as `WeaponDef.penetration`.
+@derive(Copy)
+pub struct ArmorDef {
+    pub front: f32
+    pub side: f32
+    pub rear: f32
+    pub top: f32
+}
+
+@derive(Copy)
+pub struct WeaponDef {
+    pub trajectory: Trajectory
+    /// Longest and shortest ground distance to a target, in metres.
+    pub range: f32
+    pub min_range: f32
+    /// Metres per second at the muzzle.
+    pub muzzle_speed: f32
+    pub cooldown_ticks: u32
+    pub damage: f32
+    pub penetration: f32
+    /// Metres around the impact that take blast damage; 0 for a solid shot.
+    pub blast_radius: f32
+    /// Crater dug at a ground impact; 0 radius leaves the ground untouched.
+    pub crater_radius: f32
+    pub crater_depth: f32
+    /// Largest aim error in radians, drawn uniformly per shot.
+    pub dispersion: f32
+    /// Damage per shot to an orbiting asset; 0 means the weapon cannot engage orbit.
+    pub orbit_damage: f32
+}
+
+@derive(Copy)
+pub struct ArchetypeDef {
+    pub locomotion: Locomotion
+    pub max_health: f32
+    /// Metres per second forward, and in reverse (vehicles only).
+    pub speed: f32
+    pub reverse_speed: f32
+    /// Radians per second.
+    pub turn_rate: f32
+    /// Collision and hit radius in metres.
+    pub radius: f32
+    /// Height of the hull's aim point above the ground.
+    pub hull_height: f32
+    /// Height of the turret, eyes and muzzle above the ground: what sees and what shows
+    /// over a crest when hull-down.
+    pub eye_height: f32
+    /// Bounding size for hosts to draw: width, height, length.
+    pub size: bfcore.Vec3
+    pub sight_range: f32
+    pub armor: ArmorId
+    pub weapon: Option<WeaponId>
+}
+
+@derive(Copy)
+pub struct FactionDef {
+    /// Factions with different alliances are hostile to each other.
+    pub alliance: u32
+}
+
+pub struct Registry {
+    pub archetypes: Vec<ArchetypeDef>
+    pub archetype_names: Vec<str>
+    pub weapons: Vec<WeaponDef>
+    pub weapon_names: Vec<str>
+    pub armors: Vec<ArmorDef>
+    pub armor_names: Vec<str>
+    pub factions: Vec<FactionDef>
+    pub faction_names: Vec<str>
+}
+
+pub fn Registry.new() -> Registry {
+    Registry {
+        archetypes: []
+        archetype_names: []
+        weapons: []
+        weapon_names: []
+        armors: []
+        armor_names: []
+        factions: []
+        faction_names: []
+    }
+}
+
+pub fn Registry.add_armor(mut r: Registry, name: str, def: ArmorDef) -> ArmorId {
+    r.armors.push(def)
+    r.armor_names.push(name.clone())
+    ArmorId { index: (r.armors.len() - 1).to_u32() }
+}
+
+pub fn Registry.add_weapon(mut r: Registry, name: str, def: WeaponDef) -> WeaponId {
+    r.weapons.push(def)
+    r.weapon_names.push(name.clone())
+    WeaponId { index: (r.weapons.len() - 1).to_u32() }
+}
+
+pub fn Registry.add_archetype(mut r: Registry, name: str, def: ArchetypeDef) -> ArchetypeId {
+    r.archetypes.push(def)
+    r.archetype_names.push(name.clone())
+    ArchetypeId { index: (r.archetypes.len() - 1).to_u32() }
+}
+
+pub fn Registry.add_faction(mut r: Registry, name: str, def: FactionDef) -> FactionId {
+    r.factions.push(def)
+    r.faction_names.push(name.clone())
+    FactionId { index: (r.factions.len() - 1).to_u32() }
+}
+
+pub fn Registry.archetype(r: Registry, id: u32) -> ArchetypeDef { r.archetypes[id.to_u64()] }
+pub fn Registry.weapon(r: Registry, id: WeaponId) -> WeaponDef { r.weapons[id.index.to_u64()] }
+pub fn Registry.armor(r: Registry, id: ArmorId) -> ArmorDef { r.armors[id.index.to_u64()] }
+
+/// True when the two faction indices belong to different alliances.
+pub fn Registry.hostile(r: Registry, a: u32, b: u32) -> bool {
+    r.factions[a.to_u64()].alliance != r.factions[b.to_u64()].alliance
+}
+
+priv fn positive(v: f32) -> bool { v.is_finite() && v > 0.0 }
+priv fn non_negative(v: f32) -> bool { v.is_finite() && v >= 0.0 }
+
+/// Lists what is wrong with the registered data; empty when every definition is usable.
+pub fn Registry.problems(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.armors.len() {
+        let a = r.armors[i]
+        if !(positive(a.front) && positive(a.side) && positive(a.rear) && positive(a.top)) {
+            out.push("armor ${r.armor_names[i]}: every arc needs a positive thickness")
+        }
+    }
+    for i in 0..r.weapons.len() {
+        let w = r.weapons[i]
+        let name = r.weapon_names[i]
+        if !(positive(w.range) && non_negative(w.min_range) && w.min_range < w.range) {
+            out.push("weapon $name: needs 0 <= min_range < range")
+        }
+        if !positive(w.muzzle_speed) { out.push("weapon $name: muzzle_speed must be positive") }
+        if w.cooldown_ticks == 0 { out.push("weapon $name: cooldown_ticks must be at least 1") }
+        if !(non_negative(w.damage) && non_negative(w.penetration) && non_negative(w.blast_radius)) {
+            out.push("weapon $name: damage, penetration and blast_radius must not be negative")
+        }
+        if !(non_negative(w.crater_radius) && non_negative(w.crater_depth) && non_negative(w.dispersion)) {
+            out.push("weapon $name: crater size and dispersion must not be negative")
+        }
+        if !non_negative(w.orbit_damage) { out.push("weapon $name: orbit_damage must not be negative") }
+    }
+    for i in 0..r.archetypes.len() {
+        let a = r.archetypes[i]
+        let name = r.archetype_names[i]
+        if !positive(a.max_health) { out.push("archetype $name: max_health must be positive") }
+        if !(non_negative(a.speed) && non_negative(a.reverse_speed) && non_negative(a.turn_rate)) {
+            out.push("archetype $name: speeds and turn_rate must not be negative")
+        }
+        if !(positive(a.radius) && positive(a.hull_height) && a.eye_height >= a.hull_height && a.eye_height.is_finite()) {
+            out.push("archetype $name: needs radius > 0 and 0 < hull_height <= eye_height")
+        }
+        if !non_negative(a.sight_range) { out.push("archetype $name: sight_range must not be negative") }
+        if a.armor.index.to_u64() >= r.armors.len() { out.push("archetype $name: unknown armor") }
+        if a.weapon is .Some(w) {
+            if w.index.to_u64() >= r.weapons.len() { out.push("archetype $name: unknown weapon") }
+        }
+    }
+    out
+}

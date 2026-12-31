@@ -1,0 +1,79 @@
+namespace bfcore
+
+/// Generational entity handle: a slot index plus the generation that slot had when the entity
+/// was created. A handle to a removed entity never matches the slot's next occupant.
+@derive(Copy, Eq, Show)
+pub struct EntityId {
+    pub index: u32
+    pub generation: u32
+}
+
+/// A handle that never names a live entity.
+pub fn EntityId.none() -> EntityId { EntityId { index: std.u32.MAX, generation: 0 } }
+
+pub fn EntityId.is_none(id: EntityId) -> bool { id.index == std.u32.MAX }
+
+/// Packs the handle into one integer: generation in the high 32 bits.
+pub fn EntityId.raw(id: EntityId) -> u64 { (id.generation.to_u64() << 32) | id.index.to_u64() }
+
+pub fn EntityId.from_raw(raw: u64) -> EntityId {
+    EntityId { index: (raw & 0xffff_ffff).to_u32(), generation: (raw >> 32).to_u32() }
+}
+
+/// Allocates slot indices with generations. Freed slots are reused last-freed-first, so the
+/// same sequence of calls always hands out the same handles.
+pub struct Slots {
+    priv generation: Vec<u32>
+    priv alive: Vec<bool>
+    priv free: Vec<u32>
+    priv live: u64
+}
+
+pub fn Slots.new() -> Slots { Slots { generation: [], alive: [], free: [], live: 0 } }
+
+/// Slots ever created, live or not: the length every per-slot column must have.
+pub fn Slots.capacity(s: Slots) -> u64 { s.generation.len() }
+
+pub fn Slots.live_count(s: Slots) -> u64 { s.live }
+
+pub fn Slots.alloc(mut s: Slots) -> EntityId {
+    s.live += 1
+    if s.free.len() > 0 {
+        let index = s.free[s.free.len() - 1]
+        s.free.truncate(s.free.len() - 1)
+        s.alive[index.to_u64()] = true
+        EntityId { index, generation: s.generation[index.to_u64()] }
+    } else {
+        let index = s.generation.len().to_u32()
+        s.generation.push(0)
+        s.alive.push(true)
+        EntityId { index, generation: 0 }
+    }
+}
+
+pub fn Slots.is_live(s: Slots, id: EntityId) -> bool {
+    let i = id.index.to_u64()
+    i < s.generation.len() && s.alive[i] && s.generation[i] == id.generation
+}
+
+pub fn Slots.is_live_at(s: Slots, index: u64) -> bool { index < s.alive.len() && s.alive[index] }
+
+/// The handle of the entity now in slot `index`; meaningful only while that slot is live.
+pub fn Slots.id_at(s: Slots, index: u64) -> EntityId {
+    EntityId { index: index.to_u32(), generation: s.generation[index] }
+}
+
+/// Frees the slot. Returns false when `id` is stale or already freed.
+@overflow(wrap)
+pub fn Slots.release(mut s: Slots, id: EntityId) -> bool {
+    if s.is_live(id) {
+        let i = id.index.to_u64()
+        s.alive[i] = false
+        s.generation[i] += 1
+        s.free.push(id.index)
+        s.live -= 1
+        true
+    } else {
+        false
+    }
+}

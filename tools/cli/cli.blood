@@ -1,0 +1,137 @@
+namespace bfcli
+
+// The `bloodfront` command line. A game or example links this into its own program and
+// hands over a function that builds its scenario; the `bloodfront` launcher at the repo
+// root builds that program and passes the arguments through.
+
+pub const USAGE: str = """
+usage: bloodfront sim <target> [--ticks N] [--seed S] [--metrics json]
+       bloodfront verify <target> [--ticks N] [--seed S] [--every N] [--json]
+
+sim     runs the target's scenario headless and reports telemetry and the state hash
+verify  runs it twice (the second time from the encoded command log) and fails on any
+        hash drift or broken invariant
+"""
+
+@derive(Copy, Eq, Show)
+pub enum Action { Sim, Verify }
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub action: Action
+    pub ticks: u64
+    pub seed: u64
+    /// Ticks between hash comparisons in `verify`.
+    pub every: u64
+    pub json: bool
+}
+
+@derive(Show)
+pub struct BadArgs { pub reason: str }
+
+priv fn number(flag: str, value: Option<view str>) -> u64 fails { BadArgs } {
+    let .Some(text) = value else { fail BadArgs { reason: "$flag needs a number" } }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail BadArgs { reason: "$flag: '$text' is not a number" },
+    }
+}
+
+/// Parses the arguments after the target: the subcommand, then flags.
+pub fn parse(args: Vec<str>) -> Options fails { BadArgs } {
+    if args.len() == 0 { fail BadArgs { reason: "missing subcommand" } }
+    let action = match args[0] {
+        "sim" => Action.Sim,
+        "verify" => Action.Verify,
+        _ => fail BadArgs { reason: "unknown subcommand '${args[0]}'" },
+    }
+    let o = Options { action, ticks: 1200, seed: 1, every: 50, json: false }
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let flag = args[i]
+        if flag == "--ticks" {
+            o.ticks = number(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--seed" {
+            o.seed = number(flag, args.get_view(i + 1))?
+            continue(i + 2)
+        } else if flag == "--every" {
+            o.every = std.num.max(1u64, number(flag, args.get_view(i + 1))?)
+            continue(i + 2)
+        } else if flag == "--json" {
+            o.json = true
+            continue(i + 1)
+        } else if flag == "--metrics" {
+            if !(i + 1 < args.len() && args[i + 1] == "json") { fail BadArgs { reason: "--metrics supports only 'json'" } }
+            o.json = true
+            continue(i + 2)
+        } else {
+            fail BadArgs { reason: "unknown flag '$flag'" }
+        }
+    }
+    o
+}
+
+priv fn sim_text(m: bfqa.Metrics) -> str {
+    let out = "${m.scenario}: ${m.ticks} ticks in ${m.elapsed_ms} ms, seed ${m.seed}, hash ${m.state_hash}\n"
+    for f in m.factions {
+        out.push("  ${f.faction}: ${f.alive} alive, orbital dominance ${f.orbital_dominance}\n")
+    }
+    out.push("  shots ${m.shots}, hits ${m.hits} (front ${m.hits_front}, side ${m.hits_side}, rear ${m.hits_rear}, top ${m.hits_top}), kills ${m.kills}\n")
+    out.push("  craters ${m.craters}, orbital strikes ${m.orbital_strikes}, drop pods ${m.drop_pods} (${m.drop_pod_units} units), orbit hits ${m.orbit_hits}\n")
+    out.push("  commands ${m.commands} applied, ${m.commands_rejected} rejected\n")
+    for p in m.problems {
+        out.push("  PROBLEM: $p\n")
+    }
+    out
+}
+
+priv fn verify_text(v: bfqa.Verdict) -> str {
+    let out = "${v.scenario}: ${if v.ok { "deterministic" } else { "FAILED" }} over ${v.ticks} ticks, ${v.checkpoints} checkpoints, seed ${v.seed}, hash ${v.state_hash}\n"
+    for f in v.failures {
+        out.push("  $f\n")
+    }
+    out
+}
+
+/// Runs one `bloodfront` subcommand against the scenario `build` makes. Returns the report
+/// text and whether the run was clean.
+pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str, bool) {
+    match o.action {
+        .Sim => {
+            let b = build(o.seed)
+            let start = std.perf.now_ns()
+            b.run(o.ticks)
+            let elapsed = std.perf.now_ns() - start
+            let m = bfqa.metrics(scenario, o.seed, b)
+            // Microsecond resolution keeps the report short.
+            m.elapsed_ms = (elapsed / 1000).to_f64() / 1000.0
+            let clean = m.problems.len() == 0
+            let text = if o.json { std.json.encode(m) } else { sim_text(m) }
+            (text, clean)
+        },
+        .Verify => {
+            let v = bfqa.verify(scenario, o.seed, o.ticks, o.every, build)
+            let clean = v.ok
+            let text = if o.json { std.json.encode(v) } else { verify_text(v) }
+            (text, clean)
+        },
+    }
+}
+
+/// Entry point for a program's `main`: parses `args`, runs, prints, and returns the exit
+/// code (0 clean, 1 failed checks, 2 bad usage).
+pub fn run(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio } {
+    let o = try { parse(args)? } catch {
+        BadArgs { reason } => {
+            std.sys.Stdio.eprintln("bloodfront: $reason\n$USAGE")
+            return 2
+        },
+    }
+    let report = execute(o, scenario, build)
+    let line = report.0
+    if !line.ends_with("\n") { line.push("\n") }
+    std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if report.1 { 0 } else { 1 }
+}

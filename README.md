@@ -21,11 +21,26 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 
 ```sh
 ./scripts/setup.sh          # Verifies Blood 0.0.28 + wasm-ld
-blood test                  # Runs deterministic CPU tests
-./scripts/build-wasm.sh     # Builds hosts/web/public/bloodfront_sim.wasm (~19 KB gzipped)
+blood check && blood lint && blood test
+./bloodfront sim examples/defilade_fixture --ticks 1200 --metrics json   # headless run: telemetry + state hash
+./bloodfront verify examples/defilade_fixture                            # replay determinism + invariants + tests
+./scripts/build-wasm.sh     # Builds the fixture to hosts/web/public/bloodfront_sim.wasm (~38 KB gzipped)
 cd hosts/web && bun install && bun run dev
 ```
 
+## Layout
+
+| Path | Package | What it holds |
+|---|---|---|
+| `engine/core` | `bfcore` | Vectors, boxes, seeded RNG, FNV-1a hashing, generational entity handles |
+| `engine/sim` | `bfsim` | SoA `World`, caller-supplied `Registry`, `Command` log and replay encoding |
+| `engine/orbital` | `bforbital` | `OrbitalTheater`: assets, support slots, dominance, return fire |
+| `engine/ground` | `bfground` | Terrain, craters, LOS/defilade, flow fields, steering, ballistics, armor, `Battle` |
+| `engine/qa` | `bfqa` | Invariants, telemetry, replay verification |
+| `hosts/web` | `bfweb` (`abi/`) | WebGPU host and the shared WebAssembly ABI |
+| `tools/cli` | `bfcli` | The `bloodfront` command line |
+| `examples/defilade_fixture` | `defilade_fixture` | Two-ridge test battle that exercises every engine feature |
+
 ## Status
 
-**Phase 0 Complete** — Blood `0.0.28` → `wasm32-unknown` → WebGPU 3D ridge terrain + instanced Blue/Red units verified live at 144 FPS with byte-identical native/WASM state hashes. Up next: **Phase 1 (Defilade Ground Simulation Core)**. See [PLAN.md](PLAN.md).
+**Phase 1 Complete** — a generic, data-driven ground engine core: registries, command log and replays, heightfield terrain with craters, line-of-sight and hull-down defilade, flow-field movement, physical ballistics with directional armor, and an `OrbitalTheater` with strikes, drop pods and return fire. The fixture battle runs 1,200 ticks headless in about 5 ms with identical native and WASM state hashes. Up next: **Phase 2 (3D WebGPU renderer, controls and audio)**. See [PLAN.md](PLAN.md).

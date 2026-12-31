@@ -1,0 +1,431 @@
+namespace bfground
+
+// Test-only definitions. Archetypes: 0 gun carrier, 1 lobber, 2 hulk (unarmed, very tough),
+// 3 runner (foot), 4 sky gun (immobile, fires at orbit). Factions 0 and 1 are enemies.
+priv const CARRIER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 0 }
+priv const LOBBER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 1 }
+priv const HULK: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 2 }
+priv const RUNNER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 3 }
+priv const SKY_GUN: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 4 }
+priv const US: bfsim.FactionId = bfsim.FactionId { index: 0 }
+priv const THEM: bfsim.FactionId = bfsim.FactionId { index: 1 }
+priv const DT: f32 = 1.0 / 30.0
+
+priv fn test_registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let plate = r.add_armor("plate", bfsim.ArmorDef { front: 100.0, side: 40.0, rear: 20.0, top: 10.0 })
+    let cloth = r.add_armor("cloth", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let gun = r.add_weapon("gun", bfsim.WeaponDef {
+        trajectory: .Direct, range: 80.0, min_range: 0.0, muzzle_speed: 250.0, cooldown_ticks: 20
+        damage: 60.0, penetration: 45.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.02, orbit_damage: 0.0
+    })
+    let lob = r.add_weapon("lob", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 80.0, min_range: 10.0, muzzle_speed: 40.0, cooldown_ticks: 45
+        damage: 50.0, penetration: 30.0, blast_radius: 6.0, crater_radius: 3.0, crater_depth: 1.0
+        dispersion: 0.01, orbit_damage: 0.0
+    })
+    let flak = r.add_weapon("flak", bfsim.WeaponDef {
+        trajectory: .Direct, range: 1.0, min_range: 0.0, muzzle_speed: 1.0, cooldown_ticks: 30
+        damage: 0.0, penetration: 0.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 100.0
+    })
+    let body = bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 200.0, speed: 6.0, reverse_speed: 3.0, turn_rate: 1.5, radius: 1.5
+        hull_height: 1.0, eye_height: 2.4, size: bfcore.Vec3 { x: 3.0, y: 2.4, z: 5.0 }, sight_range: 90.0
+        armor: plate, weapon: .Some(gun)
+    }
+    let _ = r.add_archetype("carrier", body)
+    let _ = r.add_archetype("lobber", bfsim.ArchetypeDef { weapon: .Some(lob), ..body })
+    let _ = r.add_archetype("hulk", bfsim.ArchetypeDef { weapon: .None, max_health: 1000000.0, speed: 0.0, ..body })
+    let _ = r.add_archetype("runner", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 40.0, speed: 4.0, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.6
+        hull_height: 0.9, eye_height: 1.7, armor: cloth, weapon: .None, ..body
+    })
+    let _ = r.add_archetype("sky gun", bfsim.ArchetypeDef { weapon: .Some(flak), speed: 0.0, ..body })
+    let _ = r.add_faction("us", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("them", bfsim.FactionDef { alliance: 1 })
+    assert r.problems().len() == 0
+    r
+}
+
+priv fn battle_on(move terrain: Terrain, seed: u64) -> Battle {
+    Battle.new(test_registry(), move terrain, bforbital.OrbitalTheater.new(), seed, DT, Config.default())
+}
+
+priv fn place(mut b: Battle, archetype: bfsim.ArchetypeId, faction: bfsim.FactionId, x: f32, z: f32, yaw: f32) -> bfcore.EntityId {
+    b.spawn(archetype, faction, v2(x, z), yaw, bfsim.NO_SQUAD)
+}
+
+test "a hull-down target is seen but far harder to hit than one in the open" {
+    let hull_down = battle_on(ridge(), 11)
+    let gunner = place(mut hull_down, CARRIER, US, 30.0, 0.0, 0.0)
+    let dug_in = place(mut hull_down, HULK, THEM, -2.0, 0.0, 0.0)
+    assert hull_down.exposure(gunner, dug_in) == Option.Some(Exposure.HullDown)
+    hull_down.run(900)
+
+    let open = battle_on(field(), 11)
+    let open_gunner = place(mut open, CARRIER, US, 30.0, 0.0, 0.0)
+    let standing = place(mut open, HULK, THEM, -2.0, 0.0, 0.0)
+    assert open.exposure(open_gunner, standing) == Option.Some(Exposure.Exposed)
+    open.run(900)
+
+    assert open.stats.shots == hull_down.stats.shots && open.stats.shots >= 40
+    assert open.stats.hits == open.stats.shots
+    assert hull_down.stats.hits > 0
+    // At least a quarter of the shells that would have struck it in the open hit the crest
+    // or sail over the sliver that shows.
+    assert hull_down.stats.hits * 4 <= open.stats.hits * 3
+}
+
+test "direct fire holds while the target is hidden; arcing fire reaches over the ridge and craters it" {
+    let direct = battle_on(ridge(), 3)
+    let gunner = place(mut direct, CARRIER, US, 30.0, 0.0, 0.0)
+    let hidden = place(mut direct, HULK, THEM, -20.0, 0.0, 0.0)
+    assert direct.exposure(gunner, hidden) == Option.Some(Exposure.Hidden)
+    direct.run(600)
+    assert direct.stats.shots == 0 && direct.terrain.version == ridge().version
+
+    let lobbed = battle_on(ridge(), 3)
+    let _ = place(mut lobbed, LOBBER, US, 30.0, 0.0, 0.0)
+    let target = place(mut lobbed, HULK, THEM, -20.0, 0.0, 0.0)
+    let before = lobbed.terrain.height_at(-20.0, 0.0)
+    lobbed.run(900)
+    assert lobbed.stats.shots >= 10 && lobbed.stats.craters >= 5
+    assert lobbed.terrain.height_at(-20.0, 0.0) < before
+    assert lobbed.terrain.take_dirty().is_some()
+    // The target sinks with the ground it stands on.
+    let slot = lobbed.world.index_of(target) ?? 0
+    assert lobbed.world.pos_y[slot] == lobbed.terrain.height_at(-20.0, 0.0)
+    assert lobbed.world.health[slot] < 1000000.0
+}
+
+test "directional armor: the same shell bounces off the front and kills through the rear" {
+    let b = battle_on(field(), 5)
+    // The gunner sits south of both targets, so its shells travel north.
+    let _ = place(mut b, HULK, US, 0.0, 30.0, 0.0)
+    let gunner = place(mut b, CARRIER, THEM, -20.0, -30.0, 0.0)
+    let facing_it = place(mut b, CARRIER, US, -20.0, 0.0, std.f32.PI)
+    b.command(0, .FocusTarget { unit: gunner, target: facing_it })
+    b.run(300)
+    assert b.stats.hits_front >= 5 && b.stats.hits_rear == 0
+    assert b.world.health[b.world.index_of(facing_it) ?? 0] == 200.0
+
+    // Turn the target around: the next shells strike the 20 mm rear plate.
+    b.command(300, .SetFacing { unit: facing_it, yaw: 0.0 })
+    b.run(300)
+    assert b.stats.hits_rear >= 1 && b.stats.kills == 1
+    assert b.world.index_of(facing_it).is_none()
+}
+
+test "set-facing turns in place at the unit's turn rate and then goes idle" {
+    let b = battle_on(field(), 5)
+    let u = place(mut b, CARRIER, US, 0.0, 0.0, 0.0)
+    b.command(0, .SetFacing { unit: u, yaw: 1.0 })
+    b.run(10)
+    assert (b.world.yaw[0] - 0.5).abs() < 0.001 && b.world.order[0] == bfsim.Order.Face { yaw: 1.0 }
+    b.run(15)
+    assert b.world.yaw[0] == 1.0 && b.world.order[0] == bfsim.Order.Idle
+    assert b.world.ground_position(0) == v2(0.0, 0.0)
+}
+
+priv fn crosses_wall_legally(archetype: bfsim.ArchetypeId) -> bool {
+    let b = battle_on(walled(), 1)
+    let u = place(mut b, archetype, US, -30.0, -30.0, 0.0)
+    b.command(0, .Move { unit: u, to: v2(30.0, -30.0) })
+    for _ in 0..3600 {
+        b.step()
+        let p = b.world.ground_position(0)
+        if b.terrain.cost[b.terrain.index_at(p)] == 0 { return false }
+        if b.world.order[0] == bfsim.Order.Idle { break }
+    }
+    b.world.order[0] == bfsim.Order.Idle && b.world.ground_position(0).dist(v2(30.0, -30.0)) < 1.0
+}
+
+test "units follow the flow field through a gap and arrive, on foot or on tracks" {
+    assert crosses_wall_legally(RUNNER)
+    assert crosses_wall_legally(CARRIER)
+}
+
+test "a unit with no route stays put" {
+    let t = walled()
+    t.add_obstacle(bfcore.Aabb { min: v3(-1.0, 0.0, 27.0), max: v3(1.0, 5.0, 33.0) })
+    let b = battle_on(move t, 1)
+    let u = place(mut b, RUNNER, US, -30.0, -30.0, 0.0)
+    b.command(0, .Move { unit: u, to: v2(30.0, -30.0) })
+    b.run(200)
+    assert b.world.ground_position(0) == v2(-30.0, -30.0)
+}
+
+test "a squad moves as a formation around the ordered point" {
+    let b = battle_on(field(), 1)
+    let squad = b.world.new_squad()
+    let ids: Vec<bfcore.EntityId> = []
+    for k in 0u64..4 {
+        ids.push(b.spawn(RUNNER, US, v2(-30.0 + k.to_f32() * 2.0, -30.0), 0.0, squad))
+    }
+    let loner = place(mut b, RUNNER, US, -30.0, 0.0, 0.0)
+    b.command(0, .Move { unit: ids[2], to: v2(10.0, 10.0) })
+    b.run(600)
+    let centre = v2(0.0, 0.0)
+    for i in 0u64..4 {
+        assert b.world.order[i] == bfsim.Order.Idle
+        centre = centre.add(b.world.ground_position(i).scale(0.25))
+        for j in 0..i {
+            assert b.world.ground_position(i).dist(b.world.ground_position(j)) > 0.99
+        }
+    }
+    assert centre.dist(v2(10.0, 10.0)) < 1.0
+    assert b.world.ground_position(b.world.index_of(loner) ?? 0) == v2(-30.0, 0.0)
+    assert b.stats.commands == 1
+}
+
+test "units pushed together separate and never leave the field" {
+    let b = battle_on(field(), 1)
+    let a = place(mut b, RUNNER, US, 39.9, 39.9, 0.0)
+    let c = place(mut b, RUNNER, US, 40.0, 40.0, 0.0)
+    b.command(0, .Move { unit: a, to: v2(500.0, 500.0) })
+    b.command(0, .Move { unit: c, to: v2(500.0, 500.0) })
+    b.run(120)
+    assert b.world.ground_position(0).dist(b.world.ground_position(1)) > 0.9
+    for i in 0u64..2 {
+        assert b.terrain.contains(b.world.ground_position(i))
+    }
+}
+
+test "attack-move halts to fight and resumes when the enemy is dead" {
+    let b = battle_on(field(), 2)
+    let tank = place(mut b, CARRIER, US, -30.0, 0.0, std.f32.PI * 0.5)
+    // A runner in the way: soft, so the gun kills it in one hit.
+    let _ = place(mut b, RUNNER, THEM, 35.0, 0.0, 0.0)
+    b.command(0, .AttackMove { unit: tank, to: v2(-5.0, 0.0) })
+    b.run(20)
+    assert b.stats.shots == 1 && b.world.ground_position(0) == v2(-30.0, 0.0)
+    b.run(600)
+    assert b.stats.kills == 1 && b.alive(1) == 0
+    assert b.world.order[0] == bfsim.Order.Idle && b.world.ground_position(0).dist(v2(-5.0, 0.0)) < 1.0
+}
+
+priv fn rod() -> bforbital.Payload {
+    .Strike {
+        damage: 5000000.0, penetration: 400.0, blast_radius: 10.0, crater_radius: 6.0, crater_depth: 3.0
+        altitude: 400.0, fall_speed: 300.0
+    }
+}
+
+/// Faction 0 has one ship carrying a strike (slot 0) and a three-runner drop pod (slot 1).
+priv fn theater() -> bforbital.OrbitalTheater {
+    let t = bforbital.OrbitalTheater.new()
+    let strike = t.add_support(bforbital.SupportDef { payload: rod(), delay_ticks: 20, cooldown_ticks: 300, min_dominance: 0.5 })
+    let pod = t.add_support(bforbital.SupportDef {
+        payload: .DropPod { archetype: RUNNER.index, count: 3, altitude: 300.0, fall_speed: 80.0 }
+        delay_ticks: 10, cooldown_ticks: 100, min_dominance: 0.0
+    })
+    let ship = t.add_asset(0, 1000.0, 1.0, [strike, pod])
+    t.set_withdrawal(ship, 0.5, 600)
+    t
+}
+
+priv fn orbital_battle() -> Battle {
+    Battle.new(test_registry(), field(), theater(), 9, DT, Config.default())
+}
+
+test "an orbital strike falls on the called point, strikes the top armor and craters the ground" {
+    let b = orbital_battle()
+    let under = place(mut b, HULK, THEM, 10.0, 10.0, 0.0)
+    let near = place(mut b, RUNNER, THEM, 14.0, 10.0, 0.0)
+    let far = place(mut b, RUNNER, THEM, 30.0, 10.0, 0.0)
+    let friend = place(mut b, RUNNER, US, 12.0, 12.0, 0.0)
+    b.command(5, .CallSupport { faction: 0, asset: 0, slot: 0, at: v2(10.0, 10.0) })
+    b.command(6, .CallSupport { faction: 0, asset: 0, slot: 0, at: v2(10.0, 10.0) })
+    b.run(26)
+    assert b.stats.strikes == 1 && b.shots.len() == 1 && b.stats.craters == 0
+    assert b.shots[0].pos.y > 300.0 && b.shots[0].vel.y < -299.0
+    b.run(100)
+    assert b.shots.len() == 0 && b.stats.craters == 1
+    assert b.stats.hits == 1 && b.stats.hits_top == 1
+    assert b.world.index_of(under).is_none() && b.world.index_of(near).is_none()
+    assert b.world.index_of(far).is_some() && b.world.index_of(friend).is_some()
+    assert b.terrain.height_at(10.0, 10.0) == -3.0
+    // The second call hit the slot's cooldown.
+    assert b.stats.commands == 1 && b.stats.rejected == 1
+}
+
+test "a drop pod lands a squad of the payload's archetype for the calling faction" {
+    let b = orbital_battle()
+    b.command(0, .CallSupport { faction: 0, asset: 0, slot: 1, at: v2(-20.0, -20.0) })
+    b.command(0, .CallSupport { faction: 1, asset: 0, slot: 1, at: v2(0.0, 0.0) })
+    b.run(200)
+    assert b.stats.pods == 1 && b.stats.pod_units == 3 && b.stats.rejected == 1
+    assert b.alive(0) == 3 && b.alive(1) == 0 && b.stats.craters == 0
+    let squad = b.world.squad[0]
+    assert squad != bfsim.NO_SQUAD
+    for i in 0u64..3 {
+        assert b.world.archetype[i] == RUNNER.index && b.world.squad[i] == squad
+        assert b.world.ground_position(i).dist(v2(-20.0, -20.0)) < 4.0
+        assert b.world.pos_y[i] == 0.0 && b.world.health[i] == 40.0
+    }
+    // The landed squad takes orders like any other.
+    b.command(200, .Move { unit: b.world.id_at(0), to: v2(-10.0, -20.0) })
+    b.run(200)
+    assert b.world.ground_position(1).x > -13.0
+}
+
+test "ground-to-orbit fire drives the ship off and its support is refused until it returns" {
+    let b = orbital_battle()
+    let _ = place(mut b, SKY_GUN, THEM, 0.0, 0.0, 0.0)
+    let _ = place(mut b, SKY_GUN, US, 5.0, 5.0, 0.0)
+    assert b.theater.dominance(0, 0) == 1.0
+    b.run(200)
+    // 100 damage every 30 ticks: the ship breaks orbit at half health and takes no more.
+    assert b.stats.orbit_shots == 5 && b.stats.orbit_hits == 5
+    assert b.theater.assets[0].health == 500.0
+    assert !b.theater.on_station(0, b.world.tick) && b.theater.dominance(0, b.world.tick) == 0.0
+    b.command(200, .CallSupport { faction: 0, asset: 0, slot: 1, at: v2(0.0, 0.0) })
+    b.run(10)
+    assert b.stats.rejected == 1 && b.stats.pods == 0
+}
+
+/// Two small forces either side of a ridge, with orders that bring them into contact.
+priv fn skirmish(seed: u64) -> Battle {
+    let b = Battle.new(test_registry(), ridge(), theater(), seed, DT, Config.default())
+    let squad = b.world.new_squad()
+    for k in 0u64..3 {
+        let z = k.to_f32() * 12.0 - 12.0
+        let ours = place(mut b, CARRIER, US, -30.0, z, std.f32.PI * 0.5)
+        let theirs = place(mut b, CARRIER, THEM, 30.0, z, 0.0 - std.f32.PI * 0.5)
+        let _ = b.spawn(RUNNER, THEM, v2(34.0, z), 0.0, squad)
+        b.command(10 + k * 5, .AttackMove { unit: ours, to: v2(20.0, z) })
+        b.command(30 + k * 5, .AttackMove { unit: theirs, to: v2(-20.0, 0.0 - z) })
+    }
+    let _ = place(mut b, LOBBER, US, -36.0, 20.0, 0.0)
+    let _ = place(mut b, SKY_GUN, THEM, 36.0, -30.0, 0.0)
+    b.command(40, .CallSupport { faction: 0, asset: 0, slot: 0, at: v2(30.0, 0.0) })
+    b.command(60, .CallSupport { faction: 0, asset: 0, slot: 1, at: v2(-10.0, 30.0) })
+    b
+}
+
+test "the same seed and commands replay to the same hash at every checkpoint" {
+    let a = skirmish(77)
+    let b = skirmish(77)
+    // The second run plays the first run's commands back from their encoded bytes.
+    b.log = bfsim.CommandLog.decode(a.log.encode())?
+    assert a.state_hash() == b.state_hash()
+    for _ in 0..12 {
+        a.run(50)
+        b.run(50)
+        assert a.state_hash() == b.state_hash()
+    }
+    assert a.stats == b.stats
+    assert a.stats.shots > 10 && a.stats.kills > 0 && a.stats.craters > 0 && a.stats.pod_units == 3
+    let other = skirmish(78)
+    other.run(600)
+    assert other.state_hash() != a.state_hash()
+}
+
+priv fn drawn_command(mut t: std.Tape, b: Battle) -> bfsim.Command {
+    // Mostly real units, sometimes a stale or made-up handle.
+    let unit = if t.pick(6) == 0 {
+        bfcore.EntityId.from_raw(t.pick_any())
+    } else {
+        bfcore.EntityId { index: t.pick(5).to_u32(), generation: t.pick(2).to_u32() }
+    }
+    let at = v2(t.pick(40).to_f32() - 8.0, t.pick(40).to_f32() - 8.0)
+    let kind = t.pick(7)
+    if kind == 0 {
+        bfsim.Command.Move { unit, to: at }
+    } else if kind == 1 {
+        bfsim.Command.AttackMove { unit, to: at }
+    } else if kind == 2 {
+        bfsim.Command.FocusTarget { unit, target: b.world.id_at(t.pick(b.world.capacity())) }
+    } else if kind == 3 {
+        bfsim.Command.SetFacing { unit, yaw: at.x }
+    } else if kind == 4 {
+        bfsim.Command.Stop { unit }
+    } else if kind == 5 {
+        bfsim.Command.Move { unit, to: v2(std.f32.NAN, std.f32.INFINITY) }
+    } else {
+        bfsim.Command.CallSupport { faction: t.pick(3).to_u32(), asset: t.pick(2).to_u32(), slot: t.pick(3).to_u32(), at }
+    }
+}
+
+/// Two gun carriers and a runner per side on a 12 x 12 field with a wall stub.
+priv fn knife_fight(seed: u64) -> Battle {
+    let t = Terrain.flat(12, 12, 2.0, v2(0.0, 0.0), 0.0)
+    t.max_climb = 1.5
+    t.add_obstacle(bfcore.Aabb { min: v3(9.0, 0.0, 7.0), max: v3(13.0, 4.0, 15.0) })
+    let b = Battle.new(test_registry(), move t, theater(), seed, DT, Config.default())
+    let _ = place(mut b, CARRIER, US, 2.0, 2.0, 0.0)
+    let _ = place(mut b, CARRIER, THEM, 20.0, 20.0, 3.0)
+    let _ = place(mut b, RUNNER, US, 4.0, 18.0, 0.0)
+    let _ = place(mut b, LOBBER, THEM, 20.0, 2.0, 0.0)
+    b
+}
+
+test "any command stream keeps a battle sound and replays to the same hash" (seed: u64, mut t: std.Tape) {
+    let a = knife_fight(seed)
+    let b = knife_fight(seed)
+    for _ in 0..t.pick(10) {
+        let tick = t.pick(20)
+        let command = drawn_command(mut t, a)
+        a.command(tick, command)
+        b.command(tick, command)
+    }
+    for _ in 0..3 {
+        a.run(10)
+        b.run(10)
+        assert a.state_hash() == b.state_hash()
+        for i in 0..a.world.capacity() {
+            if a.world.is_live_at(i) {
+                let p = a.world.position(i)
+                assert p.is_finite() && a.terrain.contains(p.ground()) && p.y == a.terrain.height_at(p.x, p.z)
+                assert a.world.yaw[i] >= 0.0 - std.f32.PI && a.world.yaw[i] < std.f32.PI
+                assert a.world.health[i] > 0.0 && a.world.health[i] <= a.registry.archetype(a.world.archetype[i]).max_health
+            }
+        }
+        for h in a.terrain.heights {
+            assert h.is_finite()
+        }
+    }
+    assert a.stats == b.stats && a.stats.commands + a.stats.rejected == a.log.entries.len()
+}
+
+test "a command filed for a tick already played runs now, once, and replays the same" {
+    let a = skirmish(5)
+    a.run(100)
+    a.command(3, .Stop { unit: a.world.id_at(0) })
+    assert a.log.entries[a.log.entries.len() - 1].tick <= 100
+    let filed = a.stats.commands + a.stats.rejected
+    a.run(100)
+    assert a.stats.commands + a.stats.rejected == filed + 1
+    // A fresh battle given the finished log reproduces the run.
+    let b = skirmish(5)
+    b.log = bfsim.CommandLog.decode(a.log.encode())?
+    b.run(200)
+    assert a.state_hash() == b.state_hash()
+}
+
+test "units stand on the ground at the end of every tick, even as craters land under them" {
+    let b = battle_on(ridge(), 3)
+    let _ = place(mut b, LOBBER, US, 30.0, 0.0, 0.0)
+    let _ = place(mut b, HULK, THEM, -20.0, 0.0, 0.0)
+    for _ in 0..900 {
+        b.step()
+        for i in 0u64..2 {
+            assert b.world.pos_y[i] == b.terrain.height_at(b.world.pos_x[i], b.world.pos_z[i])
+        }
+    }
+    assert b.stats.craters >= 5
+}
+
+test "a command changes the outcome only from the tick it is stamped for" {
+    let a = skirmish(5)
+    let b = skirmish(5)
+    b.command(200, .Stop { unit: b.world.id_at(0) })
+    a.run(200)
+    b.run(200)
+    assert a.state_hash() == b.state_hash()
+    a.run(100)
+    b.run(100)
+    assert a.state_hash() != b.state_hash()
+}

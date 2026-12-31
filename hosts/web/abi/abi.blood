@@ -1,0 +1,119 @@
+namespace bfweb
+
+// The browser host's view of a battle. A battle lives in `std.hot` behind an opaque `u64`
+// handle; every function answers 0 for an invalid or destroyed handle instead of trapping.
+//
+// Blood 0.0.28 exports only the `@export`s of the package being built, so the WebAssembly
+// symbols themselves (`bf_create`, `bf_step`, ...) are one-line wrappers in the game or
+// example that is compiled to `.wasm`; see `examples/defilade_fixture/web.blood`. The
+// behaviour lives here, shared by every game.
+
+/// Floats per unit written by `write_instances`:
+/// `[x, y, z, yaw, size_x, size_y, size_z, meta]`, where `meta` is
+/// `faction index * 2 + (1 if the unit is on foot, 0 if it is a vehicle)`.
+pub const INSTANCE_STRIDE: u64 = 8
+
+/// Hands a battle to the host. Returns its handle, or 0 if it could not be stored.
+pub fn adopt(move battle: bfground.Battle) -> u64 {
+    match std.hot.try_box_new(move battle) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+pub fn destroy(handle: u64) -> u32 {
+    if std.hot.try_box_drop<bfground.Battle>(handle) { 1 } else { 0 }
+}
+
+/// Advances `steps` ticks and returns the state hash.
+pub fn step(handle: u64, steps: u32) -> u64 {
+    std.hot.try_with_box_mut<bfground.Battle, u64>(handle) { b =>
+        b.run(steps.to_u64())
+        b.state_hash()
+    } ?? 0
+}
+
+pub fn tick(handle: u64) -> u64 {
+    std.hot.try_with_box<bfground.Battle, u64>(handle) { b => b.world.tick } ?? 0
+}
+
+pub fn state_hash(handle: u64) -> u64 {
+    std.hot.try_with_box<bfground.Battle, u64>(handle) { b => b.state_hash() } ?? 0
+}
+
+/// Heightfield samples along X and along Z.
+pub fn grid_width(handle: u64) -> u32 {
+    std.hot.try_with_box<bfground.Battle, u32>(handle) { b => b.terrain.width.to_u32() } ?? 0
+}
+
+pub fn grid_depth(handle: u64) -> u32 {
+    std.hot.try_with_box<bfground.Battle, u32>(handle) { b => b.terrain.depth.to_u32() } ?? 0
+}
+
+pub fn cell_size(handle: u64) -> f32 {
+    std.hot.try_with_box<bfground.Battle, f32>(handle) { b => b.terrain.cell } ?? 0.0
+}
+
+/// World X and Z of heightfield sample `(0, 0)`.
+pub fn origin_x(handle: u64) -> f32 {
+    std.hot.try_with_box<bfground.Battle, f32>(handle) { b => b.terrain.origin.x } ?? 0.0
+}
+
+pub fn origin_z(handle: u64) -> f32 {
+    std.hot.try_with_box<bfground.Battle, f32>(handle) { b => b.terrain.origin.y } ?? 0.0
+}
+
+/// Changes whenever a height changes (craters): the host re-reads heights when it moves.
+pub fn terrain_version(handle: u64) -> u64 {
+    std.hot.try_with_box<bfground.Battle, u64>(handle) { b => b.terrain.version } ?? 0
+}
+
+/// Live units: how many instances `write_instances` writes.
+pub fn unit_count(handle: u64) -> u32 {
+    std.hot.try_with_box<bfground.Battle, u32>(handle) { b => b.world.live_count().to_u32() } ?? 0
+}
+
+/// Writes the heightmap row-major (`z * width + x`). Returns floats written, or 0 if `out`
+/// is too small.
+pub fn write_heights(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box<bfground.Battle, u32>(handle) { b =>
+        let count = b.terrain.heights.len()
+        if out.len() < count {
+            0u32
+        } else {
+            for i in 0..count {
+                out[i] = b.terrain.heights[i]
+            }
+            count.to_u32()
+        }
+    } ?? 0
+}
+
+/// Writes `INSTANCE_STRIDE` floats per live unit, in slot order. Returns units written, or
+/// 0 if `out` is too small.
+pub fn write_instances(handle: u64, mut out: [f32]) -> u32 {
+    std.hot.try_with_box<bfground.Battle, u32>(handle) { b =>
+        if out.len() < b.world.live_count() * INSTANCE_STRIDE {
+            0u32
+        } else {
+            let written: u64 = 0
+            for i in 0..b.world.capacity() {
+                if b.world.is_live_at(i) {
+                    let def = b.registry.archetype(b.world.archetype[i])
+                    let on_foot: u32 = if def.locomotion == bfsim.Locomotion.Foot { 1 } else { 0 }
+                    let at = written * INSTANCE_STRIDE
+                    out[at] = b.world.pos_x[i]
+                    out[at + 1] = b.world.pos_y[i]
+                    out[at + 2] = b.world.pos_z[i]
+                    out[at + 3] = b.world.yaw[i]
+                    out[at + 4] = def.size.x
+                    out[at + 5] = def.size.y
+                    out[at + 6] = def.size.z
+                    out[at + 7] = (b.world.faction[i] * 2 + on_foot).to_f32()
+                    written += 1
+                }
+            }
+            written.to_u32()
+        }
+    } ?? 0
+}

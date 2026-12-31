@@ -1,0 +1,16 @@
+Package {
+    name: "defilade_fixture"
+    entry: "defilade_fixture.main"
+    caps: [.Stdio, .Env]
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+        Dep { name: "bfsim", caps: [] }
+        Dep { name: "bforbital", caps: [] }
+        Dep { name: "bfground", caps: [] }
+        Dep { name: "bfqa", caps: [] }
+        Dep { name: "bfcli", caps: [.Stdio] }
+        Dep { name: "bfweb", caps: [] }
+    ]
+    ffi: Ffi { symbols: ["bf_*"] }
+}

@@ -7,8 +7,12 @@ export interface BloodWasmExports {
   bf_destroy: (handle: bigint) => number;
   bf_step: (handle: bigint, steps: number) => bigint;
   bf_tick: (handle: bigint) => bigint;
-  bf_grid_size: () => number;
-  bf_cell_size: () => number;
+  bf_grid_width: (handle: bigint) => number;
+  bf_grid_depth: (handle: bigint) => number;
+  bf_cell_size: (handle: bigint) => number;
+  bf_origin_x: (handle: bigint) => number;
+  bf_origin_z: (handle: bigint) => number;
+  bf_terrain_version: (handle: bigint) => bigint;
   bf_unit_count: (handle: bigint) => number;
   bf_write_heights: (handle: bigint, ptr: number, len: number) => number;
   bf_write_instances: (handle: bigint, ptr: number, len: number) => number;
@@ -27,8 +31,12 @@ const REQUIRED_EXPORTS = [
   'bf_destroy',
   'bf_step',
   'bf_tick',
-  'bf_grid_size',
+  'bf_grid_width',
+  'bf_grid_depth',
   'bf_cell_size',
+  'bf_origin_x',
+  'bf_origin_z',
+  'bf_terrain_version',
   'bf_unit_count',
   'bf_write_heights',
   'bf_write_instances',
@@ -44,8 +52,12 @@ export class WasmSim {
   private handle: bigint;
   private seed: bigint;
 
+  /** Heightfield samples per side. The renderer draws square fields only. */
   public readonly gridSize: number;
   public readonly cellSize: number;
+  /** World X and Z of heightfield sample (0, 0). */
+  public readonly originX: number;
+  public readonly originZ: number;
 
   private heightsPtr = 0;
   private heightsBytes = 0;
@@ -57,13 +69,21 @@ export class WasmSim {
   private constructor(exports: BloodWasmExports, seed: bigint) {
     this.exports = exports;
     this.seed = seed;
-    this.gridSize = this.exports.bf_grid_size();
-    this.cellSize = this.exports.bf_cell_size();
-
     this.handle = this.exports.bf_create(seed);
     if (this.handle === 0n) {
       throw new Error(`bf_create(${seed.toString()}) returned null handle (0).`);
     }
+
+    this.gridSize = this.exports.bf_grid_width(this.handle);
+    const gridDepth = this.exports.bf_grid_depth(this.handle);
+    if (this.gridSize < 2 || gridDepth !== this.gridSize) {
+      throw new Error(
+        `The renderer needs a square heightfield; the scenario is ${this.gridSize} x ${gridDepth} samples.`,
+      );
+    }
+    this.cellSize = this.exports.bf_cell_size(this.handle);
+    this.originX = this.exports.bf_origin_x(this.handle);
+    this.originZ = this.exports.bf_origin_z(this.handle);
 
     const heightCount = this.gridSize * this.gridSize;
     this.heightsBytes = heightCount * Float32Array.BYTES_PER_ELEMENT;
@@ -157,6 +177,11 @@ export class WasmSim {
 
   public stateHash(): bigint {
     return BigInt.asUintN(64, this.exports.bf_state_hash(this.handle));
+  }
+
+  /** Changes whenever the sim deforms the ground (craters): time to re-read heights. */
+  public terrainVersion(): bigint {
+    return BigInt.asUintN(64, this.exports.bf_terrain_version(this.handle));
   }
 
   public unitCount(): number {

@@ -1,100 +1,163 @@
 namespace bfsim
 
-priv fn stepped(seed: u64, ticks: u64) -> SimWorld {
-    let w = SimWorld.new(seed)
-    for _ in 0..ticks {
-        w.step()
-    }
-    w
+// Test-only definitions: the engine itself ships no units.
+priv fn test_registry() -> Registry {
+    let r = Registry.new()
+    let plate = r.add_armor("plate", ArmorDef { front: 100.0, side: 50.0, rear: 25.0, top: 15.0 })
+    let gun = r.add_weapon("gun", WeaponDef {
+        trajectory: .Direct, range: 60.0, min_range: 0.0, muzzle_speed: 200.0, cooldown_ticks: 30
+        damage: 40.0, penetration: 80.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.0, orbit_damage: 0.0
+    })
+    let _ = r.add_archetype("walker", ArchetypeDef {
+        locomotion: .Vehicle, max_health: 120.0, speed: 5.0, reverse_speed: 2.0, turn_rate: 1.5
+        radius: 1.5, hull_height: 1.0, eye_height: 2.2, size: bfcore.Vec3 { x: 2.0, y: 2.2, z: 3.0 }
+        sight_range: 80.0, armor: plate, weapon: .Some(gun)
+    })
+    let _ = r.add_faction("a", FactionDef { alliance: 0 })
+    let _ = r.add_faction("b", FactionDef { alliance: 1 })
+    let _ = r.add_faction("a-ally", FactionDef { alliance: 0 })
+    r
 }
 
-test "same seed replays to identical hash and positions" {
-    let a = stepped(42, 300)
-    let b = stepped(42, 300)
-    assert a.tick == 300
-    assert a.state_hash() == b.state_hash()
-    for i in 0..a.unit_count() {
-        assert a.pos_x[i] == b.pos_x[i]
-        assert a.pos_y[i] == b.pos_y[i]
-        assert a.pos_z[i] == b.pos_z[i]
-        assert a.yaw[i] == b.yaw[i]
-    }
-    assert stepped(43, 300).state_hash() != a.state_hash()
+priv fn spawn_at(mut w: World, r: Registry, x: f32, z: f32, squad: u32) -> bfcore.EntityId {
+    w.spawn(r, Spawn {
+        archetype: ArchetypeId { index: 0 }, faction: FactionId { index: 0 }
+        pos: bfcore.Vec3 { x, y: 0.0, z }, yaw: 0.0, squad
+    })
 }
 
-test "ridge crests stand above the valley and saddles lower them" {
-    for seed in 0u64..8 {
-        let w = SimWorld.new(seed)
-        let valley = w.terrain.sample_height(0.0, 0.0)
-        let west = w.terrain.sample_height(0.0 - RIDGE_X, 0.0)
-        let east = w.terrain.sample_height(RIDGE_X, 0.0)
-        assert valley < 1.0
-        assert west > 10.0 && west < 12.5
-        assert east > 10.0 && east < 12.5
-        assert w.terrain.sample_height(RIDGE_X, SADDLE_Z) < east - 4.0
-        assert w.terrain.sample_height(1000.0, -1000.0) == w.terrain.sample_height(WORLD_HALF, 0.0 - WORLD_HALF)
+test "registry validates caller data and resolves alliances" {
+    let r = test_registry()
+    assert r.problems().len() == 0
+    assert r.hostile(0, 1) && !r.hostile(0, 2)
+    let _ = r.add_weapon("broken", WeaponDef { cooldown_ticks: 0, range: 0.0 - 1.0, ..r.weapons[0] })
+    let _ = r.add_archetype("ghost", ArchetypeDef { armor: ArmorId { index: 9 }, max_health: std.f32.NAN, ..r.archetypes[0] })
+    assert r.problems().len() == 4
+}
+
+test "spawn, despawn and slot reuse keep handles honest" {
+    let r = test_registry()
+    let w = World.new(1, 1.0 / 30.0)
+    let a = spawn_at(mut w, r, 1.0, 2.0, NO_SQUAD)
+    let b = spawn_at(mut w, r, 3.0, 4.0, NO_SQUAD)
+    assert w.live_count() == 2 && w.health[0] == 120.0
+    assert w.ground_position(1).x == 3.0 && w.ground_position(1).y == 4.0
+    assert w.despawn(a) && !w.despawn(a)
+    assert w.index_of(a).is_none() && (w.index_of(b) ?? 9) == 1
+    assert !w.apply(.Stop { unit: a })
+    let c = spawn_at(mut w, r, 5.0, 6.0, NO_SQUAD)
+    assert c.index == a.index && c != a && w.capacity() == 2
+    assert w.order[0] == Order.Idle
+}
+
+test "commands become orders only for live units and finite values" {
+    let r = test_registry()
+    let w = World.new(1, 1.0 / 30.0)
+    let a = spawn_at(mut w, r, 0.0, 0.0, NO_SQUAD)
+    let b = spawn_at(mut w, r, 9.0, 0.0, NO_SQUAD)
+    let to = bfcore.Vec2 { x: 4.0, y: 5.0 }
+    assert w.apply(.Move { unit: a, to })
+    assert w.order[0] == Order.Move { to }
+    assert !w.apply(.Move { unit: a, to: bfcore.Vec2 { x: std.f32.NAN, y: 0.0 } })
+    assert w.order[0] == Order.Move { to }
+    assert w.apply(.FocusTarget { unit: a, target: b }) && !w.apply(.FocusTarget { unit: a, target: a })
+    assert w.apply(.SetFacing { unit: b, yaw: 7.0 })
+    assert w.order[1] == Order.Face { yaw: bfcore.wrap_angle(7.0) }
+    assert !w.apply(.CallSupport { faction: 0, asset: 0, slot: 0, at: to })
+    assert w.apply(.Stop { unit: a }) && w.order[0] == Order.Idle
+}
+
+test "squads number their members in spawn order" {
+    let r = test_registry()
+    let w = World.new(1, 1.0 / 30.0)
+    let squad = w.new_squad()
+    let other = w.new_squad()
+    let _ = spawn_at(mut w, r, 0.0, 0.0, squad)
+    let _ = spawn_at(mut w, r, 1.0, 0.0, other)
+    let last = spawn_at(mut w, r, 2.0, 0.0, squad)
+    assert squad != other
+    assert w.squad_slot[0] == 0 && w.squad_slot[1] == 0 && w.squad_slot[2] == 1
+    assert w.squad_members(squad).len() == 2 && w.squad_members(NO_SQUAD).len() == 0
+    assert w.despawn(last) && w.squad_members(squad).len() == 1
+    // Reinforcements take fresh slots even after the squad's first member falls.
+    let third = spawn_at(mut w, r, 3.0, 0.0, squad)
+    assert w.squad_slot[third.index.to_u64()] == 1
+    assert w.despawn(bfcore.EntityId { index: 0, generation: 0 })
+    let fourth = spawn_at(mut w, r, 4.0, 0.0, squad)
+    assert w.squad_slot[fourth.index.to_u64()] == 2
+}
+
+test "command log orders by tick, keeps same-tick order and hands each command out once" {
+    let log = CommandLog.new()
+    let u = bfcore.EntityId { index: 3, generation: 1 }
+    log.push(10, .Stop { unit: u })
+    log.push(5, .SetFacing { unit: u, yaw: 1.0 })
+    log.push(10, .Move { unit: u, to: bfcore.Vec2 { x: 1.0, y: 2.0 } })
+    assert log.entries[0].tick == 5 && log.entries[2].command == Command.Move { unit: u, to: bfcore.Vec2 { x: 1.0, y: 2.0 } }
+    assert log.next_due(4).is_none()
+    assert log.next_due(5).is_some() && log.next_due(5).is_none()
+    assert (log.next_due(12) ?? Command.Stop { unit: bfcore.EntityId.none() }) == Command.Stop { unit: u }
+    assert log.next_due(12).is_some() && log.next_due(12).is_none()
+    // A late command files behind what was already handed out: nothing replays.
+    log.push(1, .Stop { unit: bfcore.EntityId.none() })
+    assert log.entries[3].tick == 1
+    assert (log.next_due(12) ?? Command.Stop { unit: u }) == Command.Stop { unit: bfcore.EntityId.none() }
+    assert log.next_due(12).is_none()
+    log.rewind()
+    assert log.next_due(5).is_some()
+}
+
+priv fn drawn_command(mut t: std.Tape) -> Command {
+    let unit = bfcore.EntityId.from_raw(t.pick_any())
+    let p = bfcore.Vec2 { x: t.pick(2000).to_f32() - 1000.0, y: t.pick(2000).to_f32() * 0.25 }
+    let kind = t.pick(6)
+    if kind == 0 {
+        Command.Move { unit, to: p }
+    } else if kind == 1 {
+        Command.AttackMove { unit, to: p }
+    } else if kind == 2 {
+        Command.FocusTarget { unit, target: bfcore.EntityId.from_raw(t.pick_any()) }
+    } else if kind == 3 {
+        Command.SetFacing { unit, yaw: p.y }
+    } else if kind == 4 {
+        Command.Stop { unit }
+    } else {
+        Command.CallSupport { faction: t.pick(4).to_u32(), asset: t.pick(4).to_u32(), slot: t.pick(4).to_u32(), at: p }
     }
 }
 
-test "bilinear sampling hits grid samples exactly" {
-    let t = SimWorld.new(5).terrain
-    assert t.heights.len() == GRID_SIZE * GRID_SIZE
-    for iz in 0..GRID_SIZE {
-        for ix in 0..GRID_SIZE {
-            assert t.sample_height(grid_coord(ix), grid_coord(iz)) == t.heights[iz * GRID_SIZE + ix]
-        }
+test "any command log survives encode and decode byte for byte" (seed: u64, mut t: std.Tape) {
+    let log = CommandLog.new()
+    for _ in 0..t.pick(40) {
+        log.push(t.pick(500), drawn_command(mut t))
+    }
+    let bytes = log.encode()
+    let back = CommandLog.decode(bytes)?
+    assert back.entries.len() == log.entries.len()
+    for i in 0..log.entries.len() {
+        assert back.entries[i] == log.entries[i]
+    }
+    assert back.encode() == bytes
+    // Any cut-off copy is refused instead of read as a shorter log.
+    if bytes.len() > 8 {
+        let cut = bytes.len() - 1 - t.pick(bytes.len() - 8)
+        let refused = try CommandLog.decode(bytes.view_of()[0..cut])
+        assert refused.is_err()
     }
 }
 
-test "units stay in bounds, grounded and patrolling" {
-    let w = SimWorld.new(1234)
-    assert w.unit_count() == UNIT_COUNT
-    let legs: Vec<u64> = Vec.filled(UNIT_COUNT, 0)
-    for _ in 0..6000 {
-        let before = w.waypoint.clone()
-        let yaw_before = w.yaw.clone()
-        w.step()
-        for i in 0..w.unit_count() {
-            if w.waypoint[i] != before[i] { legs[i] += 1 }
-            assert w.pos_x[i].abs() <= PATROL_LIMIT && w.pos_z[i].abs() <= PATROL_LIMIT
-            assert w.pos_y[i] == w.terrain.sample_height(w.pos_x[i], w.pos_z[i])
-            assert bfcore.wrap_angle(w.yaw[i] - yaw_before[i]).abs() < 0.101
-        }
-    }
-    // 200 simulated seconds: every unit completes at least one whole patrol loop.
-    for i in 0..w.unit_count() {
-        assert legs[i] >= 4
-    }
-}
-
-test "wasm handle lifecycle" {
-    let handle = bf_create(9)
-    assert handle != 0
-    assert bf_grid_size() == 64
-    assert bf_cell_size() == 2.0
-    assert bf_unit_count(handle) == 24
-    let hash = bf_step(handle, 10)
-    assert hash != 0
-    assert bf_state_hash(handle) == hash
-    assert bf_tick(handle) == 10
-    assert hash == stepped(9, 10).state_hash()
-
-    let heights: Vec<f32> = Vec.filled(4096, -1.0)
-    assert bf_write_heights(handle, mut heights.items.slice_mut(0, 4096)) == 4096
-    assert heights[0] >= 0.0 && heights[4095] >= 0.0
-    let instances: Vec<f32> = Vec.filled(24 * INSTANCE_STRIDE, -1.0)
-    assert bf_write_instances(handle, mut instances.items.slice_mut(0, 192)) == 24
-    assert instances[7] == 0.0 && instances[15] == 1.0
-    assert instances[191] == 3.0
-    assert bf_write_heights(handle, mut heights.items.slice_mut(0, 4095)) == 0
-    assert bf_write_instances(handle, mut instances.items.slice_mut(0, 191)) == 0
-
-    assert bf_destroy(handle) == 1
-    assert bf_destroy(handle) == 0
-    assert bf_step(handle, 1) == 0
-    assert bf_tick(handle) == 0
-    assert bf_unit_count(handle) == 0
-    assert bf_state_hash(handle) == 0
-    assert bf_write_heights(handle, mut heights.items.slice_mut(0, 4096)) == 0
-    assert bf_destroy(0) == 0
+test "world hash follows state and nothing else" {
+    let r = test_registry()
+    let a = World.new(7, 1.0 / 30.0)
+    let b = World.new(7, 1.0 / 30.0)
+    let ua = spawn_at(mut a, r, 1.0, 2.0, NO_SQUAD)
+    let _ = spawn_at(mut b, r, 1.0, 2.0, NO_SQUAD)
+    assert a.hash(bfcore.FNV_OFFSET) == b.hash(bfcore.FNV_OFFSET)
+    let before = a.hash(bfcore.FNV_OFFSET)
+    assert a.apply(.SetFacing { unit: ua, yaw: 0.5 })
+    assert a.hash(bfcore.FNV_OFFSET) != before
+    let _ = b.rng.next_u64()
+    assert b.hash(bfcore.FNV_OFFSET) != before
+    assert World.new(8, 1.0 / 30.0).hash(bfcore.FNV_OFFSET) != World.new(7, 1.0 / 30.0).hash(bfcore.FNV_OFFSET)
 }

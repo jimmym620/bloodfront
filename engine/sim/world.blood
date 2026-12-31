@@ -1,138 +1,200 @@
 namespace bfsim
 
-pub const DT: f32 = 1.0 / 30.0
-pub const UNITS_PER_TEAM: u64 = 12
-pub const UNIT_COUNT: u64 = UNITS_PER_TEAM * 2
-/// Units never leave `[-PATROL_LIMIT, PATROL_LIMIT]` on X or Z.
-pub const PATROL_LIMIT: f32 = 60.0
+/// Squad id of a unit that belongs to no squad.
+pub const NO_SQUAD: u32 = std.u32.MAX
 
-const TEAM_BLUE: u8 = 0
-const TEAM_RED: u8 = 1
-const KIND_TANK: u8 = 0
-const KIND_SQUAD: u8 = 1
+/// What a unit is currently trying to do.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Idle
+    Move { to: bfcore.Vec2 }
+    AttackMove { to: bfcore.Vec2 }
+    Focus { target: bfcore.EntityId }
+    Face { yaw: f32 }
+}
 
-const WAYPOINTS: u64 = 4
-const ARRIVE_RADIUS: f32 = 2.5
-const TANK_SPEED: f32 = 4.5
-const TANK_TURN_RATE: f32 = 1.4
-const SQUAD_SPEED: f32 = 2.6
-const SQUAD_TURN_RATE: f32 = 3.0
+@derive(Copy)
+pub struct Spawn {
+    pub archetype: ArchetypeId
+    pub faction: FactionId
+    /// World position; `y` is the ground height under the unit.
+    pub pos: bfcore.Vec3
+    pub yaw: f32
+    /// `NO_SQUAD`, or an id from `World.new_squad`.
+    pub squad: u32
+}
 
-/// Whole simulation state: terrain plus parallel per-unit columns.
-pub struct SimWorld {
+/// Entity state as parallel columns, one entry per slot. Slots keep their index for life, so
+/// systems walk `0..capacity()` and skip slots that are not live.
+pub struct World {
     pub tick: u64
-    pub terrain: Terrain
+    /// Seconds per tick.
+    pub dt: f32
+    pub rng: bfcore.Rng
+    pub slots: bfcore.Slots
+    pub archetype: Vec<u32>
+    pub faction: Vec<u32>
     pub pos_x: Vec<f32>
-    /// Terrain height under the unit.
+    /// Ground height under the unit.
     pub pos_y: Vec<f32>
     pub pos_z: Vec<f32>
-    /// Radians about +Y; 0 faces +Z, forward is `(sin yaw, 0, cos yaw)`.
+    /// Radians about +Y; 0 faces +Z.
     pub yaw: Vec<f32>
-    pub team: Vec<u8>
-    pub kind: Vec<u8>
-    /// Index (0..`WAYPOINTS`) of the waypoint each unit is heading for.
-    pub waypoint: Vec<u64>
-    /// `WAYPOINTS` ground points per unit; `Vec2.y` is world Z.
-    priv routes: Vec<bfcore.Vec2>
+    pub health: Vec<f32>
+    /// Ticks until the weapon may fire again.
+    pub cooldown: Vec<u32>
+    pub order: Vec<Order>
+    pub squad: Vec<u32>
+    /// Position of the unit within its squad's formation.
+    pub squad_slot: Vec<u32>
+    priv next_squad: u32
 }
 
-pub fn SimWorld.unit_count(w: SimWorld) -> u64 { w.pos_x.len() }
-
-priv fn clamp_to_field(v: f32) -> f32 {
-    std.f32.clamp(v, 0.0 - PATROL_LIMIT, PATROL_LIMIT)
-}
-
-priv fn yaw_to(from: bfcore.Vec2, to: bfcore.Vec2) -> f32 {
-    let d = to.sub(from)
-    std.f32.atan2(d.x, d.y)
-}
-
-/// Patrol loop for one lane: reverse slope, crest approach, valley flank, then back up.
-/// `side` is -1 for the west (Blue) ridge and +1 for the east (Red) ridge.
-priv fn push_route(mut routes: Vec<bfcore.Vec2>, mut rng: bfcore.Rng, side: f32, lane_z: f32) {
-    let xs: [f32; 4] = [RIDGE_X + 8.0, RIDGE_X - 2.0, 8.0, RIDGE_X - 8.0]
-    let zs: [f32; 4] = [0.0, 5.0, 10.0, -6.0]
-    for i in 0..WAYPOINTS {
-        let x = side * (xs[i] + rng.range_f32(-2.5, 2.5))
-        let z = lane_z + zs[i] + rng.range_f32(-2.5, 2.5)
-        routes.push(bfcore.Vec2 { x: clamp_to_field(x), y: clamp_to_field(z) })
-    }
-}
-
-pub fn SimWorld.new(seed: u64) -> SimWorld {
-    let rng = bfcore.Rng.new(seed)
-    let w = SimWorld {
+pub fn World.new(seed: u64, dt: f32) -> World {
+    World {
         tick: 0
-        terrain: Terrain.generate(mut rng)
+        dt
+        rng: bfcore.Rng.new(seed)
+        slots: bfcore.Slots.new()
+        archetype: []
+        faction: []
         pos_x: []
         pos_y: []
         pos_z: []
         yaw: []
-        team: []
-        kind: []
-        waypoint: []
-        routes: []
+        health: []
+        cooldown: []
+        order: []
+        squad: []
+        squad_slot: []
+        next_squad: 0
     }
-    for i in 0..UNIT_COUNT {
-        let team = if i < UNITS_PER_TEAM { TEAM_BLUE } else { TEAM_RED }
-        let side: f32 = if team == TEAM_BLUE { -1.0 } else { 1.0 }
-        let slot = i % UNITS_PER_TEAM
-        let lane_z = slot.to_f64().to_f32() * 8.0 - 44.0
-        let route_at = w.routes.len()
-        push_route(mut w.routes, mut rng, side, lane_z)
-        let start = rng.next_u64() % WAYPOINTS
-        let next = (start + 1) % WAYPOINTS
-        let here = w.routes[route_at + start]
-        w.pos_x.push(here.x)
-        w.pos_y.push(w.terrain.sample_height(here.x, here.y))
-        w.pos_z.push(here.y)
-        w.yaw.push(yaw_to(here, w.routes[route_at + next]))
-        w.team.push(team)
-        w.kind.push(if slot % 2 == 0 { KIND_TANK } else { KIND_SQUAD })
-        w.waypoint.push(next)
-    }
-    w
 }
 
-/// Advances the world by one fixed `DT` tick.
-pub fn SimWorld.step(mut w: SimWorld) {
-    for i in 0..w.unit_count() {
-        let tank = w.kind[i] == KIND_TANK
-        let speed = if tank { TANK_SPEED } else { SQUAD_SPEED }
-        let turn_rate = if tank { TANK_TURN_RATE } else { SQUAD_TURN_RATE }
-        let here = bfcore.Vec2 { x: w.pos_x[i], y: w.pos_z[i] }
-        let goal = w.routes[i * WAYPOINTS + w.waypoint[i]]
-        if goal.sub(here).len() <= ARRIVE_RADIUS {
-            w.waypoint[i] = (w.waypoint[i] + 1) % WAYPOINTS
+pub fn World.capacity(w: World) -> u64 { w.slots.capacity() }
+pub fn World.live_count(w: World) -> u64 { w.slots.live_count() }
+pub fn World.is_live_at(w: World, index: u64) -> bool { w.slots.is_live_at(index) }
+pub fn World.id_at(w: World, index: u64) -> bfcore.EntityId { w.slots.id_at(index) }
+
+/// Slot index of a live entity, or `.None` for a stale or empty handle.
+pub fn World.index_of(w: World, id: bfcore.EntityId) -> Option<u64> {
+    if w.slots.is_live(id) { .Some(id.index.to_u64()) } else { .None }
+}
+
+pub fn World.position(w: World, index: u64) -> bfcore.Vec3 {
+    bfcore.Vec3 { x: w.pos_x[index], y: w.pos_y[index], z: w.pos_z[index] }
+}
+
+pub fn World.ground_position(w: World, index: u64) -> bfcore.Vec2 {
+    bfcore.Vec2 { x: w.pos_x[index], y: w.pos_z[index] }
+}
+
+pub fn World.new_squad(mut w: World) -> u32 {
+    w.next_squad += 1
+    w.next_squad - 1
+}
+
+/// Slots in the squad that are still live, in slot order.
+pub fn World.squad_members(w: World, squad: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if squad != NO_SQUAD {
+        for i in 0..w.capacity() {
+            if w.is_live_at(i) && w.squad[i] == squad { out.push(i) }
         }
-        let target = w.routes[i * WAYPOINTS + w.waypoint[i]]
-        let desired = yaw_to(here, target)
-        let yaw = bfcore.turn_toward(w.yaw[i], desired, turn_rate * DT)
-        // Slow to a pivot while the goal is off the nose, so turns never orbit a waypoint.
-        let facing = std.f32.max(0.0, bfcore.wrap_angle(desired - yaw).cos())
-        let travel = speed * facing * facing * DT
-        let x = clamp_to_field(here.x + yaw.sin() * travel)
-        let z = clamp_to_field(here.y + yaw.cos() * travel)
-        w.yaw[i] = yaw
-        w.pos_x[i] = x
-        w.pos_z[i] = z
-        w.pos_y[i] = w.terrain.sample_height(x, z)
     }
-    w.tick += 1
+    out
 }
 
-/// FNV-1a over everything that can change or differ between runs: tick, terrain and units.
-pub fn SimWorld.state_hash(w: SimWorld) -> u64 {
-    let h = bfcore.mix_u64(bfcore.FNV_OFFSET, w.tick)
-    for height in w.terrain.heights {
-        h = bfcore.mix_f32(h, height)
+pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityId {
+    // One past the highest slot in use, so a reinforcement never shares a fallen member's
+    // place. Counted before the new entity exists: a reused slot still holds old columns.
+    let slot: u32 = 0
+    for m in w.squad_members(s.squad) {
+        slot = std.num.max(slot, w.squad_slot[m] + 1)
     }
-    for i in 0..w.unit_count() {
-        h = bfcore.mix_f32(h, w.pos_x[i])
-        h = bfcore.mix_f32(h, w.pos_y[i])
-        h = bfcore.mix_f32(h, w.pos_z[i])
-        h = bfcore.mix_f32(h, w.yaw[i])
-        h = bfcore.mix_u64(h, w.waypoint[i])
+    let id = w.slots.alloc()
+    let i = id.index.to_u64()
+    if i == w.archetype.len() {
+        w.archetype.push(0)
+        w.faction.push(0)
+        w.pos_x.push(0.0)
+        w.pos_y.push(0.0)
+        w.pos_z.push(0.0)
+        w.yaw.push(0.0)
+        w.health.push(0.0)
+        w.cooldown.push(0)
+        w.order.push(.Idle)
+        w.squad.push(NO_SQUAD)
+        w.squad_slot.push(0)
+    }
+    w.archetype[i] = s.archetype.index
+    w.faction[i] = s.faction.index
+    w.pos_x[i] = s.pos.x
+    w.pos_y[i] = s.pos.y
+    w.pos_z[i] = s.pos.z
+    w.yaw[i] = bfcore.wrap_angle(s.yaw)
+    w.health[i] = registry.archetype(s.archetype.index).max_health
+    w.cooldown[i] = 0
+    w.order[i] = .Idle
+    w.squad[i] = s.squad
+    w.squad_slot[i] = slot
+    id
+}
+
+pub fn World.despawn(mut w: World, id: bfcore.EntityId) -> bool { w.slots.release(id) }
+
+/// Applies a single-unit command to that unit's order. Returns false when the unit is gone,
+/// the values are not finite, or the command is not a unit order (`CallSupport`).
+pub fn World.apply(mut w: World, command: Command) -> bool {
+    match command {
+        .Move { unit, to } => w.set_order(unit, .Move { to }, to.x.is_finite() && to.y.is_finite()),
+        .AttackMove { unit, to } => w.set_order(unit, .AttackMove { to }, to.x.is_finite() && to.y.is_finite()),
+        .FocusTarget { unit, target } => w.set_order(unit, .Focus { target }, w.slots.is_live(target) && unit != target),
+        .SetFacing { unit, yaw } => w.set_order(unit, .Face { yaw: bfcore.wrap_angle(yaw) }, yaw.is_finite()),
+        .Stop { unit } => w.set_order(unit, .Idle, true),
+        .CallSupport { .. } => false,
+    }
+}
+
+priv fn World.set_order(mut w: World, unit: bfcore.EntityId, order: Order, valid: bool) -> bool {
+    if valid && w.slots.is_live(unit) {
+        w.order[unit.index.to_u64()] = order
+        true
+    } else {
+        false
+    }
+}
+
+priv fn mix_order(h: u64, order: Order) -> u64 {
+    match order {
+        .Idle => bfcore.mix_u64(h, 0),
+        .Move { to } => bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 1), to.x), to.y),
+        .AttackMove { to } => bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 2), to.x), to.y),
+        .Focus { target } => bfcore.mix_u64(bfcore.mix_u64(h, 3), target.raw()),
+        .Face { yaw } => bfcore.mix_f32(bfcore.mix_u64(h, 4), yaw),
+    }
+}
+
+/// Folds the tick, RNG position and every live entity into `seed`, in slot order.
+pub fn World.hash(w: World, seed: u64) -> u64 {
+    let rng = w.rng
+    let h = bfcore.mix_u64(bfcore.mix_u64(seed, w.tick), rng.next_u64())
+    h = bfcore.mix_u64(bfcore.mix_u64(h, w.live_count()), w.next_squad.to_u64())
+    for i in 0..w.capacity() {
+        if w.is_live_at(i) {
+            h = bfcore.mix_u64(h, w.id_at(i).raw())
+            h = bfcore.mix_u64(h, w.archetype[i].to_u64())
+            h = bfcore.mix_u64(h, w.faction[i].to_u64())
+            h = bfcore.mix_f32(h, w.pos_x[i])
+            h = bfcore.mix_f32(h, w.pos_y[i])
+            h = bfcore.mix_f32(h, w.pos_z[i])
+            h = bfcore.mix_f32(h, w.yaw[i])
+            h = bfcore.mix_f32(h, w.health[i])
+            h = bfcore.mix_u64(h, w.cooldown[i].to_u64())
+            h = mix_order(h, w.order[i])
+            h = bfcore.mix_u64(h, w.squad[i].to_u64())
+            h = bfcore.mix_u64(h, w.squad_slot[i].to_u64())
+        }
     }
     h
 }

@@ -1,0 +1,44 @@
+namespace bfcli
+
+priv fn args(text: str) -> Vec<str> { text.split(" ") }
+
+/// The smallest battle there is: an empty field. Enough to drive the command line.
+priv fn empty(seed: u64) -> bfground.Battle {
+    let terrain = bfground.Terrain.flat(4, 4, 1.0, bfcore.Vec2 { x: 0.0, y: 0.0 }, 0.0)
+    bfground.Battle.new(bfsim.Registry.new(), move terrain, bforbital.OrbitalTheater.new(), seed, 0.1, bfground.Config.default())
+}
+
+test "parses subcommands, flags and defaults" {
+    assert parse(args("sim"))? == Options { action: .Sim, ticks: 1200, seed: 1, every: 50, json: false }
+    assert parse(args("sim --ticks 300 --metrics json --seed 9"))? == Options { action: .Sim, ticks: 300, seed: 9, every: 50, json: true }
+    assert parse(args("verify --every 0 --json"))? == Options { action: .Verify, ticks: 1200, seed: 1, every: 1, json: true }
+}
+
+test "refuses what it does not understand" {
+    assert (try parse([])).is_err()
+    assert (try parse(args("render"))).is_err()
+    assert (try parse(args("sim --ticks"))).is_err()
+    assert (try parse(args("sim --ticks many"))).is_err()
+    assert (try parse(args("sim --metrics yaml"))).is_err()
+    assert (try parse(args("sim --fast"))).is_err()
+}
+
+test "sim reports telemetry as JSON or text and verify reports a verdict" {
+    let sim = execute(parse(args("sim --ticks 7 --metrics json --seed 4"))?, "empty") { seed => empty(seed) }
+    assert sim.1
+    let report = std.json.Cursor.new(sim.0)
+    assert report.field("ticks")?.as_u64()? == 7 && report.field("seed")?.as_u64()? == 4
+    assert sim.0.contains("\"scenario\":\"empty\"") && sim.0.contains("\"state_hash\":\"") && sim.0.contains("\"problems\":[]")
+    let text = execute(parse(args("sim --ticks 7"))?, "empty") { seed => empty(seed) }
+    assert text.1 && text.0.starts_with("empty: 7 ticks in ")
+    let verdict = execute(parse(args("verify --ticks 20 --every 5"))?, "empty") { seed => empty(seed) }
+    assert verdict.1 && verdict.0.starts_with("empty: deterministic over 20 ticks, 4 checkpoints")
+}
+
+test "run prints the report and maps outcomes to exit codes" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(args("sim --ticks 3"), "empty") { seed => empty(seed) } == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("empty: 3 ticks in ")
+        assert run(args("explode"), "empty") { seed => empty(seed) } == 2
+    }
+}

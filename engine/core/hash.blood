@@ -18,3 +18,7 @@ pub fn mix_u64(hash: u64, value: u64) -> u64 {
 pub fn mix_f32(hash: u64, value: f32) -> u64 {
     mix_u64(hash, value.to_bits().to_u64())
 }
+
+pub fn mix_bool(hash: u64, value: bool) -> u64 {
+    mix_u64(hash, if value { 1 } else { 0 })
+}

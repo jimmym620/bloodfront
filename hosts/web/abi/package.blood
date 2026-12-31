@@ -1,0 +1,11 @@
+Package {
+    name: "bfweb"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+        Dep { name: "bfsim", caps: [] }
+        Dep { name: "bforbital", caps: [] }
+        Dep { name: "bfground", caps: [] }
+    ]
+}

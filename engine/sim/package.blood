@@ -5,5 +5,4 @@ Package {
     deps: [
         Dep { name: "bfcore", caps: [] }
     ]
-    ffi: Ffi { symbols: ["bf_*"] }
 }

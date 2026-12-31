@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Builds engine/sim to hosts/web/public/bloodfront_sim.wasm and smoke-tests its exports.
+# Builds a scenario to hosts/web/public/bloodfront_sim.wasm and smoke-tests its exports.
+# Usage: scripts/build-wasm.sh [package-dir]   (default: examples/defilade_fixture)
+# The package must export the bf_* ABI; see examples/defilade_fixture/web.blood.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$root/scripts/setup.sh"
 cd "$root"
 
+target="${1:-examples/defilade_fixture}"
 out="hosts/web/public/bloodfront_sim.wasm"
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
-blood build engine/sim --target wasm32-unknown-unknown --emit cdylib -o "$out"
+blood build "$target" --target wasm32-unknown-unknown --emit cdylib -o "$out"
 [ -s "$out" ] || { echo "build produced no $out" >&2; exit 1; }
 echo "$out: $(wc -c < "$out" | tr -d ' ') bytes raw, $(gzip -9 -c "$out" | wc -c | tr -d ' ') bytes gzipped"
 
@@ -35,37 +38,55 @@ const assert = require("node:assert/strict");
   const a = w.bf_create(42n);
   const b = w.bf_create(42n);
   assert.ok(a !== 0n && b !== 0n && a !== b);
-  assert.equal(w.bf_grid_size(), 64);
-  assert.equal(w.bf_cell_size(), 2);
+  const width = w.bf_grid_width(a);
+  const depth = w.bf_grid_depth(a);
+  const cell = w.bf_cell_size(a);
+  assert.ok(width >= 2 && depth >= 2 && cell > 0, "the scenario needs a heightfield");
+  assert.ok(Number.isFinite(w.bf_origin_x(a)) && Number.isFinite(w.bf_origin_z(a)));
   const units = w.bf_unit_count(a);
-  assert.equal(units, 24);
+  assert.ok(units > 0, "the scenario needs units");
 
-  const hPtr = alloc(4096);
-  const iPtr = alloc(units * 8);
-  assert.equal(w.bf_write_heights(a, hPtr, 4096), 4096);
-  const heights = floats(hPtr, 4096);
-  assert.ok(heights.every((h) => h >= 0 && h < 13));
-  assert.ok(Math.max(...heights) > 10);
+  const samples = width * depth;
+  const hPtr = alloc(samples);
+  // Room for units that arrive mid-battle (drop pods).
+  const capacity = units * 4;
+  const iPtr = alloc(capacity * 8);
+  assert.equal(w.bf_write_heights(a, hPtr, samples), samples);
+  assert.equal(w.bf_write_heights(a, hPtr, samples - 1), 0, "a short buffer must be refused");
+  const heightsBefore = floats(hPtr, samples).slice();
+  assert.ok(heightsBefore.every(Number.isFinite));
 
-  assert.equal(w.bf_write_instances(a, iPtr, units * 8), units);
+  assert.equal(w.bf_write_instances(a, iPtr, capacity * 8), units);
   const before = floats(iPtr, units * 8).slice();
-  const hashA = w.bf_step(a, 300);
+  const versionBefore = w.bf_terrain_version(a);
+  const ticks = 1200;
+  const hashA = w.bf_step(a, ticks);
   assert.notEqual(hashA, 0n);
-  assert.equal(w.bf_step(b, 300), hashA, "same seed must replay");
+  assert.equal(w.bf_step(b, ticks), hashA, "same seed must replay");
   assert.equal(w.bf_state_hash(a), hashA);
-  assert.equal(w.bf_tick(a), 300n);
-  assert.equal(w.bf_write_instances(a, iPtr, units * 8), units);
-  const after = floats(iPtr, units * 8);
-  assert.ok(after.every(Number.isFinite));
-  assert.ok(after.some((v, i) => v !== before[i]), "units must move");
+  assert.equal(w.bf_tick(a), BigInt(ticks));
+  const after = w.bf_unit_count(a);
+  assert.ok(after <= capacity);
+  assert.equal(w.bf_write_instances(a, iPtr, capacity * 8), after);
+  const moved = floats(iPtr, after * 8);
+  assert.ok(moved.every(Number.isFinite));
+  assert.ok(after !== units || moved.some((v, i) => v !== before[i]), "the battle must change something");
+  if (w.bf_terrain_version(a) !== versionBefore) {
+    assert.equal(w.bf_write_heights(a, hPtr, samples), samples);
+    const heights = floats(hPtr, samples);
+    assert.ok(heights.every(Number.isFinite));
+    assert.ok(heights.some((h, i) => h !== heightsBefore[i]), "a new terrain version must change heights");
+  }
 
   assert.equal(w.bf_destroy(a), 1);
   assert.equal(w.bf_destroy(a), 0);
   assert.equal(w.bf_destroy(b), 1);
   assert.equal(w.bf_step(a, 1), 0n);
-  w.blood_free(hPtr, 4096 * 4);
-  w.blood_free(iPtr, units * 8 * 4);
-  console.log(`wasm smoke ok: seed 42, 300 ticks, hash ${BigInt.asUintN(64, hashA).toString(16)}`);
+  assert.equal(w.bf_grid_width(a), 0);
+  w.blood_free(hPtr, samples * 4);
+  w.blood_free(iPtr, capacity * 8 * 4);
+  const hex = BigInt.asUintN(64, hashA).toString(16).padStart(16, "0");
+  console.log(`wasm smoke ok: ${width}x${depth} field, ${units} -> ${after} units, seed 42, ${ticks} ticks, hash ${hex}`);
 })().catch((error) => {
   console.error(error);
   process.exit(1);

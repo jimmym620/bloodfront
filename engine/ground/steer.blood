@@ -1,0 +1,59 @@
+namespace bfground
+
+/// Local offset (`x` right, `y` forward) of formation position `slot` in a squad of `count`:
+/// rows as wide as the squad is deep, centred on the squad's goal, front row first.
+pub fn formation_offset(slot: u32, count: u32, spacing: f32) -> bfcore.Vec2 {
+    let columns = std.num.max(1u32, count.to_f32().sqrt().ceil().to_u32())
+    let rows = (std.num.max(count, 1u32) + columns - 1) / columns
+    let column = slot % columns
+    let row = slot / columns
+    bfcore.Vec2 {
+        x: (column.to_f32() - (columns - 1).to_f32() * 0.5) * spacing
+        y: ((rows - 1).to_f32() * 0.5 - row.to_f32()) * spacing
+    }
+}
+
+/// Where a unit ends a tick.
+@derive(Copy, Show)
+pub struct Motion {
+    pub pos: bfcore.Vec2
+    pub yaw: f32
+}
+
+/// Foot steering: walks straight along `dir` at full speed while turning to face it.
+pub fn step_foot(pos: bfcore.Vec2, yaw: f32, dir: bfcore.Vec2, def: bfsim.ArchetypeDef, dt: f32) -> Motion {
+    Motion {
+        pos: pos.add(dir.scale(def.speed * dt))
+        yaw: bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
+    }
+}
+
+/// Goal bearings further than this off the nose count as "behind" for reversing.
+const REVERSE_ARC: f32 = 2.2
+
+/// Vehicle steering: the hull turns at `turn_rate` and only drives along its own axis, so
+/// it follows a turn radius of about `speed / turn_rate`. It slows to pivot while the goal
+/// is off the nose. A goal close behind (within `reverse_range`) is reached in reverse,
+/// keeping the front armor where it was pointing.
+pub fn step_vehicle(
+    pos: bfcore.Vec2,
+    yaw: f32,
+    dir: bfcore.Vec2,
+    goal_distance: f32,
+    reverse_range: f32,
+    def: bfsim.ArchetypeDef,
+    dt: f32,
+) -> Motion {
+    let bearing = bfcore.wrap_angle(bfcore.yaw_of(dir) - yaw)
+    if bearing.abs() > REVERSE_ARC && goal_distance <= reverse_range && def.reverse_speed > 0.0 {
+        let new_yaw = bfcore.turn_toward(yaw, bfcore.wrap_angle(bfcore.yaw_of(dir) + std.f32.PI), def.turn_rate * dt)
+        let off = bfcore.wrap_angle(bfcore.yaw_of(dir) + std.f32.PI - new_yaw)
+        let travel = def.reverse_speed * std.f32.max(0.0, off.cos()) * dt
+        Motion { pos: pos.sub(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
+    } else {
+        let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
+        let facing = std.f32.max(0.0, bfcore.wrap_angle(bfcore.yaw_of(dir) - new_yaw).cos())
+        let travel = def.speed * facing * facing * dt
+        Motion { pos: pos.add(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
+    }
+}
