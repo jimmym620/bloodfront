@@ -21,7 +21,6 @@ jobs:
     env:
       BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
       BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
-      LLVM_VERSION: 19.1.7
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +29,9 @@ jobs:
           echo "Runner: $(hostname) ($(whoami))"
           uname -a
           python3 --version
+          for tool in clang clang-18 clang-19 gcc cc wasm-ld wasm-ld-18 lld; do
+            command -v "$tool" 2>/dev/null || true
+          done
 
       - name: Check module DAG and purity gate
         run: ./scripts/dag.sh
@@ -69,25 +71,43 @@ jobs:
             --checksums ~/blood-dist/SHA256SUMS.txt
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Cache portable LLVM (clang + wasm-ld)
-        id: llvm-cache
+      - name: Cache lightweight clang + wasm-ld (Zig + WASI-SDK lld)
+        id: cc-cache
         uses: actions/cache@v4
         with:
-          path: ~/llvm-bin
-          key: llvm-${{ env.LLVM_VERSION }}-linux-x86_64-v1
+          path: ~/bf-tools
+          key: bf-tools-zig0.13-wasi25-linux-x86_64-v1
 
-      - name: Install portable clang and wasm-ld (no sudo)
+      - name: Ensure clang and wasm-ld (portable, no sudo)
         run: |
-          if command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
-            echo "Using system clang and wasm-ld"
-            exit 0
+          mkdir -p "$HOME/bf-tools/bin"
+          # 1. Resolve clang (system clang/clang-18/19, else lightweight 45MB Zig cc wrapper)
+          sys_clang="$(command -v clang || command -v clang-19 || command -v clang-18 || true)"
+          if [ -n "$sys_clang" ]; then
+            echo "BLOOD_CC=$sys_clang" >> "$GITHUB_ENV"
+          else
+            if [ ! -x "$HOME/bf-tools/zig/zig" ]; then
+              mkdir -p "$HOME/bf-tools/zig"
+              curl -fsSL --retry 3 "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz" \
+                | tar -xJ --strip-components=1 -C "$HOME/bf-tools/zig"
+            fi
+            printf "#!/usr/bin/env bash\nexec \"\$HOME/bf-tools/zig/zig\" cc \"\$@\"\n" > "$HOME/bf-tools/bin/clang"
+            chmod +x "$HOME/bf-tools/bin/clang"
+            echo "BLOOD_CC=$HOME/bf-tools/bin/clang" >> "$GITHUB_ENV"
           fi
-          if [ ! -x "$HOME/llvm-bin/bin/clang" ] || [ ! -x "$HOME/llvm-bin/bin/wasm-ld" ]; then
-            mkdir -p "$HOME/llvm-bin"
-            url="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/LLVM-${LLVM_VERSION}-Linux-X64.tar.xz"
-            curl -fsSL --retry 3 "$url" | tar -xJ --strip-components=1 -C "$HOME/llvm-bin"
+
+          # 2. Resolve wasm-ld (system wasm-ld/18/19, else extract only lld/wasm-ld from WASI-SDK)
+          sys_wld="$(command -v wasm-ld || command -v wasm-ld-19 || command -v wasm-ld-18 || true)"
+          if [ -n "$sys_wld" ]; then
+            echo "BLOOD_WASM_LD=$sys_wld" >> "$GITHUB_ENV"
+          else
+            if [ ! -x "$HOME/bf-tools/bin/wasm-ld" ]; then
+              curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz" \
+                | tar -xz --strip-components=1 -C "$HOME/bf-tools" --wildcards '*/bin/lld' '*/bin/wasm-ld'
+            fi
+            echo "BLOOD_WASM_LD=$HOME/bf-tools/bin/wasm-ld" >> "$GITHUB_ENV"
           fi
-          echo "$HOME/llvm-bin/bin" >> "$GITHUB_PATH"
+          echo "$HOME/bf-tools/bin" >> "$GITHUB_PATH"
 
       - name: Check toolchain
         run: ./scripts/setup.sh
