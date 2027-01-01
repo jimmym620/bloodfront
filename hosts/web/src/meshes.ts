@@ -272,26 +272,212 @@ export function buildUnitLodSet(meshCode: number): UnitLodSet {
   }
 }
 
-/** Unit cube centered at origin with unit side length (for rigid obstacle boxes). */
-export function buildUnitCubeMesh(): { vertices: Float32Array; indices: Uint16Array } {
+type Vec3 = readonly [number, number, number];
+
+/** Flat-shaded convex polygon, wound counter-clockwise seen from outside. `normal` overrides the face's own. */
+function pushFace(vertices: number[], indices: number[], corners: readonly Vec3[], partId: number, normal?: Vec3): void {
+  const [a, b, c] = corners as [Vec3, Vec3, Vec3];
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const len = Math.hypot(nx, ny, nz) || 1;
+  const n = normal ?? [nx / len, ny / len, nz / len];
+  const base = vertices.length / UNIT_VERTEX_FLOATS;
+  // Steep faces run their V up the wall; flat ones are mapped from above.
+  const isFlat = Math.abs(n[1]) > 0.7;
+  for (const [x, y, z] of corners) {
+    const u = (isFlat || Math.abs(n[2]) > Math.abs(n[0]) ? x : z) + 0.5;
+    vertices.push(x, y, z, n[0], n[1], n[2], u, isFlat ? z + 0.5 : y, partId);
+  }
+  for (let i = 2; i < corners.length; i++) indices.push(base, base + i - 1, base + i);
+}
+
+/** One horizontal cross-section of a lofted hull: a rectangle with its corners cut off by `chamfer`. */
+interface LoftRing {
+  y: number;
+  halfX: number;
+  halfZ: number;
+  chamfer: number;
+  /** Part of the band between this ring and the one before it. */
+  partId: number;
+}
+
+function loftRingPoints(r: LoftRing, cx: number, cz: number): Vec3[] {
+  const { y, halfX: x, halfZ: z, chamfer: c } = r;
+  return [
+    [cx + x - c, y, cz + z], [cx + x, y, cz + z - c], [cx + x, y, cz - z + c], [cx + x - c, y, cz - z],
+    [cx - x + c, y, cz - z], [cx - x, y, cz - z + c], [cx - x, y, cz + z - c], [cx - x + c, y, cz + z],
+  ];
+}
+
+/** Skins consecutive rings into one shell and closes its top; the underside stays open on the ground. */
+function pushLoft(vertices: number[], indices: number[], rings: readonly LoftRing[], capPartId: number, cx = 0, cz = 0): void {
+  let prev = loftRingPoints(rings[0]!, cx, cz);
+  for (const ring of rings.slice(1)) {
+    const next = loftRingPoints(ring, cx, cz);
+    for (let i = 0; i < 8; i++) {
+      const j = (i + 1) % 8;
+      pushFace(vertices, indices, [prev[i]!, prev[j]!, next[j]!, next[i]!], ring.partId);
+    }
+    prev = next;
+  }
+  pushFace(vertices, indices, prev, capPartId);
+}
+
+/**
+ * Armored casemate for rigid obstacles and structures: fills x, z in [-0.5, 0.5] and y in [0, 1].
+ * Its part ids differ from the unit convention and are read by `obstacle_fs`:
+ *   0.0 = foundation plinth, 0.5 = sloped walls and buttresses, 1.0 = recessed slits and doors,
+ *   2.0 = roof cap, parapet, vents and mast, 3.0 = glowing status beacons
+ */
+export function buildFortificationMesh(): UnitMeshGeometry {
   const v: number[] = [];
   const idx: number[] = [];
-  const faces: Array<{ n: [number, number, number]; corners: Array<[number, number, number]> }> = [
-    { n: [0, 0, 1], corners: [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]] },
-    { n: [0, 0, -1], corners: [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]] },
-    { n: [1, 0, 0], corners: [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]] },
-    { n: [-1, 0, 0], corners: [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]] },
-    { n: [0, 1, 0], corners: [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]] },
-    { n: [0, -1, 0], corners: [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]] },
-  ];
-  for (const f of faces) {
-    const base = v.length / 6;
-    for (const [px, py, pz] of f.corners) {
-      v.push(px, py, pz, f.n[0], f.n[1], f.n[2]);
+  const ring = (y: number, half: number, chamfer: number, partId: number): LoftRing => ({
+    y, halfX: half, halfZ: half, chamfer, partId,
+  });
+  pushLoft(v, idx, [
+    // Foundation plinth with a beveled shoulder
+    ring(0.0, 0.5, 0.05, 0.0),
+    ring(0.1, 0.5, 0.05, 0.0),
+    ring(0.135, 0.47, 0.06, 0.0),
+    ring(0.135, 0.445, 0.08, 0.0),
+    // Sloped lower wall
+    ring(0.5, 0.4, 0.09, 0.5),
+    ring(0.515, 0.385, 0.09, 0.5),
+    // Observation slit cut back into the wall all the way round
+    ring(0.515, 0.335, 0.08, 1.0),
+    ring(0.625, 0.335, 0.08, 1.0),
+    ring(0.625, 0.395, 0.09, 1.0),
+    // Upper wall
+    ring(0.73, 0.385, 0.09, 0.5),
+    // Overhanging armored roof cap with a raised parapet rim around a sunken deck
+    ring(0.73, 0.425, 0.09, 2.0),
+    ring(0.8, 0.425, 0.09, 2.0),
+    ring(0.83, 0.4, 0.085, 2.0),
+    ring(0.83, 0.365, 0.08, 2.0),
+    ring(0.79, 0.355, 0.08, 2.0),
+  ], 2.0);
+
+  for (const side of [-1, 1]) {
+    // Pillars split each slit into separate embrasures
+    for (const at of [-0.2, 0.0, 0.2]) {
+      pushBox(v, idx, at, 0.57, side * 0.355, 0.05, 0.12, 0.07, 0.5);
+      pushBox(v, idx, side * 0.355, 0.57, at, 0.07, 0.12, 0.05, 0.5);
     }
-    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    // Buttresses carry the walls down onto the plinth
+    for (const at of [-0.3, 0.3]) {
+      pushBox(v, idx, at, 0.29, side * 0.43, 0.08, 0.34, 0.08, 0.5);
+      pushBox(v, idx, side * 0.43, 0.29, at, 0.08, 0.34, 0.08, 0.5);
+    }
+    // Framed blast door, front and back
+    pushBox(v, idx, 0.0, 0.265, side * 0.425, 0.24, 0.27, 0.07, 0.5);
+    pushBox(v, idx, 0.0, 0.25, side * 0.445, 0.17, 0.23, 0.04, 1.0);
+    // Status beacons: a strip over each door and a lamp on each flank
+    pushBox(v, idx, 0.0, 0.415, side * 0.437, 0.16, 0.018, 0.05, 3.0);
+    pushBox(v, idx, side * 0.428, 0.765, 0.0, 0.012, 0.022, 0.22, 3.0);
   }
-  return { vertices: new Float32Array(v), indices: new Uint16Array(idx) };
+
+  // Roof: octagonal hatch, louvred vent stacks, sensor mast
+  pushLoft(v, idx, [ring(0.79, 0.11, 0.05, 2.0), ring(0.84, 0.11, 0.05, 2.0), ring(0.865, 0.08, 0.035, 2.0)], 2.0, 0.12, 0.1);
+  pushBox(v, idx, -0.2, 0.835, 0.17, 0.16, 0.09, 0.12, 2.0);
+  pushBox(v, idx, -0.2, 0.84, 0.17, 0.13, 0.03, 0.13, 1.0);
+  pushBox(v, idx, 0.2, 0.825, -0.2, 0.12, 0.07, 0.16, 2.0);
+  pushBox(v, idx, -0.2, 0.825, -0.2, 0.1, 0.07, 0.1, 2.0);
+  pushBox(v, idx, -0.2, 0.9, -0.2, 0.022, 0.16, 0.022, 2.0);
+  pushBox(v, idx, -0.2, 0.93, -0.2, 0.12, 0.014, 0.02, 2.0);
+  pushBox(v, idx, -0.2, 0.985, -0.2, 0.034, 0.03, 0.034, 3.0);
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/** Repeatable pseudo-random value in [0, 1) for shaping procedural meshes. */
+function meshNoise(seed: number): number {
+  const s = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+/** Faceted rock: a subdivided icosahedron with knocked-in vertices, filling the unit box from y = 0 to 1. */
+export function buildBoulderMesh(): UnitMeshGeometry {
+  const t = (1 + Math.sqrt(5)) / 2;
+  const corners: Vec3[] = [
+    [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t],
+    [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+  ];
+  const faces = [
+    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+  ] as const;
+
+  const points: Vec3[] = [];
+  const pointIds = new Map<string, number>();
+  const addPoint = (x: number, y: number, z: number): number => {
+    const len = Math.hypot(x, y, z);
+    const key = [x, y, z].map((c) => Math.round((c / len) * 1000)).join();
+    const known = pointIds.get(key);
+    if (known !== undefined) return known;
+    const r = (0.76 + meshNoise(points.length + 1) * 0.34) / len;
+    // The lower half is cut flat, so the rock rests on the ground instead of balancing on a tip
+    points.push([x * r, Math.max(y * r, -0.42), z * r * 0.86]);
+    pointIds.set(key, points.length - 1);
+    return points.length - 1;
+  };
+  const mid = (a: Vec3, b: Vec3): number => addPoint(a[0] + b[0], a[1] + b[1], a[2] + b[2]);
+
+  const tris: Array<[number, number, number]> = [];
+  for (const face of faces) {
+    const [a, b, c] = face.map((i) => corners[i]!) as [Vec3, Vec3, Vec3];
+    const [ia, ib, ic] = [addPoint(...a), addPoint(...b), addPoint(...c)];
+    const [ab, bc, ca] = [mid(a, b), mid(b, c), mid(c, a)];
+    tris.push([ia, ab, ca], [ib, bc, ab], [ic, ca, bc], [ab, bc, ca]);
+  }
+
+  const lo = [0, 1, 2].map((k) => Math.min(...points.map((p) => p[k]!)));
+  const hi = [0, 1, 2].map((k) => Math.max(...points.map((p) => p[k]!)));
+  const fit = (p: Vec3): Vec3 => [
+    (p[0] - lo[0]!) / (hi[0]! - lo[0]!) - 0.5,
+    (p[1] - lo[1]!) / (hi[1]! - lo[1]!),
+    (p[2] - lo[2]!) / (hi[2]! - lo[2]!) - 0.5,
+  ];
+  const fitted = points.map(fit);
+  const v: number[] = [];
+  const idx: number[] = [];
+  for (const tri of tris) {
+    const face = tri.map((i) => fitted[i]!);
+    // Faces flattened onto the underside can never be seen
+    if (face.every((p) => p[1] < 1e-6)) continue;
+    pushFace(v, idx, face, 0.0);
+  }
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+const TUFT_BLADES = 9;
+
+/**
+ * Grass and scrub tuft: tapered blades fanned around the centre, y in [0, 1]. Blades are single-sided
+ * sheets drawn without culling, and their normals lean upward so both sides catch the light alike.
+ */
+export function buildFoliageTuftMesh(): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  for (let i = 0; i < TUFT_BLADES; i++) {
+    const angle = ((i + meshNoise(i + 40) * 0.6) / TUFT_BLADES) * Math.PI * 2;
+    const [dx, dz] = [Math.cos(angle), Math.sin(angle)];
+    const root = 0.05 + meshNoise(i + 50) * 0.1;
+    const lean = 0.12 + meshNoise(i + 60) * 0.2;
+    const height = i === 0 ? 1.0 : 0.6 + meshNoise(i + 70) * 0.36;
+    const width = 0.035 + meshNoise(i + 80) * 0.02;
+    const at = (out: number, y: number, side: number): Vec3 => [dx * out - dz * side, y, dz * out + dx * side];
+    const normal: Vec3 = [dx * 0.436, 0.9, dz * 0.436];
+    const knee = root + lean * 0.35;
+    pushFace(v, idx, [
+      at(root, 0, -width),
+      at(root, 0, width),
+      at(knee, height * 0.55, width * 0.75),
+      at(root + lean, height, 0),
+      at(knee, height * 0.55, -width * 0.75),
+    ], 0.0, normal);
+  }
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
 // ============================================================================
