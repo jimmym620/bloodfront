@@ -48,6 +48,7 @@ import { TheaterController, type TheaterMode } from './theaters';
 import { isBiomeThemeName } from './theme';
 import { UnitInterpolator } from './unit_interp';
 import { startUpdater } from './updater';
+import { WreckManager } from './wrecks';
 import {
   type AbilitySlotHud,
   type HudSnapshot,
@@ -270,6 +271,7 @@ async function boot(): Promise<void> {
   const camera = new TacticalCamera(canvas, inputMap);
   const audio = new WebAudioRuntime();
   const particles = new VisualParticleSystem();
+  const wrecks = new WreckManager();
   const assets = new AssetManager({
     gpuDevice: renderer.getDevice?.() ?? null,
     audioContext: () => audio.getAudioContext(),
@@ -947,6 +949,8 @@ async function boot(): Promise<void> {
     lastLosTick = world.tick;
     lastVisionTick = world.tick;
     particles.clear();
+    wrecks.clear();
+    renderer.setWrecks([]);
     syncTerrainFull(benchReframe);
   };
 
@@ -1922,6 +1926,13 @@ async function boot(): Promise<void> {
 
     // Upload units, VFX, and tactical overlay lines.
     const { units, unitCount, vfx, vfxCount, orderLines, orderLineCount } = sim.latestFrame;
+    if (benchRunner) {
+      wrecks.clear();
+      renderer.setWrecks([]);
+    } else {
+      wrecks.ingestUnits(sim.tick, units, unitCount, RENDER_UNIT_STRIDE_FLOATS);
+      renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles));
+    }
     if (!interpEnabled || paused || benchRunner) {
       // Show the exact tick, and start afresh later so the wait does not count as a slow tick.
       interpolator.reset();

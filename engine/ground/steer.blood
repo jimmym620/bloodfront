@@ -13,6 +13,34 @@ pub fn formation_offset(slot: u32, count: u32, spacing: f32) -> bfcore.Vec2 {
     }
 }
 
+/// Wide tactical battle-line formation (`width_bias > 1.0` spreads units laterally across
+/// ridges/cover with staggered firing lanes on odd ranks instead of funneling into a deep column).
+pub fn wide_formation_offset(slot: u32, count: u32, spacing: f32, width_bias: f32) -> bfcore.Vec2 {
+    let n = std.num.max(count, 1u32)
+    let bias = std.f32.max(1.0, width_bias)
+    let raw_cols = (n.to_f32() * bias).sqrt().round().to_u32()
+    let columns = std.num.min(n, std.num.max(1u32, raw_cols))
+    let rows = (n + columns - 1) / columns
+    let row = slot / columns
+    let col = slot % columns
+    let row_start = row * columns
+    let row_count = std.num.min(columns, n - row_start)
+    let stagger = if (row & 1u32) == 1u32 && row_count < columns { 0.0 } else if (row & 1u32) == 1u32 { 0.35 * spacing } else { 0.0 }
+    bfcore.Vec2 {
+        x: (col.to_f32() - (row_count - 1).to_f32() * 0.5) * spacing + stagger
+        y: ((rows - 1).to_f32() * 0.5 - row.to_f32()) * spacing
+    }
+}
+
+/// Air/flyer steering: turns smoothly along `turn_rate` while maintaining forward airspeed
+/// through banks (at least 35% cruise speed during tight turns, never reversing).
+pub fn step_air(pos: bfcore.Vec2, yaw: f32, dir: bfcore.Vec2, def: bfsim.ArchetypeDef, dt: f32) -> Motion {
+    let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
+    let align = std.f32.max(0.0, bfcore.wrap_angle(bfcore.yaw_of(dir) - new_yaw).cos())
+    let travel = def.speed * (0.35 + 0.65 * align) * dt
+    Motion { pos: pos.add(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
+}
+
 /// Where a unit ends a tick.
 @derive(Copy, Show)
 pub struct Motion {

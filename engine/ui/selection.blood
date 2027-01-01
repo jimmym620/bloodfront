@@ -307,9 +307,16 @@ pub fn SelectionState.build_move_commands(
     let heading = facing_override ?? bfcore.yaw_of(goal.sub(mean))
     let spacing = std.f32.max(5.0, battle.config.formation_spacing * 2.2)
     let total = leaders.len().to_u32()
+    let use_wide = attack && (total >= 6 || battle.config.formation_width_bias > 1.01)
+    let width_bias = std.f32.max(2.5, battle.config.formation_width_bias)
     for k in 0..leaders.len() {
         let spot = if total > 1 {
-            let offset = bfground.formation_offset(k.to_u32(), total, spacing).rotated(heading)
+            let local_off = if use_wide {
+                bfground.wide_formation_offset(k.to_u32(), total, spacing, width_bias)
+            } else {
+                bfground.formation_offset(k.to_u32(), total, spacing)
+            }
+            let offset = local_off.rotated(heading)
             battle.terrain.clamp(goal.add(offset))
         } else {
             goal

@@ -324,3 +324,31 @@ test "armor arcs follow the hull facing and plunging fire hits the top" {
     assert penetrating_damage(80.0, 60.0, 50.0) == 80.0 && penetrating_damage(80.0, 60.0, 25.0) == 80.0
     assert penetrating_damage(80.0, 40.0, 100.0) == 0.0 && penetrating_damage(80.0, 75.0, 100.0) == 40.0
 }
+
+test "wide_formation_offset spreads squads laterally wider than square formations" {
+    let n = 16u32
+    let min_x = 1e9f32
+    let max_x = -1e9f32
+    let min_y = 1e9f32
+    let max_y = -1e9f32
+    for a in 0u32..n {
+        let p = wide_formation_offset(a, n, 3.0, 2.5)
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        for b in 0u32..a {
+            assert p.dist(wide_formation_offset(b, n, 3.0, 2.5)) >= 2.99
+        }
+    }
+    let width = max_x - min_x
+    let depth = max_y - min_y
+    assert width > depth * 2.0
+}
+
+test "air units bank forward without stalling or reversing" {
+    let def = bfsim.ArchetypeDef { cruise_altitude: 14.0, ..mover(.Air) }
+    let m = step_air(v2(0.0, 0.0), 0.0, v2(0.0, -1.0), def, 0.1)
+    assert m.pos.len() >= def.speed * 0.34 * 0.1
+    assert m.yaw.abs() > 0.05
+}

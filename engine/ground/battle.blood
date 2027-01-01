@@ -21,6 +21,8 @@ pub struct Config {
     pub flow_cache: u64
     /// Maximum stale flow fields refreshed per tick after a `nav_version` bump (`0` = unlimited).
     pub flow_refresh_budget: u64 = 2
+    /// Lateral aspect bias for `AttackMove` squad formations (`1.0` = square, `2.5` = wide front).
+    pub formation_width_bias: f32 = 1.0
     /// When true, enforces per-alliance Fog of War & spotter vision for indirect fire.
     pub fog_of_war: bool
 }
@@ -35,6 +37,7 @@ pub fn Config.default() -> Config {
         max_shot_ticks: 1800
         flow_cache: 256
         flow_refresh_budget: 2
+        formation_width_bias: 1.0
         fog_of_war: false
     }
 }
@@ -327,6 +330,7 @@ pub struct Battle {
     /// The unit behind each entry of `spatial`, where it stood when separation began.
     priv spots: Marks
     priv spot_reach: f32
+    priv has_air: bool
     priv flights: Vec<Flight>
     /// What the shots resolved so far this tick changed for the ones still to come.
     priv scars: Vec<Scar>
@@ -381,6 +385,7 @@ pub fn Battle.new(
         hostiles: Roster { alliances: [], side_of: [], starts: [], marks: [] }
         spots: Marks.default()
         spot_reach: 0.0
+        has_air: false
         flights: []
         scars: []
         upheaval: false
@@ -402,7 +407,18 @@ pub fn Battle.take_events(mut b: Battle) -> Vec<Event> {
     out
 }
 
-/// Places a unit on the ground at `at` (snapped onto the field).
+/// World-space footing for a unit of `def` at horizontal spot `at`: on terrain for ground
+/// units, or `cruise_altitude` metres above terrain for `Locomotion.Air`.
+priv fn unit_footing(terrain: Terrain, def: bfsim.ArchetypeDef, at: bfcore.Vec2) -> bfcore.Vec3 {
+    let ground = terrain.on_ground(terrain.clamp(at))
+    if def.locomotion == bfsim.Locomotion.Air {
+        bfcore.Vec3 { x: ground.x, y: ground.y + def.cruise_altitude, z: ground.z }
+    } else {
+        ground
+    }
+}
+
+/// Places a unit on the field at `at` (on the ground, or at `cruise_altitude` for `Locomotion.Air`).
 pub fn Battle.spawn(
     mut b: Battle,
     archetype: bfsim.ArchetypeId,
@@ -411,7 +427,7 @@ pub fn Battle.spawn(
     yaw: f32,
     squad: u32,
 ) -> bfcore.EntityId {
-    let pos = b.terrain.on_ground(b.terrain.clamp(at))
+    let pos = unit_footing(b.terrain, b.registry.archetype(archetype.index), at)
     let id = b.world.spawn(b.registry, bfsim.Spawn { archetype, faction, pos, yaw, squad })
     while b.engaged_until.len() < b.world.capacity() {
         b.engaged_until.push(0)
@@ -559,7 +575,8 @@ priv fn Battle.order_group(
         if !y.is_finite() { return false }
     }
     let .Some(i) = b.world.index_of(unit) else { return false }
-    let goal = b.terrain.nearest_open(to) ?? b.terrain.clamp(to)
+    let lead_air = b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air
+    let goal = if lead_air { b.terrain.clamp(to) } else { b.terrain.nearest_open(to) ?? b.terrain.clamp(to) }
     let wrapped_facing: Option<f32> = match facing_override {
         .Some(y) => .Some(bfcore.wrap_angle(y)),
         .None => .None,
@@ -578,10 +595,17 @@ priv fn Battle.order_group(
         slots = std.num.max(slots, b.world.squad_slot[m] + 1)
     }
     let heading = wrapped_facing ?? bfcore.yaw_of(goal.sub(centre.scale(1.0 / members.len().to_f32())))
+    let use_wide = attack && b.config.formation_width_bias > 1.01
     for m in members {
-        let offset = formation_offset(b.world.squad_slot[m], slots, b.config.formation_spacing).rotated(heading)
+        let local_off = if use_wide {
+            wide_formation_offset(b.world.squad_slot[m], slots, b.config.formation_spacing, b.config.formation_width_bias)
+        } else {
+            formation_offset(b.world.squad_slot[m], slots, b.config.formation_spacing)
+        }
+        let offset = local_off.rotated(heading)
         let raw_spot = b.terrain.clamp(goal.add(offset))
-        let spot = b.terrain.nearest_open(raw_spot) ?? goal
+        let is_air = b.registry.archetype(b.world.archetype[m]).locomotion == bfsim.Locomotion.Air
+        let spot = if is_air { raw_spot } else { b.terrain.nearest_open(raw_spot) ?? goal }
         b.world.order[m] = march(spot, attack)
         b.world.arrive_facing[m] = wrapped_facing
     }
@@ -1070,6 +1094,15 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
     let distance = pos.dist(goal)
     if distance <= arrive { return Stride { pos, yaw, state: .Arrived } }
     if def.speed <= 0.0 { return Stride { pos, yaw, state: .Blocked } }
+    if def.locomotion == bfsim.Locomotion.Air {
+        let air_goal = b.terrain.clamp(goal)
+        if pos.dist(air_goal) <= arrive { return Stride { pos, yaw, state: .Arrived } }
+        let dir = air_goal.sub(pos).normalized()
+        let pace = b.rts.modifiers(b.world.faction[i]).speed_mult
+        let paced = bfsim.ArchetypeDef { speed: def.speed * pace, ..def }
+        let moved = step_air(pos, yaw, dir, paced, b.world.dt)
+        return Stride { pos: b.terrain.clamp(moved.pos), yaw: moved.yaw, state: .Moving }
+    }
     let here = b.terrain.index_at(pos)
     // If a crater closed the goal cell after the order was issued, snap to the nearest open cell.
     let eff_goal = if b.terrain.cost[b.terrain.index_at(goal)] != 0 {
@@ -1309,6 +1342,7 @@ priv fn Battle.nudged(b: Battle, i: u64, push: bfcore.Vec2) -> bfcore.Vec2 {
     let pos = b.world.ground_position(i)
     if push.x == 0.0 && push.y == 0.0 { return pos }
     let cand = b.terrain.clamp(pos.add(push))
+    if b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air { return cand }
     if b.terrain.cost[b.terrain.index_at(cand)] != 0 || b.terrain.cost[b.terrain.index_at(pos)] == 0 { cand } else { pos }
 }
 
@@ -1332,15 +1366,19 @@ priv fn Battle.note_spots(mut b: Battle) {
         let slot = b.spatial.entries[k]
         let m = b.mark(slot)
         widest = std.f32.max(widest, m.radius)
-        spots.put(k, m)
+        let layer: u8 = if b.registry.archetypes[b.world.archetype[slot].to_u64()].locomotion == bfsim.Locomotion.Air { 1u8 } else { 0u8 }
+        spots.put_layered(k, m, layer)
     }
     b.spots = move spots
     // The grid dates from the start of the tick, so a neighbour may have left its cell by as
     // far as the fastest unit gets in one.
     let pace: f32 = 0.0
+    let any_air = false
     for a in b.registry.archetypes {
         pace = std.f32.max(pace, std.f32.max(a.speed, a.reverse_speed))
+        if a.locomotion == bfsim.Locomotion.Air { any_air = true }
     }
+    b.has_air = any_air
     let boost: f32 = 1.0
     for f in 0..b.registry.factions.len() {
         boost = std.f32.max(boost, b.rts.modifiers(f.to_u32()).speed_mult)
@@ -1358,6 +1396,14 @@ priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let margin = a.radius + b.spot_reach
     let reach = bfcore.Vec2 { x: margin, y: margin }
     let c = cell_box(b.spatial, here.sub(reach), here.add(reach))
+    if b.has_air {
+        let layer: u8 = if a.locomotion == bfsim.Locomotion.Air { 1u8 } else { 0u8 }
+        for cz in c.min_z..(c.max_z + 1) {
+            let row = cz * b.spatial.cols
+            total = b.spots.push_layer(b.spatial.offsets[row + c.min_x], b.spatial.offsets[row + c.max_x + 1], i, here, a.radius, layer, total)
+        }
+        return total
+    }
     for cz in c.min_z..(c.max_z + 1) {
         let row = cz * b.spatial.cols
         total = b.spots.push(b.spatial.offsets[row + c.min_x], b.spatial.offsets[row + c.max_x + 1], i, here, a.radius, total)
@@ -1366,11 +1412,16 @@ priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
 }
 
 /// Finds where each unit in lane `k` stands: on the field and on the ground under it (craters
-/// may have moved it).
+/// may have moved it), or at `cruise_altitude` above terrain for `Locomotion.Air`.
 priv fn Battle.foot_lane(b: Battle, k: u64, mut lane: Lane) {
     lane.footing.clear()
     for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
-        lane.footing.push(b.terrain.on_ground(b.terrain.clamp(b.world.ground_position(i))))
+        if b.world.is_live_at(i) {
+            let def = b.registry.archetype(b.world.archetype[i])
+            lane.footing.push(unit_footing(b.terrain, def, b.world.ground_position(i)))
+        } else {
+            lane.footing.push(bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+        }
     }
 }
 
@@ -1407,7 +1458,7 @@ priv fn Battle.damage(
             b.stats.kills += 1
             b.rts.reclaim_supply(owner, supply)
             b.award_xp(shooter, XP_KILL)
-            b.emit(.Killed { at: pos, faction: owner, vehicle: def.locomotion == bfsim.Locomotion.Vehicle })
+            b.emit(.Killed { at: pos, faction: owner, vehicle: def.locomotion != bfsim.Locomotion.Foot })
         }
     }
     (facing, deflected)
@@ -1856,6 +1907,9 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
         h = b.vision.hash(h)
     }
     h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.gravity), b.config.formation_spacing)
+    if b.config.formation_width_bias != 1.0 {
+        h = bfcore.mix_f32(h, b.config.formation_width_bias)
+    }
     h = bfcore.mix_u64(h, b.config.acquire_ticks.to_u64())
     h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.reverse_range), b.config.direct_range)
     h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.max_shot_ticks.to_u64()), b.config.flow_cache)

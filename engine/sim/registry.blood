@@ -13,9 +13,9 @@ pub struct ArmorId { pub index: u32 }
 pub struct FactionId { pub index: u32 }
 
 /// How a unit moves: `Foot` turns freely on the spot, `Vehicle` steers along a turn radius
-/// and can reverse.
+/// and can reverse, `Air` flies at `cruise_altitude` above terrain ignoring ground obstacles.
 @derive(Copy, Eq, Show)
-pub enum Locomotion { Foot, Vehicle }
+pub enum Locomotion { Foot, Vehicle, Air }
 
 /// `Direct` shells fly the flat solution and need a sightline; `Arcing` shells lob over cover.
 @derive(Copy, Eq, Show)
@@ -73,6 +73,8 @@ pub struct ArchetypeDef {
     pub sight_range: f32
     pub armor: ArmorId
     pub weapon: Option<WeaponId>
+    /// Hover / cruise altitude above terrain in metres (used by `Locomotion.Air`; 0 for ground).
+    pub cruise_altitude: f32 = 0.0
 }
 
 @derive(Copy)
@@ -177,6 +179,7 @@ pub fn Registry.problems(r: Registry) -> Vec<str> {
             out.push("archetype $name: needs radius > 0 and 0 < hull_height <= eye_height")
         }
         if !non_negative(a.sight_range) { out.push("archetype $name: sight_range must not be negative") }
+        if !non_negative(a.cruise_altitude) { out.push("archetype $name: cruise_altitude must not be negative") }
         if a.armor.index.to_u64() >= r.armors.len() { out.push("archetype $name: unknown armor") }
         if a.weapon is .Some(w) {
             if w.index.to_u64() >= r.weapons.len() { out.push("archetype $name: unknown weapon") }

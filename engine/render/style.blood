@@ -155,6 +155,8 @@ pub fn VisualRegistry.default_for(reg: bfsim.Registry) -> VisualRegistry {
         let def = reg.archetypes[i]
         let mesh: MeshKind = if def.locomotion == bfsim.Locomotion.Foot {
             .SquadTrooper
+        } else if def.locomotion == bfsim.Locomotion.Air {
+            .ScoutVehicle
         } else if def.speed <= 0.01 {
             .Emplacement
         } else if def.weapon is .Some(wid) {
