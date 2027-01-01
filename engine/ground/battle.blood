@@ -199,6 +199,10 @@ priv fn refill<T: Copy>(mut v: Vec<T>, count: u64, value: T) {
     }
 }
 
+/// Maximum flow fields built for `Move`/`AttackMove` orders in a single tick before deferring
+/// remaining new goals to the next tick (prevents cache-thrashing freezes on 1,000+ unit waves).
+const MAX_FLOW_BUILDS_PER_TICK: u32 = 12
+
 /// Rows and columns of `SpatialGrid` cells, both ends included.
 @derive(Copy)
 priv struct CellBox {
@@ -315,6 +319,7 @@ pub struct Battle {
     priv step_start_kills: u64
     priv step_start_nav: u64
     priv step_flow_rebuilds: u32
+    priv step_move_flows: u32
     priv releases: Vec<bforbital.Release>
     priv query_scratch: Vec<u64>
     priv lanes: Vec<Lane>
@@ -369,6 +374,7 @@ pub fn Battle.new(
         step_start_kills: 0
         step_start_nav: 0
         step_flow_rebuilds: 0
+        step_move_flows: 0
         releases: []
         query_scratch: []
         lanes: []
@@ -960,6 +966,7 @@ priv fn Battle.refresh_stale_flows(mut b: Battle) {
         let cell = b.flows[k].goal
         b.flows[k] = FlowField.build(b.terrain, b.terrain.cell_center(cell))
         b.step_flow_rebuilds += 1
+        b.step_move_flows += 1
     }
 }
 
@@ -972,6 +979,7 @@ priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tas
         let cell = b.flows[k].goal
         b.flows[k] = FlowField.build(b.terrain, b.terrain.cell_center(cell))
         b.step_flow_rebuilds += 1
+        b.step_move_flows += 1
         return
     }
     let goals: Vec<u64> = []
@@ -983,6 +991,7 @@ priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tas
     for field in move built {
         b.flows[b.stale_flows[q]] = move field
         b.step_flow_rebuilds += 1
+        b.step_move_flows += 1
         q += 1
     }
 }
@@ -1071,13 +1080,27 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
     Stride { pos: if open { next } else { pos }, yaw: moved.yaw, state: .Moving }
 }
 
+/// Per-tick cap on `Move`/`AttackMove` flow-field builds: never exceeds `flow_cache`, so a field
+/// built this tick cannot be evicted by a later unit in the same tick (zero intra-tick thrashing
+/// and exact serial/parallel parity for any `flow_cache`).
+priv fn Battle.move_flow_cap(b: Battle) -> u32 {
+    std.num.min(std.num.max(1u64, b.config.flow_cache), MAX_FLOW_BUILDS_PER_TICK.to_u64()).to_u32()
+}
+
 /// Moves unit `i` one tick toward `goal`: by `planned` if it is there, else as worked out now.
-priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32, planned: Option<Stride>) -> Advance {
+/// When `capped` is true (`Move`/`AttackMove`), defers new flow-field builds past `move_flow_cap`
+/// to the next tick so mass orders never thrash the cache.
+priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32, planned: Option<Stride>, capped: bool) -> Advance {
     let stride = planned ?? b.stride(i, def, goal, arrive)
+    let cap = b.move_flow_cap()
     // A stride follows one field at most, so this builds no more than that one.
     while stride.state is .NoField { cell } {
+        if capped && b.step_move_flows >= cap {
+            return .Moving
+        }
         b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
         b.step_flow_rebuilds += 1
+        if capped { b.step_move_flows += 1 }
         stride = b.stride(i, def, goal, arrive)
     }
     b.world.pos_x[i] = stride.pos.x
@@ -1153,22 +1176,51 @@ priv fn Battle.plan_unit(b: Battle, i: u64) -> Option<Stride> {
     }
 }
 
+/// Serial twin of `plan_moves`: runs the exact same two-pass planning and flow-build cap so
+/// serial `step` and multi-core `step_parallel` stay bit-for-bit identical for any `flow_cache`.
+priv fn Battle.plan_moves_serial(mut b: Battle, mut lanes: Vec<Lane>) {
+    for k in 0..lanes.len() { b.plan_lane(k, mut lanes[k], false) }
+    b.flows_wanted.clear()
+    let cap = b.move_flow_cap()
+    let room = if b.step_move_flows >= cap { 0u64 } else { (cap - b.step_move_flows).to_u64() }
+    for k in 0..lanes.len() {
+        for q in 0..lanes[k].strides.len() {
+            if missing_field(lanes[k].strides[q]) is .Some(cell) {
+                if !b.flows_wanted.contains(cell) && b.flows_wanted.len() < room { b.flows_wanted.push(cell) }
+            }
+        }
+    }
+    if b.flows_wanted.len() == 0 { return }
+    let built_n = b.flows_wanted.len().to_u32()
+    for q in 0..b.flows_wanted.len() {
+        let cell = b.flows_wanted[q]
+        b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
+    }
+    b.step_flow_rebuilds += built_n
+    b.step_move_flows += built_n
+    for k in 0..lanes.len() { b.plan_lane(k, mut lanes[k], true) }
+}
+
 /// Plans every march on all threads. Flow fields that turn out to be missing are built, also
 /// on all threads, and the marches that need them planned again; any that still lack one
 /// (more goals than `Config.flow_cache`) are left to `advance`.
 priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.plan_lane(k, mut lane[0], false) }
     b.flows_wanted.clear()
+    let cap = b.move_flow_cap()
+    let room = if b.step_move_flows >= cap { 0u64 } else { (cap - b.step_move_flows).to_u64() }
     for k in 0..lanes.len() {
         for q in 0..lanes[k].strides.len() {
             if missing_field(lanes[k].strides[q]) is .Some(cell) {
-                if !b.flows_wanted.contains(cell) && b.flows_wanted.len() < b.config.flow_cache { b.flows_wanted.push(cell) }
+                if !b.flows_wanted.contains(cell) && b.flows_wanted.len() < room { b.flows_wanted.push(cell) }
             }
         }
     }
     if b.flows_wanted.len() == 0 { return }
     let built = std.tasks.par_map(b.flows_wanted) { cell => FlowField.build(b.terrain, b.terrain.cell_center(cell)) }
-    b.step_flow_rebuilds += b.flows_wanted.len().to_u32()
+    let built_n = b.flows_wanted.len().to_u32()
+    b.step_flow_rebuilds += built_n
+    b.step_move_flows += built_n
     for field in move built { b.keep_flow(move field) }
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.plan_lane(k, mut lane[0], true) }
 }
@@ -1189,13 +1241,13 @@ priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
             if b.world.yaw[i] == yaw { b.world.order[i] = bfsim.Order.Idle }
         },
         .Move { to } => {
-            let res = b.advance(i, def, to, arrival_radius(def), planned)
+            let res = b.advance(i, def, to, arrival_radius(def), planned, true)
             b.finish_march(i, res)
         },
         .AttackMove { to } => {
             // Halt to fight while there is something to shoot at.
             if free {
-                let res = b.advance(i, def, to, arrival_radius(def), planned)
+                let res = b.advance(i, def, to, arrival_radius(def), planned, true)
                 b.finish_march(i, res)
             }
         },
@@ -1204,7 +1256,7 @@ priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
                 // Close in until the target can be engaged, then hold and fire.
                 if free {
                     let reach = def.radius + b.registry.archetype(b.world.archetype[j]).radius + 1.0
-                    let _ = b.advance(i, def, b.world.ground_position(j), reach, .None)
+                    let _ = b.advance(i, def, b.world.ground_position(j), reach, .None, false)
                 }
             } else {
                 b.world.order[i] = bfsim.Order.Idle
@@ -1587,8 +1639,9 @@ pub fn Battle.step(mut b: Battle) {
     }
     b.fire_units(lanes)
     b.refresh_stale_flows()
+    b.plan_moves_serial(mut lanes)
     for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) { b.move_unit(i, .None) }
+        if b.world.is_live_at(i) { b.move_unit(i, lanes[i / LANE_SLOTS].strides[i % LANE_SLOTS]) }
     }
     b.note_spots()
     for k in 0..lanes.len() {
@@ -1655,6 +1708,7 @@ priv fn Battle.begin_step(mut b: Battle) -> bool {
     b.step_start_kills = b.stats.kills
     b.step_start_nav = b.terrain.nav_version
     b.step_flow_rebuilds = 0u32
+    b.step_move_flows = 0u32
     b.apply_commands()
     // Advance generic RTS production queues, research, capture points & resource harvesting.
     let supply = b.finishing_supply()

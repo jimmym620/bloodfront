@@ -553,7 +553,7 @@ kbd {
 /* Top-right: Toggleable Performance Profiler Overlay */
 .panel-profiler {
   position: absolute;
-  top: 56px;
+  top: 76px;
   right: 12px;
   width: 248px;
   padding: 8px 10px;
