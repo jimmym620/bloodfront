@@ -374,6 +374,7 @@ await check('a single unit after none');
 // ---------------------------------------------------------------------------------------------------
 // Particle order
 // ---------------------------------------------------------------------------------------------------
+const { PARTICLE_BATCH_STARTS, PARTICLE_TEXTURE_SIZE } = await import(join(web, 'src/particle_gpu.ts'));
 camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 60);
 renderFrames(40);
 for (const bursts of [0, 2, 40, 400]) {
@@ -382,23 +383,54 @@ for (const bursts of [0, 2, 40, 400]) {
     particles.spawnExplosionBurst(stats.centerX + Math.sin(i) * 60, stats.centerY, stats.centerZ + Math.cos(i * 1.7) * 60, 1, false);
   }
   renderFrames(1);
-  const { order, drawArgs, ring } = (renderer as unknown as { particleGpu: { order: GPUBuffer; drawArgs: GPUBuffer; ring: GPUBuffer } }).particleGpu;
-  const drawn = (await readU32(drawArgs, 16))[1]!;
+  const { order, draws, ring } = (renderer as unknown as { particleGpu: { order: GPUBuffer; draws: GPUBuffer; ring: GPUBuffer } }).particleGpu;
+  const [drawn, ...batches] = (await readU32(draws, draws.size)) as unknown as [number, ...number[]];
+  // Each batch takes up where the one before ends: full but for the last one in use
+  const shared = PARTICLE_BATCH_STARTS.every((start, k) =>
+    batches[k * 4 + 1] === Math.max(0, Math.min(drawn, PARTICLE_BATCH_STARTS[k + 1] ?? Infinity) - start));
   const entries = await readU32(order, Math.max(1, drawn) * 8);
   const slots = new Float32Array((await readU32(ring, ring.size)).buffer);
   const distances = Array.from({ length: drawn }, (_, i) => {
     const at = entries[i * 2 + 1]! * 16;
     return Math.hypot(slots[at]! - camera.eye[0]!, slots[at + 1]! - camera.eye[1]!, slots[at + 2]! - camera.eye[2]!);
   });
-  const farToNear = distances.every((d, i) => i === 0 || d <= distances[i - 1]! + 1e-3);
+  const nearToFar = distances.every((d, i) => i === 0 || d >= distances[i - 1]! - 1e-3);
   const unique = new Set(Array.from({ length: drawn }, (_, i) => entries[i * 2 + 1]!)).size === drawn;
   const alive = particles.getCounts().particles;
-  assert(farToNear && unique && drawn <= alive && (bursts === 0 || drawn > 0), `${alive} particles: ${drawn} in view, each drawn once from far to near`);
+  assert(nearToFar && unique && shared && drawn <= alive && (bursts === 0 || drawn > 0), `${alive} particles: ${drawn} in view, each drawn once from near to far`);
 }
 await check('particles');
 
+// Particles behind solid smoke are skipped: the picture must be as if they were not
+{
+  const gpu = (renderer as unknown as { particleGpu: { encodeLayer(encoder: GPUCommandEncoder, lent: { solid: GPURenderPipeline; depth: GPURenderPipeline }): number } }).particleGpu;
+  camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 22);
+  renderFrames(40);
+  particles.clear();
+  for (let i = 0; i < 300; i++) particles.spawnExplosionBurst(stats.centerX + Math.sin(i) * 12, stats.centerY, stats.centerZ + Math.cos(i * 1.7) * 12, 1, false);
+  renderFrames(14);
+  const again = async (): Promise<Uint8Array> => {
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+  const skipping = await again();
+  const encodeLayer = gpu.encodeLayer.bind(gpu);
+  // Writes the scene's depth again in place of closing it where the smoke is solid
+  gpu.encodeLayer = (encoder, lent) => encodeLayer(encoder, { ...lent, solid: lent.depth });
+  const all = await again();
+  gpu.encodeLayer = encodeLayer;
+  let apart = 0;
+  for (let i = 0; i < all.length; i++) apart += Math.abs(all[i]! - skipping[i]!);
+  apart /= all.length;
+  assert(apart > 0 && apart < 1, `skipping what solid smoke hides changes the picture by ${apart.toFixed(2)} of 255`);
+  particles.clear();
+  await check('flashes without particles');
+  camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 60);
+  renderFrames(40);
+}
+
 // Every look and way to collide, a game's own pictures, and where the terrain stops particles
-const { PARTICLE_TEXTURE_SIZE } = await import(join(web, 'src/particle_gpu.ts'));
 const gpuParticles = (renderer as unknown as { particleGpu: { ring: GPUBuffer; registerTexture(name: string, picture: Uint8Array): void } }).particleGpu;
 const picture = new Uint8Array(PARTICLE_TEXTURE_SIZE ** 2 * 4).fill(255);
 for (const name of ['one', 'two', 'three']) gpuParticles.registerTexture(name, picture); // the third needs more room

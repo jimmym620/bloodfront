@@ -13,15 +13,20 @@ const MOVE_WORKGROUP = 64;
 export const SORT_LOCAL = 256;
 const MAX_SORT_LOG2 = Math.ceil(Math.log2(GPU_MAX_PARTICLES));
 const UNIFORM_ALIGN = 256;
-const DRAW_ARGS_BYTES = 16;
+/**
+ * Particles are drawn near to far in batches, which start here in the sorted order. Between two of them
+ * the layer's depth closes where it is already solid. As in particles_compute.wgsl.
+ */
+export const PARTICLE_BATCH_STARTS = [0, 512, 1536, 4096, 12288, 36864] as const;
+/** `ParticleDraws`: how many are in view, then one draw for each batch. */
+const DRAWS_BYTES = 4 + PARTICLE_BATCH_STARTS.length * 16;
+const LAYER_DEPTH_FORMAT = 'depth32float';
 const STYLE_BYTES = PARTICLE_STYLE_FLOATS * 4;
 /** Dispatch arguments for each block size of the sort, `sortArgs` in particles_compute.wgsl. */
 const SORT_ARGS_BYTES = 120;
 /** Pictures for sprites are kept at this size, with mips down to 8. */
 export const PARTICLE_TEXTURE_SIZE = 512;
 const TEXTURE_MIPS = 7;
-/** Scene pixels to one of the particle layer, each way: `LAYER_SCALE` in tactical.wgsl. */
-const PARTICLE_LAYER_SCALE = 2;
 
 // The puff atlas, as in particles_bake.wgsl
 const PUFF_CELL = 128;
@@ -29,6 +34,14 @@ const PUFF_DEPTH = 64;
 const PUFF_COLUMNS = 4;
 const PUFF_ROWS = 2;
 const PUFF_MIPS = 5;
+
+/**
+ * Scene pixels to one of the particle layer, each way. Particles cover each other many times over, so
+ * they are drawn at half the scene's resolution, and at less on screens too sharp to show it.
+ */
+export function particleLayerScale(sceneHeight: number): number {
+  return Math.max(2, Math.round(sceneHeight / 540));
+}
 
 /** Size of the sort for `slots` ring slots: a power of two, and at least one workgroup's worth. */
 export function sortSize(slots: number): number {
@@ -92,22 +105,50 @@ export function createParticleLayerLayout(device: GPUDevice): GPUBindGroupLayout
   });
 }
 
-/** How particles blend within their layer: colour premultiplied, alpha the share of the scene they cover. */
+/**
+ * How particles blend within their layer: each under what is there already. Colour is premultiplied,
+ * alpha is the share of the scene they cover.
+ */
 export const PARTICLE_LAYER_BLEND: GPUBlendState = {
-  color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  color: { srcFactor: 'one-minus-dst-alpha', dstFactor: 'one', operation: 'add' },
+  alpha: { srcFactor: 'one-minus-dst-alpha', dstFactor: 'one', operation: 'add' },
 };
+/** The same for light that covers nothing. */
+export const PARTICLE_LAYER_ADD: GPUBlendState = {
+  color: PARTICLE_LAYER_BLEND.color,
+  alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+};
+/** What is drawn into the layer stays in front of the layer's depth. */
+export const PARTICLE_LAYER_TEST: GPUDepthStencilState = { format: LAYER_DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: 'less' };
+/** For the passes that write that depth. */
+export const PARTICLE_LAYER_DEPTH: GPUDepthStencilState = { format: LAYER_DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: 'always' };
 
-/** Vertex buffers of `particle_vs`: a quad corner, and the sorted ring slot each instance draws. */
+/** Pipelines and buffers the renderer lends for `encodeLayer`. */
+export interface ParticleLayerDraw {
+  frameGroup: GPUBindGroup;
+  /** `layer_depth_fs` */
+  depth: GPURenderPipeline;
+  /** `layer_solid_fs` */
+  solid: GPURenderPipeline;
+  /** `particle_fs` */
+  particle: GPURenderPipeline;
+  /** `vfx_fs`, for flashes on the ground under the particles */
+  flash: GPURenderPipeline;
+  /** Two triangles, as `vfx_vs` reads them. */
+  quad: GPUBuffer;
+  flashes: GPUBuffer;
+  flashCount: number;
+}
+
+/** Vertex buffer of `particle_vs`: the sorted ring slot each instance draws, as a strip of four corners. */
 export const PARTICLE_VERTEX_BUFFERS: GPUVertexBufferLayout[] = [
-  { arrayStride: 8, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
-  { arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 1, offset: 4, format: 'uint32' }] },
+  { arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 4, format: 'uint32' }] },
 ];
 
 export class ParticleGpu {
   private readonly ring: GPUBuffer;
   private readonly order: GPUBuffer;
-  private readonly drawArgs: GPUBuffer;
+  private readonly draws: GPUBuffer;
   private readonly params: GPUBuffer;
   private readonly paramsData = new ArrayBuffer(PARAMS_BYTES);
   private readonly paramsF32 = new Float32Array(this.paramsData);
@@ -127,7 +168,10 @@ export class ParticleGpu {
   /** The sort's passes by size, worked out once each. */
   private readonly stepsBySize = new Map<number, SortStep[]>();
   private layer: GPUTexture | null = null;
+  private layerDepth: GPUTexture | null = null;
   private layerGroup: GPUBindGroup | null = null;
+  /** As `sceneGroup`, with the layer's depth for the scene's. */
+  private layerSceneGroup: GPUBindGroup | null = null;
   /** Part of the layer the scene covers; the last pixel may stick out of an odd-sized one. */
   private layerView: readonly [number, number] = [1, 1];
   private slotCount = 0;
@@ -150,14 +194,14 @@ export class ParticleGpu {
     this.ring = buffer('GPU Particle Ring', GPU_MAX_PARTICLES * PARTICLE_BYTES, STORAGE | COPY_DST | COPY_SRC);
     // COPY_SRC lets `scripts/webgpu-smoke.ts` check the order and the count
     this.order = buffer('Particle Draw Order', 2 ** MAX_SORT_LOG2 * 8, STORAGE | VERTEX | COPY_DST | COPY_SRC);
-    this.drawArgs = buffer('Particle Draw Args', DRAW_ARGS_BYTES, STORAGE | INDIRECT | COPY_DST | COPY_SRC);
+    this.draws = buffer('Particle Draws', DRAWS_BYTES, STORAGE | INDIRECT | COPY_DST | COPY_SRC);
     this.params = buffer('Particle Compute UB', PARAMS_BYTES, UNIFORM | COPY_DST);
     this.styles = buffer('Particle Styles', MAX_PARTICLE_STYLES * STYLE_BYTES, STORAGE | COPY_DST);
     this.sortArgs = buffer('Particle Sort Args', SORT_ARGS_BYTES, STORAGE | INDIRECT);
     this.argsGroup = device.createBindGroup({
       label: 'Particle Args BG',
       layout: argsLayout,
-      entries: [this.drawArgs, this.sortArgs].map((b, binding) => ({ binding, resource: { buffer: b } })),
+      entries: [this.draws, this.sortArgs].map((b, binding) => ({ binding, resource: { buffer: b } })),
     });
     this.terrain = this.createTerrain(1, 1);
     this.bindGroup = this.createComputeGroup();
@@ -214,11 +258,19 @@ export class ParticleGpu {
   /** Makes the particle layer for a new scene size. */
   public resize(sceneDepth: GPUTextureView, sceneWidth: number, sceneHeight: number): void {
     this.layer?.destroy();
-    this.layerView = [sceneWidth / PARTICLE_LAYER_SCALE, sceneHeight / PARTICLE_LAYER_SCALE];
+    this.layerDepth?.destroy();
+    const scale = particleLayerScale(sceneHeight);
+    this.layerView = [sceneWidth / scale, sceneHeight / scale];
     this.layer = this.device.createTexture({
       label: 'Particle Layer',
       size: { width: Math.ceil(this.layerView[0]), height: Math.ceil(this.layerView[1]) },
       format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.layerDepth = this.device.createTexture({
+      label: 'Particle Layer Depth',
+      size: { width: this.layer.width, height: this.layer.height },
+      format: LAYER_DEPTH_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.layerGroup = this.device.createBindGroup({
@@ -227,7 +279,13 @@ export class ParticleGpu {
       entries: [{ binding: 0, resource: this.layer.createView() }],
     });
     this.sceneDepth = sceneDepth;
-    this.sceneGroup = this.createSceneGroup(sceneDepth);
+    this.createSceneGroups();
+  }
+
+  private createSceneGroups(): void {
+    if (!this.sceneDepth || !this.layerDepth) return;
+    this.sceneGroup = this.createSceneGroup(this.sceneDepth);
+    this.layerSceneGroup = this.createSceneGroup(this.layerDepth.createView());
   }
 
   private createSceneGroup(sceneDepth: GPUTextureView): GPUBindGroup {
@@ -311,7 +369,7 @@ export class ParticleGpu {
       this.device.queue.submit([encoder.finish()]);
       this.pictures.destroy();
       this.pictures = grown;
-      if (this.sceneDepth) this.sceneGroup = this.createSceneGroup(this.sceneDepth);
+      this.createSceneGroups();
     }
     const to = { texture: this.pictures, origin: [0, 0, slot] };
     if (picture instanceof Uint8Array) {
@@ -358,7 +416,7 @@ export class ParticleGpu {
     this.device.queue.writeBuffer(this.ring, at, ring.buffer, ring.byteOffset + at, count * PARTICLE_BYTES);
   }
 
-  /** Moves the particles on, and puts those in view in order from far to near. */
+  /** Moves the particles on, and puts those in view in order from near to far. */
   public encodeSimulation(encoder: GPUCommandEncoder, frustumPlanes: Float32Array, eye: ArrayLike<number>, timeSec: number): void {
     const dt = this.pendingDt;
     this.pendingDt = 0;
@@ -369,13 +427,13 @@ export class ParticleGpu {
     this.paramsU32.set([this.slotCount, 0, ...this.terrainCells], 32);
     this.paramsF32.set(this.terrainOrigin, 36);
     this.device.queue.writeBuffer(this.params, 0, this.paramsData);
-    this.device.queue.writeBuffer(this.drawArgs, 0, new Uint32Array([6, 0, 0, 0]));
 
     let steps = this.stepsBySize.get(count);
     if (!steps) {
       steps = sortSteps(count);
       this.stepsBySize.set(count, steps);
     }
+    encoder.clearBuffer(this.draws, 0, 4);
     encoder.clearBuffer(this.order, 0, count * 8);
     const pass = encoder.beginComputePass({ label: 'GPU Particle Simulation + Sort' });
     pass.setBindGroup(0, this.bindGroup);
@@ -398,26 +456,64 @@ export class ParticleGpu {
     return this.layerGroup;
   }
 
-  /** Starts the pass that draws the particles on their own. Needs `resize` first. */
-  public beginLayer(encoder: GPUCommandEncoder): GPURenderPassEncoder {
-    const pass = encoder.beginRenderPass({
-      label: 'Particle Layer Pass',
-      colorAttachments: [{ view: this.layer!.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
-    });
-    pass.setViewport(0, 0, this.layerView[0], this.layerView[1], 0, 1);
-    return pass;
-  }
+  /**
+   * Draws the particles in view, and the flashes under them, into the layer. Returns the draw calls.
+   * Needs `resize` first.
+   */
+  public encodeLayer(encoder: GPUCommandEncoder, lent: ParticleLayerDraw): number {
+    const color = this.layer!.createView();
+    const depth = this.layerDepth!.createView();
+    let drawCalls = 0;
+    const begin = (label: string, attachments: Omit<GPURenderPassDescriptor, 'label'>, sceneGroup: GPUBindGroup): GPURenderPassEncoder => {
+      const pass = encoder.beginRenderPass({ label, ...attachments });
+      pass.setViewport(0, 0, this.layerView[0], this.layerView[1], 0, 1);
+      pass.setBindGroup(0, lent.frameGroup);
+      pass.setBindGroup(1, sceneGroup);
+      return pass;
+    };
+    const writeDepth = (label: string, pipeline: GPURenderPipeline, depthLoadOp: GPULoadOp): void => {
+      const pass = begin(label, {
+        colorAttachments: [],
+        depthStencilAttachment: { view: depth, depthLoadOp, depthStoreOp: 'store', depthClearValue: 1 },
+      }, this.sceneGroup!);
+      pass.setBindGroup(2, this.layerGroup);
+      pass.setPipeline(pipeline);
+      pass.draw(3);
+      pass.end();
+      drawCalls++;
+    };
 
-  /** Draws the particles in view. The caller has set the pipeline, both bind groups and the quad. */
-  public draw(pass: GPURenderPassEncoder): void {
-    pass.setVertexBuffer(1, this.order);
-    pass.drawIndirect(this.drawArgs, 0);
+    writeDepth('Particle Layer Depth', lent.depth, 'clear');
+    const batches = Math.max(1, PARTICLE_BATCH_STARTS.filter((start) => start < this.slotCount).length);
+    for (let k = 0; k < batches; k++) {
+      if (k > 0) writeDepth('Particle Layer Solid', lent.solid, 'load');
+      const pass = begin('Particle Layer Pass', {
+        colorAttachments: [{ view: color, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: k === 0 ? 'clear' : 'load', storeOp: 'store' }],
+        depthStencilAttachment: { view: depth, depthReadOnly: true },
+      }, this.layerSceneGroup!);
+      if (this.slotCount > 0) {
+        pass.setPipeline(lent.particle);
+        pass.setVertexBuffer(0, this.order, PARTICLE_BATCH_STARTS[k]! * 8);
+        pass.drawIndirect(this.draws, 4 + k * 16);
+        drawCalls++;
+      }
+      if (k === batches - 1 && lent.flashCount > 0) {
+        pass.setPipeline(lent.flash);
+        pass.setVertexBuffer(0, lent.quad);
+        pass.setVertexBuffer(1, lent.flashes);
+        pass.draw(6, lent.flashCount);
+        drawCalls++;
+      }
+      pass.end();
+    }
+    return drawCalls;
   }
 
   public destroy(): void {
     this.layer?.destroy();
+    this.layerDepth?.destroy();
     for (const resource of [
-      this.ring, this.order, this.drawArgs, this.params, this.styles, this.sortArgs, this.terrain, this.pictures, ...this.puffs,
+      this.ring, this.order, this.draws, this.params, this.styles, this.sortArgs, this.terrain, this.pictures, ...this.puffs,
     ]) resource.destroy();
   }
 }

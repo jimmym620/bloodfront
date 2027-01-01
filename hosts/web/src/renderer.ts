@@ -59,7 +59,7 @@ import {
   type GraphicsQualityProfile,
   scaledSceneSize,
 } from './quality';
-import { PARTICLE_LAYER_BLEND, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
+import { PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode } from './shaders';
 import {
   type ChunkInfo,
@@ -866,6 +866,8 @@ function isUnderParticles(vfxKind: number): boolean {
   return vfxKind === VFX_EXPLOSION || vfxKind === VFX_SHOCK_RING;
 }
 
+type ParticlePipelines = Pick<ParticleLayerDraw, 'particle' | 'flash' | 'depth' | 'solid'>;
+
 export class WebGpuRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: GPUCanvasContext;
@@ -934,7 +936,8 @@ export class WebGpuRenderer {
   private readonly staticPropPipeline: GPURenderPipeline;
   private readonly vfxPipeline: GPURenderPipeline;
   private readonly particleLayerPipeline: GPURenderPipeline;
-  private readonly particlePipeline: GPURenderPipeline;
+  /** For drawing into the particle layer. */
+  private readonly particlePipelines: ParticlePipelines;
   private readonly overlayPipeline: GPURenderPipeline;
   private readonly orderLinePipeline: GPURenderPipeline;
   private readonly rigGizmoPipeline: GPURenderPipeline;
@@ -1164,6 +1167,9 @@ export class WebGpuRenderer {
       vfx: GPURenderPipeline;
       particleLayer: GPURenderPipeline;
       particle: GPURenderPipeline;
+      flash: GPURenderPipeline;
+      layerDepth: GPURenderPipeline;
+      layerSolid: GPURenderPipeline;
       cull: GPUComputePipeline;
       overlay: GPURenderPipeline;
       orderLine: GPURenderPipeline;
@@ -1210,7 +1216,7 @@ export class WebGpuRenderer {
     this.staticPropPipeline = pipelines.staticProp;
     this.vfxPipeline = pipelines.vfx;
     this.particleLayerPipeline = pipelines.particleLayer;
-    this.particlePipeline = pipelines.particle;
+    this.particlePipelines = { particle: pipelines.particle, flash: pipelines.flash, depth: pipelines.layerDepth, solid: pipelines.layerSolid };
     this.particleGpu = particleGpu;
     this.cullPipeline = pipelines.cull;
     this.overlayPipeline = pipelines.overlay;
@@ -1953,6 +1959,7 @@ export class WebGpuRenderer {
       ],
     });
     const vfxLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxBgl] });
+    const layerLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxBgl, particleLayerBgl] });
     const ssaoLayout = device.createPipelineLayout({ bindGroupLayouts: [ssaoBgl] });
     const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl] });
 
@@ -2069,6 +2076,16 @@ export class WebGpuRenderer {
       ],
     };
 
+    const layerDepthPipeline = (entryPoint: 'layer_depth_fs' | 'layer_solid_fs'): Promise<GPURenderPipeline> =>
+      device.createRenderPipelineAsync({
+        label: `Particle ${entryPoint}`,
+        layout: layerLayout,
+        vertex: { module: shaderModule, entryPoint: 'particle_layer_vs' },
+        fragment: { module: shaderModule, entryPoint, targets: [] },
+        primitive: { topology: 'triangle-list' },
+        depthStencil: PARTICLE_LAYER_DEPTH,
+      });
+
     const [
       shadowTerrain,
       shadowObstacle,
@@ -2088,6 +2105,9 @@ export class WebGpuRenderer {
       vfx,
       particleLayer,
       particle,
+      flash,
+      layerDepth,
+      layerSolid,
       cull,
       overlay,
       orderLine,
@@ -2221,7 +2241,7 @@ export class WebGpuRenderer {
       }),
       device.createRenderPipelineAsync({
         label: 'Particle Layer Pipeline',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxBgl, particleLayerBgl] }),
+        layout: layerLayout,
         vertex: { module: shaderModule, entryPoint: 'particle_layer_vs' },
         fragment: { module: shaderModule, entryPoint: 'particle_layer_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
         primitive: { topology: 'triangle-list' },
@@ -2231,8 +2251,19 @@ export class WebGpuRenderer {
         layout: vfxLayout,
         vertex: { module: shaderModule, entryPoint: 'particle_vs', buffers: PARTICLE_VERTEX_BUFFERS },
         fragment: { module: shaderModule, entryPoint: 'particle_fs', targets: [{ format: hdrFormat, blend: PARTICLE_LAYER_BLEND }] },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+        depthStencil: PARTICLE_LAYER_TEST,
       }),
+      device.createRenderPipelineAsync({
+        label: 'Particle Layer Flash Pipeline',
+        layout: vfxLayout,
+        vertex: { module: shaderModule, entryPoint: 'vfx_vs', buffers: vfxBuffers },
+        fragment: { module: shaderModule, entryPoint: 'vfx_fs', targets: [{ format: hdrFormat, blend: PARTICLE_LAYER_ADD }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: PARTICLE_LAYER_TEST,
+      }),
+      layerDepthPipeline('layer_depth_fs'),
+      layerDepthPipeline('layer_solid_fs'),
       device.createComputePipelineAsync({
         label: 'Unit Culling Pipeline',
         layout: cullLayout,
@@ -2337,6 +2368,9 @@ export class WebGpuRenderer {
         vfx,
         particleLayer,
         particle,
+        flash,
+        layerDepth,
+        layerSolid,
         cull,
         overlay,
         orderLine,
@@ -4039,44 +4073,42 @@ export class WebGpuRenderer {
 
     scenePass.end();
 
-    // PASS 2.5: Particles into their own half-resolution layer, from far to near
-    const drawParticles = this.particleGpu.active;
-    if (drawParticles) {
-      const layerPass = this.particleGpu.beginLayer(encoder);
-      layerPass.setPipeline(this.particlePipeline);
-      layerPass.setBindGroup(0, this.frameBindGroup);
-      layerPass.setBindGroup(1, this.particleGpu.sceneBindGroup);
-      layerPass.setVertexBuffer(0, this.vfxQuadBuffer);
-      this.particleGpu.draw(layerPass);
-      layerPass.end();
-      drawCalls++;
+    // PASS 2.5: Particles, and the simulation's flashes and shock rings under them, into their own
+    // half-resolution layer
+    const drawLayer = this.particleGpu.active || this.vfxUnderCount > 0;
+    if (drawLayer) {
+      drawCalls += this.particleGpu.encodeLayer(encoder, {
+        frameGroup: this.frameBindGroup,
+        ...this.particlePipelines,
+        quad: this.vfxQuadBuffer,
+        flashes: this.vfxInstanceBuffer,
+        flashCount: this.vfxUnderCount,
+      });
     }
 
-    // PASS 2.6: The simulation's flashes and shock rings, the particles over them, and the rest of its
-    // VFX on top: tracers and beams stay readable through smoke.
-    if (this.vfxCount > 0 || drawParticles) {
+    // PASS 2.6: That layer over the scene, and the rest of the simulation's VFX on top: tracers and
+    // beams stay readable through smoke.
+    if (this.vfxCount > 0 || drawLayer) {
       const vfxPass = encoder.beginRenderPass({
         label: 'HDR Particles & VFX Pass',
         colorAttachments: [{ view: this.hdrTexture.createView(), loadOp: 'load', storeOp: 'store' }],
       });
       vfxPass.setBindGroup(0, this.frameBindGroup);
       vfxPass.setBindGroup(1, this.particleGpu.sceneBindGroup);
-      vfxPass.setVertexBuffer(0, this.vfxQuadBuffer);
-      vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
-      const drawVfx = (first: number, count: number): void => {
-        if (count === 0) return;
-        vfxPass.setPipeline(this.vfxPipeline);
-        vfxPass.draw(6, count, 0, first);
-        drawCalls++;
-      };
-      drawVfx(0, this.vfxUnderCount);
-      if (drawParticles) {
+      if (drawLayer) {
         vfxPass.setPipeline(this.particleLayerPipeline);
         vfxPass.setBindGroup(2, this.particleGpu.layerBindGroup);
         vfxPass.draw(3);
         drawCalls++;
       }
-      drawVfx(this.vfxUnderCount, this.vfxCount - this.vfxUnderCount);
+      const overCount = this.vfxCount - this.vfxUnderCount;
+      if (overCount > 0) {
+        vfxPass.setPipeline(this.vfxPipeline);
+        vfxPass.setVertexBuffer(0, this.vfxQuadBuffer);
+        vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
+        vfxPass.draw(6, overCount, 0, this.vfxUnderCount);
+        drawCalls++;
+      }
       vfxPass.end();
     }
 

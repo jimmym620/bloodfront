@@ -1,5 +1,5 @@
 // Bloodfront GPU particles: moves them, drops the ones the camera cannot see, and sorts the rest
-// from far to near so that smoke and fire cover each other correctly.
+// from near to far: once the smoke in front is solid, what lies behind it need not be drawn.
 //
 // The host writes each new particle into the ring once (`queue.writeBuffer`); from then on
 // `particles_cs` moves it. All of this runs in its own compute pass before the HDR scene pass, which
@@ -58,21 +58,32 @@ struct ParticleStyle {
 
 struct DrawArgs {
   vertexCount: u32,
-  instanceCount: atomic<u32>,
+  instanceCount: u32,
   firstVertex: u32,
   firstInstance: u32,
 }
 
+struct ParticleDraws {
+  // Particles in view. The host sets it to 0 before every frame.
+  inView: atomic<u32>,
+  // One draw for each batch, the nearest first
+  batches: array<DrawArgs, BATCHES>,
+}
+
+// Where each batch starts in `order`: `PARTICLE_BATCH_STARTS` in particle_gpu.ts.
+const BATCHES: u32 = 6u;
+const BATCH_STARTS = array<u32, BATCHES + 1u>(0u, 512u, 1536u, 4096u, 12288u, 36864u, 0xffffffffu);
+
 @group(0) @binding(0) var<uniform> params: ParticleParams;
 @group(0) @binding(1) var<storage, read_write> particles: array<GpuParticle>;
-// What is in view, from far to near once sorted. x: sort key, 0 for an unused entry; y: ring slot.
+// What is in view, from near to far once sorted. x: sort key, 0 for an unused entry; y: ring slot.
 // The host clears it before every frame.
 @group(0) @binding(2) var<storage, read_write> order: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> styles: array<ParticleStyle>;
 @group(0) @binding(4) var terrain: texture_2d<f32>;
 // Size of the blocks a sort step works on
 @group(1) @binding(0) var<uniform> blockSize: u32;
-@group(2) @binding(0) var<storage, read_write> drawArgs: DrawArgs;
+@group(2) @binding(0) var<storage, read_write> draws: ParticleDraws;
 // Workgroups of the sort steps for blocks of LOCAL, LOCAL * 2, and so on: 3 numbers each
 @group(2) @binding(1) var<storage, read_write> sortArgs: array<u32, 30>;
 
@@ -184,22 +195,27 @@ fn advance(i: u32) -> u32 {
   if (!in_view(p.pos, reach)) {
     return NOT_DRAWN;
   }
-  // Positive floats order like their bits.
-  return max(1u, bitcast<u32>(distance(p.pos, params.eyeDt.xyz)));
+  // Positive floats order like their bits. The nearest gets the largest key.
+  return 0x7fffffffu - bitcast<u32>(distance(p.pos, params.eyeDt.xyz));
 }
 
 @compute @workgroup_size(64)
 fn particles_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
   let key = advance(gid.x);
   if (key != NOT_DRAWN) {
-    order[atomicAdd(&drawArgs.instanceCount, 1u)] = vec2<u32>(key, gid.x);
+    order[atomicAdd(&draws.inView, 1u)] = vec2<u32>(key, gid.x);
   }
 }
 
-/// Sizes the sort for what is in view: steps for larger blocks than that get no workgroups.
+/// Shares what is in view out among the batches, and sizes the sort for it: steps for larger blocks
+/// than that get no workgroups.
 @compute @workgroup_size(1)
 fn prepare_cs() {
-  let drawn = atomicLoad(&drawArgs.instanceCount);
+  let drawn = atomicLoad(&draws.inView);
+  for (var k = 0u; k < BATCHES; k++) {
+    let start = BATCH_STARTS[k];
+    draws.batches[k] = DrawArgs(4u, min(max(drawn, start), BATCH_STARTS[k + 1u]) - start, 0u, 0u);
+  }
   var count = LOCAL;
   while (count < drawn) {
     count <<= 1u;

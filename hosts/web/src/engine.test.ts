@@ -1,3 +1,5 @@
+// @ts-ignore -- as bun:test below
+import { readFileSync } from 'node:fs';
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { afterEach, describe, expect, test } from 'bun:test';
 import { AssetManager, manifestUrlForMesh } from './assets';
@@ -68,7 +70,7 @@ import {
 import { DEFAULT_PARTICLE_EFFECTS, parseParticleEffect, type ParticleEffect, type ParticleLayer } from './particle_effects';
 import { effectFromJson, effectSeconds, effectToJson } from './particle_editor';
 import { CURVE_SAMPLES, MAX_PARTICLE_STYLES, PARTICLE_STYLE_FLOATS, ParticleStyleTable, packParticleStyle, sampleCurve } from './particle_styles';
-import { SORT_LOCAL, sortSize, sortSteps } from './particle_gpu';
+import { PARTICLE_BATCH_STARTS, SORT_LOCAL, particleLayerScale, sortSize, sortSteps } from './particle_gpu';
 import {
   EMPTY_TICK_PROFILE,
   RuntimeProfiler,
@@ -417,9 +419,17 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     // Decal ring buffer wraps cleanly at MAX_DECALS
     ps.clear();
     for (let i = 0; i < MAX_DECALS + 40; i++) {
-      ps.spawnDecal(i, 0, 0, 1.5);
+      ps.spawnDecal(i * 2, 0, 0, 1.5);
     }
     expect(ps.getCounts().decals).toBe(MAX_DECALS);
+    // One on top of another renews it
+    ps.clear();
+    ps.spawnDecal(0, 0, 0, 2, 0.04, 0.03, 0.03, 0.85, 30);
+    ps.reactToSimVfx(new Float32Array(0), 0, 29);
+    ps.spawnDecal(1, 0, 0.5, 3, 0.04, 0.03, 0.03, 0.85, 30);
+    ps.spawnDecal(5, 0, 0, 2, 0.04, 0.03, 0.03, 0.85, 30);
+    ps.reactToSimVfx(new Float32Array(0), 0, 2);
+    expect(ps.getCounts().decals).toBe(2);
 
     // Particle pool caps cleanly at MAX_PARTICLES and ages out
     for (let i = 0; i < MAX_PARTICLES + 200; i++) {
@@ -690,6 +700,14 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     bad({ toString: 1 }, /toString is not a field/);
     expect(() => parseParticleEffect([{ look: 'glow' }])).toThrow(/count is missing/);
     expect(() => parseParticleEffect({})).toThrow(/must be a list/);
+  });
+
+  test('the shader splits the particles into the batches the host draws', () => {
+    const particlesCode = readFileSync(new URL('../../../engine/render/shaders/particles_compute.wgsl', import.meta.url), 'utf8');
+    const starts = /BATCH_STARTS = array<u32, BATCHES \+ 1u>\(([^)]*)\)/.exec(particlesCode)![1]!.split(', ').map((n) => parseInt(n));
+    expect(starts.slice(0, -1)).toEqual([...PARTICLE_BATCH_STARTS]);
+    expect(Number(/BATCHES: u32 = (\d+)u/.exec(particlesCode)![1])).toBe(PARTICLE_BATCH_STARTS.length);
+    expect([720, 1080, 1440, 2160].map(particleLayerScale)).toEqual([2, 2, 3, 4]);
   });
 
   test('the GPU sort puts any number of particles in order', () => {
