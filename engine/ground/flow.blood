@@ -14,48 +14,86 @@ pub struct FlowField {
 
 priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
 
-priv fn neighbour(t: Terrain, cell: u64, n: u64) -> Option<u64> {
-    let x = (cell % t.width).to_i64() + NEIGHBOURS[n].0
-    let z = (cell / t.width).to_i64() + NEIGHBOURS[n].1
-    if x < 0 || z < 0 || x >= t.width.to_i64() || z >= t.depth.to_i64() {
-        .None
-    } else {
-        .Some(z.to_u64() * t.width + x.to_u64())
-    }
-}
-
-/// Dijkstra outward from the goal cell over the 8-connected grid. Equal-cost ties resolve
-/// by cell index, so the same terrain always yields the same field.
+/// Dijkstra outward from the goal cell over the 8-connected grid. Costs are the cheapest there
+/// are, so the same terrain always yields the same field.
 /// A closed goal cell leaves the field unreachable (`Battle` snaps movement goals to
 /// `Terrain.nearest_open` before requesting a field).
+@overflow(wrap)
 pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
     let goal_cell = t.index_at(goal)
     let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
-    // The heap pops its largest key, so keys hold the inverted cost above the cell index.
-    let open: std.BinaryHeap<u64> = std.BinaryHeap.new()
-    if t.cost[goal_cell] != 0 {
-        cost[goal_cell] = 0
-        open.push((UNREACHABLE.to_u64() << 32) | goal_cell)
+    if t.cost[goal_cell] == 0 { return FlowField { goal: goal_cell, nav_version: t.nav_version, cost } }
+    // Steps are small whole numbers, so the open cells can be kept by cost in a ring of
+    // buckets, one longer than the dearest step.
+    let dearest: u8 = 1
+    for c in t.cost {
+        dearest = std.num.max(dearest, c)
     }
-    while open.pop() is .Some(key) {
-        let cell = key & 0xffff_ffff
-        let here = UNREACHABLE - (key >> 32).to_u32()
-        if here == cost[cell] {
+    let ring = 14 * dearest.to_u64() + 1
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(ring)
+    for _ in 0..ring {
+        buckets.push([])
+    }
+    cost[goal_cell] = 0
+    buckets[0].push(goal_cell)
+    let pending: u64 = 1
+    let here: u32 = 0
+    while pending > 0 {
+        let slot = here.to_u64() % ring
+        while buckets[slot].len() > 0 {
+            // No step is free, so nothing here adds to the bucket being emptied.
+            let cell = buckets[slot][buckets[slot].len() - 1]
+            buckets[slot].truncate(buckets[slot].len() - 1)
+            pending -= 1
+            // A cell found again at a lower cost was settled there; nothing enters a closed one.
+            if cost[cell] != here || t.cost[cell] == 0 { continue }
+            let x = cell % t.width
+            let z = cell / t.width
             for n in 0u64..8 {
-                if neighbour(t, cell, n) is .Some(from) {
-                    // Units travel from the neighbour into this cell.
-                    if t.step_cost(from, cell) is .Some(step) {
-                        let total = here + step
-                        if total < cost[from] {
-                            cost[from] = total
-                            open.push(((UNREACHABLE - total).to_u64() << 32) | from)
-                        }
+                // Units travel from the neighbour into this cell.
+                if t.beside(x, z, n) is .Some(from) {
+                    // Most neighbours are already as cheap as a step from here could make them,
+                    // which is quicker to see than whether the step is open.
+                    let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                    if total < cost[from.cell]
+                        && t.step_over(from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
+                    {
+                        cost[from.cell] = total
+                        buckets[total.to_u64() % ring].push(from.cell)
+                        pending += 1
                     }
                 }
             }
         }
+        here += 1
     }
     FlowField { goal: goal_cell, nav_version: t.nav_version, cost }
+}
+
+/// A neighbour of a cell, with the two cells a diagonal between them passes: `beside_from` in
+/// the neighbour's row and `beside_to` in the cell's.
+@derive(Copy)
+priv struct Beside {
+    cell: u64
+    diagonal: bool
+    beside_from: u64
+    beside_to: u64
+}
+
+/// Neighbour `n` of the cell at column `x`, row `z`, if the grid has one there.
+@overflow(wrap)
+@inline(always) fn Terrain.beside(t: Terrain, x: u64, z: u64, n: u64) -> Option<Beside> {
+    let step = NEIGHBOURS[n]
+    let nx = x.to_i64() + step.0
+    let nz = z.to_i64() + step.1
+    if nx < 0 || nz < 0 || nx >= t.width.to_i64() || nz >= t.depth.to_i64() { return .None }
+    let row = nz.to_u64() * t.width
+    .Some(Beside {
+        cell: row + nx.to_u64()
+        diagonal: step.0 != 0 && step.1 != 0
+        beside_from: row + x
+        beside_to: z * t.width + nx.to_u64()
+    })
 }
 
 pub fn FlowField.reachable(f: FlowField, t: Terrain, from: bfcore.Vec2) -> bool {
@@ -64,15 +102,19 @@ pub fn FlowField.reachable(f: FlowField, t: Terrain, from: bfcore.Vec2) -> bool 
 
 /// The neighbouring cell to walk to next from `cell`, or `.None` at the goal or where no
 /// route exists.
+@overflow(wrap)
 pub fn FlowField.next_cell(f: FlowField, t: Terrain, cell: u64) -> Option<u64> {
     if f.cost[cell] == UNREACHABLE || cell == f.goal { return .None }
     let best: Option<u64> = .None
     let best_cost = f.cost[cell]
+    let x = cell % t.width
+    let z = cell / t.width
     for n in 0u64..8 {
-        if neighbour(t, cell, n) is .Some(to) {
-            if f.cost[to] < best_cost && t.step_cost(cell, to).is_some() {
-                best = .Some(to)
-                best_cost = f.cost[to]
+        if t.beside(x, z, n) is .Some(to) {
+            // The step goes out of this cell, so the neighbour's row is the one it ends in.
+            if f.cost[to.cell] < best_cost && t.step_over(cell, to.cell, to.diagonal, to.beside_to, to.beside_from).is_some() {
+                best = .Some(to.cell)
+                best_cost = f.cost[to.cell]
             }
         }
     }

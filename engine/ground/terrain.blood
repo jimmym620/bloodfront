@@ -77,6 +77,7 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
     }
 }
 
+@overflow(wrap)
 pub fn Terrain.index(t: Terrain, ix: u64, iz: u64) -> u64 { iz * t.width + ix }
 pub fn Terrain.world_x(t: Terrain, ix: u64) -> f32 { t.origin.x + ix.to_f32() * t.cell }
 pub fn Terrain.world_z(t: Terrain, iz: u64) -> f32 { t.origin.y + iz.to_f32() * t.cell }
@@ -155,7 +156,30 @@ pub fn Terrain.nearest_open(t: Terrain, p: bfcore.Vec2) -> Option<bfcore.Vec2> {
     .None
 }
 
+/// `std.f32.lerp` bit for bit for `t` in `[0, 1]`, without the call: sightlines and footing
+/// sample the ground often enough for that to show.
+@inline(always) fn blend(a: f32, b: f32, t: f32) -> f32 {
+    // Anything no terrain has (huge, infinite, NaN) is left to `std`.
+    if !(a.abs() < 1.0e30 && b.abs() < 1.0e30 && t >= 0.0 && t <= 1.0) { return std.f32.lerp(a, b, t) }
+    let from = a.to_f64()
+    let to = b.to_f64()
+    let part = t.to_f64()
+    let r = if part == 0.0 || a.to_bits() == b.to_bits() {
+        from
+    } else if part == 1.0 {
+        to
+    } else if (from <= 0.0 && to >= 0.0) || (from >= 0.0 && to <= 0.0) {
+        part * to + (1.0 - part) * from
+    } else {
+        // Between two heights of one sign, rounding must not carry past the far one.
+        let x = from + part * (to - from)
+        if to > from { std.f64.min(x, to) } else { std.f64.max(x, to) }
+    }
+    r.to_f32()
+}
+
 /// Bilinear ground height at world `(x, z)`; positions off the field read its edge.
+@overflow(wrap)
 pub fn Terrain.height_at(t: Terrain, x: f32, z: f32) -> f32 {
     let gx = std.f32.clamp((x - t.origin.x) / t.cell, 0.0, (t.width - 1).to_f32())
     let gz = std.f32.clamp((z - t.origin.y) / t.cell, 0.0, (t.depth - 1).to_f32())
@@ -164,9 +188,9 @@ pub fn Terrain.height_at(t: Terrain, x: f32, z: f32) -> f32 {
     let fx = gx - ix.to_f32()
     let fz = gz - iz.to_f32()
     let at = iz * t.width + ix
-    let near = std.f32.lerp(t.heights[at], t.heights[at + 1], fx)
-    let far = std.f32.lerp(t.heights[at + t.width], t.heights[at + t.width + 1], fx)
-    std.f32.lerp(near, far, fz)
+    let near = blend(t.heights[at], t.heights[at + 1], fx)
+    let far = blend(t.heights[at + t.width], t.heights[at + t.width + 1], fx)
+    blend(near, far, fz)
 }
 
 /// The point on the ground under `p`.
@@ -287,14 +311,22 @@ priv fn Terrain.too_steep(t: Terrain, a: u64, b: u64) -> bool {
 /// Cost of stepping from cell `from` into neighbouring cell `to` (8-connected), or `.None`
 /// when the step is closed: `to` is shut, the climb is too steep, or a diagonal would cut
 /// the corner of a closed cell.
+@overflow(wrap)
 pub fn Terrain.step_cost(t: Terrain, from: u64, to: u64) -> Option<u32> {
-    if t.cost[to] == 0 || t.too_steep(from, to) { return .None }
     let fx = from % t.width
     let tx = to % t.width
     let diagonal = fx != tx && from / t.width != to / t.width
+    let side_a = if diagonal { (from / t.width) * t.width + tx } else { from }
+    let side_b = if diagonal { (to / t.width) * t.width + fx } else { from }
+    t.step_over(from, to, diagonal, side_a, side_b)
+}
+
+/// `step_cost` for a caller that already knows how the cells lie: a diagonal step passes
+/// between `side_a` (the row of `from`) and `side_b` (the row of `to`).
+@overflow(wrap)
+@inline(always) fn Terrain.step_over(t: Terrain, from: u64, to: u64, diagonal: bool, side_a: u64, side_b: u64) -> Option<u32> {
+    if t.cost[to] == 0 || t.too_steep(from, to) { return .None }
     if diagonal {
-        let side_a = (from / t.width) * t.width + tx
-        let side_b = (to / t.width) * t.width + fx
         if t.cost[side_a] == 0 || t.cost[side_b] == 0 || t.too_steep(from, side_a) || t.too_steep(from, side_b) {
             return .None
         }

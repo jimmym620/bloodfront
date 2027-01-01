@@ -1,0 +1,117 @@
+namespace bfqa
+
+// Benchmark battles. The definitions are the caller's; the ground and the armies are built
+// here, from a seed.
+
+/// Ticks `bench` plays a large field before it starts timing: the routes are planned and the
+/// front lines have met by then.
+pub const FIELD_WARMUP_TICKS: u64 = 60
+
+priv const FIELD_CELL: f32 = 2.0
+/// Square metres of field per unit: the armies and the open ground around them.
+priv const FIELD_ROOM: f32 = 54.0
+/// Metres between neighbouring units of an army.
+priv const SPACING: f32 = 6.0
+/// Metres between the two front lines at the start.
+priv const NO_MANS_LAND: f32 = 40.0
+/// Square metres of field per obstacle.
+priv const OBSTACLE_ROOM: f32 = 10000.0
+/// Goals each army marches on, side by side along the front.
+priv const BANDS: u64 = 16
+
+/// `b`'s definitions and tuning on `terrain`, with nothing on the field or in orbit and a fresh
+/// economy. `fog` turns Fog of War on whatever `b` has.
+pub fn bare_battle(b: bfground.Battle, move terrain: bfground.Terrain, seed: u64, fog: bool) -> bfground.Battle {
+    let config = b.config
+    config.fog_of_war = config.fog_of_war || fog
+    let empty_orbit = b.theater.clone()
+    empty_orbit.assets.clear()
+    bfground.Battle.new(b.registry.clone(), move terrain, move empty_orbit, seed, b.world.dt, config)
+}
+
+/// The archetypes that can march.
+pub fn mobile_kinds(registry: bfsim.Registry) -> Vec<u32> {
+    let kinds: Vec<u32> = []
+    for i in 0..registry.archetypes.len() {
+        if registry.archetypes[i].speed > 0.0 { kinds.push(i.to_u32()) }
+    }
+    kinds
+}
+
+/// Rolling ground `side` metres square, centred on the origin, with boxes strewn over it.
+priv fn rolling_ground(side: f32, max_climb: f32, mut rng: bfcore.Rng) -> bfground.Terrain {
+    let samples = (side / FIELD_CELL).ceil().to_u64() + 1
+    let half = (samples - 1).to_f32() * FIELD_CELL * 0.5
+    let t = bfground.Terrain.flat(samples, samples, FIELD_CELL, bfcore.Vec2 { x: 0.0 - half, y: 0.0 - half }, 0.0)
+    t.max_climb = max_climb
+    // Three swells running different ways: (metres from crest to crest, metres high).
+    let swells: [(f32, f32); 3] = [(240.0, 5.0), (110.0, 2.5), (60.0, 1.0)]
+    for swell in swells {
+        let heading = rng.range_f32(0.0, std.f32.TAU)
+        let phase = rng.range_f32(0.0, std.f32.TAU)
+        let per_metre = std.f32.TAU / swell.0
+        let kx = heading.cos() * per_metre
+        let kz = heading.sin() * per_metre
+        for iz in 0..samples {
+            let z = t.world_z(iz)
+            for ix in 0..samples {
+                let at = t.index(ix, iz)
+                t.heights[at] = t.heights[at] + swell.1 * (kx * t.world_x(ix) + kz * z + phase).sin()
+            }
+        }
+    }
+    let boxes = (4.0 * half * half / OBSTACLE_ROOM).to_u64()
+    for _ in 0..boxes {
+        let x = rng.range_f32(0.0 - half, half)
+        let z = rng.range_f32(0.0 - half, half)
+        let wide = rng.range_f32(3.0, 8.0)
+        let deep = rng.range_f32(1.0, 5.0)
+        let ground = t.height_at(x, z)
+        t.add_obstacle(bfcore.Aabb {
+            min: bfcore.Vec3 { x: x - wide, y: ground - 3.0, z: z - deep }
+            max: bfcore.Vec3 { x: x + wide, y: ground + rng.range_f32(2.5, 5.0), z: z + deep }
+        })
+    }
+    t
+}
+
+/// A big battle on open country, with the definitions and tuning of `base`: a field sized for
+/// `units` of its mobile unit types, split between its first two factions, which stand in deep
+/// lines facing each other and attack-move into the other's ground.
+pub fn large_field(base: bfground.Battle, seed: u64, units: u64, fog: bool) -> bfground.Battle {
+    let rng = bfcore.Rng.new(seed)
+    let side = std.f32.max(128.0, (units.to_f32() * FIELD_ROOM).sqrt())
+    let out = bare_battle(base, rolling_ground(side, base.terrain.max_climb, mut rng), seed, fog)
+    let kinds = mobile_kinds(out.registry)
+    if kinds.len() == 0 || out.registry.factions.len() < 2 { return out }
+    let front = side * 0.9
+    let per_side = (units + 1) / 2
+    let ranks = std.num.max(1u64, (per_side.to_f32() * SPACING / front).ceil().to_u64())
+    let files = (per_side + ranks - 1) / ranks
+    let depth = ranks.to_f32() * SPACING
+    for k in 0..units {
+        let team = k % 2
+        let place = k / 2
+        let toward = if team == 0 { 1.0 } else { -1.0 }
+        let along = ((place / ranks).to_f32() + 0.5) / files.to_f32()
+        let back = NO_MANS_LAND * 0.5 + ((place % ranks).to_f32() + 0.5) * SPACING
+        let at = bfcore.Vec2 {
+            x: 0.0 - toward * back + rng.range_f32(-1.5, 1.5)
+            y: front * (along - 0.5) + rng.range_f32(-1.5, 1.5)
+        }
+        let band = std.num.min((along * BANDS.to_f32()).to_u64(), BANDS - 1)
+        let goal = bfcore.Vec2 {
+            x: toward * (NO_MANS_LAND + depth) * 0.5
+            y: front * ((band.to_f32() + 0.5) / BANDS.to_f32() - 0.5)
+        }
+        let id = out.spawn(
+            bfsim.ArchetypeId { index: kinds[place % kinds.len()] }
+            bfsim.FactionId { index: team.to_u32() }
+            out.terrain.nearest_open(at) ?? at
+            bfcore.yaw_of(goal.sub(at))
+            bfsim.NO_SQUAD
+        )
+        out.command(0, .AttackMove { unit: id, to: goal })
+    }
+    out
+}

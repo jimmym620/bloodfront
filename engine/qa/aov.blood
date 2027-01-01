@@ -148,7 +148,7 @@ pub fn build_catalog(query: str) -> EngineCatalog {
         CatalogCommand { name: "pick", usage: "bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v] [--json]", summary: "Exact pixel pick returning entity ID, archetype, faction, world coords, cover %, exposure, depth" }
         CatalogCommand { name: "inspect", usage: "bloodfront inspect <target> [--tick T] [--seed S] --entity RAW_ID [--set k=v] [--json]", summary: "Inspect one entity's full combat, armor, order, cover, and exposure state" }
         CatalogCommand { name: "catalog", usage: "bloodfront catalog [query]", summary: "Dump structured JSON catalog of engine modules, CLI commands, tunable parameters, AOVs, and schemas" }
-        CatalogCommand { name: "bench", usage: "bloodfront bench <target> [--units 500,1000,5000] [--ticks N] [--fog]", summary: "Run mass-unit simulation scale benchmark reporting elapsed_ms, ms_per_tick, and state_hash as JSON" }
+        CatalogCommand { name: "bench", usage: "bloodfront bench <target> [--units 500,1000,5000] [--ticks N] [--field] [--fog] [--parallel]", summary: "Run mass-unit simulation scale benchmark reporting elapsed_ms, ms_per_tick, and state_hash as JSON" }
     ]
 
     let all_aovs: Vec<CatalogEntry> = [

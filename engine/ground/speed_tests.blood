@@ -1,0 +1,206 @@
+namespace bfground
+
+// Every shortcut the simulation takes for speed, against the plain method on random input.
+
+/// Bumpy ground 24 cells a side with boxes on it, some of them floating.
+priv fn rough(mut rng: bfcore.Rng) -> Terrain {
+    let t = Terrain.flat(24, 24, 2.0, bfcore.Vec2 { x: -23.0, y: -23.0 }, 0.0)
+    for i in 0..t.heights.len() {
+        // Every third sample level, so that equal neighbours come up too.
+        t.heights[i] = if i % 3 == 0 { 0.0 } else { rng.range_f32(-4.0, 4.0) }
+    }
+    for _ in 0..6 {
+        let x = rng.range_f32(-22.0, 18.0)
+        let z = rng.range_f32(-22.0, 18.0)
+        let y = rng.range_f32(-2.0, 4.0)
+        t.add_obstacle(bfcore.Aabb {
+            min: bfcore.Vec3 { x, y, z }
+            max: bfcore.Vec3 { x: x + rng.range_f32(0.5, 6.0), y: y + rng.range_f32(0.5, 4.0), z: z + rng.range_f32(0.5, 6.0) }
+        })
+    }
+    t
+}
+
+/// A point on, above or just off the field.
+priv fn anywhere(t: Terrain, mut rng: bfcore.Rng) -> bfcore.Vec3 {
+    let x = rng.range_f32(-28.0, 28.0)
+    let z = rng.range_f32(-28.0, 28.0)
+    bfcore.Vec3 { x, y: t.height_at(x, z) + rng.range_f32(-0.5, 5.0), z }
+}
+
+test "sightlines answer what walking to the first hit answers" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = rough(mut rng)
+    let seen: [u64; 3] = [0, 0, 0]
+    for _ in 0..4000 {
+        let eye = anywhere(t, mut rng)
+        let spot = anywhere(t, mut rng)
+        let target = t.on_ground(bfcore.Vec2 { x: spot.x, y: spot.z })
+        let hull = raised(target, 1.0)
+        let top = raised(target, 2.2)
+        assert t.sight_clear(eye, spot) == t.first_hit(eye, spot).is_none()
+        let plain = if t.first_hit(eye, top).is_some() {
+            Exposure.Hidden
+        } else if t.first_hit(eye, hull).is_none() {
+            Exposure.Exposed
+        } else {
+            Exposure.HullDown
+        }
+        assert t.exposure(eye, target, 1.0, 2.2) == plain
+        let which: u64 = match plain {
+            .Hidden => 0,
+            .HullDown => 1,
+            .Exposed => 2,
+        }
+        seen[which] += 1
+    }
+    assert seen[0] > 0 && seen[1] > 0 && seen[2] > 0
+}
+
+test "the ground is blended exactly as std.f32.lerp would" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = Terrain.flat(2, 2, 1.0, bfcore.Vec2 { x: 0.0, y: 0.0 }, 0.0)
+    let odd: [f32; 8] = [0.0, -0.0, 1.0, -1.0, 7.25, 1.0e38, -3.0e38, std.f32.INFINITY]
+    for i in 0..20000u64 {
+        for k in 0..4u64 {
+            t.heights[k] = if rng.next_u64() % 4 == 0 {
+                odd[rng.next_u64() % 8]
+            } else {
+                rng.range_f32(-50.0, 50.0)
+            }
+        }
+        let x = if i % 7 == 0 { (rng.next_u64() % 2).to_f32() } else { rng.next_f32() }
+        let z = if i % 11 == 0 { (rng.next_u64() % 2).to_f32() } else { rng.next_f32() }
+        let near = std.f32.lerp(t.heights[0], t.heights[1], x)
+        let far = std.f32.lerp(t.heights[2], t.heights[3], x)
+        assert t.height_at(x, z).to_bits() == std.f32.lerp(near, far, z).to_bits()
+    }
+}
+
+priv const AROUND: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+
+priv fn around(t: Terrain, cell: u64, n: u64) -> Option<u64> {
+    let x = (cell % t.width).to_i64() + AROUND[n].0
+    let z = (cell / t.width).to_i64() + AROUND[n].1
+    if x < 0 || z < 0 || x >= t.width.to_i64() || z >= t.depth.to_i64() { return .None }
+    .Some(z.to_u64() * t.width + x.to_u64())
+}
+
+/// The textbook Dijkstra, with a binary heap.
+priv fn plain_costs(t: Terrain, goal: u64) -> Vec<u32> {
+    let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
+    // The heap pops its largest key, so keys hold the inverted cost above the cell index.
+    let open: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    if t.cost[goal] != 0 {
+        cost[goal] = 0
+        open.push((UNREACHABLE.to_u64() << 32) | goal)
+    }
+    while open.pop() is .Some(key) {
+        let cell = key & 0xffff_ffff
+        let here = UNREACHABLE - (key >> 32).to_u32()
+        if here != cost[cell] { continue }
+        for n in 0u64..8 {
+            if around(t, cell, n) is .Some(from) {
+                if t.step_cost(from, cell) is .Some(step) {
+                    let total = here + step
+                    if total < cost[from] {
+                        cost[from] = total
+                        open.push(((UNREACHABLE - total).to_u64() << 32) | from)
+                    }
+                }
+            }
+        }
+    }
+    cost
+}
+
+test "flow fields hold the costs a binary heap finds, and walk the same way" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    for round in 0..40u64 {
+        let t = rough(mut rng)
+        t.max_climb = 3.0
+        // Closed, cheap and very dear cells, and on some rounds only ones.
+        for i in 0..t.cost.len() {
+            if round % 4 != 0 && rng.next_u64() % 3 == 0 { t.cost[i] = (rng.next_u64() % 256).to_u8() }
+        }
+        let goal = rng.next_u64() % t.cost.len()
+        let field = FlowField.build(t, t.cell_center(goal))
+        let plain = plain_costs(t, goal)
+        assert field.cost.len() == plain.len()
+        for cell in 0..plain.len() {
+            assert field.cost[cell] == plain[cell]
+            let best: Option<u64> = .None
+            let best_cost = plain[cell]
+            if plain[cell] != UNREACHABLE && cell != goal {
+                for n in 0u64..8 {
+                    if around(t, cell, n) is .Some(to) {
+                        if plain[to] < best_cost && t.step_cost(cell, to).is_some() {
+                            best = .Some(to)
+                            best_cost = plain[to]
+                        }
+                    }
+                }
+            }
+            assert (field.next_cell(t, cell) ?? t.cost.len()) == (best ?? t.cost.len())
+        }
+    }
+}
+
+test "obstacles ruled out by their box are never ones a segment hits" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = rough(mut rng)
+    for _ in 0..6000 {
+        let a = anywhere(t, mut rng)
+        let b = anywhere(t, mut rng)
+        // Also segments that end on or beside a face, where rounding decides.
+        if rng.next_u64() % 2 == 0 {
+            let face = t.obstacles[rng.next_u64() % t.obstacles.len()].bounds
+            b.x = face.min.x + rng.range_f32(-0.0001, 0.0001)
+            b.z = rng.range_f32(face.min.z, face.max.z)
+        }
+        let plain = t.ground_hit(a, b) ?? 2.0
+        for o in t.obstacles {
+            plain = std.f32.min(plain, o.bounds.segment_hit(a, b) ?? 2.0)
+        }
+        assert (t.first_hit(a, b) ?? 2.0) == plain
+        assert t.sight_clear(a, b) == (plain > 1.0)
+    }
+}
+
+test "the grid lists every live unit by cell, then by slot" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = rough(mut rng)
+    let world = bfsim.World.new(seed, 0.1)
+    let r = bfsim.Registry.new()
+    let skin = r.add_armor("skin", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let walker = r.add_archetype("walker", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 10.0, speed: 2.0, reverse_speed: 0.0, turn_rate: 3.0, radius: 0.5
+        hull_height: 1.0, eye_height: 1.8, size: bfcore.Vec3 { x: 1.0, y: 1.8, z: 1.0 }, sight_range: 20.0
+        armor: skin, weapon: .None
+    })
+    let side = r.add_faction("side", bfsim.FactionDef { alliance: 0 })
+    let ids: Vec<bfcore.EntityId> = []
+    for _ in 0..300 {
+        ids.push(world.spawn(r, bfsim.Spawn { archetype: walker, faction: side, pos: anywhere(t, mut rng), yaw: 0.0, squad: bfsim.NO_SQUAD }))
+    }
+    // Gaps among the slots.
+    for i in 0..ids.len() {
+        if i % 5 == 0 { let _ = world.despawn(ids[i]) }
+    }
+    let g = SpatialGrid.new(t, 8.0)
+    g.rebuild(world)
+    let at: u64 = 0
+    for cell in 0..(g.cols * g.rows) {
+        assert g.offsets[cell] == at
+        for i in 0..world.capacity() {
+            if !world.is_live_at(i) { continue }
+            let col = std.num.min(std.f32.max(0.0, ((world.pos_x[i] - g.origin.x) / g.cell_size).floor()).to_u64(), g.cols - 1)
+            let row = std.num.min(std.f32.max(0.0, ((world.pos_z[i] - g.origin.y) / g.cell_size).floor()).to_u64(), g.rows - 1)
+            if row * g.cols + col == cell {
+                assert g.entries[at] == i
+                at += 1
+            }
+        }
+    }
+    assert at == world.live_count() && g.entries.len() == at
+}

@@ -8,6 +8,12 @@ pub fn bf_create(seed: u64) -> u64 {
     bfweb.adopt_styled(build(seed), visuals(), ability_metas(), VANGUARD.index)
 }
 
+/// The large benchmark field of `bloodfront bench --field`, for scripts/bench-wasm.ts.
+@export("bf_create_field")
+pub fn bf_create_field(seed: u64, units: u32) -> u64 {
+    bfweb.adopt_styled(bfqa.large_field(build(seed), seed, units.to_u64(), false), visuals(), ability_metas(), VANGUARD.index)
+}
+
 @export("bf_destroy")
 pub fn bf_destroy(handle: u64) -> u32 { bfweb.destroy(handle) }
 
