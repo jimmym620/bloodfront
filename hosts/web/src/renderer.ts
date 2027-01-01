@@ -65,13 +65,24 @@ import {
   OBSTACLE_STRIDE_FLOATS,
   OVERLAY_LINE_FLOATS,
   RENDER_UNIT_STRIDE_FLOATS,
+  type StructureHud,
   TERRAIN_VERTEX_FLOATS,
   VFX_STRIDE_FLOATS,
   type WasmSim,
 } from './wasm';
+import {
+  BIOME_THEMES,
+  type BiomeTheme,
+  type BiomeThemeName,
+  THEME_UNIFORM_FLOATS,
+  THEME_UNIFORM_OFFSET,
+  resolveBiomeTheme,
+  writeThemeUniforms,
+} from './theme';
 import type { UnitInterpView } from './unit_interp';
 
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
+export { BIOME_THEMES, SHADER_ABI_VERSION, type BiomeTheme, type BiomeThemeName } from './theme';
 
 export type GridMode = 0 | 1 | 2;
 
@@ -206,6 +217,49 @@ interface PropBatch {
   count: number;
 }
 
+/** One registered mesh for static world props or 3D structures. */
+interface StaticPropMeshEntry {
+  mesh: GpuLodMesh;
+  bindGroup: GPUBindGroup;
+  textures: GPUTexture[];
+}
+
+/** One instanced 3D static prop, landmark, or base structure placed in the world (no unit slots). */
+export interface StaticPropInstance {
+  meshId: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw?: number;
+  sx?: number;
+  sy?: number;
+  sz?: number;
+  primary?: [number, number, number];
+  accent?: [number, number, number];
+  hpFrac?: number;
+  flags?: number;
+  emissiveBoost?: number;
+}
+
+export interface StructureMeshBinding {
+  meshId: number;
+  scale?: [number, number, number];
+  yaw?: number;
+  yOffset?: number;
+}
+
+export interface StaticPropBatch {
+  meshId: number;
+  firstInstance: number;
+  count: number;
+}
+
+export interface ObstacleBatch {
+  variant: number;
+  firstInstance: number;
+  count: number;
+}
+
 /** One slot of the ring that brings the GPU's counters back without waiting for them. */
 interface FrameReadback {
   buffer: GPUBuffer;
@@ -213,8 +267,9 @@ interface FrameReadback {
 }
 
 // FrameUniforms layout (std140):
-// 4 mat4 (64) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) = 220 floats = 880 bytes
-const UNIFORM_BUFFER_FLOATS = 220;
+// 4 mat4 (64) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) + 16 theme vec4 (64) = 284 floats = 1136 bytes
+export const STATIC_PROP_INSTANCE_FLOATS = 16;
+const UNIFORM_BUFFER_FLOATS = THEME_UNIFORM_OFFSET + THEME_UNIFORM_FLOATS;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
 const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
 const BLOOM_INTENSITY = 0.58;
@@ -242,7 +297,147 @@ const CULL_WORKGROUP_SIZE = 64; // matches `cull_cs`
 const CULL_STATS_BYTES = 8; // visible and culled units, u32 each
 const FRAME_TIMESTAMP_BYTES = 16; // start and end of the frame's GPU work, u64 each
 const FRAME_READBACK_SLOTS = 4;
-const SUN_DIR: [number, number, number] = [0.56, 0.72, 0.41];
+
+const DEFAULT_STRUCTURE_FACTION_COLORS: ReadonlyArray<{
+  primary: [number, number, number];
+  accent: [number, number, number];
+}> = [
+  { primary: [0.22, 0.56, 0.94], accent: [0.58, 0.85, 1.0] },
+  { primary: [0.92, 0.30, 0.24], accent: [1.0, 0.62, 0.42] },
+  { primary: [0.24, 0.82, 0.48], accent: [0.64, 1.0, 0.78] },
+  { primary: [0.92, 0.72, 0.22], accent: [1.0, 0.88, 0.55] },
+];
+
+/**
+ * Partitions 8-float obstacle boxes `[cx, cy, cz, sx, sy, sz, yaw, variant]` into contiguous
+ * per-variant batches so each obstacle variant can draw with its own registered mesh.
+ */
+export function partitionObstaclesByVariant(
+  data: Float32Array,
+): { data: Float32Array; batches: ObstacleBatch[] } {
+  const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
+  if (count === 0) return { data: new Float32Array(0), batches: [] };
+
+  let allDefault = true;
+  for (let i = 0; i < count; i++) {
+    const v = Math.max(0, Math.round(data[i * OBSTACLE_STRIDE_FLOATS + 7] ?? 0));
+    if (v !== 0) {
+      allDefault = false;
+      break;
+    }
+  }
+  if (allDefault) {
+    return {
+      data: data.subarray(0, count * OBSTACLE_STRIDE_FLOATS),
+      batches: [{ variant: 0, firstInstance: 0, count }],
+    };
+  }
+
+  const byVariant = new Map<number, number[]>();
+  for (let i = 0; i < count; i++) {
+    const v = Math.max(0, Math.round(data[i * OBSTACLE_STRIDE_FLOATS + 7] ?? 0));
+    const list = byVariant.get(v) ?? [];
+    list.push(i);
+    byVariant.set(v, list);
+  }
+  const sorted = new Float32Array(count * OBSTACLE_STRIDE_FLOATS);
+  const batches: ObstacleBatch[] = [];
+  let cursor = 0;
+  for (const [variant, indices] of byVariant) {
+    const firstInstance = cursor;
+    for (const idx of indices) {
+      const src = idx * OBSTACLE_STRIDE_FLOATS;
+      sorted.set(data.subarray(src, src + OBSTACLE_STRIDE_FLOATS), cursor * OBSTACLE_STRIDE_FLOATS);
+      cursor++;
+    }
+    batches.push({ variant, firstInstance, count: indices.length });
+  }
+  return { data: sorted, batches };
+}
+
+/** Groups static world props by `meshId` and packs them into 64-byte GPU instances. */
+export function packStaticPropInstances(
+  props: readonly StaticPropInstance[],
+): { data: Float32Array; batches: StaticPropBatch[] } {
+  if (props.length === 0) return { data: new Float32Array(0), batches: [] };
+
+  const byMesh = new Map<number, StaticPropInstance[]>();
+  for (const prop of props) {
+    const list = byMesh.get(prop.meshId) ?? [];
+    list.push(prop);
+    byMesh.set(prop.meshId, list);
+  }
+
+  const data = new Float32Array(props.length * STATIC_PROP_INSTANCE_FLOATS);
+  const batches: StaticPropBatch[] = [];
+  let cursor = 0;
+  for (const [meshId, list] of byMesh) {
+    const firstInstance = cursor;
+    for (const p of list) {
+      const o = cursor * STATIC_PROP_INSTANCE_FLOATS;
+      const primary = p.primary ?? [1, 1, 1];
+      const accent = p.accent ?? primary;
+      data[o] = p.x;
+      data[o + 1] = p.y;
+      data[o + 2] = p.z;
+      data[o + 3] = p.yaw ?? 0;
+      data[o + 4] = p.sx ?? 1;
+      data[o + 5] = p.sy ?? 1;
+      data[o + 6] = p.sz ?? 1;
+      data[o + 7] = p.hpFrac ?? 1;
+      data[o + 8] = primary[0];
+      data[o + 9] = primary[1];
+      data[o + 10] = primary[2];
+      data[o + 11] = p.flags ?? 0;
+      data[o + 12] = accent[0];
+      data[o + 13] = accent[1];
+      data[o + 14] = accent[2];
+      data[o + 15] = p.emissiveBoost ?? 0;
+      cursor++;
+    }
+    batches.push({ meshId, firstInstance, count: list.length });
+  }
+  return { data, batches };
+}
+
+/** Converts live RTS structures from `HudSnapshot.rts.structures` into 3D static prop instances. */
+export function structuresToStaticProps(
+  structures: readonly StructureHud[],
+  meshMap: Readonly<Record<number, StructureMeshBinding>>,
+  originX: number,
+  originZ: number,
+  fieldWidthWorld: number,
+  fieldDepthWorld: number,
+  sampleHeight: (x: number, z: number) => number,
+  factionPalette = DEFAULT_STRUCTURE_FACTION_COLORS,
+): StaticPropInstance[] {
+  const out: StaticPropInstance[] = [];
+  for (const s of structures) {
+    const binding = meshMap[s.def];
+    if (!binding) continue;
+    const x = originX + s.nx * fieldWidthWorld;
+    const z = originZ + s.nz * fieldDepthWorld;
+    const y = sampleHeight(x, z) + (binding.yOffset ?? 0);
+    const scale = binding.scale ?? [1, 1, 1];
+    const buildProgress = s.build_total > 0 ? Math.max(0.2, 1 - s.build_remaining / s.build_total) : 1;
+    const hpFrac = s.max_health > 0 ? Math.max(0, Math.min(1, s.health / s.max_health)) : 1;
+    const palette = factionPalette[s.faction % factionPalette.length] ?? DEFAULT_STRUCTURE_FACTION_COLORS[0]!;
+    out.push({
+      meshId: binding.meshId,
+      x,
+      y,
+      z,
+      yaw: binding.yaw ?? 0,
+      sx: scale[0],
+      sy: scale[1] * buildProgress,
+      sz: scale[2],
+      primary: palette.primary,
+      accent: palette.accent,
+      hpFrac,
+    });
+  }
+  return out;
+}
 
 function buildChunkIndices(widthSamples: number, depthSamples: number): Uint32Array {
   const qx = widthSamples - 1;
@@ -355,7 +550,7 @@ function writeTexelSnappedLightViewProj(
   centerY: number,
   centerZ: number,
   radius: number,
-  sunDir: [number, number, number],
+  sunDir: readonly [number, number, number],
   shadowTileSize: number,
 ): void {
   const sLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
@@ -687,6 +882,7 @@ export class WebGpuRenderer {
   private readonly shadowUnitPipeline: GPURenderPipeline;
   private readonly shadowSkinnedUnitPipeline: GPURenderPipeline;
   private readonly shadowPropPipeline: GPURenderPipeline;
+  private readonly shadowStaticPropPipeline: GPURenderPipeline;
 
   // Main HDR scene pipelines
   private readonly skyboxPipeline: GPURenderPipeline;
@@ -696,7 +892,9 @@ export class WebGpuRenderer {
   private readonly skinnedUnitPipeline: GPURenderPipeline;
   private readonly obstaclePipeline: GPURenderPipeline;
   private readonly propPipelines: Readonly<Record<PropKind, GPURenderPipeline>>;
+  private readonly staticPropPipeline: GPURenderPipeline;
   private readonly vfxPipeline: GPURenderPipeline;
+  private readonly gpuSmokePipeline: GPURenderPipeline;
   private readonly gpuParticlePipeline: GPURenderPipeline;
   private readonly particleComputePipeline: GPUComputePipeline;
   private readonly overlayPipeline: GPURenderPipeline;
@@ -739,6 +937,8 @@ export class WebGpuRenderer {
 
   private readonly meshes = new Map<number, UnitMeshEntry>();
   private readonly fortificationMesh: GpuLodMesh;
+  private readonly obstacleMeshes = new Map<number, GpuLodMesh>();
+  private readonly staticPropMeshes = new Map<number, StaticPropMeshEntry>();
   private readonly vfxQuadBuffer: GPUBuffer;
 
   // Units, culled and sorted into LOD buckets on the GPU. The buffers grow with the battle.
@@ -770,6 +970,19 @@ export class WebGpuRenderer {
   private obstacleCap = 32;
   private obstacleCount = 0;
   private obstacleBoxes = new Float32Array(0);
+  private obstacleBatches: ObstacleBatch[] = [];
+
+  // First-class 3D static world props & RTS structure meshes (drawn via static_prop_vs + unit_fs)
+  private staticPropInstanceBuffer: GPUBuffer | null = null;
+  private staticPropBatches: StaticPropBatch[] = [];
+  private landmarkProps: StaticPropInstance[] = [];
+  private structureProps: StaticPropInstance[] = [];
+  private structureMeshMap: Readonly<Record<number, StructureMeshBinding>> = {};
+
+  // Data-driven biome & atmosphere theme
+  private theme: BiomeTheme = BIOME_THEMES.temperate;
+  private bouldersEnabled = BIOME_THEMES.temperate.bouldersEnabled;
+  private foliageEnabled = BIOME_THEMES.temperate.foliageEnabled;
 
   // Environment props. `scatteredProps` are as first placed; the batches hold them fitted to the
   // current ground and obstacles.
@@ -887,6 +1100,7 @@ export class WebGpuRenderer {
       shadowUnit: GPURenderPipeline;
       shadowSkinnedUnit: GPURenderPipeline;
       shadowProp: GPURenderPipeline;
+      shadowStaticProp: GPURenderPipeline;
       skybox: GPURenderPipeline;
       terrain: GPURenderPipeline;
       decal: GPURenderPipeline;
@@ -895,7 +1109,9 @@ export class WebGpuRenderer {
       obstacle: GPURenderPipeline;
       boulder: GPURenderPipeline;
       foliage: GPURenderPipeline;
+      staticProp: GPURenderPipeline;
       vfx: GPURenderPipeline;
+      gpuSmoke: GPURenderPipeline;
       gpuParticle: GPURenderPipeline;
       particleCompute: GPUComputePipeline;
       cull: GPUComputePipeline;
@@ -933,6 +1149,7 @@ export class WebGpuRenderer {
     this.shadowUnitPipeline = pipelines.shadowUnit;
     this.shadowSkinnedUnitPipeline = pipelines.shadowSkinnedUnit;
     this.shadowPropPipeline = pipelines.shadowProp;
+    this.shadowStaticPropPipeline = pipelines.shadowStaticProp;
     this.skyboxPipeline = pipelines.skybox;
     this.terrainPipeline = pipelines.terrain;
     this.decalPipeline = pipelines.decal;
@@ -940,7 +1157,9 @@ export class WebGpuRenderer {
     this.skinnedUnitPipeline = pipelines.skinnedUnit;
     this.obstaclePipeline = pipelines.obstacle;
     this.propPipelines = { boulder: pipelines.boulder, foliage: pipelines.foliage };
+    this.staticPropPipeline = pipelines.staticProp;
     this.vfxPipeline = pipelines.vfx;
+    this.gpuSmokePipeline = pipelines.gpuSmoke;
     this.gpuParticlePipeline = pipelines.gpuParticle;
     this.particleComputePipeline = pipelines.particleCompute;
     this.cullPipeline = pipelines.cull;
@@ -1070,13 +1289,13 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      0, 4, 0, SHADOW_NEAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
+      0, 4, 0, SHADOW_NEAR_RADIUS, this.theme.sunDir, this.profile.shadowTileSize,
     );
     writeTexelSnappedLightViewProj(
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      0, 4, 0, SHADOW_FAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
+      0, 4, 0, SHADOW_FAR_RADIUS, this.theme.sunDir, this.profile.shadowTileSize,
     );
     this.resize();
   }
@@ -1674,6 +1893,7 @@ export class WebGpuRenderer {
     const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl, unitBgl] });
     const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
     const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
+    const staticPropLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
     const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, emptyBgl, unitBgl] });
     const skinnedUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, skinBgl, unitBgl] });
     const particleComputeLayout = device.createPipelineLayout({
@@ -1712,6 +1932,10 @@ export class WebGpuRenderer {
     const alphaBlend: GPUBlendState = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
+    const smokeBlend: GPUBlendState = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: coverOpaque,
     };
     const overlayBlend: GPUBlendState = {
       color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
@@ -1762,6 +1986,7 @@ export class WebGpuRenderer {
       attributes: [
         { shaderLocation: 4, offset: 0, format: 'float32x3' },
         { shaderLocation: 5, offset: 12, format: 'float32x3' },
+        { shaderLocation: 6, offset: 24, format: 'float32' },
       ],
     };
     const propInstVb: GPUVertexBufferLayout = {
@@ -1770,6 +1995,16 @@ export class WebGpuRenderer {
       attributes: [
         { shaderLocation: 4, offset: 0, format: 'float32x4' },
         { shaderLocation: 5, offset: 16, format: 'float32x4' },
+      ],
+    };
+    const staticPropInstVb: GPUVertexBufferLayout = {
+      arrayStride: STATIC_PROP_INSTANCE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 4, offset: 0, format: 'float32x4' },
+        { shaderLocation: 5, offset: 16, format: 'float32x4' },
+        { shaderLocation: 6, offset: 32, format: 'float32x4' },
+        { shaderLocation: 7, offset: 48, format: 'float32x4' },
       ],
     };
     const vfxBuffers: GPUVertexBufferLayout[] = [
@@ -1815,6 +2050,7 @@ export class WebGpuRenderer {
       shadowUnit,
       shadowSkinnedUnit,
       shadowProp,
+      shadowStaticProp,
       skybox,
       terrain,
       decal,
@@ -1823,7 +2059,9 @@ export class WebGpuRenderer {
       obstacle,
       boulder,
       foliage,
+      staticProp,
       vfx,
+      gpuSmoke,
       gpuParticle,
       particleCompute,
       cull,
@@ -1867,6 +2105,13 @@ export class WebGpuRenderer {
         label: 'Shadow Prop Pipeline',
         layout: shadowLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_prop_vs', buffers: [unitMeshVbLayout, propInstVb] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Shadow Static Prop Pipeline',
+        layout: shadowLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_static_prop_vs', buffers: [unitMeshVbLayout, staticPropInstVb] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
       }),
@@ -1935,10 +2180,25 @@ export class WebGpuRenderer {
         depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
+        label: 'Static World Prop & 3D Structure Pipeline',
+        layout: staticPropLayout,
+        vertex: { module: shaderModule, entryPoint: 'static_prop_vs', buffers: [unitMeshVbLayout, staticPropInstVb] },
+        fragment: { module: shaderModule, entryPoint: 'unit_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
         label: 'HDR VFX Pipeline',
         layout: vfxLayout,
         vertex: { module: shaderModule, entryPoint: 'vfx_vs', buffers: vfxBuffers },
         fragment: { module: shaderModule, entryPoint: 'vfx_fs', targets: [{ format: hdrFormat, blend: additiveBlend }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Alpha-Blended GPU Smoke Pipeline',
+        layout: vfxLayout,
+        vertex: { module: shaderModule, entryPoint: 'gpu_smoke_vs', buffers: gpuParticleBuffers },
+        fragment: { module: shaderModule, entryPoint: 'smoke_fs', targets: [{ format: hdrFormat, blend: smokeBlend }] },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
       }),
       device.createRenderPipelineAsync({
@@ -2036,6 +2296,7 @@ export class WebGpuRenderer {
         shadowUnit,
         shadowSkinnedUnit,
         shadowProp,
+        shadowStaticProp,
         skybox,
         terrain,
         decal,
@@ -2044,7 +2305,9 @@ export class WebGpuRenderer {
         obstacle,
         boulder,
         foliage,
+        staticProp,
         vfx,
+        gpuSmoke,
         gpuParticle,
         particleCompute,
         cull,
@@ -2269,6 +2532,208 @@ export class WebGpuRenderer {
   }
 
   /**
+   * Switches the active biome/atmosphere/lighting theme without forking WGSL shaders.
+   * Accepts a built-in biome name (`'temperate' | 'arid' | 'arctic' | 'ash'`) or partial overrides.
+   */
+  public setTheme(
+    theme: BiomeThemeName | Partial<BiomeTheme>,
+    options?: { applyDefaults?: boolean },
+  ): BiomeTheme {
+    const resolved = resolveBiomeTheme(theme, 'temperate');
+    this.theme = resolved;
+    this.bouldersEnabled = resolved.bouldersEnabled;
+    this.foliageEnabled = resolved.foliageEnabled;
+    if (options?.applyDefaults) {
+      this.gridMode = resolved.defaultGridMode;
+    }
+    this.setWaterEnabled(resolved.waterEnabled, resolved.waterLevel);
+    if (resolved.fogStart !== undefined) this.fogStart = resolved.fogStart;
+    if (resolved.fogEnd !== undefined) this.fogEnd = resolved.fogEnd;
+    return resolved;
+  }
+
+  /** Returns the currently active biome theme configuration. */
+  public getTheme(): Readonly<BiomeTheme> {
+    return this.theme;
+  }
+
+  /**
+   * Registers a custom 3D mesh for obstacle `variant` (slot 7 in obstacle instance floats).
+   * Variant 0 overrides the default armored casemate bunker; variants 1+ allow mixed mesas, walls,
+   * trenches, or ruins on the same battlefield.
+   */
+  public registerObstacleMesh(variant: number, geometry: UnitMeshGeometry): void {
+    const key = Math.max(0, Math.round(variant));
+    const prev = this.obstacleMeshes.get(key);
+    if (prev) {
+      prev.vertexBuffer.destroy();
+      prev.indexBuffer.destroy();
+    }
+    this.obstacleMeshes.set(key, this.uploadLodMesh(`Obstacle Variant ${key}`, geometry));
+  }
+
+  /** Registers a procedural mesh for first-class 3D static world props & base structures. */
+  public registerStaticPropMesh(
+    meshId: number,
+    geometry: UnitMeshGeometry,
+    customTex: GPUTexture | null = null,
+  ): void {
+    const prev = this.staticPropMeshes.get(meshId);
+    if (prev) {
+      prev.mesh.vertexBuffer.destroy();
+      prev.mesh.indexBuffer.destroy();
+      for (const tex of prev.textures) tex.destroy();
+    }
+    const mesh = this.uploadLodMesh(`Static Prop ${meshId}`, geometry);
+    const bindGroup = customTex
+      ? this.createUnitMatBindGroup(
+          customTex,
+          this.defaultNormalTexture,
+          this.defaultMrTexture,
+          this.defaultEmissiveTexture,
+        )
+      : this.defaultUnitMatBindGroup;
+    this.staticPropMeshes.set(meshId, {
+      mesh,
+      bindGroup,
+      textures: customTex ? [customTex] : [],
+    });
+  }
+
+  /** Registers a single- or multi-material glTF 2.0 PBR asset as a static world prop or structure mesh. */
+  public async registerStaticPropPbrAsset(meshId: number, asset: PbrMeshAsset): Promise<void> {
+    const prev = this.staticPropMeshes.get(meshId);
+    if (prev) {
+      prev.mesh.vertexBuffer.destroy();
+      prev.mesh.indexBuffer.destroy();
+      for (const tex of prev.textures) tex.destroy();
+    }
+    const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
+    const mesh = this.uploadLodMesh(`Static Prop PBR ${meshId}`, baseGeom);
+    const textures: TextureCache = new Map();
+    if (asset.submeshes && asset.submeshes.length > 1) {
+      const materials = await Promise.all(
+        asset.submeshes.map(({ material, materialIndex }) => this.uploadUnitMaterial(material, materialIndex, textures)),
+      );
+      const draws = matchSubmeshes(asset, materials.map((m) => m.materialIndex));
+      if (draws) {
+        mesh.submeshes = draws.map(({ material, ...range }) => ({ ...range, bindGroup: materials[material]!.bindGroup }));
+      }
+      this.staticPropMeshes.set(meshId, {
+        mesh,
+        bindGroup: materials[0]?.bindGroup ?? this.defaultUnitMatBindGroup,
+        textures: Array.from(new Set(materials.flatMap((m) => m.textures))),
+      });
+      return;
+    }
+    const [albedoTex, normalTex, mrTex, emissiveTex] = await this.loadMaterialTextures(asset.material, textures);
+    const owned = [albedoTex, normalTex, mrTex, emissiveTex].filter((t): t is GPUTexture => t !== null);
+    const bindGroup = owned.length > 0
+      ? this.createUnitMatBindGroup(
+          albedoTex ?? this.whiteTexture,
+          normalTex ?? this.defaultNormalTexture,
+          mrTex ?? this.defaultMrTexture,
+          emissiveTex ?? this.defaultEmissiveTexture,
+        )
+      : this.defaultUnitMatBindGroup;
+    this.staticPropMeshes.set(meshId, { mesh, bindGroup, textures: owned });
+  }
+
+  /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
+  public setStaticProps(props: readonly StaticPropInstance[]): void {
+    this.landmarkProps = props.slice();
+    this.uploadCombinedStaticProps();
+  }
+
+  /** Binds `StructureDefId` indices to registered static prop mesh IDs for 3D RTS buildings. */
+  public setStructureMeshMap(map: Readonly<Record<number, StructureMeshBinding>>): void {
+    this.structureMeshMap = { ...map };
+  }
+
+  /** Syncs 3D structure meshes from `HudSnapshot.rts.structures` without touching static landmarks. */
+  public syncStructuresFromHud(
+    structures: readonly StructureHud[],
+    sampleHeight: (x: number, z: number) => number,
+    factionPalette?: ReadonlyArray<{ primary: [number, number, number]; accent: [number, number, number] }>,
+  ): void {
+    this.structureProps = structuresToStaticProps(
+      structures,
+      this.structureMeshMap,
+      this.originX,
+      this.originZ,
+      this.fieldWidthWorld,
+      this.fieldDepthWorld,
+      sampleHeight,
+      factionPalette,
+    );
+    this.uploadCombinedStaticProps();
+  }
+
+  private uploadCombinedStaticProps(): void {
+    const combined = this.structureProps.length > 0
+      ? [...this.landmarkProps, ...this.structureProps]
+      : this.landmarkProps;
+    const packed = packStaticPropInstances(combined);
+    this.staticPropBatches = packed.batches;
+    if (packed.data.length === 0) return;
+    const bytes = packed.data.byteLength;
+    if (!this.staticPropInstanceBuffer || this.staticPropInstanceBuffer.size < bytes) {
+      this.staticPropInstanceBuffer?.destroy();
+      this.staticPropInstanceBuffer = this.device.createBuffer({
+        label: 'Static Prop Instance Buffer',
+        size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 16),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.staticPropInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
+  }
+
+  private drawObstacles(pass: GPURenderPassEncoder, isShadow: boolean): number {
+    if (this.obstacleCount === 0 || this.obstacleBatches.length === 0) return 0;
+    pass.setPipeline(isShadow ? this.shadowObstaclePipeline : this.obstaclePipeline);
+    if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
+    let calls = 0;
+    for (const batch of this.obstacleBatches) {
+      if (batch.count <= 0) continue;
+      const mesh = this.obstacleMeshes.get(batch.variant) ?? this.fortificationMesh;
+      pass.setVertexBuffer(0, mesh.vertexBuffer);
+      pass.setVertexBuffer(1, this.obstacleInstanceBuffer, batch.firstInstance * OBSTACLE_STRIDE_FLOATS * 4);
+      pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
+      pass.drawIndexed(mesh.indexCount, batch.count);
+      calls++;
+    }
+    return calls;
+  }
+
+  private drawStaticProps(pass: GPURenderPassEncoder, isShadow: boolean): number {
+    if (!this.staticPropInstanceBuffer || this.staticPropBatches.length === 0) return 0;
+    pass.setPipeline(isShadow ? this.shadowStaticPropPipeline : this.staticPropPipeline);
+    if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
+    let calls = 0;
+    for (const batch of this.staticPropBatches) {
+      if (batch.count <= 0) continue;
+      const entry = this.staticPropMeshes.get(batch.meshId);
+      if (!entry) continue;
+      const { mesh } = entry;
+      pass.setVertexBuffer(0, mesh.vertexBuffer);
+      pass.setVertexBuffer(1, this.staticPropInstanceBuffer, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
+      pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
+      if (!isShadow && mesh.submeshes && mesh.submeshes.length > 0) {
+        for (const sub of mesh.submeshes) {
+          pass.setBindGroup(1, sub.bindGroup);
+          pass.drawIndexed(sub.indexCount, batch.count, sub.firstIndex);
+          calls++;
+        }
+      } else {
+        if (!isShadow) pass.setBindGroup(1, entry.bindGroup);
+        pass.drawIndexed(mesh.indexCount, batch.count);
+        calls++;
+      }
+    }
+    return calls;
+  }
+
+  /**
    * Replaces the scattered props with the caller's own, `[x, y, z, yaw, sx, sy, sz, colorTint]` each.
    * They stay exactly where they are put until the next `initTerrainChunks`, which scatters again. The
    * graphics presets draw a share from the start of each list, so put the important ones first.
@@ -2318,6 +2783,8 @@ export class WebGpuRenderer {
 
   /** Draws the preset's share of one kind of prop. Returns the draw calls made. */
   private drawProps(pass: GPURenderPassEncoder, kind: PropKind, pipeline: GPURenderPipeline): number {
+    if (kind === 'boulder' && !this.bouldersEnabled) return 0;
+    if (kind === 'foliage' && !this.foliageEnabled) return 0;
     const { mesh, instanceBuffer, count } = this.propBatches[kind];
     const density = kind === 'boulder' ? this.profile.boulderDensity : this.profile.foliageDensity;
     const drawn = Math.round(count * density);
@@ -2434,8 +2901,8 @@ export class WebGpuRenderer {
     this.minHeight = minH;
     this.maxHeight = maxH;
     const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
-    this.fogStart = Math.max(maxSpan * 1.1, 140);
-    this.fogEnd = Math.max(maxSpan * 3.0, 380);
+    this.fogStart = this.theme.fogStart ?? Math.max(maxSpan * 1.1, 140);
+    this.fogEnd = this.theme.fogEnd ?? Math.max(maxSpan * 3.0, 380);
 
     const centerX = this.originX + this.fieldWidthWorld * 0.5;
     const centerY = (minH + maxH) * 0.5;
@@ -2444,13 +2911,13 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      centerX, centerY, centerZ, SHADOW_NEAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
+      centerX, centerY, centerZ, SHADOW_NEAR_RADIUS, this.theme.sunDir, this.profile.shadowTileSize,
     );
     writeTexelSnappedLightViewProj(
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      centerX, centerY, centerZ, Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65), SUN_DIR, this.profile.shadowTileSize,
+      centerX, centerY, centerZ, Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65), this.theme.sunDir, this.profile.shadowTileSize,
     );
 
     if (this.losWidth !== sim.gridWidth || this.losHeight !== sim.gridDepth) {
@@ -2604,6 +3071,8 @@ export class WebGpuRenderer {
     if (this.propField) this.propField.obstacles = this.obstacleBoxes;
     this.propsDirty = true;
     this.propsRefreshImmediate = true;
+    const partitioned = partitionObstaclesByVariant(this.obstacleBoxes);
+    this.obstacleBatches = partitioned.batches;
     if (count <= 0) return;
     if (count > this.obstacleCap) {
       this.obstacleCap = Math.max(count * 2, 32);
@@ -2617,8 +3086,8 @@ export class WebGpuRenderer {
     this.device.queue.writeBuffer(
       this.obstacleInstanceBuffer,
       0,
-      data.buffer,
-      data.byteOffset,
+      partitioned.data.buffer,
+      partitioned.data.byteOffset,
       count * OBSTACLE_STRIDE_FLOATS * 4,
     );
   }
@@ -2987,7 +3456,7 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
+      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, this.theme.sunDir, this.profile.shadowTileSize,
     );
 
     // Cascade 1 (Far): texel-snapped 145m radius covering the full battlefield
@@ -2997,7 +3466,7 @@ export class WebGpuRenderer {
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      fieldCenterX, midY, fieldCenterZ, farRadius, SUN_DIR, this.profile.shadowTileSize,
+      fieldCenterX, midY, fieldCenterZ, farRadius, this.theme.sunDir, this.profile.shadowTileSize,
     );
   }
 
@@ -3013,14 +3482,8 @@ export class WebGpuRenderer {
         calls++;
       }
     }
-    if (this.obstacleCount > 0) {
-      shadowPass.setPipeline(this.shadowObstaclePipeline);
-      shadowPass.setVertexBuffer(0, this.fortificationMesh.vertexBuffer);
-      shadowPass.setVertexBuffer(1, this.obstacleInstanceBuffer);
-      shadowPass.setIndexBuffer(this.fortificationMesh.indexBuffer, 'uint32');
-      shadowPass.drawIndexed(this.fortificationMesh.indexCount, this.obstacleCount);
-      calls++;
-    }
+    calls += this.drawObstacles(shadowPass, true);
+    calls += this.drawStaticProps(shadowPass, true);
     calls += this.drawProps(shadowPass, 'boulder', this.shadowPropPipeline);
     return calls + this.drawUnits(shadowPass, cascade);
   }
@@ -3168,9 +3631,9 @@ export class WebGpuRenderer {
     u[66] = this.lastCameraEye[2]!;
     u[67] = 1.0;
 
-    u[68] = SUN_DIR[0];
-    u[69] = SUN_DIR[1];
-    u[70] = SUN_DIR[2];
+    u[68] = this.theme.sunDir[0];
+    u[69] = this.theme.sunDir[1];
+    u[70] = this.theme.sunDir[2];
     u[71] = this.profile.softShadows ? 1.0 : 0.0;
 
     u[72] = this.gridMode;
@@ -3200,6 +3663,7 @@ export class WebGpuRenderer {
 
     u.set(this.pointLightsPosRad, 92);
     u.set(this.pointLightsColInt, 156);
+    writeThemeUniforms(this.theme, u, THEME_UNIFORM_OFFSET);
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
 
@@ -3272,13 +3736,14 @@ export class WebGpuRenderer {
     }
     this.particlePendingDt = 0;
 
-    // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + Props + LOD Units + Overlays)
+    // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + Static Props + Env Props + LOD Units + Overlays)
+    const [clearR, clearG, clearB] = this.theme.fogColor;
     const scenePass = encoder.beginRenderPass({
       label: 'HDR Tactical 3D Pass',
       colorAttachments: [
         {
           view: this.hdrTexture.createView(),
-          clearValue: { r: 0.022, g: 0.042, b: 0.068, a: 1.0 },
+          clearValue: { r: clearR, g: clearG, b: clearB, a: 1.0 },
           loadOp: 'clear',
           storeOp: 'store',
         },
@@ -3322,15 +3787,8 @@ export class WebGpuRenderer {
       drawCalls++;
     }
 
-    if (this.obstacleCount > 0) {
-      scenePass.setPipeline(this.obstaclePipeline);
-      scenePass.setBindGroup(0, this.frameBindGroup);
-      scenePass.setVertexBuffer(0, this.fortificationMesh.vertexBuffer);
-      scenePass.setVertexBuffer(1, this.obstacleInstanceBuffer);
-      scenePass.setIndexBuffer(this.fortificationMesh.indexBuffer, 'uint32');
-      scenePass.drawIndexed(this.fortificationMesh.indexCount, this.obstacleCount);
-      drawCalls++;
-    }
+    drawCalls += this.drawObstacles(scenePass, false);
+    drawCalls += this.drawStaticProps(scenePass, false);
 
     scenePass.setBindGroup(0, this.frameBindGroup);
     drawCalls += this.drawProps(scenePass, 'boulder', this.propPipelines.boulder);
@@ -3356,7 +3814,7 @@ export class WebGpuRenderer {
 
     scenePass.end();
 
-    // PASS 2.5: Soft VFX and particles. They read the scene's depth, so this pass must not attach it.
+    // PASS 2.5: Soft VFX and particles. Alpha-blended dark smoke draws first so additive fire/lasers shine over it.
     if (this.vfxCount > 0 || this.particleSlotCount > 0) {
       const vfxPass = encoder.beginRenderPass({
         label: 'HDR Soft VFX & Compute Particles Pass',
@@ -3365,6 +3823,12 @@ export class WebGpuRenderer {
       vfxPass.setBindGroup(0, this.frameBindGroup);
       vfxPass.setBindGroup(1, this.vfxDepthBindGroup);
       vfxPass.setVertexBuffer(0, this.vfxQuadBuffer);
+      if (this.particleSlotCount > 0) {
+        vfxPass.setPipeline(this.gpuSmokePipeline);
+        vfxPass.setVertexBuffer(1, this.gpuParticleBuffer);
+        vfxPass.draw(6, this.particleSlotCount);
+        drawCalls++;
+      }
       if (this.vfxCount > 0) {
         vfxPass.setPipeline(this.vfxPipeline);
         vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
@@ -3468,10 +3932,21 @@ export class WebGpuRenderer {
     for (const entry of this.meshes.values()) {
       this.destroyMeshEntry(entry);
     }
-    for (const mesh of [this.fortificationMesh, this.propBatches.boulder.mesh, this.propBatches.foliage.mesh]) {
+    for (const mesh of [
+      this.fortificationMesh,
+      ...this.obstacleMeshes.values(),
+      this.propBatches.boulder.mesh,
+      this.propBatches.foliage.mesh,
+    ]) {
       mesh.vertexBuffer.destroy();
       mesh.indexBuffer.destroy();
     }
+    for (const entry of this.staticPropMeshes.values()) {
+      entry.mesh.vertexBuffer.destroy();
+      entry.mesh.indexBuffer.destroy();
+      for (const tex of entry.textures) tex.destroy();
+    }
+    this.staticPropInstanceBuffer?.destroy();
     this.propBatches.boulder.instanceBuffer?.destroy();
     this.propBatches.foliage.instanceBuffer?.destroy();
     this.vfxQuadBuffer.destroy();

@@ -45,6 +45,7 @@ import {
 import { SimClient, planSteps, tauriInvoke } from './sim_client';
 import { type FramePacket } from './sim_worker';
 import { TheaterController, type TheaterMode } from './theaters';
+import { isBiomeThemeName } from './theme';
 import { UnitInterpolator } from './unit_interp';
 import { startUpdater } from './updater';
 import {
@@ -276,11 +277,18 @@ async function boot(): Promise<void> {
 
   // Draws units between ticks, at the display's refresh rate. `?interp=0` shows the raw ticks.
   const interpolator = new UnitInterpolator();
-  const interpEnabled = new URLSearchParams(window.location.search).get('interp') !== '0';
+  const bootParams = new URLSearchParams(window.location.search);
+  const interpEnabled = bootParams.get('interp') !== '0';
+  const themeParam = bootParams.get('theme')?.trim().toLowerCase();
 
   let paused = false;
   let speedIdx = 1;
   let gridMode: GridMode = 0;
+  if (themeParam && isBiomeThemeName(themeParam)) {
+    const resolvedTheme = renderer.setTheme(themeParam, { applyDefaults: true });
+    gridMode = resolvedTheme.defaultGridMode;
+    btnGridLabel.textContent = GRID_MODE_LABELS[gridMode];
+  }
   let losEnabled = false;
   let ordersEnabled = true;
   let fowEnabled = false;

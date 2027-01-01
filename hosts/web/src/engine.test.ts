@@ -56,6 +56,7 @@ import {
   VFX_DROP_TRAIL,
   VFX_KIND_DECAL,
   VFX_SKY_BEAM,
+  VFX_SMOKE,
   VisualParticleSystem,
 } from './particles';
 import {
@@ -102,12 +103,25 @@ import {
   scaledSceneSize,
 } from './quality';
 import {
+  STATIC_PROP_INSTANCE_FLOATS,
   alignLodToBase,
   bakeMaterialTexels,
   evaluatePoseBanks,
   matchSubmeshes,
+  packStaticPropInstances,
+  partitionObstaclesByVariant,
+  structuresToStaticProps,
   writeProjectionTerms,
 } from './renderer';
+import {
+  BIOME_THEMES,
+  SHADER_ABI_VERSION,
+  THEME_UNIFORM_FLOATS,
+  THEME_UNIFORM_OFFSET,
+  isBiomeThemeName,
+  resolveBiomeTheme,
+  writeThemeUniforms,
+} from './theme';
 import { autoRigAsset, exportRiggedGlb, generateRiggedPresetGlb } from './rigging';
 import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import { startUpdater } from './updater';
@@ -2799,5 +2813,152 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
     prof.reset();
     expect(prof.snapshot(1000, 30).spikesLast5s).toBe(0);
+  });
+});
+
+describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
+  test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
+    expect(SHADER_ABI_VERSION).toBe(2);
+    expect(isBiomeThemeName('temperate')).toBe(true);
+    expect(isBiomeThemeName('arid')).toBe(true);
+    expect(isBiomeThemeName('arctic')).toBe(true);
+    expect(isBiomeThemeName('ash')).toBe(true);
+    expect(isBiomeThemeName('unknown')).toBe(false);
+
+    const arid = resolveBiomeTheme('arid');
+    expect(arid.defaultGridMode).toBe(2);
+    expect(arid.waterEnabled).toBe(false);
+    expect(arid.boulderLichenStrength).toBe(0);
+    expect(arid.foliageEnabled).toBe(false);
+
+    const custom = resolveBiomeTheme({
+      name: 'arid',
+      fogColor: [0.3, 0.15, 0.08],
+      boulderLichenStrength: 0.25,
+    });
+    expect(custom.fogColor).toEqual([0.3, 0.15, 0.08]);
+    expect(custom.terrainGrass).toEqual(BIOME_THEMES.arid.terrainGrass);
+    expect(custom.boulderLichenStrength).toBe(0.25);
+
+    const uniforms = new Float32Array(THEME_UNIFORM_OFFSET + THEME_UNIFORM_FLOATS);
+    writeThemeUniforms(custom, uniforms, THEME_UNIFORM_OFFSET);
+    expect(uniforms[THEME_UNIFORM_OFFSET]).toBeCloseTo(0.3, 5);
+    expect(uniforms[THEME_UNIFORM_OFFSET + 1]).toBeCloseTo(0.15, 5);
+    expect(uniforms[THEME_UNIFORM_OFFSET + 2]).toBeCloseTo(0.08, 5);
+    // boulderDark.w carries boulderLichenStrength
+    expect(uniforms[THEME_UNIFORM_OFFSET + 48 + 3]).toBeCloseTo(0.25, 5);
+    // foliageSecondary.rgb is the final vec4
+    expect(uniforms[THEME_UNIFORM_OFFSET + 60]).toBeCloseTo(BIOME_THEMES.arid.foliageSecondary[0], 5);
+  });
+
+  test('emits alpha-blended VFX_SMOKE particles in spawnSmokePuff and spawnExplosionBurst', () => {
+    expect(VFX_SMOKE).toBe(8);
+    const sys = new VisualParticleSystem();
+    sys.spawnSmokePuff(10, 2, 15, 0.5, 2.5, -0.3, 0.18, 0.17, 0.16, 1.2, 4.2, 1.8);
+    const frame1 = sys.takeGpuFrame();
+    expect(frame1.spawnCount).toBe(1);
+    expect(frame1.data[13]).toBe(VFX_SMOKE);
+
+    sys.spawnExplosionBurst(0, 1, 0, 1.2, false, 0);
+    const frame2 = sys.takeGpuFrame();
+    let smokeFound = 0;
+    for (let s = 0; s < frame2.slotCount; s++) {
+      if (frame2.data[s * 16 + 13] === VFX_SMOKE) smokeFound++;
+    }
+    expect(smokeFound).toBeGreaterThanOrEqual(5);
+  });
+
+  test('partitions obstacles by variant slot while preserving yaw and fast-pathing default variant 0', () => {
+    const uniformBoxes = new Float32Array([
+      1, 2, 3, 4, 5, 6, 0.5, 0,
+      7, 8, 9, 2, 3, 4, 1.2, 0,
+    ]);
+    const fast = partitionObstaclesByVariant(uniformBoxes);
+    expect(fast.batches).toEqual([{ variant: 0, firstInstance: 0, count: 2 }]);
+    expect(fast.data[6]).toBeCloseTo(0.5, 5);
+    expect(fast.data[14]).toBeCloseTo(1.2, 5);
+
+    const mixedBoxes = new Float32Array([
+      10, 1, 20, 4, 4, 4, 0.25, 2,
+      30, 1, 40, 6, 3, 6, 0.75, 0,
+      50, 1, 60, 5, 5, 5, 1.5, 2,
+    ]);
+    const mixed = partitionObstaclesByVariant(mixedBoxes);
+    expect(mixed.batches).toEqual([
+      { variant: 2, firstInstance: 0, count: 2 },
+      { variant: 0, firstInstance: 2, count: 1 },
+    ]);
+    // Both variant-2 instances packed contiguously first with exact yaws preserved
+    expect(mixed.data[0]).toBe(10);
+    expect(mixed.data[6]).toBeCloseTo(0.25, 5);
+    expect(mixed.data[8]).toBe(50);
+    expect(mixed.data[14]).toBeCloseTo(1.5, 5);
+    // Variant-0 instance packed third
+    expect(mixed.data[16]).toBe(30);
+    expect(mixed.data[22]).toBeCloseTo(0.75, 5);
+  });
+
+  test('packs static 3D world props by meshId and converts HudSnapshot structures via mesh map', () => {
+    const packed = packStaticPropInstances([
+      { meshId: 10, x: 1, y: 2, z: 3, yaw: 0.4, sx: 2, sy: 3, sz: 4, primary: [0.2, 0.4, 0.8], hpFrac: 0.75 },
+      { meshId: 20, x: 5, y: 6, z: 7 },
+      { meshId: 10, x: 8, y: 9, z: 10, emissiveBoost: 1.5 },
+    ]);
+    expect(packed.batches).toEqual([
+      { meshId: 10, firstInstance: 0, count: 2 },
+      { meshId: 20, firstInstance: 2, count: 1 },
+    ]);
+    expect(packed.data.length).toBe(3 * STATIC_PROP_INSTANCE_FLOATS);
+    expect(packed.data[0]).toBe(1);
+    expect(packed.data[3]).toBeCloseTo(0.4, 5);
+    expect(packed.data[7]).toBeCloseTo(0.75, 5);
+    expect(packed.data[STATIC_PROP_INSTANCE_FLOATS + 15]).toBeCloseTo(1.5, 5);
+    expect(packed.data[2 * STATIC_PROP_INSTANCE_FLOATS]).toBe(5);
+
+    const props = structuresToStaticProps(
+      [
+        {
+          index: 0,
+          def: 1,
+          name: 'Barracks',
+          faction: 0,
+          nx: 0.5,
+          nz: 0.25,
+          health: 150,
+          max_health: 300,
+          build_remaining: 50,
+          build_total: 100,
+          queue_len: 1,
+          train_remaining: 10,
+        },
+        {
+          index: 1,
+          def: 99,
+          name: 'Unmapped',
+          faction: 1,
+          nx: 0.1,
+          nz: 0.1,
+          health: 100,
+          max_health: 100,
+          build_remaining: 0,
+          build_total: 100,
+          queue_len: 0,
+          train_remaining: 0,
+        },
+      ],
+      { 1: { meshId: 42, scale: [6, 4, 6], yaw: 1.57, yOffset: 0.2 } },
+      -100,
+      -100,
+      200,
+      200,
+      () => 3.0,
+    );
+    expect(props.length).toBe(1);
+    expect(props[0]!.meshId).toBe(42);
+    expect(props[0]!.x).toBeCloseTo(0, 5);
+    expect(props[0]!.z).toBeCloseTo(-50, 5);
+    expect(props[0]!.y).toBeCloseTo(3.2, 5);
+    expect(props[0]!.sy).toBeCloseTo(2.0, 5); // 50% built -> 0.5 * 4
+    expect(props[0]!.hpFrac).toBeCloseTo(0.5, 5);
   });
 });
