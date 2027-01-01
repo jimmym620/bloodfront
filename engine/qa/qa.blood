@@ -26,7 +26,9 @@ pub fn problems(b: bfground.Battle) -> Vec<str> {
                 out.push("unit $i: position, yaw or health is not finite")
             } else {
                 if !b.terrain.contains(p.ground()) { out.push("unit $i: off the field") }
-                if p.y != b.terrain.height_at(p.x, p.z) { out.push("unit $i: not on the ground") }
+                let kind = w.archetype[i].to_u64()
+                let flies = kind < b.registry.archetypes.len() && b.registry.archetypes[kind].locomotion == bfsim.Locomotion.Air
+                if !flies && p.y != b.terrain.height_at(p.x, p.z) { out.push("unit $i: not on the ground") }
                 if w.yaw[i] < 0.0 - std.f32.PI || w.yaw[i] >= std.f32.PI { out.push("unit $i: yaw outside [-PI, PI)") }
             }
             if w.archetype[i].to_u64() >= b.registry.archetypes.len() {
