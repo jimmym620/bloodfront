@@ -1,6 +1,6 @@
 # Downstream Game Sync & Engine SDK Guide
 
-Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). Downstream games should vendor or sync Bloodfront cleanly **without forking `tactical.wgsl`, `postfx.wgsl`, or `renderer.ts`**.
+Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). Downstream games should vendor or sync Bloodfront cleanly **without forking `tactical.wgsl`, `postfx.wgsl`, or `renderer.ts`**. If the shaders live at another path in your repository, edit only `hosts/web/src/shaders.ts`.
 
 ## 1. Shader / Host ABI Version (`SHADER_ABI_VERSION`)
 
@@ -48,14 +48,17 @@ renderer.setTheme({
 
 Never shoehorn buildings or landmarks into live unit slots:
 
+- **Device loss:** pass a third callback to `WebGpuRenderer.create(canvas, onGpuError, onDeviceLost)`; stop your render loop and offer a reload when it fires. `destroy()` does not fire it.
 - **Static landmarks:** `renderer.registerStaticPropMesh(id, geom)` or `await renderer.registerStaticPropPbrAsset(id, glbAsset)`, then `renderer.setStaticProps([...])`.
 - **RTS structures:** `renderer.setStructureMeshMap({ [defId]: { meshId, scale: [6, 4, 6] } })` + `renderer.syncStructuresFromHud(hud.rts.structures, sampleHeight)` — scales automatically with `build_remaining` and darkens with `health / max_health`.
+- Structures whose def has a mapped, registered mesh are no longer also drawn as a fortification box. `bf_write_obstacles` marks structure boxes with `-1 - defId` in slot `7`; rebuild your WASM to get the marker.
 - **Per-obstacle meshes & rotation:** Pack yaw into float slot `6` and variant ID into slot `7` of the 8-float obstacle buffer, and call `renderer.registerObstacleMesh(variant, geom)`.
 
 ## 4. Native Alpha-Blended Dark Smoke & Fading Wrecks
 
 - Emit non-additive lit dark smoke/dust via `particles.spawnSmokePuff(...)` (`VFX_SMOKE = 8`), rendered in Pass 2.5 ahead of additive fire and tracers.
-- Attach `new WreckManager()` to turn fallen infantry into fading corpses and destroyed vehicles/aircraft into charred burning wrecks (`wrecks.ingestUnits(tick, units, count)` → `wrecks.step(dt, particles)` → `renderer.setWrecks(wrecks.instances)`).
+- Attach `new WreckManager()` to turn fallen infantry into fading corpses and destroyed vehicles/aircraft into charred burning wrecks (`wrecks.noteDeaths(frame.deaths)` per packet → `wrecks.ingestUnits(tick, units, count)` → `wrecks.step(dt, particles)` → `renderer.setWrecks(wrecks.instances)`).
+- A unit leaves the render stream when the Fog of War hides it as well as when it dies. `noteDeaths` takes the slot tags of the units the player saw die (`FramePacket.deaths`, `WasmSim.drainDeaths()`, or the `bf_death_count` / `bf_drain_deaths` exports), and once it has been called only listed units leave wrecks. A host that never calls it keeps the old behaviour, a wreck for every unit that vanishes, so call it to stop false wrecks. Add the two exports to your game's `web.blood` (see `tools/scaffold.ts`); a WASM without them is tolerated.
 
 ## 5. Native Air Units & Wide-Front Squad Formations
 

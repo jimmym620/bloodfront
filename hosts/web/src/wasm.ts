@@ -189,6 +189,9 @@ export interface BloodWasmExports {
   bf_audio_sfx_count: () => number;
   bf_audio_sfx_len: (handle: bigint, kind: number) => number;
   bf_write_audio_sfx: (handle: bigint, kind: number, ptr: number, len: number) => number;
+  // Deaths the player saw, for wrecks (optional for older WASMs)
+  bf_death_count?: (handle: bigint) => number;
+  bf_drain_deaths?: (handle: bigint, ptr: number, len: number) => number;
   bf_audio_cue_count: (handle: bigint) => number;
   bf_drain_audio_cues: (handle: bigint, ptr: number, len: number) => number;
   bf_set_param?: (handle: bigint, ptr: number, len: number) => number;
@@ -1355,6 +1358,20 @@ export class WasmSim {
     const copy = new Float32Array(written);
     copy.set(new Float32Array(this.exports.memory.buffer, ptr, written));
     return copy;
+  }
+
+  /**
+   * Slot tags of the units the player saw die since the last call, or `null` if the WASM build
+   * predates `bf_drain_deaths`.
+   */
+  public drainDeaths(): Uint32Array | null {
+    const { bf_death_count, bf_drain_deaths } = this.exports;
+    if (typeof bf_death_count !== 'function' || typeof bf_drain_deaths !== 'function') return null;
+    const count = bf_death_count(this.handle);
+    if (count <= 0) return new Uint32Array(0);
+    const ptr = this.ensureScratch(this.scratchF32, count * 4);
+    const written = bf_drain_deaths(this.handle, ptr, count);
+    return new Uint32Array(this.exports.memory.buffer, ptr, written).slice();
   }
 
   public drainAudioCues(): { data: Float32Array; count: number } {

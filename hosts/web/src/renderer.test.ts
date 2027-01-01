@@ -1,0 +1,235 @@
+// @ts-ignore -- bun:test is provided by the Bun test runner at runtime
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { FakeGpu } from './fake_gpu';
+import type { PbrMeshAsset } from './gltf_pbr';
+import { buildBoulderMesh } from './meshes';
+import { type StaticPropInstance, WebGpuRenderer, withoutMeshedStructures } from './renderer';
+import { UnitInterpolator } from './unit_interp';
+
+const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const eye = new Float32Array([0, 20, 20]);
+const NO_LINES = new Float32Array(0);
+
+let gpu: FakeGpu;
+let restore: () => void;
+let canvas: HTMLCanvasElement;
+let renderer: WebGpuRenderer;
+let lost: string[];
+
+beforeEach(async () => {
+  gpu = new FakeGpu();
+  ({ canvas, restore } = gpu.install());
+  lost = [];
+  renderer = await WebGpuRenderer.create(canvas, undefined, (message) => lost.push(message));
+});
+
+afterEach(() => restore());
+
+function units(count: number, x = 0): Float32Array {
+  const data = new Float32Array(count * 20);
+  for (let i = 0; i < count; i++) {
+    data.set([x + i, 0, 0, 0, 2, 2, 3, 1, 1, 0, 0, 0, 1, 1, 1, (i + 1) << 8, 0, 0, 0, 0], i * 20);
+  }
+  return data;
+}
+
+function props(count: number, meshId = 1): StaticPropInstance[] {
+  return Array.from({ length: count }, (_, i) => ({ meshId, x: i, y: 0, z: 0 }));
+}
+
+let frame = 0;
+function render(): void {
+  renderer.render(identity, identity, eye, ++frame / 60);
+}
+
+describe('buffers across sizes', () => {
+  test('units draw at 1, 4 and past the first buffer', () => {
+    for (const [version, count] of [1, 4, 700, 4, 1500].entries()) {
+      renderer.uploadUnitsAndOverlays(units(count), count, NO_LINES, 0, undefined, undefined, null, version);
+      render();
+    }
+  });
+
+  test('static props draw at 1, 4 and past the first buffer', () => {
+    renderer.registerStaticPropMesh(1, buildBoulderMesh());
+    for (const count of [1, 4, 200, 4]) {
+      renderer.setStaticProps(props(count));
+      render();
+    }
+  });
+
+  test('wrecks draw at 1, 4 and past the first buffer', () => {
+    for (const count of [1, 4, 200, 4]) {
+      renderer.setWrecks(props(count, 0));
+      render();
+    }
+  });
+
+  test('a growing static prop buffer leaves the wreck buffer alone', () => {
+    renderer.registerStaticPropMesh(1, buildBoulderMesh());
+    renderer.setWrecks(props(4, 0));
+    renderer.setStaticProps(props(1));
+    renderer.setStaticProps(props(200));
+    render();
+    renderer.setWrecks(props(4, 0));
+    render();
+  });
+
+  test('destroy releases the wreck and static prop buffers', () => {
+    renderer.registerStaticPropMesh(1, buildBoulderMesh());
+    renderer.setWrecks(props(4, 0));
+    renderer.setStaticProps(props(4));
+    renderer.destroy();
+    expect(gpu.live('Instance Buffer')).toEqual([]);
+  });
+});
+
+describe('static prop PBR registration', () => {
+  /** Every decode waits until the test lets it through. */
+  let decodes: Array<() => void>;
+  let realDecode: unknown;
+
+  beforeEach(() => {
+    decodes = [];
+    realDecode = (globalThis as Record<string, unknown>).createImageBitmap;
+    (globalThis as Record<string, unknown>).createImageBitmap = () =>
+      new Promise((resolve) => decodes.push(() => resolve({ width: 1, height: 1, close: () => {} })));
+  });
+
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).createImageBitmap = realDecode;
+  });
+
+  function asset(): PbrMeshAsset {
+    const mesh = buildBoulderMesh();
+    return {
+      vertices: mesh.vertices,
+      indices: mesh.indices,
+      material: {
+        baseColorFactor: [1, 1, 1, 1],
+        metallicFactor: 0,
+        roughnessFactor: 1,
+        emissiveFactor: [0, 0, 0],
+        albedoImageBytes: new Uint8Array([1]),
+      },
+      animations: [],
+      hasUvs: true,
+      skins: [],
+      nodeCount: 1,
+    };
+  }
+
+  const liveMeshes = () => gpu.live('Static Prop PBR 7').length;
+  const liveTextures = () => gpu.live('glTF PBR Texture').length;
+
+  test('the old mesh stays drawn while its replacement loads', async () => {
+    const first = renderer.registerStaticPropPbrAsset(7, asset());
+    decodes.shift()!();
+    await first;
+    renderer.setStaticProps(props(1, 7));
+    const second = renderer.registerStaticPropPbrAsset(7, asset());
+    render();
+    decodes.shift()!();
+    await second;
+    render();
+    expect([liveMeshes(), liveTextures()]).toEqual([2, 1]);
+  });
+
+  test('of overlapping registrations the latest wins and the other is released', async () => {
+    const first = renderer.registerStaticPropPbrAsset(7, asset());
+    const second = renderer.registerStaticPropPbrAsset(7, asset());
+    const [finishFirst, finishSecond] = decodes;
+    finishSecond!();
+    await second;
+    finishFirst!();
+    await first;
+    renderer.setStaticProps(props(1, 7));
+    render();
+    // One vertex and one index buffer, one texture.
+    expect([liveMeshes(), liveTextures()]).toEqual([2, 1]);
+  });
+
+  test('a registration still loading at destroy is released', async () => {
+    const pending = renderer.registerStaticPropPbrAsset(7, asset());
+    renderer.destroy();
+    decodes.shift()!();
+    await pending;
+    expect([liveMeshes(), liveTextures()]).toEqual([0, 0]);
+  });
+});
+
+describe('structure boxes', () => {
+  // A terrain box, then structures of def 0 and def 1.
+  const boxes = new Float32Array([
+    0, 0, 0, 1, 1, 1, 0, 0,
+    4, 0, 0, 1, 1, 1, 0, -1,
+    8, 0, 0, 1, 1, 1, 0, -2,
+  ]);
+  const xs = (data: Float32Array) => Array.from({ length: data.length / 8 }, (_, i) => data[i * 8]);
+
+  test('only structures with a mesh are dropped', () => {
+    expect(xs(withoutMeshedStructures(boxes, (def) => def === 0))).toEqual([0, 8]);
+    expect(withoutMeshedStructures(boxes, () => false)).toBe(boxes);
+  });
+
+  test('a structure draws its box until its def has a registered mesh', () => {
+    const drawn = () => (renderer as unknown as { obstacleCount: number }).obstacleCount;
+    renderer.uploadObstacles(boxes);
+    expect(drawn()).toBe(3);
+    renderer.setStructureMeshMap({ 1: { meshId: 9 } });
+    expect(drawn()).toBe(3);
+    renderer.registerStaticPropMesh(9, buildBoulderMesh());
+    expect(drawn()).toBe(2);
+    renderer.setStructureMeshMap({});
+    expect(drawn()).toBe(3);
+    render();
+  });
+});
+
+describe('device loss', () => {
+  test('is reported', async () => {
+    gpu.loseDevice('driver reset');
+    await Promise.resolve();
+    expect(lost).toEqual(['driver reset']);
+  });
+
+  test('is not reported when the renderer destroys its own device', async () => {
+    renderer.destroy();
+    await Promise.resolve();
+    expect([gpu.deviceDestroyed, lost]).toEqual([true, []]);
+  });
+});
+
+describe('interpolated unit uploads', () => {
+  test('a late tick does not repack the units', () => {
+    const interp = new UnitInterpolator();
+    const before = units(4);
+    const after = units(4, 1);
+    interp.ingest(before, 4, 20, 1, 0, 33);
+    interp.ingest(after, 4, 20, 2, 33, 33);
+    const draw = (now: number, version: number) => {
+      const view = interp.packView(interp.alpha(now, false));
+      renderer.uploadUnitsAndOverlays(after, 4, NO_LINES, 0, undefined, undefined, view, version);
+      render();
+    };
+    draw(40, 1);
+    draw(50, 1);
+    expect(renderer.unitBufferUploads).toBe(1);
+    // The next tick is late: alpha reaches 1 and stays there.
+    draw(500, 1);
+    draw(516, 1);
+    expect(renderer.unitBufferUploads).toBe(1);
+    draw(530, 2);
+    expect(renderer.unitBufferUploads).toBe(2);
+  });
+
+  test('previous poses that appear for the same packet are uploaded', () => {
+    const data = units(4);
+    const interp = new UnitInterpolator();
+    renderer.uploadUnitsAndOverlays(data, 4, NO_LINES, 0, undefined, undefined, null, 1);
+    interp.ingest(units(4), 4, 20, 1, 0, 33);
+    interp.ingest(data, 4, 20, 2, 33, 33);
+    renderer.uploadUnitsAndOverlays(data, 4, NO_LINES, 0, undefined, undefined, interp.packView(0.5), 1);
+    expect(renderer.unitBufferUploads).toBe(2);
+  });
+});

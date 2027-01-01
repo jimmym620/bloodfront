@@ -1,0 +1,70 @@
+namespace bfrender
+
+priv fn at(x: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y: 0.0 } }
+
+/// Faction 0 at the west end of a long foggy field and two hostiles, one beside it and one far out
+/// of sight. Nobody is armed.
+priv fn fogged() -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let skin = r.add_armor("skin", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let truck = r.add_archetype("truck", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 10.0, speed: 2.0, reverse_speed: 1.0, turn_rate: 3.0, radius: 0.5
+        hull_height: 1.0, eye_height: 1.8, size: bfcore.Vec3 { x: 2.0, y: 2.0, z: 3.0 }, sight_range: 10.0
+        armor: skin, weapon: .None
+    })
+    let zero = r.add_faction("zero", bfsim.FactionDef { alliance: 0 })
+    let one = r.add_faction("one", bfsim.FactionDef { alliance: 1 })
+    let terrain = bfground.Terrain.flat(61, 5, 2.0, bfcore.Vec2 { x: -60.0, y: -4.0 }, 0.0)
+    let cfg = bfground.Config.default()
+    cfg.fog_of_war = true
+    let b = bfground.Battle.new(move r, move terrain, bforbital.OrbitalTheater.new(), 5, 0.1, cfg)
+    let _ = b.spawn(truck, zero, at(-50.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.spawn(truck, one, at(-46.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.spawn(truck, one, at(50.0), 0.0, bfsim.NO_SQUAD)
+    b.step()
+    b
+}
+
+priv fn advanced(mut rs: RenderState, mut b: bfground.Battle) {
+    rs.advance(mut b, [], 0.1)
+}
+
+test "only a death the player sees is reported, and only once" {
+    let b = fogged()
+    let visuals = VisualRegistry.default_for(b.registry)
+    let rs = RenderState.new(b, move visuals)
+    let out: Vec<u32> = Vec.filled(8, 0u32)
+    advanced(mut rs, mut b)
+    assert rs.death_count() == 0
+
+    assert b.world.despawn(b.world.id_at(1)) && b.world.despawn(b.world.id_at(2))
+    advanced(mut rs, mut b)
+    assert rs.death_count() == 2
+    // No room: nothing is lost.
+    assert rs.write_deaths(b, 0, mut out.items.slice_mut(0, 1)) == 0 && rs.death_count() == 2
+    assert rs.write_deaths(b, 0, mut out) == 1 && out[0] == unit_slot_tag(1)
+    assert rs.death_count() == 0
+    advanced(mut rs, mut b)
+    assert rs.death_count() == 0
+}
+
+test "a spectator sees every death, a restored world reports none, and a reused slot still counts" {
+    let b = fogged()
+    let visuals = VisualRegistry.default_for(b.registry)
+    let rs = RenderState.new(b, move visuals)
+    let out: Vec<u32> = Vec.filled(8, 0u32)
+    assert b.world.despawn(b.world.id_at(2))
+    let _ = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, at(-40.0), 0.0, bfsim.NO_SQUAD)
+    assert b.world.is_live_at(2)
+    advanced(mut rs, mut b)
+    // Faction 0 could not see the spot the hostile fell on, whoever stands in its slot now.
+    assert rs.write_deaths(b, 0, mut out) == 0
+    assert b.world.despawn(b.world.id_at(2))
+    advanced(mut rs, mut b)
+    assert rs.write_deaths(b, ALL_SEEING, mut out) == 1 && out[0] == unit_slot_tag(2)
+
+    assert b.world.despawn(b.world.id_at(0))
+    rs.reset_deaths(b.world)
+    advanced(mut rs, mut b)
+    assert rs.death_count() == 0
+}

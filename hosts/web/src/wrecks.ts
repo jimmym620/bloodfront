@@ -1,4 +1,4 @@
-// Client-side fading corpses & burning vehicle wrecks derived from unit disappearances.
+// Client-side fading corpses & burning vehicle wrecks for units the player saw die.
 // Purely visual (zero DOM/GPU dependency, never mutates Blood simulation state or replay hashes).
 
 import type { VisualParticleSystem } from './particles';
@@ -52,12 +52,19 @@ interface WreckRecord {
  * Watches the live 20-float unit stream by stable 16-bit slot tag, spawns darkened fading corpses
  * for fallen infantry and smoking charred wrecks for destroyed vehicles/aircraft, and sinks them
  * cleanly into the terrain as they expire.
+ *
+ * Call `noteDeaths` with the simulation's death list: a unit also leaves the stream when the Fog of
+ * War hides it, so only a listed one leaves a wreck. A host that never calls it (a simulation build
+ * without `bf_drain_deaths`) gets a wreck for every unit that leaves the stream.
  */
 export class WreckManager {
   private readonly maxWrecks: number;
   private prevUnits = new Map<number, TrackedUnit>();
   private currUnits = new Map<number, TrackedUnit>();
   private lastTick = -1;
+  /** Slot tags reported dead since the last ingested tick. */
+  private readonly deaths = new Set<number>();
+  private hasDeathList = false;
   private readonly wrecks: WreckRecord[] = [];
   private readonly outInstances: StaticPropInstance[] = [];
   private rng = 0x51a7_7e3d;
@@ -81,7 +88,17 @@ export class WreckManager {
     this.currUnits.clear();
     this.wrecks.length = 0;
     this.outInstances.length = 0;
+    this.deaths.clear();
     this.lastTick = -1;
+  }
+
+  /**
+   * Reports the slot tags of units that died, such as a frame packet's `deaths`, before the
+   * `ingestUnits` of the tick they are missing from. Pass an empty list when none did.
+   */
+  public noteDeaths(tags: ArrayLike<number>): void {
+    this.hasDeathList = true;
+    for (let i = 0; i < tags.length; i++) this.deaths.add(tags[i]!);
   }
 
   /** Number of active corpses & burning wrecks currently on the battlefield. */
@@ -95,8 +112,9 @@ export class WreckManager {
   }
 
   /**
-   * Observes the current simulation tick's unit buffer. Any unit slot tag that vanished since the
-   * previous consecutive tick becomes a fading corpse (infantry) or burning wreck (vehicle/air).
+   * Observes the current simulation tick's unit buffer. A unit of the previous consecutive tick that
+   * `noteDeaths` listed (or, without any list, that vanished) becomes a fading corpse (infantry) or
+   * burning wreck (vehicle/air).
    */
   public ingestUnits(
     tick: number,
@@ -134,11 +152,11 @@ export class WreckManager {
 
     if (contiguous) {
       for (const [tag, prev] of this.prevUnits) {
-        if (!this.currUnits.has(tag)) {
-          this.spawnWreck(prev);
-        }
+        // A listed tag that is still drawn has already passed to a reinforcement.
+        if (this.hasDeathList ? this.deaths.has(tag) : !this.currUnits.has(tag)) this.spawnWreck(prev);
       }
     }
+    this.deaths.clear();
 
     // Swap maps without allocating a fresh Map every tick
     const tmp = this.prevUnits;

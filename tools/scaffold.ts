@@ -370,6 +370,12 @@ pub fn bf_audio_sfx_count() -> u32 { bfweb.audio_sfx_count() }
 pub fn bf_audio_sfx_len(handle: u64, kind: u32) -> u32 { bfweb.audio_sfx_len(handle, kind) }
 @export("bf_write_audio_sfx")
 pub fn bf_write_audio_sfx(handle: u64, kind: u32, mut out: [f32]) -> u32 { bfweb.write_audio_sfx(handle, kind, mut out) }
+@export("bf_death_count")
+pub fn bf_death_count(handle: u64) -> u32 { bfweb.death_count(handle) }
+
+@export("bf_drain_deaths")
+pub fn bf_drain_deaths(handle: u64, mut out: [u32]) -> u32 { bfweb.drain_deaths(handle, mut out) }
+
 @export("bf_audio_cue_count")
 pub fn bf_audio_cue_count(handle: u64) -> u32 { bfweb.audio_cue_count(handle) }
 @export("bf_drain_audio_cues")
