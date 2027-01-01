@@ -1,0 +1,176 @@
+namespace bfground
+
+/// Forty walkers on their way across the field when a trench opens in front of them, so that
+/// most of the routes they follow are out of date.
+priv fn cr_trench() -> Battle {
+    let b = sc_battle(109, 24)
+    b.terrain.max_climb = 1.5
+    for i in 0u64..40 {
+        let z = -40.0 + i.to_f32() * 2.0
+        let unit = sc_place(mut b, SC_WALKER, SC_US, -40.0, z)
+        b.command(0, .Move { unit, to: sc_v2(36.0, 0.0 - z) })
+    }
+    b.run(20)
+    for k in 0u64..6 {
+        let _ = b.terrain.crater(sc_v2(0.0, -25.0 + k.to_f32() * 8.0), 5.0, 6.0)
+    }
+    b.step()
+    b
+}
+
+test "a battle saved while its routes are out of date goes on exactly as the original" {
+    let b = cr_trench()
+    b.config.formation_width_bias = 2.4
+    b.config.flow_refresh_budget = 1
+    assert b.last_profile.flow_stale > 0
+    let bytes = b.save_snapshot()
+    let r = Battle.load_snapshot(bytes, b.registry.clone(), b.theater.clone())?
+    assert r.config.formation_width_bias == 2.4 && r.config.flow_refresh_budget == 1
+    assert r.state_hash() == b.state_hash() && r.save_snapshot() == bytes
+    assert r.flow_count() == b.flow_count()
+    for k in 0..b.flows.len() { assert r.flows[k].cost == b.flows[k].cost }
+    for _ in 0..200 {
+        b.step()
+        r.step()
+        assert r.state_hash() == b.state_hash()
+    }
+}
+
+test "which routes are out of date is part of the state hash" {
+    let b = cr_trench()
+    let before = b.state_hash()
+    b.flows[b.flows.len() - 1].nav_version = b.terrain.nav_version
+    assert b.state_hash() != before
+}
+
+test "a snapshot cut short anywhere in its routes is refused" {
+    let b = cr_trench()
+    let bytes = b.save_snapshot()
+    let cut = bytes.len() - 1
+    for _ in 0..12 {
+        assert (try Battle.load_snapshot(bytes.view_of()[0..cut], b.registry.clone(), b.theater.clone())).is_err()
+        cut -= 397
+    }
+}
+
+/// A two-sided field with one barracks of `SC_US` at the origin, settled.
+priv fn cr_base() -> Battle {
+    let b = sc_battle(65, 3)
+    let def = sc_barracks(mut b)
+    let _ = b.rts.place_structure(0, def, sc_v2(0.0, 0.0), true)
+    b.step()
+    b
+}
+
+test "units walk around a structure, and onto its ground once it falls" {
+    let b = cr_base()
+    let radius = b.rts.structure_defs[0].radius
+    let unit = sc_place(mut b, SC_WALKER, SC_US, -20.0, 0.0)
+    b.command(0, .Move { unit, to: sc_v2(20.0, 0.0) })
+    let closest: f32 = 1000.0
+    while b.world.order[0] != bfsim.Order.Idle || b.world.tick < 3 {
+        b.step()
+        closest = std.f32.min(closest, b.world.ground_position(0).len())
+        assert b.world.tick < 2000
+    }
+    // The ground closes cell by cell, so a unit may brush the edge by half a cell.
+    assert closest > radius - b.terrain.cell * 0.5 && b.world.pos_x[0] > 15.0
+
+    let _ = b.rts.damage_structure(0, 1000000.0)
+    b.step()
+    assert b.terrain.footprint_open(Footprint { center: sc_v2(0.0, 0.0), radius })
+    b.command(b.world.tick, .Move { unit, to: sc_v2(0.0, 0.0) })
+    b.run(600)
+    assert b.world.ground_position(0).len() < 1.0
+}
+
+test "a structure needs open ground of its own and costs nothing when refused" {
+    let b = cr_base()
+    b.terrain.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: 20.0, y: 0.0, z: 20.0 }, max: bfcore.Vec3 { x: 24.0, y: 3.0, z: 24.0 } })
+    assert !b.can_place_structure(0, 0, sc_v2(0.0, 0.0)) && !b.can_place_structure(1, 0, sc_v2(5.0, 0.0))
+    assert !b.can_place_structure(0, 0, sc_v2(22.0, 22.0)) && b.can_place_structure(0, 0, sc_v2(-20.0, 0.0))
+    // Two orders for one spot on the same tick: the first gets it.
+    b.command(b.world.tick, .PlaceStructure { faction: 0, def_id: 0, at: sc_v2(-20.0, 0.0) })
+    b.command(b.world.tick, .PlaceStructure { faction: 1, def_id: 0, at: sc_v2(-22.0, 0.0) })
+    b.step()
+    assert b.rts.structures.len() == 2 && b.stats.rejected == 1
+}
+
+test "ground units under a new structure are put beside it, and flyers stay" {
+    let b = sc_battle(65, 3)
+    let def = sc_barracks(mut b)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, 0.5, 0.0)
+    b.registry.archetypes.push(bfsim.ArchetypeDef {
+        locomotion: .Air, cruise_altitude: 20.0, ..b.registry.archetype(SC_WALKER.index)
+    })
+    b.registry.archetype_names.push("flyer")
+    let flyer = bfsim.ArchetypeId { index: (b.registry.archetypes.len() - 1).to_u32() }
+    let _ = sc_place(mut b, flyer, SC_US, 0.0, 0.0)
+    let _ = b.rts.place_structure(0, def, sc_v2(0.0, 0.0), true)
+    b.step()
+    assert b.terrain.cost[b.terrain.index_at(b.world.ground_position(0))] != 0
+    assert b.world.ground_position(1).len() < 0.01
+}
+
+test "ground closed by a structure survives a save and overlapping structures reopen in any order" {
+    let b = cr_base()
+    let _ = b.rts.place_structure(0, bfsim.StructureDefId { index: 0 }, sc_v2(3.0, 0.0), true)
+    b.step()
+    let r = Battle.load_snapshot_with_rts(b.save_snapshot(), b.registry.clone(), b.theater.clone(), b.rts.clone())?
+    assert r.state_hash() == b.state_hash()
+    let left = r.terrain.index_at(sc_v2(-2.0, 0.0))
+    let shared = r.terrain.index_at(sc_v2(2.0, 0.0))
+    let _ = r.rts.damage_structure(0, 1000000.0)
+    r.step()
+    assert r.terrain.cost[left] == 1 && r.terrain.cost[shared] == 0
+    // A wall put up under the other one is still there when that falls.
+    r.terrain.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: 1.5, y: 0.0, z: -0.5 }, max: bfcore.Vec3 { x: 2.5, y: 3.0, z: 0.5 } })
+    let _ = r.rts.damage_structure(1, 1000000.0)
+    r.step()
+    assert r.terrain.cost[shared] == 0 && r.terrain.cost[r.terrain.index_at(sc_v2(4.0, 0.0))] == 1
+}
+
+test "lobbed shells are never aimed at flyers, and flyers hold no ground" {
+    let b = sc_battle(65, 3)
+    b.registry.archetypes.push(bfsim.ArchetypeDef {
+        locomotion: .Air, cruise_altitude: 20.0, weapon: .None, ..b.registry.archetype(SC_WALKER.index)
+    })
+    b.registry.archetype_names.push("flyer")
+    let flyer = bfsim.ArchetypeId { index: (b.registry.archetypes.len() - 1).to_u32() }
+    let gold = b.rts.add_resource("gold", 0.0, 0.0)
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: sc_v2(30.0, 0.0), radius: 8.0, owner: .None, progress: 0.0, capturing_faction: .None
+        capture_rate_per_sec: 10.0, resource: gold.index, income_per_sec: 1.0, vp_per_sec: 0.0
+    })
+    let gun = sc_place(mut b, SC_MORTAR, SC_US, -10.0, 0.0)
+    let target = sc_place(mut b, flyer, SC_THEM, 30.0, 0.0)
+    b.command(60, .FocusTarget { unit: gun, target })
+    b.run(50)
+    assert b.stats.shots == 0 && b.rts.capture_points[0].owner == .None
+    b.command(51, .Stop { unit: gun })
+    let _ = sc_place(mut b, SC_WALKER, SC_THEM, 30.0, 4.0)
+    b.run(10)
+    assert b.stats.shots > 0 && b.rts.capture_points[0].owner == .Some(1u32)
+}
+
+test "a save in the previous format still loads, with defaults for what it lacks" {
+    let b = sc_battle(33, 5)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, 0.0, 0.0)
+    b.run(3)
+    let now = b.save_snapshot()
+    // The old layout is the present one without two config fields, the closed ground (none here)
+    // and the flow fields (none here either).
+    let config_end: u64 = 57
+    let ground_end = config_end + 12 + 48 + b.terrain.cost.len() * 6 + 8
+    let old: Vec<u8> = []
+    for k in 0..(now.len() - 16) {
+        let added = (k >= config_end && k < config_end + 12) || (k >= ground_end && k < ground_end + 24)
+        if !added { old.push(now[k]) }
+    }
+    old[0] = 0x32
+    let r = Battle.load_snapshot(old, b.registry.clone(), b.theater.clone())?
+    assert r.state_hash() == b.state_hash()
+    b.run(20)
+    r.run(20)
+    assert r.state_hash() == b.state_hash()
+}

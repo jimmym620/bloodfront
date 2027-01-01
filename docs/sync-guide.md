@@ -61,3 +61,10 @@ Never shoehorn buildings or landmarks into live unit slots:
 
 - Define flyers directly in Blood or JSON with `locomotion: Locomotion.Air` (`"air"`) and `cruise_altitude: 16.0`: they fly over ground obstacles at altitude without building flow fields or pushing ground units, and separate cleanly from other aircraft.
 - Set `config.formation_width_bias = 2.5` (or issue `AttackMove` with 6+ selected units) to spread infantry waves into wide staggered battle lines across ridges and cover.
+
+## 6. Simulation Changes That Affect Existing Games
+
+- **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
+- **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
+- **Snapshots are written as `BFS3`** and keep cached routes, `formation_width_bias` and `flow_refresh_budget`. `BFS2` saves still load, with defaults for what they lack.
+- **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.

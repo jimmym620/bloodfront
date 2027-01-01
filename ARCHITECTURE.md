@@ -12,7 +12,7 @@
 
 ## 2. Module DAG
 
-Dependencies flow strictly downward. A future `scripts/dag.sh` check enforces this graph automatically:
+Dependencies flow strictly downward. `scripts/dag.sh` enforces this graph:
 
 ```text
 external games / examples/*   (game-defined archetypes, maps, factions; examples are engine test fixtures)
@@ -21,7 +21,7 @@ external games / examples/*   (game-defined archetypes, maps, factions; examples
 tools/cli, tools/mcp          (JSON CLI, catalog, MCP server, dev orchestrator)
    │
    ▼
-hosts/web, hosts/native       (WASM/WebGPU browser shim, wgpu-native headless/window host)
+hosts/web, hosts/native       (WASM/WebGPU browser shim, headless software rasterizer)
    │
    ▼
 engine/qa                     (scenario runner, telemetry, invariants, AOV/golden checks)
@@ -56,7 +56,7 @@ Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfspace`, `bfg
 - **Storage**: `World` keeps one `Vec` column per component (position, yaw, health, cooldown, order, squad), indexed by slot. Generational `EntityId` handles come from `bfcore.Slots`; a slot keeps its index for life and freed slots are reused last-freed-first, so iteration order and handle values are the same on every run.
 - **Registries**: `Registry` holds every archetype, weapon, armor and faction definition the caller registers, with `problems()` validating them. The engine names no unit: systems read definitions by id.
 - **Command Log**: All player, AI, and agent inputs enter as typed `Command` records stamped with a target tick (`Move`, `AttackMove`, `FocusTarget`, `SetFacing`, `Stop`, `CallSupport`). `CommandLog.encode` / `decode` give the canonical replay bytes; seed + log is the whole replay.
-- **Determinism**: `Battle.state_hash()` folds entities, RNG position, theater, terrain and shells in flight into one FNV-1a hash, so replay regressions and cross-target drift (`macos-arm64` vs `wasm32`) are caught in `blood test` and `bloodfront verify`.
+- **Determinism**: `Battle.state_hash()` folds entities, RNG position, theater, terrain and shells in flight into one FNV-1a hash, so replay regressions are caught in `blood test` and `bloodfront verify`. CI holds the native and `wasm32` builds to the same `scripts/golden-hashes.json`; after an intended simulation change, run `scripts/check-golden.sh --update`.
 
 ### 3.2 Ground Combat (`engine/ground`)
 - **Terrain**: Uniform 2D heightfield (`f32` grid of any width, depth, cell size and origin) + per-cell cover and movement cost + rigid obstacle boxes (bunkers, walls, wreckage).
@@ -64,6 +64,7 @@ Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfspace`, `bfg
 - **Craters**: Explosive impacts deform heightfield samples in place, bump `version`, record a dirty rectangle for render hosts, and bump `nav_version` only when the dig opens or closes a route (so flow fields are rebuilt only when needed).
 - **Movement**: Dijkstra flow fields shared by everything heading for the same cell, a straight-line shortcut near the goal, pairwise separation, squad formation slots, foot steering and turn-radius vehicle steering with reverse-to-cover.
 - **Ballistics & Armor**: Shells integrate under gravity each tick (flat direct fire, lobbed indirect fire, vertical orbital payloads) and are resolved against terrain, obstacles and unit hit cylinders; hits land on a directional armor arc (`front`, `side`, `rear`, `top`) and blast damage fades with distance.
+- **Structures**: The ground under a standing structure is closed to ground units and reopens when it falls. `PlaceStructure` needs open ground clear of other structures; `RtsState.place_structure`, for scenario setup, does not check.
 - **Battle**: `Battle.step()` is the fixed-tick loop: due commands, orbital releases, fire control, movement, shells in flight.
 
 ### 3.3 The Multi-Theater Bridge (`engine/orbital`)
@@ -106,10 +107,10 @@ In Phases 1–4, `OrbitalTheater` is seeded from scenario configs. In Phase 5, `
 ### Interface Contracts
 1. **CLI (`bloodfront`)**: Every subcommand supports `--json` for structured output and exits non-zero on verification failures.
 2. **MCP (`tools/mcp`)**: Exposes tools directly mapping to CLI subcommands and live WebSocket preview controls:
-   - `sim_run` — run scenario headless for N ticks, return telemetry JSON + state hash
-   - `sim_verify` — run invariants + replay determinism + shrinking property tests
-   - `render_capture` — capture `albedo` / `id` / `depth` / `los` frames at any tick and camera pose
-   - `render_pick` — query exact entity ID, world position, and cover state under `(x, y)`
-   - `live_command` / `live_set_param` — inject commands or tune typed parameters in a running preview
-   - `catalog_search` — discover engine APIs, unit/weapon schemas, and tunable parameters
+   - `run_scenario` — run a scenario headless for N ticks, return telemetry JSON + state hash
+   - `verify_scenario` — run invariants + replay determinism + property tests
+   - `capture_frame` — capture `albedo` / `id` / `depth` / `los` frames at any tick and camera pose
+   - `pick_pixel` / `inspect_entity` — query the entity, world position and cover under `(x, y)`, or one entity by ID
+   - `send_command` / `set_param` / `get_state` — inject commands, tune typed parameters and read state in a running preview
+   - `query_catalog` — discover engine APIs, unit/weapon schemas, and tunable parameters
 3. **Optional Future In-Game AI Sidecar**: If an in-game LLM strategic commander or in-app prompt panel is added later, it runs as an external sidecar speaking OpenAI-compatible/provider APIs and emitting normal `Command` structs into the sim queue.

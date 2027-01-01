@@ -61,6 +61,32 @@ jobs:
       - name: Verify skirmish_demo
         run: ./bloodfront verify examples/skirmish_demo --json
 
+      - name: Check native replay hashes
+        run: ./scripts/check-golden.sh
+
+      - name: Check tick time
+        run: ./scripts/check-tick-time.sh
+
+  scaffold:
+    name: New game scaffold
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Scaffold, check, test and build a new game
+        run: |
+          ./bloodfront new "$RUNNER_TEMP/new-game" --name new_game
+          cd "$RUNNER_TEMP/new-game"
+          blood check
+          blood lint
+          blood test .
+          ./scripts/build-web.sh
+
   wasm-web:
     name: WASM & web host
     runs-on: ubuntu-latest
