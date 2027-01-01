@@ -1,6 +1,19 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { afterEach, describe, expect, test } from 'bun:test';
 import { AssetManager } from './assets';
+import {
+  BENCHMARK_STAGES,
+  type BenchmarkReport,
+  BenchmarkRunner,
+  type BenchmarkSample,
+  type BenchmarkStageResult,
+  compareBenchmarkReports,
+  computeBenchmarkScore,
+  formatBenchmarkMarkdown,
+  formatDelta,
+  parseBenchmarkReportJson,
+  summarizeSamples,
+} from './benchmark';
 import { TacticalCamera } from './camera';
 import { evaluateSkinnedVertices, parseGlbPbrAsset, sampleAnimationClip } from './gltf_pbr';
 import {
@@ -1517,5 +1530,135 @@ describe('11. Native simulation: binary protocol & client mode', () => {
     expect(pixels[10 * 20 + 15]).toBe(0);
     expect(pixels[0]).toBe(0xffff0000);
     expect(pixels.includes(0xff00ff00)).toBe(false);
+  });
+});
+
+describe('hardware benchmark', () => {
+  const sample = (over: Partial<BenchmarkSample> = {}): BenchmarkSample => ({
+    units: 1000, vsyncFps: 50, renderMs: 2, gpuMs: 4, simMs: 3, draws: 40, gpuParticles: 100, ...over,
+  });
+  const system: BenchmarkReport['system'] = {
+    os: 'macos', arch: 'aarch64', gpu: 'Apple | M4', simMode: 'native', simThreads: 12, cpuThreads: 12,
+    width: 1920, height: 1080, dpr: 1, desktop: true,
+  };
+  /** A report whose frames and ticks all cost `costMs`. */
+  const makeReport = (costMs: number, over: Partial<BenchmarkReport['system']> = {}): BenchmarkReport => {
+    const stages: BenchmarkStageResult[] = BENCHMARK_STAGES.map((stage) =>
+      summarizeSamples(stage, [sample({ renderMs: costMs, gpuMs: costMs, simMs: costMs })], { hash: 'abc', tick: 60 }),
+    );
+    return {
+      kind: 'bloodfront-benchmark', version: 1, createdAt: '2027-01-01T00:00:00.000Z', seed: '42',
+      system: { ...system, ...over }, stages, score: computeBenchmarkScore(stages),
+    };
+  };
+
+  test('summarizeSamples averages costs, and ticks only over frames that got one', () => {
+    const samples = Array.from({ length: 98 }, () => sample({ simMs: null }));
+    samples.push(sample({ gpuMs: 20, vsyncFps: 25, simMs: 2 }), sample({ gpuMs: 20, simMs: 6 }));
+    const s = summarizeSamples({ label: 'x', targetUnits: 1000 }, samples, { hash: 'h', tick: 9 });
+    expect(s.avgUncappedFps).toBe(231.5); // 1000 / 4.32 ms: the slower of render and GPU
+    expect(s.p1LowUncappedFps).toBe(50);
+    expect(s.avgVSyncFps).toBe(49.5); // 1000 / 20.2 ms, not the mean of the rates
+    expect([s.avgSimMs, s.p95SimMs]).toEqual([4, 6]);
+    expect([s.avgUnits, s.drawCalls, s.avgGpuParticles, s.avgRenderMs]).toEqual([1000, 40, 100, 2]);
+    expect([s.finalHash, s.finalTick]).toEqual(['h', 9]);
+
+    const empty = summarizeSamples({ label: 'x', targetUnits: 1000 }, [], { hash: 'h', tick: 0 });
+    expect([empty.avgUncappedFps, empty.p1LowUncappedFps, empty.avgVSyncFps, empty.avgSimMs]).toEqual([0, 0, 0, 0]);
+    expect(computeBenchmarkScore([empty])).toBe(0);
+  });
+
+  test('compareBenchmarkReports counts faster as positive for rates and costs alike', () => {
+    expect(makeReport(2).score).toBe(500);
+    const cmp = compareBenchmarkReports(makeReport(2), makeReport(4));
+    expect(cmp.score.ratio).toBe(2);
+    expect(cmp.stages).toHaveLength(4);
+    expect([cmp.stages[3]!.uncappedFps.ratio, cmp.stages[3]!.simMs.ratio]).toEqual([2, 2]);
+    expect(formatDelta(cmp.stages[0]!.gpuMs)).toBe('+100%');
+    expect(formatDelta(compareBenchmarkReports(makeReport(4), makeReport(2)).stages[0]!.simMs)).toBe('-50%');
+    expect(cmp.sameResolution).toBe(true);
+    expect(compareBenchmarkReports(makeReport(2), makeReport(2, { width: 1280 })).sameResolution).toBe(false);
+
+    const unmeasured = makeReport(2);
+    unmeasured.stages[0]!.avgSimMs = 0;
+    expect(formatDelta(compareBenchmarkReports(unmeasured, makeReport(2)).stages[0]!.simMs)).toBe('n/a');
+  });
+
+  test('formatBenchmarkMarkdown writes well-formed tables, with deltas for a baseline', () => {
+    const alone = formatBenchmarkMarkdown(makeReport(2));
+    expect(alone).toContain('**Score: 500**');
+    expect(alone).toContain('NATIVE 12C');
+    expect(alone).toContain('Apple \\| M4');
+    expect(alone).toContain('| System | This PC |\n');
+    expect(alone).not.toContain('Δ');
+
+    const compared = formatBenchmarkMarkdown(makeReport(2), makeReport(4, { os: 'windows', width: 2560 }));
+    expect(compared).toContain('(+100% vs baseline 250)');
+    expect(compared).toContain('| windows / aarch64 |');
+    expect(compared).toContain('different resolutions');
+    const rows = compared.split('\n').filter((line) => /^\| (Stage|---|Baseline|\d,000 Units)/.test(line)).slice(1);
+    expect(rows).toHaveLength(6);
+    expect(new Set(rows.map((row) => row.split(' | ').length))).toEqual(new Set([13]));
+    expect(rows[5]).toEndWith('| +100% | +100% |');
+  });
+
+  test('parseBenchmarkReportJson accepts a saved report and nothing else', () => {
+    const report = makeReport(2);
+    expect(parseBenchmarkReportJson(JSON.stringify(report))).toEqual(report);
+    const { score: _score, ...noScore } = report;
+    const bad: unknown[] = [
+      null,
+      [],
+      {},
+      noScore,
+      { ...report, version: 2 },
+      { ...report, kind: 'other' },
+      { ...report, system: { ...system, gpu: 5 } },
+      { ...report, stages: report.stages.slice(1) },
+      { ...report, stages: [null, null, null, null] },
+      { ...report, stages: report.stages.map((s) => ({ ...s, avgSimMs: -1 })) },
+    ];
+    for (const value of bad) expect(parseBenchmarkReportJson(JSON.stringify(value))).toBeNull();
+    expect(parseBenchmarkReportJson('{not json')).toBeNull();
+  });
+
+  test('BenchmarkRunner runs every stage on frame time, waits for a tick, and can be cancelled', async () => {
+    const makeRunner = () => {
+      const calls: string[] = [];
+      const fractions: number[] = [];
+      const runner = new BenchmarkRunner({
+        prepare: async () => calls.push('prepare'),
+        spawn: async (perSide) => calls.push(`spawn ${perSide}`),
+        finalState: () => ({ hash: 'h', tick: 1 }),
+        systemInfo: () => system,
+        onProgress: (p) => fractions.push(p.fraction),
+      });
+      return { runner, calls, fractions };
+    };
+    const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const { runner, calls, fractions } = makeRunner();
+    let report: BenchmarkReport | null | undefined;
+    void runner.run().then((r) => (report = r));
+    let frames = 0;
+    for (; report === undefined && frames < 400; frames++) {
+      await settle();
+      // The first ticks take far longer than the baseline's window.
+      runner.pushFrame(100, sample({ simMs: frames < 40 ? null : 3 }));
+    }
+    await settle();
+    expect(calls).toEqual(['prepare', 'spawn 500', 'spawn 1000', 'spawn 1000']);
+    expect(report!.stages.map((s) => s.targetUnits)).toEqual([26, 1000, 3000, 5000]);
+    expect(report!.stages.every((s) => s.avgSimMs === 3)).toBe(true);
+    expect(fractions.at(-1)).toBe(1);
+    expect(fractions.every((f, i) => i === 0 || f >= fractions[i - 1]!)).toBe(true);
+
+    const second = makeRunner();
+    const cancelled = second.runner.run();
+    await settle();
+    second.runner.pushFrame(100, sample());
+    second.runner.cancel();
+    expect(await cancelled).toBeNull();
+    expect(second.calls).toEqual(['prepare']);
   });
 });

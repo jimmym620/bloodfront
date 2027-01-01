@@ -109,6 +109,9 @@
           <span>PERF</span>
           <kbd>F3</kbd>
         </button>
+        <button id="btn-bench" class="ctrl-btn" type="button" title="Run the Automated Hardware Benchmark">
+          <span>BENCH</span>
+        </button>
         <button id="btn-save" class="ctrl-btn" type="button" title="Download Binary Snapshot (Ctrl+S / F5)">
           <span>SAVE</span>
           <kbd>⌃S</kbd>
@@ -282,6 +285,38 @@
         </header>
         <p class="keys-subtitle">Click any action badge to rebind. Changes persist immediately.</p>
         <div id="keys-list" class="keys-list"></div>
+      </div>
+    </div>
+
+    <div id="bench-modal" class="keys-overlay bench-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="bench-modal-title">
+      <div id="bench-card" class="keys-card bench-card panel" tabindex="-1">
+        <header class="keys-header">
+          <div class="title-badge">
+            <span class="title-accent"></span>
+            <h2 id="bench-modal-title" class="keys-title">HARDWARE BENCHMARK</h2>
+          </div>
+          <button id="btn-bench-close" class="ctrl-btn ctrl-btn-primary" type="button">
+            <span>CLOSE</span>
+            <kbd>Esc</kbd>
+          </button>
+        </header>
+        <dl id="bench-system" class="bench-system"></dl>
+        <div id="bench-progress" class="bench-progress hidden">
+          <div id="bench-stage" class="bench-stage"></div>
+          <div id="bench-bar" class="bench-bar" role="progressbar" aria-label="Benchmark progress" aria-valuemin="0" aria-valuemax="100">
+            <div id="bench-bar-fill" class="bench-bar-fill"></div>
+          </div>
+        </div>
+        <div id="bench-results" class="bench-results"></div>
+        <p id="bench-status" class="keys-subtitle bench-status" role="status"></p>
+        <footer class="bench-actions">
+          <button id="btn-bench-run" class="ctrl-btn ctrl-btn-primary" type="button">START</button>
+          <button id="btn-bench-cancel" class="ctrl-btn hidden" type="button">CANCEL</button>
+          <button id="btn-bench-copy" class="ctrl-btn" type="button">COPY REPORT</button>
+          <button id="btn-bench-save" class="ctrl-btn" type="button">SAVE JSON</button>
+          <button id="btn-bench-compare" class="ctrl-btn" type="button" title="Load a report saved on another machine">COMPARE JSON</button>
+          <input id="input-bench-compare" type="file" accept=".json,application/json" class="hidden" />
+        </footer>
       </div>
     </div>
 

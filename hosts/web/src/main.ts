@@ -1,10 +1,19 @@
 import { AssetManager } from './assets';
 import { WebAudioRuntime } from './audio';
+import {
+  BENCHMARK_SEED,
+  type BenchmarkReport,
+  BenchmarkRunner,
+  type BenchmarkSystemInfo,
+  benchmarkFilename,
+  formatBenchmarkMarkdown,
+  parseBenchmarkReportJson,
+} from './benchmark';
 import { DevBridgeClient } from './bridge';
 import { TacticalCamera } from './camera';
 import { MapEditorController } from './editor';
 import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
-import { TacticalHud } from './hud';
+import { BenchmarkModal, TacticalHud } from './hud';
 import { type InputAction, InputActionMap } from './input';
 import {
   type CommittedNetCommand,
@@ -43,6 +52,8 @@ const LOS_REFRESH_INTERVAL_TICKS = 6;
 const VISION_REFRESH_INTERVAL_TICKS = 3;
 const HUD_REFRESH_INTERVAL_MS = 66;
 const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
+/** The seed every mode boots with (`WasmSim.load`); RESET returns to it after a benchmark. */
+const BOOT_SEED = 0x51a7_c0de_2026n;
 const GRID_MODE_LABELS: Record<GridMode, string> = {
   0: 'CONTOURS',
   1: 'WIREFRAME',
@@ -105,6 +116,59 @@ function saveDownloadsNatively(onToast: (message: string, durationMs?: number) =
   );
 }
 
+function downloadFile(data: BlobPart, type: string, filename: string): void {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Some desktop WebViews have no async clipboard.
+    const area = document.createElement('textarea');
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand('copy');
+    area.remove();
+    if (!copied) throw new Error('the clipboard is unavailable');
+  }
+}
+
+type MachineInfo = Pick<BenchmarkSystemInfo, 'os' | 'arch' | 'cpuThreads' | 'desktop'>;
+
+/** The desktop shell knows the machine exactly; a browser only hints at it. */
+async function readMachineInfo(): Promise<MachineInfo> {
+  const invoke = tauriInvoke();
+  if (invoke) {
+    try {
+      const info = (await invoke('desktop_info')) as { threads: number; os: string; arch: string };
+      return { os: info.os, arch: info.arch, cpuThreads: info.threads, desktop: true };
+    } catch (err) {
+      console.warn('[Bloodfront] desktop_info failed.', err);
+    }
+  }
+  const uaData = (
+    navigator as Navigator & {
+      userAgentData?: {
+        platform?: string;
+        getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string }>;
+      };
+    }
+  ).userAgentData;
+  const platform = uaData?.platform || navigator.platform || 'unknown';
+  const os = /mac/i.test(platform) ? 'macos' : /win/i.test(platform) ? 'windows' : /linux/i.test(platform) ? 'linux' : platform;
+  const hints = await uaData?.getHighEntropyValues?.(['architecture']).catch(() => null);
+  return { os, arch: hints?.architecture ?? '', cpuThreads: navigator.hardwareConcurrency || 1, desktop: invoke !== null };
+}
+
 async function boot(): Promise<void> {
   const canvas = requireElement<HTMLCanvasElement>('viewport');
   const marqueeEl = requireElement<HTMLElement>('select-marquee');
@@ -127,6 +191,7 @@ async function boot(): Promise<void> {
   const btnOrders = requireElement<HTMLButtonElement>('btn-orders');
   const btnFow = requireElement<HTMLButtonElement>('btn-fow');
   const btnPerf = requireElement<HTMLButtonElement>('btn-perf');
+  const btnBench = requireElement<HTMLButtonElement>('btn-bench');
   const btnSave = requireElement<HTMLButtonElement>('btn-save');
   const btnLoadSnap = requireElement<HTMLButtonElement>('btn-load-snap');
   const inputLoadSnap = requireElement<HTMLInputElement>('input-load-snap');
@@ -238,6 +303,14 @@ async function boot(): Promise<void> {
   let smoothRenderMs = 0;
   let smoothGpuMs = 0;
   let gpuTimingInFlight = false;
+  // The run in progress, and the unsmoothed timings it samples.
+  let benchRunner: BenchmarkRunner | null = null;
+  let benchBusy = false;
+  let benchReframe = false;
+  let benchReport: BenchmarkReport | null = null;
+  let benchBaseline: BenchmarkReport | null = null;
+  let lastGpuMs = 0;
+  let newSimMs: number | null = null;
 
   // Auto-load custom `.glb` PBR unit meshes declared by the loaded Blood scenario (mesh codes 16 + i).
   const loadCustomMeshes = async (): Promise<void> => {
@@ -489,6 +562,7 @@ async function boot(): Promise<void> {
         hudDirty = true;
       });
     },
+    onRunBenchmark: () => void openBenchmark(),
   });
 
   hud.bindKeybindEditor(inputMap);
@@ -672,22 +746,23 @@ async function boot(): Promise<void> {
     }
     try {
       const bytes = exportRiggedGlb(asset);
-      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'model/gltf-binary' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `bloodfront_rigged_${rigPresetSelect.value || 'unit'}.glb`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadFile(
+        bytes.buffer as ArrayBuffer,
+        'model/gltf-binary',
+        `bloodfront_rigged_${rigPresetSelect.value || 'unit'}.glb`,
+      );
       hud.showToast(`EXPORTED RIGGED .GLB (${Math.max(1, Math.round(bytes.byteLength / 1024))} KB)`);
     } catch (err) {
       hud.showToast(`Export GLB error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
   });
 
-  saveDownloadsNatively((message, durationMs) => hud.showToast(message, durationMs));
+  /** The benchmark modal covers the toast, so it repeats the message in its own status line. */
+  const notify = (message: string, durationMs?: number): void => {
+    hud.showToast(message, durationMs);
+    if (benchModal.isOpen()) benchModal.setStatus(message);
+  };
+  saveDownloadsNatively(notify);
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
@@ -718,7 +793,8 @@ async function boot(): Promise<void> {
   sim.onFrame = (frame) => {
     applyFrameUpdates(frame);
     if (frame.steps > 0) {
-      smoothSimMs = smoothSimMs * 0.85 + (frame.workerSimMs / frame.steps) * 0.15;
+      newSimMs = frame.workerSimMs / frame.steps;
+      smoothSimMs = smoothSimMs * 0.85 + newSimMs * 0.15;
     }
 
     if (frame.chunks || frame.heights) {
@@ -749,10 +825,11 @@ async function boot(): Promise<void> {
     lastLosTick = world.tick;
     lastVisionTick = world.tick;
     particles.clear();
-    syncTerrainFull(false);
+    syncTerrainFull(benchReframe);
   };
 
   sim.onError = (message) => {
+    benchRunner?.cancel();
     showError('Simulation Stopped', 'The battle simulation crashed. Reload to restart it.', message);
   };
 
@@ -931,15 +1008,7 @@ async function boot(): Promise<void> {
       return;
     }
     const { bytes, tick } = snap;
-    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `bloodfront_tick_${tick}.bfsnap`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadFile(bytes.buffer as ArrayBuffer, 'application/octet-stream', `bloodfront_tick_${tick}.bfsnap`);
     const kb = Math.max(1, Math.round(bytes.byteLength / 1024));
     hud.showToast(`SAVED SNAPSHOT (${kb} KB)`);
   };
@@ -970,6 +1039,7 @@ async function boot(): Promise<void> {
   btnOrders.addEventListener('click', toggleOrders);
   btnFow.addEventListener('click', toggleFogOfWar);
   btnPerf.addEventListener('click', toggleProfiler);
+  btnBench.addEventListener('click', () => void openBenchmark());
   btnSave.addEventListener('click', () => void saveBinarySnapshot());
   btnLoadSnap.addEventListener('click', () => {
     audio.unlock(sim);
@@ -991,6 +1061,177 @@ async function boot(): Promise<void> {
     audio.unlock(sim);
     hud.toggleKeybindModal();
   });
+
+  // ============================================================================
+  // Automated Hardware Benchmark
+  // ============================================================================
+
+  const captureView = () => ({
+    paused, speedIdx, gridMode, losEnabled, ordersEnabled, fowEnabled, profilerVisible, showRigBones, currentFaction,
+  });
+
+  const applyView = (view: ReturnType<typeof captureView>): void => {
+    ({ paused, speedIdx, gridMode, losEnabled, ordersEnabled, fowEnabled, profilerVisible, showRigBones, currentFaction } = view);
+    renderer.setGridMode(gridMode);
+    renderer.setLosOverlayEnabled(losEnabled);
+    renderer.setOrderOverlayEnabled(ordersEnabled);
+    renderer.setFogOfWarEnabled(fowEnabled);
+    if (!fowEnabled) cachedVisionBytes = null;
+    hud.setProfilerVisible(profilerVisible);
+    btnRigBones.classList.toggle('active', showRigBones);
+    if (!showRigBones) renderer.uploadRigGizmos(EMPTY_GIZMO_VERTS, 0);
+    smoothSimMs = 0; // the last battle's tick cost says nothing about the next one's
+    losDirty = true;
+    fowDirty = true;
+    hudDirty = true;
+    syncHudControls();
+  };
+
+  const prepareBenchmark = async (): Promise<void> => {
+    if (editor.isActive()) setEditorDrawerOpen(false);
+    if (rigDrawerOpen) setRigDrawerOpen(false);
+    clearArmedModes();
+    if (theater.getMode() !== 'ground') setTheaterMode('ground');
+    applyView({
+      paused: false,
+      speedIdx: SPEED_OPTIONS.indexOf(1.0),
+      gridMode: 0,
+      losEnabled: false,
+      ordersEnabled: true,
+      fowEnabled: false,
+      profilerVisible: false,
+      showRigBones: false,
+      currentFaction: 0,
+    });
+    manualSteps = 0;
+    accumulator = 0;
+    // Snaps the camera to its default pose, which depends only on the map.
+    camera.stopCinematic();
+    benchReframe = true;
+    try {
+      await sim.reset(BENCHMARK_SEED, 0, false);
+    } finally {
+      benchReframe = false;
+    }
+  };
+
+  const syncBenchModal = (): void => {
+    benchModal.setState({ running: benchRunner !== null, busy: benchBusy, hasReport: benchReport !== null });
+  };
+
+  const readBenchSystem = async (): Promise<BenchmarkSystemInfo> => ({
+    ...(await readMachineInfo()),
+    gpu: renderer.getAdapterLabel(),
+    simMode: sim.mode,
+    simThreads: sim.simThreads,
+    width: canvas.width,
+    height: canvas.height,
+    dpr: window.devicePixelRatio || 1,
+  });
+
+  /** Runs every stage, then puts the player's battle, view and camera back. */
+  const runBenchmark = async (): Promise<void> => {
+    if (benchBusy) return;
+    benchBusy = true;
+    const view = captureView();
+    const pose = camera.getPose();
+    const theaterMode = theater.getMode();
+    let battle: Awaited<ReturnType<typeof sim.saveSnapshot>> = null;
+    let status = '';
+    try {
+      const system = await readBenchSystem();
+      const runner = new BenchmarkRunner({
+        prepare: prepareBenchmark,
+        spawn: (perSide) => sim.spawnStressWave(perSide),
+        finalState: () => ({ hash: formatStateHash(sim.stateHash), tick: lastHashTick }),
+        systemInfo: () => ({ ...system, width: canvas.width, height: canvas.height }),
+        onProgress: (progress) => benchModal.setProgress(progress),
+      });
+      benchRunner = runner;
+      if (!benchModal.isOpen()) runner.cancel(); // closed while starting
+      benchModal.setStatus('');
+      syncBenchModal();
+      battle = await sim.saveSnapshot();
+      const report = await runner.run();
+      if (report) {
+        benchReport = report;
+        benchModal.setSystem(report.system);
+        benchModal.setResults(benchReport, benchBaseline);
+      } else {
+        status = document.hidden ? 'CANCELLED: THE WINDOW WAS HIDDEN' : 'BENCHMARK CANCELLED';
+      }
+    } catch (err) {
+      status = `BENCHMARK FAILED: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    benchRunner = null;
+    syncBenchModal();
+
+    applyView(view);
+    camera.startCinematic([{ ...pose, duration: 0 }]);
+    try {
+      await sim.reset(BOOT_SEED, view.currentFaction, view.fowEnabled);
+      if (battle && (await sim.loadSnapshot(battle.bytes))) await sim.setFogOfWar(view.fowEnabled);
+    } catch (err) {
+      status ||= `COULD NOT RESTORE THE BATTLE: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (theaterMode !== 'ground') setTheaterMode(theaterMode);
+    benchBusy = false;
+    syncBenchModal();
+    if (status) notify(status, 4000);
+  };
+
+  const benchModal = new BenchmarkModal({
+    onStart: () => void runBenchmark(),
+    onCancel: () => benchRunner?.cancel(),
+    onClose: () => {
+      benchRunner?.cancel();
+      benchModal.setOpen(false);
+    },
+    onCopy: () => {
+      if (!benchReport) return;
+      copyText(formatBenchmarkMarkdown(benchReport, benchBaseline)).then(
+        () => notify('BENCHMARK REPORT COPIED'),
+        (err: unknown) => notify(`COPY FAILED: ${err instanceof Error ? err.message : String(err)}`, 4000),
+      );
+    },
+    onSave: () => {
+      if (!benchReport) return;
+      const filename = benchmarkFilename(benchReport.system);
+      downloadFile(`${JSON.stringify(benchReport, null, 2)}\n`, 'application/json', filename);
+      notify(`SAVING ${filename}`);
+    },
+    onLoadBaseline: (file) => {
+      void file.text().then((text) => {
+        const baseline = parseBenchmarkReportJson(text);
+        if (!baseline) {
+          notify(`${file.name} IS NOT A BENCHMARK REPORT`, 4000);
+          return;
+        }
+        benchBaseline = baseline;
+        benchModal.setResults(benchReport, benchBaseline);
+        notify(benchReport ? `COMPARING WITH ${file.name}` : `LOADED ${file.name} — RUN THE BENCHMARK TO COMPARE`);
+      });
+    },
+  });
+
+  // Hidden windows stop drawing, which would stall a run and spoil its numbers.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) benchRunner?.cancel();
+  });
+
+  /** Opens the modal, and starts right away unless there are results to show. */
+  const openBenchmark = async (): Promise<void> => {
+    audio.unlock(sim);
+    if (lockstep) {
+      hud.showToast('BENCHMARK IS OFFLINE ONLY — IT WOULD DESYNC LOCKSTEP');
+      return;
+    }
+    benchModal.setOpen(true);
+    benchModal.setStatus('');
+    syncBenchModal();
+    benchModal.setSystem(benchReport?.system ?? (await readBenchSystem()));
+    if (!benchReport && benchModal.isOpen()) await runBenchmark();
+  };
 
   // ============================================================================
   // Interactive RTS Pointer Controls (Click/Box Select, Right-Click Orders, Drag-Facing)
@@ -1516,7 +1757,8 @@ async function boot(): Promise<void> {
   };
 
   const tickLoop = (nowMs: number): void => {
-    const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.1);
+    const frameDeltaMs = nowMs - lastFrameMs;
+    const dt = Math.min(frameDeltaMs / 1000, 0.1);
     lastFrameMs = nowMs;
 
     if (theater.getMode() !== 'ground') {
@@ -1631,7 +1873,8 @@ async function boot(): Promise<void> {
         traumaImpulse = Math.max(traumaImpulse, 0.35);
       }
     }
-    if (traumaImpulse > 0) {
+    // No shake during a benchmark: every machine must draw the same view.
+    if (traumaImpulse > 0 && !benchRunner) {
       camera.addTrauma(traumaImpulse);
     }
 
@@ -1650,7 +1893,7 @@ async function boot(): Promise<void> {
     const renderElapsedMs = performance.now() - renderStartMs;
     smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
 
-    if (profilerVisible && !gpuTimingInFlight) {
+    if ((profilerVisible || benchRunner) && !gpuTimingInFlight) {
       gpuTimingInFlight = true;
       const gpuStartMs = performance.now();
       void renderer
@@ -1658,6 +1901,7 @@ async function boot(): Promise<void> {
         .queue.onSubmittedWorkDone()
         .then(() => {
           const gpuElapsedMs = performance.now() - gpuStartMs;
+          lastGpuMs = gpuElapsedMs;
           smoothGpuMs = smoothGpuMs === 0 ? gpuElapsedMs : smoothGpuMs * 0.8 + gpuElapsedMs * 0.2;
           gpuTimingInFlight = false;
         })
@@ -1665,6 +1909,20 @@ async function boot(): Promise<void> {
           gpuTimingInFlight = false;
         });
     }
+
+    if (benchRunner) {
+      const stats = renderer.getFrameStats();
+      benchRunner.pushFrame(frameDeltaMs, {
+        units: unitCount,
+        vsyncFps: frameDeltaMs > 0 ? 1000 / frameDeltaMs : 0,
+        renderMs: renderElapsedMs,
+        gpuMs: lastGpuMs,
+        simMs: newSimMs,
+        draws: stats.drawCalls,
+        gpuParticles: stats.particles,
+      });
+    }
+    newSimMs = null;
 
     // Redraw the HUD immediately on user input, and whenever a fresh snapshot (~15 Hz) arrived.
     if (hudDirty || hudFresh || nowMs - hudTimerMs >= HUD_REFRESH_INTERVAL_MS) {

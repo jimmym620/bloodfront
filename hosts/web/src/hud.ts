@@ -3,8 +3,20 @@
 // - Selection Card (archetype, HP bar, directional armor diamond F/S/R/T, weapon reload, cover, quick actions, stance toggles)
 // - Orbital / Ability Bar (faction dominance meter, asset status, clickable cooldown slots)
 // - RTS Economy & Production Panel (auto-shown when `snap.rts` has resources, structures, techs, or VP)
+// - Benchmark Modal (system info, live progress, results, and a comparison with another machine's report)
 // - Performance Profiler Overlay (FPS, sim thread, sim ms/tick, render ms/frame, draw calls, culled units, chunks, VFX, lockstep RTT)
 
+import {
+  type BenchmarkDelta,
+  type BenchmarkProgress,
+  type BenchmarkReport,
+  type BenchmarkSystemInfo,
+  compareBenchmarkReports,
+  formatDelta,
+  formatMachine,
+  formatResolution,
+  formatSimMode,
+} from './benchmark';
 import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
 import { type FrameRenderStats } from './renderer';
@@ -37,6 +49,7 @@ export interface HudCallbacks {
   onMinimapPan: (worldX: number, worldZ: number) => void;
   onMinimapOrder: (worldX: number, worldZ: number) => void;
   onSpawnStressUnits?: (countPerSide: number) => void;
+  onRunBenchmark?: () => void;
 }
 
 export interface ProfilerSnapshot {
@@ -311,7 +324,13 @@ export class TacticalHud {
       });
       stressRow.append(btn);
     }
-    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, stressRow);
+    const benchBtn = document.createElement('button');
+    benchBtn.id = 'btn-prof-bench';
+    benchBtn.type = 'button';
+    benchBtn.className = 'ctrl-btn ctrl-btn-primary prof-stress-btn';
+    benchBtn.textContent = 'RUN BENCHMARK';
+    benchBtn.addEventListener('click', () => this.callbacks.onRunBenchmark?.());
+    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, stressRow, benchBtn);
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -593,7 +612,7 @@ export class TacticalHud {
     }
 
     const thread = prof.simThread;
-    const badge = thread === 'native' ? `NATIVE ${prof.simThreads ?? 1}C` : thread.toUpperCase();
+    const badge = formatSimMode({ simMode: thread, simThreads: prof.simThreads ?? 1 });
     const gpuMs = prof.gpuMs ?? prof.renderMs;
     const uncappedFps = prof.uncappedFps ?? Math.round(1000 / Math.max(0.1, Math.max(prof.renderMs, gpuMs)));
     this.profilerBodyEl.innerHTML = `
@@ -1175,5 +1194,231 @@ export class TacticalHud {
         if (ab) this.callbacks.onArmAbility(ab);
       });
     });
+  }
+}
+
+export interface BenchmarkModalCallbacks {
+  onStart: () => void;
+  onCancel: () => void;
+  onClose: () => void;
+  onCopy: () => void;
+  onSave: () => void;
+  onLoadBaseline: (file: File) => void;
+}
+
+interface TableCell {
+  text: string | number;
+  className?: string;
+  rowSpan?: number;
+}
+
+/** Builds a table from text only: compared reports come from files, so none of it is trusted HTML. */
+function buildTable(header: readonly string[], rows: readonly (readonly TableCell[])[], textColumns: number): HTMLElement {
+  const table = document.createElement('table');
+  table.className = 'bench-table';
+  const headRow = table.createTHead().insertRow();
+  header.forEach((text, i) => {
+    const th = document.createElement('th');
+    th.textContent = text;
+    if (i < textColumns) th.className = 'bench-text';
+    headRow.append(th);
+  });
+  const body = table.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    for (const cell of row) {
+      const td = tr.insertCell();
+      td.textContent = String(cell.text);
+      if (cell.className) td.className = cell.className;
+      if (cell.rowSpan) td.rowSpan = cell.rowSpan;
+    }
+  }
+  return table;
+}
+
+function deltaCell(delta: BenchmarkDelta): TableCell {
+  const pct = Math.round(delta.deltaPct ?? 0);
+  return { text: formatDelta(delta), className: pct > 0 ? 'bench-faster' : pct < 0 ? 'bench-slower' : '' };
+}
+
+/** The `#bench-modal` view. `main.ts` owns the run itself. */
+export class BenchmarkModal {
+  private readonly rootEl = document.getElementById('bench-modal')!;
+  private readonly hudEl = document.getElementById('hud')!;
+  private readonly systemEl = document.getElementById('bench-system')!;
+  private readonly progressEl = document.getElementById('bench-progress')!;
+  private readonly stageEl = document.getElementById('bench-stage')!;
+  private readonly barEl = document.getElementById('bench-bar')!;
+  private readonly barFillEl = document.getElementById('bench-bar-fill')!;
+  private readonly resultsEl = document.getElementById('bench-results')!;
+  private readonly statusEl = document.getElementById('bench-status')!;
+  private readonly btnRun = document.getElementById('btn-bench-run') as HTMLButtonElement;
+  private readonly btnCancel = document.getElementById('btn-bench-cancel') as HTMLButtonElement;
+  private readonly btnCopy = document.getElementById('btn-bench-copy') as HTMLButtonElement;
+  private readonly btnSave = document.getElementById('btn-bench-save') as HTMLButtonElement;
+  private readonly btnCompare = document.getElementById('btn-bench-compare') as HTMLButtonElement;
+  private open = false;
+
+  constructor(callbacks: BenchmarkModalCallbacks) {
+    const input = document.getElementById('input-bench-compare') as HTMLInputElement;
+    this.btnRun.addEventListener('click', callbacks.onStart);
+    this.btnCancel.addEventListener('click', callbacks.onCancel);
+    this.btnCopy.addEventListener('click', callbacks.onCopy);
+    this.btnSave.addEventListener('click', callbacks.onSave);
+    this.btnCompare.addEventListener('click', () => input.click());
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      input.value = '';
+      if (file) callbacks.onLoadBaseline(file);
+    });
+    document.getElementById('btn-bench-close')!.addEventListener('click', callbacks.onClose);
+    // Capture, so that neither the game nor the camera sees keys pressed over the modal.
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!this.open) return;
+        e.stopPropagation();
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          callbacks.onClose();
+        }
+      },
+      { capture: true },
+    );
+  }
+
+  public isOpen(): boolean {
+    return this.open;
+  }
+
+  public setOpen(open: boolean): void {
+    this.open = open;
+    this.rootEl.classList.toggle('hidden', !open);
+    // Keeps Tab and Space away from the buttons underneath.
+    this.hudEl.inert = open;
+    // Not a button: SPACE, the pause key, would press it.
+    if (open) document.getElementById('bench-card')!.focus();
+  }
+
+  /** `busy` also covers putting the player's battle back after a run. */
+  public setState(state: { running: boolean; busy: boolean; hasReport: boolean }): void {
+    this.rootEl.classList.toggle('running', state.running);
+    this.progressEl.classList.toggle('hidden', !state.running);
+    this.resultsEl.classList.toggle('hidden', state.running);
+    this.btnRun.classList.toggle('hidden', state.running);
+    this.btnCancel.classList.toggle('hidden', !state.running);
+    this.btnRun.textContent = state.hasReport ? 'RUN AGAIN' : 'START';
+    this.btnRun.disabled = state.busy;
+    this.btnCopy.disabled = state.running || !state.hasReport;
+    this.btnSave.disabled = state.running || !state.hasReport;
+    this.btnCompare.disabled = state.running;
+  }
+
+  public setStatus(message: string): void {
+    this.statusEl.textContent = message;
+  }
+
+  public setSystem(system: BenchmarkSystemInfo): void {
+    const entries: Array<[string, string]> = [
+      ['OS / ARCH', formatMachine(system)],
+      ['GPU', system.gpu],
+      ['SIM MODE', formatSimMode(system)],
+      ['RESOLUTION', formatResolution(system)],
+    ];
+    this.systemEl.replaceChildren(
+      ...entries.map(([name, value]) => {
+        const cell = document.createElement('div');
+        const dt = document.createElement('dt');
+        const dd = document.createElement('dd');
+        dt.textContent = name;
+        dd.textContent = value;
+        cell.append(dt, dd);
+        return cell;
+      }),
+    );
+  }
+
+  public setProgress(progress: BenchmarkProgress): void {
+    const pct = Math.round(progress.fraction * 100);
+    const phase = progress.phase === 'measure' ? 'MEASURING' : 'WARMING UP';
+    const text = `STAGE ${progress.stageIndex + 1}/${progress.stageCount} · ${progress.stage.label.toUpperCase()} — ${phase}...`;
+    // Called every frame of the measured run: touch the page only when something changed.
+    if (this.stageEl.textContent !== text) this.stageEl.textContent = text;
+    if (this.barEl.getAttribute('aria-valuenow') !== String(pct)) {
+      this.barEl.setAttribute('aria-valuenow', String(pct));
+      this.barFillEl.style.width = `${pct}%`;
+    }
+  }
+
+  public setResults(report: BenchmarkReport | null, baseline: BenchmarkReport | null): void {
+    this.resultsEl.replaceChildren();
+    if (!report) return;
+    const cmp = baseline ? compareBenchmarkReports(report, baseline) : null;
+
+    const scoreEl = document.createElement('div');
+    scoreEl.className = 'bench-score';
+    const value = document.createElement('strong');
+    value.textContent = report.score.toLocaleString('en-US');
+    scoreEl.append('SCORE', value);
+    if (cmp) {
+      const { text, className } = deltaCell(cmp.score);
+      const delta = document.createElement('span');
+      delta.className = className ?? '';
+      delta.textContent = String(text);
+      scoreEl.append(delta, `vs baseline ${cmp.score.baseline.toLocaleString('en-US')}`);
+    }
+    this.resultsEl.append(scoreEl);
+
+    if (cmp && baseline) {
+      const note = document.createElement('p');
+      note.className = 'keys-subtitle';
+      note.textContent =
+        `Loaded baseline: ${formatMachine(baseline.system)} · ${baseline.system.gpu} · ` +
+        `${formatSimMode(baseline.system)} · ${formatResolution(baseline.system)}. Green means this PC is faster.`;
+      this.resultsEl.append(note);
+      if (!cmp.sameResolution) {
+        const warning = document.createElement('p');
+        warning.className = 'bench-note';
+        warning.textContent = 'The two runs used different resolutions, so FPS and GPU times are not directly comparable.';
+        this.resultsEl.append(warning);
+      }
+      const rows = cmp.stages.flatMap((stage) => {
+        const metrics: Array<[string, BenchmarkDelta]> = [
+          ['UNCAPPED FPS', stage.uncappedFps],
+          ['1% LOW FPS', stage.p1LowFps],
+          ['SIM MS / TICK', stage.simMs],
+          ['RENDER MS', stage.renderMs],
+          ['GPU MS', stage.gpuMs],
+        ];
+        return metrics.map(([name, delta], i): TableCell[] => [
+          ...(i === 0 ? [{ text: stage.label, className: 'bench-text', rowSpan: metrics.length }] : []),
+          { text: name, className: 'bench-text' },
+          { text: delta.current.toFixed(2) },
+          { text: delta.baseline.toFixed(2) },
+          deltaCell(delta),
+        ]);
+      });
+      this.resultsEl.append(buildTable(['STAGE', 'METRIC', 'THIS PC', 'LOADED BASELINE', 'Δ SPEED'], rows, 2));
+    }
+
+    this.resultsEl.append(
+      buildTable(
+        ['STAGE', 'UNITS', 'FPS', 'UNCAPPED', '1% LOW', 'SIM MS', 'SIM P95', 'RENDER MS', 'GPU MS', 'DRAWS', 'PARTICLES'],
+        report.stages.map((s) => [
+          { text: s.label, className: 'bench-text' },
+          { text: s.avgUnits.toLocaleString('en-US') },
+          { text: s.avgVSyncFps.toFixed(0) },
+          { text: s.avgUncappedFps.toFixed(0) },
+          { text: s.p1LowUncappedFps.toFixed(0) },
+          { text: s.avgSimMs.toFixed(2) },
+          { text: s.p95SimMs.toFixed(2) },
+          { text: s.avgRenderMs.toFixed(2) },
+          { text: s.avgGpuMs.toFixed(2) },
+          { text: s.drawCalls },
+          { text: s.avgGpuParticles.toLocaleString('en-US') },
+        ]),
+        1,
+      ),
+    );
   }
 }

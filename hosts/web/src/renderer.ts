@@ -42,6 +42,19 @@ export type GridMode = 0 | 1 | 2;
 /** GPU instance buffer always uses the upgraded 20-float (5 x vec4 = 80 byte) ABI layout. */
 export const GPU_UNIT_INSTANCE_FLOATS = 20;
 
+const FALLBACK_ADAPTER_LABEL = 'WebGPU GPU';
+
+/** Older browsers have no `adapter.info`, and any of its fields may be empty. */
+function describeAdapter(adapter: GPUAdapter): string {
+  const info = (adapter as { info?: Partial<GPUAdapterInfo> }).info;
+  return (
+    info?.description ||
+    info?.device ||
+    [info?.vendor, info?.architecture].filter(Boolean).join(' ') ||
+    FALLBACK_ADAPTER_LABEL
+  );
+}
+
 export interface TerrainStats {
   centerX: number;
   centerY: number;
@@ -586,6 +599,7 @@ export class WebGpuRenderer {
     decals: 0,
   };
 
+  private adapterLabel = FALLBACK_ADAPTER_LABEL;
   private depthTexture: GPUTexture | null = null;
   private width = 1;
   private height = 1;
@@ -774,6 +788,11 @@ export class WebGpuRenderer {
       0, 4, 0, SHADOW_FAR_RADIUS, SUN_DIR,
     );
     this.resize();
+  }
+
+  /** Name of the graphics adapter in use, as far as the browser reveals it. */
+  public getAdapterLabel(): string {
+    return this.adapterLabel;
   }
 
   /** Exposes the underlying WebGPU device for external asset loaders (e.g. AssetManager). */
@@ -1506,7 +1525,7 @@ export class WebGpuRenderer {
       }),
     ]);
 
-    return new WebGpuRenderer(
+    const renderer = new WebGpuRenderer(
       canvas,
       context,
       device,
@@ -1544,6 +1563,8 @@ export class WebGpuRenderer {
         composite,
       },
     );
+    renderer.adapterLabel = describeAdapter(adapter);
+    return renderer;
   }
 
   private rebuildRenderTargets(w: number, h: number): void {
