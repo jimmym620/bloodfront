@@ -1,7 +1,8 @@
 // Render-thread facade over the battle simulation.
 //
-// By default the battle runs in `sim_worker.ts`; where workers are unavailable (or `?worker=0`)
-// the same `SimHost` runs in-process. Either way:
+// In the desktop app the battle runs in Blood's native multi-core binary, reached through the
+// `NativeSim` protocol below. In a browser it runs in `sim_worker.ts`; where workers are
+// unavailable (or `?worker=0`) the same `SimHost` runs in-process. Either way:
 //   - `requestTick` allows one tick in flight, so a slow battle never stalls or queues up frames.
 //   - Completed packets are cached here for synchronous, zero-await reads in the render loop.
 //   - A superseded packet's buffers ride back with the next tick request and are filled again, so a
@@ -26,7 +27,17 @@ import {
   type WorldPacket,
   callSimApi,
 } from './sim_worker';
-import { type HudSnapshot, WasmSim } from './wasm';
+import {
+  AUDIO_CUE_FLOATS,
+  type GalaxySnapshot,
+  type HudSnapshot,
+  OVERLAY_LINE_FLOATS,
+  RENDER_UNIT_STRIDE_FLOATS,
+  SPECTATOR_FACTION,
+  type SpaceSnapshot,
+  VFX_STRIDE_FLOATS,
+  WasmSim,
+} from './wasm';
 
 /** Worker time one packet may take before the battle slows down instead of the frame updates. */
 const STEP_BUDGET_MS = 40;
@@ -40,7 +51,7 @@ type AsyncSimApi = {
 /** Calls whose reply replaces the cached world, so `SimClient` wraps them itself. */
 type WorldMethod = 'reset' | 'loadSnapshot';
 
-export type SimMode = 'worker' | 'main';
+export type SimThreadMode = 'native' | 'worker' | 'main';
 
 /** The parts of `Worker` the client needs; tests supply an in-process stand-in. */
 export type SimWorkerLike = Pick<Worker, 'postMessage' | 'terminate'> & {
@@ -53,7 +64,19 @@ export interface SimClientOptions {
   useWorker?: boolean;
   createWorker?: () => SimWorkerLike;
   loadSim?: (wasmUrl: string) => Promise<WasmSim>;
+  /**
+   * Reaches the native simulation; `null` never uses it. Defaults to Tauri's `invoke` inside the
+   * desktop app, unless `useWorker` or the page URL asks for another mode.
+   */
+  nativeInvoke?: NativeInvoke | null;
 }
+
+/** Tauri's `invoke`. A binary `payload` is sent as is, and a binary reply is an `ArrayBuffer`. */
+export type NativeInvoke = (
+  command: string,
+  payload?: Uint8Array,
+  options?: { headers: Record<string, string> },
+) => Promise<unknown>;
 
 interface PendingReply {
   resolve: (value: unknown) => void;
@@ -64,7 +87,22 @@ export type FrameRequest = Omit<TickRequest, 'terrainVersionKnown' | 'obstacleCo
 
 function workerByDefault(): boolean {
   if (typeof Worker === 'undefined' || typeof location === 'undefined') return false;
-  return new URLSearchParams(location.search).get('worker') !== '0';
+  const params = new URLSearchParams(location.search);
+  return params.get('worker') !== '0' && params.get('mode') !== 'main';
+}
+
+/** `invoke` of the Tauri shell this page runs in, or `null` in a browser. */
+export function tauriInvoke(): NativeInvoke | null {
+  const internals = (globalThis as { __TAURI_INTERNALS__?: { invoke?: NativeInvoke } }).__TAURI_INTERNALS__;
+  return internals?.invoke ? (command, payload, options) => internals.invoke!(command, payload, options) : null;
+}
+
+function nativeByDefault(): NativeInvoke | null {
+  const params = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
+  const mode = params.get('mode');
+  const otherMode = mode === 'worker' || mode === 'main' || params.get('worker') === '0';
+  // The dev bridge (`?ws=`) needs a synchronous in-process simulation.
+  return otherMode || params.has('ws') ? null : tauriInvoke();
 }
 
 function createSimWorker(): SimWorkerLike {
@@ -89,7 +127,9 @@ export function planSteps(accumulatedSec: number, simDt: number, maxSteps: numbe
 export interface SimClient extends Omit<AsyncSimApi, WorldMethod> {}
 
 export class SimClient {
-  public readonly mode: SimMode;
+  public readonly mode: SimThreadMode;
+  /** CPU threads stepping the battle: 1 unless it runs natively. */
+  public readonly simThreads: number;
   public readonly gridWidth: number;
   public readonly gridDepth: number;
   public readonly cellSize: number;
@@ -134,16 +174,18 @@ export class SimClient {
 
   private constructor(
     boot: BootPacket,
-    backend: { worker: SimWorkerLike; pending: Map<number, PendingReply> } | { host: SimHost },
+    backend:
+      | { mode: 'native' | 'worker'; worker: SimWorkerLike; pending: Map<number, PendingReply> }
+      | { mode: 'main'; host: SimHost },
   ) {
-    if ('worker' in backend) {
-      this.mode = 'worker';
+    this.mode = backend.mode;
+    this.simThreads = (boot as Partial<NativeBootPacket>).simThreads ?? 1;
+    if (backend.mode !== 'main') {
       this.worker = backend.worker;
       this.pending = backend.pending;
       this.host = null;
       this.worker.onerror = (ev) => this.fail(ev.message || 'Simulation worker crashed.');
     } else {
-      this.mode = 'main';
       this.worker = null;
       this.pending = new Map();
       this.host = backend.host;
@@ -184,19 +226,36 @@ export class SimClient {
     wasmUrl = '/bloodfront_sim.wasm',
     options: SimClientOptions = {},
   ): Promise<SimClient> {
+    const nativeInvoke =
+      options.nativeInvoke !== undefined
+        ? options.nativeInvoke
+        : options.useWorker === undefined
+          ? nativeByDefault()
+          : null;
+    if (nativeInvoke) {
+      try {
+        return await SimClient.loadBehindMessages('native', wasmUrl, () => createNativeWorker(nativeInvoke));
+      } catch (err) {
+        console.warn('[Bloodfront] Native simulation unavailable, running the WebAssembly build.', err);
+      }
+    }
     if (options.useWorker ?? workerByDefault()) {
       try {
-        return await SimClient.loadInWorker(wasmUrl, options.createWorker ?? createSimWorker);
+        return await SimClient.loadBehindMessages('worker', wasmUrl, options.createWorker ?? createSimWorker);
       } catch (err) {
         console.warn('[Bloodfront] Simulation worker unavailable, running on the main thread.', err);
       }
     }
     const loadSim = options.loadSim ?? ((url: string) => WasmSim.load(url));
     const host = new SimHost(await loadSim(wasmUrl));
-    return new SimClient(host.boot(), { host });
+    return new SimClient(host.boot(), { mode: 'main', host });
   }
 
-  private static async loadInWorker(wasmUrl: string, create: () => SimWorkerLike): Promise<SimClient> {
+  private static async loadBehindMessages(
+    mode: 'native' | 'worker',
+    wasmUrl: string,
+    create: () => SimWorkerLike,
+  ): Promise<SimClient> {
     const worker = create();
     const pending = new Map<number, PendingReply>();
     worker.onmessage = (ev) => {
@@ -215,7 +274,7 @@ export class SimClient {
         const url = typeof location === 'undefined' ? wasmUrl : new URL(wasmUrl, location.href).href;
         worker.postMessage({ type: 'init', id: 0, wasmUrl: url } satisfies WorkerRequest);
       });
-      return new SimClient(boot as BootPacket, { worker, pending });
+      return new SimClient(boot as BootPacket, { mode, worker, pending });
     } catch (err) {
       worker.terminate();
       throw err;
@@ -415,4 +474,571 @@ export class SimClient {
     this.pending.clear();
     for (const reply of replies) reply.reject(new Error(message));
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Native simulation protocol, shared with `tools/cli/native_server.blood`.
+//
+// Little-endian throughout. `String` and `Bytes` are a u32 byte count and the bytes; `Float32Vec`
+// is a u32 float count and the floats. A response starts with a u8: 1, or 0 and a `String` error.
+// ---------------------------------------------------------------------------------------------
+
+export const NATIVE_OP = { init: 1, tick: 2, cmd: 3, query: 4, quit: 5 } as const;
+
+export const TICK_FLAG = { fast: 1, orders: 2, los: 4, vision: 8, hud: 16, hash: 32 } as const;
+
+/** `OP_CMD` subcommands. Each replies with one u64. */
+export const NATIVE_CMD = {
+  reset: 1,
+  setPlayerFaction: 2,
+  setFogOfWar: 3,
+  controlGroup: 4,
+  orderMove: 5,
+  orderFocus: 6,
+  orderFacing: 7,
+  orderStop: 8,
+  callSupport: 9,
+  placeStructure: 10,
+  queueTrain: 11,
+  startResearch: 12,
+  setStance: 13,
+  orderMoveUnitsFor: 14,
+  orderFocusUnits: 15,
+  orderFacingUnits: 16,
+  orderStopUnitsFor: 17,
+  setStanceUnitsFor: 18,
+  callSupportFor: 19,
+  placeStructureFor: 20,
+  queueTrainFor: 21,
+  startResearchFor: 22,
+  sculptTerrain: 23,
+  addObstacle: 24,
+  spawnUnit: 25,
+  spawnStressWave: 26,
+  spaceStep: 27,
+  spaceOrderMove: 28,
+  spaceOrderAttack: 29,
+  galaxyStep: 30,
+  galaxyMoveFleet: 31,
+  galaxyQueueBuild: 32,
+  galaxyLaunchInvasion: 33,
+  setParam: 34,
+} as const;
+
+/** `OP_QUERY` subqueries. */
+export const NATIVE_QUERY = {
+  pickUnit: 1,
+  hoverUnit: 2,
+  selectBox: 3,
+  selectionCenter: 4,
+  selectedIds: 5,
+  saveSnapshot: 6,
+  loadSnapshot: 7,
+  synthesizeSfx: 8,
+  spaceSnapshot: 9,
+  galaxySnapshot: 10,
+  readHud: 11,
+  readHeights: 12,
+  readObstacles: 13,
+  readAllChunks: 14,
+  readLos: 15,
+  readVision: 16,
+  stateHash: 17,
+} as const;
+
+/** The seed `WasmSim.load` starts from, so that every mode boots the same battle. */
+const NATIVE_BOOT_SEED = 0x51a7_c0de_2026n;
+/** "Known" versions that never match, so that a tick sends everything. */
+const UNKNOWN_TERRAIN = 0xffff_ffff_ffff_ffffn;
+const UNKNOWN_OBSTACLES = 0xffff_ffff;
+
+export interface NativeBootPacket extends BootPacket {
+  simThreads: number;
+}
+
+/** Builds one little-endian request. */
+export class ByteWriter {
+  private bytes = new Uint8Array(64);
+  private view = new DataView(this.bytes.buffer);
+  private length = 0;
+
+  public u8(value: number | boolean): this {
+    this.reserve(1).setUint8(this.length - 1, Number(value));
+    return this;
+  }
+
+  public u32(...values: number[]): this {
+    for (const value of values) this.reserve(4).setUint32(this.length - 4, value >>> 0, true);
+    return this;
+  }
+
+  public u64(...values: bigint[]): this {
+    for (const value of values) this.reserve(8).setBigUint64(this.length - 8, BigInt.asUintN(64, value), true);
+    return this;
+  }
+
+  public f32(...values: number[]): this {
+    for (const value of values) this.reserve(4).setFloat32(this.length - 4, value, true);
+    return this;
+  }
+
+  public blob(value: Uint8Array): this {
+    this.u32(value.length);
+    this.reserve(value.length);
+    this.bytes.set(value, this.length - value.length);
+    return this;
+  }
+
+  public string(value: string): this {
+    return this.blob(new TextEncoder().encode(value));
+  }
+
+  public ids(values: readonly bigint[]): this {
+    return this.u32(values.length).u64(...values);
+  }
+
+  /** An optional facing: u8 present, f32 yaw. */
+  public facing(yaw: number | undefined): this {
+    const present = yaw !== undefined && Number.isFinite(yaw);
+    return this.u8(present).f32(present ? yaw : 0);
+  }
+
+  public finish(): Uint8Array {
+    return this.bytes.slice(0, this.length);
+  }
+
+  /** Makes room for `size` more bytes, and returns the view to write them through. */
+  private reserve(size: number): DataView {
+    this.length += size;
+    if (this.length > this.bytes.length) {
+      const grown = new Uint8Array(Math.max(this.length, this.bytes.length * 2));
+      grown.set(this.bytes);
+      this.bytes = grown;
+      this.view = new DataView(grown.buffer);
+    }
+    return this.view;
+  }
+}
+
+/** Reads one little-endian response. Arrays are copied out, so they own their buffers. */
+export class ByteReader {
+  private readonly view: DataView;
+  private at = 0;
+
+  constructor(private readonly bytes: Uint8Array) {
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  public u8(): number {
+    return this.view.getUint8(this.advance(1));
+  }
+
+  public u32(): number {
+    return this.view.getUint32(this.advance(4), true);
+  }
+
+  public u64(): bigint {
+    return this.view.getBigUint64(this.advance(8), true);
+  }
+
+  public f32(): number {
+    return this.view.getFloat32(this.advance(4), true);
+  }
+
+  public f32Vec(): Float32Array<ArrayBuffer> {
+    return new Float32Array(this.copy(this.u32() * 4));
+  }
+
+  public blob(): Uint8Array<ArrayBuffer> {
+    return new Uint8Array(this.copy(this.u32()));
+  }
+
+  public string(): string {
+    const size = this.u32();
+    const at = this.advance(size);
+    return new TextDecoder().decode(this.bytes.subarray(at, at + size));
+  }
+
+  /** A `Bytes` field holding JSON, or `null` when it is empty. */
+  public json<T>(): T | null {
+    const text = this.string();
+    return text === '' ? null : (JSON.parse(text) as T);
+  }
+
+  public chunks(): ChunkPacket[] {
+    return Array.from({ length: this.u32() }, () => ({
+      info: {
+        index: this.u32(),
+        minX: this.u32(),
+        minZ: this.u32(),
+        maxX: this.u32(),
+        maxZ: this.u32(),
+        dirty: this.u8() !== 0,
+        vertexCount: this.u32(),
+        indexCount: this.u32(),
+      },
+      vertices: this.f32Vec(),
+    }));
+  }
+
+  private copy(size: number): ArrayBuffer {
+    const start = this.bytes.byteOffset + this.advance(size);
+    return this.bytes.buffer.slice(start, start + size) as ArrayBuffer;
+  }
+
+  private advance(size: number): number {
+    const at = this.at;
+    if (at + size > this.bytes.length) {
+      throw new Error(`Native simulation reply ends early (${this.bytes.length} bytes, needed ${at + size}).`);
+    }
+    this.at = at + size;
+    return at;
+  }
+}
+
+export function encodeInit(seed: bigint): Uint8Array {
+  return new ByteWriter().u8(NATIVE_OP.init).u64(seed).finish();
+}
+
+export function encodeTick(req: TickRequest): Uint8Array {
+  const flags =
+    (req.useFastStep ? TICK_FLAG.fast : 0) |
+    (req.wantOrders ? TICK_FLAG.orders : 0) |
+    (req.wantLos ? TICK_FLAG.los : 0) |
+    (req.wantVision ? TICK_FLAG.vision : 0) |
+    (req.wantHud ? TICK_FLAG.hud : 0) |
+    (tickHashes(req) ? TICK_FLAG.hash : 0);
+  return new ByteWriter()
+    .u8(NATIVE_OP.tick)
+    .u32(req.steps)
+    .f32(req.steps > 0 ? 0 : req.dtSec) // stepping the battle advances VFX itself
+    .u8(flags)
+    .u64(req.terrainVersionKnown)
+    .u32(req.obstacleCountKnown)
+    .finish();
+}
+
+/** A full step always hashes the battle; a fast one only when asked. */
+function tickHashes(req: TickRequest): boolean {
+  return req.wantHash || (req.steps > 0 && !req.useFastStep);
+}
+
+export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
+  const tick = Number(r.u64());
+  const hash = r.u64();
+  r.u32(); // live units; the unit stream leaves out those hidden by the Fog of War
+  const workerSimMs = r.f32();
+  const terrainVersion = r.u64();
+  const obstacleCount = r.u32();
+  const units = r.f32Vec();
+  const vfx = r.f32Vec();
+  const orderLines = r.f32Vec();
+  const audioCues = r.f32Vec();
+  const chunks = r.chunks();
+  // `syncDirtyTerrainChunks` uploads only chunks marked dirty, and these were all sent for that.
+  for (const chunk of chunks) chunk.info.dirty = true;
+  const heights = r.u8() ? r.f32Vec() : null;
+  const obstacles = r.u8() ? r.f32Vec() : null;
+  const losBytes = r.blob();
+  const visionBytes = r.blob();
+  return {
+    tick,
+    stateHash: tickHashes(req) ? hash : null,
+    steps: req.steps,
+    workerSimMs,
+    units,
+    unitCount: units.length / RENDER_UNIT_STRIDE_FLOATS,
+    vfx,
+    vfxCount: vfx.length / VFX_STRIDE_FLOATS,
+    orderLines,
+    orderLineCount: orderLines.length / OVERLAY_LINE_FLOATS,
+    audioCues,
+    audioCueCount: audioCues.length / AUDIO_CUE_FLOATS,
+    terrainVersion,
+    chunks: terrainVersion !== req.terrainVersionKnown ? chunks : null,
+    heights,
+    obstacleCount,
+    obstacles,
+    losBytes: req.wantLos ? losBytes : null,
+    visionBytes: req.wantVision ? visionBytes : null,
+    hudSnapshot: r.json<HudSnapshot>(),
+  };
+}
+
+/** What a frame that carries a complete world asks for. */
+const NATIVE_WORLD_REQUEST: TickRequest = {
+  steps: 0,
+  dtSec: 0,
+  useFastStep: true,
+  wantOrders: true,
+  wantLos: false,
+  wantVision: false,
+  wantHud: true,
+  wantHash: true,
+  terrainVersionKnown: UNKNOWN_TERRAIN,
+  obstacleCountKnown: UNKNOWN_OBSTACLES,
+};
+
+export function decodeInit(r: ByteReader): NativeBootPacket {
+  const simThreads = r.u32();
+  const gridWidth = r.u32();
+  const gridDepth = r.u32();
+  const cellSize = r.f32();
+  const originX = r.f32();
+  const originZ = r.f32();
+  const worldWidth = r.f32();
+  const worldDepth = r.f32();
+  const chunkCount = r.u32();
+  const audioSampleRate = r.u32();
+  const audioSfxCount = r.u32();
+  const customMeshUris = Array.from({ length: r.u32() }, () => r.string());
+  const heights = r.f32Vec();
+  const chunks = r.chunks();
+  const obstacles = r.f32Vec();
+  const frame = decodeFrame(r, NATIVE_WORLD_REQUEST);
+  return {
+    simThreads,
+    gridWidth,
+    gridDepth,
+    cellSize,
+    originX,
+    originZ,
+    worldWidth,
+    worldDepth,
+    chunkCount,
+    customMeshUris,
+    audioSampleRate,
+    audioSfxCount,
+    initialHeights: heights,
+    initialChunks: chunks,
+    obstacles,
+    initialFrame: { ...frame, stateHash: frame.stateHash ?? 0n, chunks, heights, obstacles },
+  };
+}
+
+/**
+ * `SimHost`'s counterpart for the native binary: the same ticks and the same `SIM_API`, each made
+ * of one or more round trips. Callers must run one operation at a time.
+ */
+class NativeSim {
+  private seed = NATIVE_BOOT_SEED;
+  /** Tick of the last frame. Only frames advance the battle, so this is always current. */
+  private lastTick = 0;
+
+  constructor(private readonly invoke: NativeInvoke) {}
+
+  public async boot(seed = this.seed): Promise<NativeBootPacket> {
+    const boot = decodeInit(await this.rpc(encodeInit(seed)));
+    this.seed = seed;
+    this.lastTick = boot.initialFrame.tick;
+    return boot;
+  }
+
+  public async tick(req: TickRequest): Promise<FramePacket> {
+    const frame = decodeFrame(await this.rpc(encodeTick(req)), req);
+    this.lastTick = frame.tick;
+    return frame;
+  }
+
+  private async world(): Promise<WorldPacket> {
+    const frame = await this.tick(NATIVE_WORLD_REQUEST);
+    const chunks = (await this.query(NATIVE_QUERY.readAllChunks)).chunks();
+    // The tick above marked them clean, but to the renderer they are all new.
+    for (const chunk of chunks) chunk.info.dirty = true;
+    return {
+      ...frame,
+      stateHash: frame.stateHash ?? 0n,
+      chunks,
+      heights: frame.heights ?? new Float32Array(0),
+      obstacles: frame.obstacles ?? new Float32Array(0),
+    };
+  }
+
+  private async rpc(request: Uint8Array): Promise<ByteReader> {
+    const reply = await this.invoke('sim_rpc', request);
+    if (!(reply instanceof ArrayBuffer) && !ArrayBuffer.isView(reply)) {
+      throw new Error('The native simulation sent a reply that is not binary.');
+    }
+    const bytes =
+      reply instanceof ArrayBuffer
+        ? new Uint8Array(reply)
+        : new Uint8Array(reply.buffer, reply.byteOffset, reply.byteLength);
+    const r = new ByteReader(bytes);
+    if (r.u8() !== 1) throw new Error(r.string());
+    return r;
+  }
+
+  private async cmd(
+    name: keyof typeof NATIVE_CMD,
+    args: (w: ByteWriter) => ByteWriter = (w) => w,
+  ): Promise<bigint> {
+    const request = args(new ByteWriter().u8(NATIVE_OP.cmd).u8(NATIVE_CMD[name])).finish();
+    return (await this.rpc(request)).u64();
+  }
+
+  private async count(name: keyof typeof NATIVE_CMD, args?: (w: ByteWriter) => ByteWriter): Promise<number> {
+    return Number(await this.cmd(name, args));
+  }
+
+  private query(id: number, args: (w: ByteWriter) => ByteWriter = (w) => w): Promise<ByteReader> {
+    return this.rpc(args(new ByteWriter().u8(NATIVE_OP.query).u8(id)).finish());
+  }
+
+  public readonly api: AsyncSimApi = {
+    setPlayerFaction: async (faction) => {
+      await this.cmd('setPlayerFaction', (w) => w.u32(faction));
+    },
+    pickUnit: async (origin, dir, toggle, sameType) =>
+      (
+        await this.query(NATIVE_QUERY.pickUnit, (w) => w.f32(...origin, ...dir).u8(toggle).u8(sameType))
+      ).u64(),
+    hoverUnit: async (origin, dir) =>
+      (await this.query(NATIVE_QUERY.hoverUnit, (w) => w.f32(...origin, ...dir))).u64(),
+    selectBox: async (viewProj, minX, minY, maxX, maxY, additive) =>
+      (
+        await this.query(NATIVE_QUERY.selectBox, (w) =>
+          w.f32(...viewProj.subarray(0, 16), minX, minY, maxX, maxY).u8(additive),
+        )
+      ).u32(),
+    controlGroup: (group, assign, additive) =>
+      this.count('controlGroup', (w) => w.u32(group).u8(assign).u8(additive)),
+    selectionCenter: async () => {
+      const r = await this.query(NATIVE_QUERY.selectionCenter);
+      return r.u8() ? [r.f32(), r.f32(), r.f32()] : null;
+    },
+    selectedIds: async () => {
+      const r = await this.query(NATIVE_QUERY.selectedIds);
+      return Array.from({ length: r.u32() }, () => r.u64());
+    },
+
+    orderMove: (x, z, attack, yaw) => this.count('orderMove', (w) => w.f32(x, z).u8(attack).facing(yaw)),
+    orderFocus: (target) => this.count('orderFocus', (w) => w.u64(target)),
+    orderFacing: (yaw) => this.count('orderFacing', (w) => w.f32(yaw)),
+    orderStop: () => this.count('orderStop'),
+    orderContext: async (origin, dir, x, z, attack) => {
+      const target = await this.api.hoverUnit(origin, dir);
+      const focused = target !== 0n ? await this.api.orderFocus(target) : 0;
+      return focused !== 0 ? focused : this.api.orderMove(x, z, attack);
+    },
+    // As in the WebAssembly ABI, a spectator's orders are not limited to units of one faction.
+    orderMoveUnits: (ids, x, z, attack, yaw) =>
+      this.api.orderMoveUnitsFor(SPECTATOR_FACTION, ids, x, z, attack, yaw),
+    orderStopUnits: (ids) => this.api.orderStopUnitsFor(SPECTATOR_FACTION, ids),
+    setStanceUnits: (ids, stance) => this.api.setStanceUnitsFor(SPECTATOR_FACTION, ids, stance),
+    orderFocusUnits: async (ids, target) =>
+      ids.length === 0 ? 0 : this.count('orderFocusUnits', (w) => w.ids(ids).u64(target)),
+    orderFacingUnits: async (ids, yaw) =>
+      ids.length === 0 ? 0 : this.count('orderFacingUnits', (w) => w.ids(ids).f32(yaw)),
+    setStance: (stance) => this.count('setStance', (w) => w.u32(stance)),
+    orderMoveUnitsFor: async (faction, ids, x, z, attack, yaw) =>
+      ids.length === 0
+        ? 0
+        : this.count('orderMoveUnitsFor', (w) => w.u32(faction).ids(ids).f32(x, z).u8(attack).facing(yaw)),
+    orderStopUnitsFor: async (faction, ids) =>
+      ids.length === 0 ? 0 : this.count('orderStopUnitsFor', (w) => w.u32(faction).ids(ids)),
+    setStanceUnitsFor: async (faction, ids, stance) =>
+      ids.length === 0 ? 0 : this.count('setStanceUnitsFor', (w) => w.u32(faction).ids(ids).u32(stance)),
+
+    callSupport: (asset, slot, x, z) => this.count('callSupport', (w) => w.u32(asset, slot).f32(x, z)),
+    callSupportFor: (faction, asset, slot, x, z) =>
+      this.count('callSupportFor', (w) => w.u32(faction, asset, slot).f32(x, z)),
+    placeStructure: (defId, x, z) => this.count('placeStructure', (w) => w.u32(defId).f32(x, z)),
+    placeStructureFor: (faction, defId, x, z) =>
+      this.count('placeStructureFor', (w) => w.u32(faction, defId).f32(x, z)),
+    queueTrain: (structure, recipe) => this.count('queueTrain', (w) => w.u32(structure, recipe)),
+    queueTrainFor: (faction, structure, recipe) =>
+      this.count('queueTrainFor', (w) => w.u32(faction, structure, recipe)),
+    startResearch: (tech) => this.count('startResearch', (w) => w.u32(tech)),
+    startResearchFor: (faction, tech) => this.count('startResearchFor', (w) => w.u32(faction, tech)),
+
+    setFogOfWar: async (enabled) => (await this.cmd('setFogOfWar', (w) => w.u8(enabled))) !== 0n,
+    setParam: async (kv) => (await this.cmd('setParam', (w) => w.string(kv))) === 1n,
+    sculptTerrain: (x, z, radius, deltaH, mode) =>
+      this.count('sculptTerrain', (w) => w.f32(x, z, radius, deltaH).u32(mode)),
+    addObstacle: (cx, cz, sx, sy, sz) => this.count('addObstacle', (w) => w.f32(cx, cz, sx, sy, sz)),
+    spawnUnit: (archetype, faction, x, z, yaw) =>
+      this.cmd('spawnUnit', (w) => w.u32(archetype, faction).f32(x, z, yaw)),
+    spawnStressWave: (countPerSide) =>
+      this.count('spawnStressWave', (w) => w.u32(Math.max(0, Math.floor(countPerSide)))),
+
+    spaceStep: (steps) => this.cmd('spaceStep', (w) => w.u32(steps)),
+    spaceSnapshot: async () => (await this.query(NATIVE_QUERY.spaceSnapshot)).json<SpaceSnapshot>(),
+    spaceOrderMove: (ship, x, z) => this.count('spaceOrderMove', (w) => w.u64(ship).f32(x, z)),
+    spaceOrderAttack: (ship, target) => this.count('spaceOrderAttack', (w) => w.u64(ship, target)),
+    galaxyStep: (steps) => this.cmd('galaxyStep', (w) => w.u32(steps)),
+    galaxySnapshot: async () => (await this.query(NATIVE_QUERY.galaxySnapshot)).json<GalaxySnapshot>(),
+    galaxyMoveFleet: (faction, fleet, toPlanet) =>
+      this.count('galaxyMoveFleet', (w) => w.u32(faction, fleet, toPlanet)),
+    galaxyQueueBuild: (faction, planet, kindTag, defId) =>
+      this.count('galaxyQueueBuild', (w) => w.u32(faction, planet, kindTag, defId)),
+    galaxyLaunchInvasion: (faction, fleet, planet) =>
+      this.count('galaxyLaunchInvasion', (w) => w.u32(faction, fleet, planet)),
+
+    synthesizeSfx: async (kind) => (await this.query(NATIVE_QUERY.synthesizeSfx, (w) => w.u32(kind))).f32Vec(),
+    readHeights: async () => (await this.query(NATIVE_QUERY.readHeights)).f32Vec(),
+    readAllChunks: async () => (await this.query(NATIVE_QUERY.readAllChunks)).chunks(),
+    readObstacles: async () => (await this.query(NATIVE_QUERY.readObstacles)).f32Vec(),
+    readLosOverlay: async () => (await this.query(NATIVE_QUERY.readLos)).blob(),
+    readVisionOverlay: async () => (await this.query(NATIVE_QUERY.readVision)).blob(),
+    readHudSnapshot: async () => (await this.query(NATIVE_QUERY.readHud)).json<HudSnapshot>(),
+    saveSnapshot: async () => {
+      const bytes = (await this.query(NATIVE_QUERY.saveSnapshot)).blob();
+      if (bytes.length === 0) return null;
+      const stateHash = (await this.query(NATIVE_QUERY.stateHash)).u64();
+      return { bytes, tick: this.lastTick, stateHash };
+    },
+
+    // A new `OP_INIT` rather than the `reset` command, which cannot change the seed.
+    reset: async (seed, playerFaction, fogOfWar) => {
+      const world = (await this.boot(seed)).initialFrame;
+      if (playerFaction === undefined && !fogOfWar) return world;
+      if (playerFaction !== undefined) await this.api.setPlayerFaction(playerFaction);
+      if (fogOfWar) await this.api.setFogOfWar(true);
+      return this.world();
+    },
+    loadSnapshot: async (bytes) => {
+      if (bytes.length === 0) return null;
+      const loaded = (await this.query(NATIVE_QUERY.loadSnapshot, (w) => w.blob(bytes))).u8();
+      return loaded ? this.world() : null;
+    },
+  };
+}
+
+/**
+ * Serves `WorkerRequest`s from the native simulation, so that `SimClient` drives it exactly like a
+ * worker. Requests run strictly one after another: Tauri may run concurrent commands in any order.
+ */
+function createNativeWorker(invoke: NativeInvoke): SimWorkerLike {
+  const sim = new NativeSim(invoke);
+  let queue: Promise<void> = Promise.resolve();
+  let terminated = false;
+
+  const handle = (msg: WorkerRequest): Promise<unknown> => {
+    if (msg.type === 'init') return sim.boot();
+    if (msg.type === 'tick') return sim.tick(msg.req);
+    return (sim.api[msg.method] as (...args: unknown[]) => Promise<unknown>)(...msg.args);
+  };
+
+  const worker: SimWorkerLike = {
+    onmessage: null,
+    onerror: null,
+    // The process outlives the page; the desktop shell stops it on exit.
+    terminate: () => {
+      terminated = true;
+    },
+    postMessage: (msg: WorkerRequest) => {
+      queue = queue.then(async () => {
+        if (terminated) return;
+        let data: WorkerResponse;
+        try {
+          data = { type: 'ok', id: msg.id, value: await handle(msg) };
+        } catch (err) {
+          // Tauri rejects with the command's error string.
+          data = { type: 'error', id: msg.id, message: err instanceof Error ? err.message : String(err) };
+        }
+        if (!terminated) worker.onmessage?.({ data } as MessageEvent);
+      });
+    },
+  };
+  return worker;
 }

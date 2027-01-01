@@ -22,7 +22,7 @@ import {
   exportRiggedGlb,
   generateRiggedPresetGlb,
 } from './rigging';
-import { SimClient, planSteps } from './sim_client';
+import { SimClient, planSteps, tauriInvoke } from './sim_client';
 import { type FramePacket } from './sim_worker';
 import { TheaterController, type TheaterMode } from './theaters';
 import {
@@ -74,6 +74,35 @@ function showError(title: string, message: string, detail?: string): void {
     }
   }
   banner?.classList.remove('hidden');
+}
+
+/**
+ * The desktop WebView ignores `<a download>` clicks on blob URLs, which is how every export saves
+ * its file. In the desktop app, hands those files to the shell to write instead.
+ */
+function saveDownloadsNatively(onToast: (message: string, durationMs?: number) => void): void {
+  const invoke = tauriInvoke();
+  if (!invoke) return;
+  document.addEventListener(
+    'click',
+    (ev) => {
+      const link = ev.target instanceof Element ? ev.target.closest('a') : null;
+      if (!link?.hasAttribute('download') || !link.href.startsWith('blob:')) return;
+      ev.preventDefault();
+      // Header values must be plain ASCII.
+      const filename = link.download.replace(/[^\w.-]+/g, '_');
+      void (async () => {
+        try {
+          const bytes = new Uint8Array(await (await fetch(link.href)).arrayBuffer());
+          const path = await invoke('save_desktop_file', bytes, { headers: { 'x-filename': filename } });
+          onToast(`SAVED TO ${String(path)}`, 4000);
+        } catch (err) {
+          onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, 4000);
+        }
+      })();
+    },
+    true,
+  );
 }
 
 async function boot(): Promise<void> {
@@ -657,6 +686,8 @@ async function boot(): Promise<void> {
       hud.showToast(`Export GLB error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
   });
+
+  saveDownloadsNatively((message, durationMs) => hud.showToast(message, durationMs));
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
@@ -1651,6 +1682,8 @@ async function boot(): Promise<void> {
           sim.gridWidth,
           sim.gridDepth,
           armedBuildDefId,
+          sim.latestFrame.units,
+          sim.latestFrame.unitCount,
         );
       }
       if (profilerVisible) {
@@ -1658,6 +1691,7 @@ async function boot(): Promise<void> {
         hud.renderProfiler({
           fps: lastFps,
           simThread: sim.mode,
+          simThreads: sim.simThreads,
           simMs: smoothSimMs,
           renderMs: smoothRenderMs,
           gpuMs: smoothGpuMs > 0 ? smoothGpuMs : smoothRenderMs,

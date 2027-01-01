@@ -1,0 +1,107 @@
+namespace bfcli
+
+/// Appends one request: its length, then the bytes `write` puts.
+priv fn ask(mut wire: std.bytes.Bytes, write: |mut std.bytes.Bytes| -> ()) {
+    let at = wire.len()
+    wire.push_u32_le(0)
+    write(mut wire)
+    wire.put_u32_le(at, (wire.len() - at - 4).to_u32())
+}
+
+/// The payloads of every response in `wire`.
+priv fn replies(wire: [u8]) -> Vec<Vec<u8>> fails { BadRequest } {
+    let r = std.bytes.Reader.new(wire)
+    let out: Vec<Vec<u8>> = []
+    while !r.is_empty() { out.push(get_bytes(mut r)?) }
+    out
+}
+
+priv fn skip_list(mut r: std.bytes.Reader, item: u64) -> u64 fails { BadRequest } {
+    let n = get_u32(mut r)?.to_u64()
+    need(r.skip(n * item))?
+    n
+}
+
+/// Checks that a frame with everything but terrain parses to its last byte; returns tick, hash and units.
+priv fn read_frame(mut r: std.bytes.Reader) -> (u64, u64, u32) fails { BadRequest } {
+    let tick = get_u64(mut r)?
+    let hash = get_u64(mut r)?
+    let units = get_u32(mut r)?
+    need(r.skip(16))?
+    if skip_list(mut r, 4)? != units.to_u64() * 20 { fail BadRequest { reason: "unit floats" } }
+    for _ in 0..3 { let _ = skip_list(mut r, 4)? }
+    if get_u32(mut r)? != 0 || get_u8(mut r)? != 0 || get_u8(mut r)? != 0 { fail BadRequest { reason: "unasked terrain" } }
+    for _ in 0..3 { let _ = skip_list(mut r, 1)? }
+    if !r.is_empty() { fail BadRequest { reason: "bytes after the frame" } }
+    (tick, hash, units)
+}
+
+test "serve-native answers a whole conversation and matches the serial battle" {
+    let wire = std.bytes.Bytes.new()
+    ask(mut wire) { mut b => b.push_byte(OP_TICK) }
+    ask(mut wire) { mut b =>
+        b.push_byte(OP_INIT)
+        b.push_u64_le(0)
+    }
+    ask(mut wire) { mut b =>
+        b.push_bytes([OP_CMD, 26])
+        b.push_u32_le(150)
+    }
+    ask(mut wire) { mut b =>
+        b.push_byte(OP_TICK)
+        b.push_u32_le(8)
+        put_f32(mut b, 0.0)
+        b.push_byte(63)
+        b.push_u64_le(0)
+        b.push_u32_le(0)
+    }
+    ask(mut wire) { mut b => b.push_bytes([OP_QUERY, 17]) }
+    ask(mut wire) { mut b => b.push_bytes([OP_QUERY, 99]) }
+    ask(mut wire) { mut b => b.push_bytes([OP_CMD, 6, 1]) }
+    ask(mut wire) { mut b => b.push_bytes([OP_CMD, 1]) }
+    ask(mut wire) { mut b => b.push_bytes([OP_QUERY, 17]) }
+    ask(mut wire) { mut b => b.push_byte(OP_QUIT) }
+
+    let serial = bfweb.adopt(tiny(DEFAULT_SEED))
+    let opening = bfweb.state_hash(serial)
+    assert bfweb.spawn_stress_wave(serial, 150) == 300
+    let expected = bfweb.step(serial, 8)
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(wire)
+            assert run(["serve-native"], "tiny") { seed => tiny(seed) } == 0
+            let got = replies(std.sys.Stdio.Capture.stdout_bytes())?
+            assert got.len() == 10
+            assert got[0][0] == 0 && got[5][0] == 0 && got[6][0] == 0
+            let init = std.bytes.Reader.new(got[1])
+            assert get_u8(mut init)? == 1 && get_u32(mut init)?.to_u64() == std.tasks.Tasks.width()
+            assert get_u32(mut init)? == 16 && get_u32(mut init)? == 16 && get_f32(mut init)? == 2.0
+            let placed = std.bytes.Reader.new(got[2])
+            assert get_u8(mut placed)? == 1 && get_u64(mut placed)? == 300
+            let frame = std.bytes.Reader.new(got[3])
+            assert get_u8(mut frame)? == 1
+            let seen = read_frame(mut frame)?
+            assert seen.0 == 8 && seen.1 == expected && seen.2 == bfweb.unit_count(serial)
+            let hash = std.bytes.Reader.new(got[4])
+            assert get_u8(mut hash)? == 1 && get_u64(mut hash)? == expected
+            let reset = std.bytes.Reader.new(got[8])
+            assert get_u8(mut reset)? == 1 && get_u64(mut reset)? == opening
+            assert got[9] == [1]
+        }
+    }
+    assert bfweb.destroy(serial) == 1
+}
+
+test "serve-native ends cleanly between requests and reports a broken one" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert serve_native { seed => bfweb.adopt(tiny(seed)) } == 0
+            std.sys.Stdio.Capture.feed([9, 0, 0, 0, 1])
+            assert serve_native { seed => bfweb.adopt(tiny(seed)) } == 1
+            std.sys.Stdio.Capture.feed([255, 255, 255, 255, 1])
+            assert serve_native { seed => bfweb.adopt(tiny(seed)) } == 1
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+        }
+    }
+    assert (try parse(["serve-native", "--seed", "1"])).is_err()
+}

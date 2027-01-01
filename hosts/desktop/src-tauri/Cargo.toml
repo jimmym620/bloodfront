@@ -1,0 +1,22 @@
+[package]
+name = "bloodfront-desktop"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[lib]
+name = "bloodfront_desktop"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "2"
+
+[features]
+# Serves the embedded hosts/web/dist. Without it (`--no-default-features`) the window loads
+# `devUrl`, for use with a running `vite` dev server.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,9 @@
+{
+  "name": "bloodfront-desktop",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "../../scripts/run-desktop.sh",
+    "build": "../../scripts/build-desktop.sh"
+  }
+}

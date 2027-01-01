@@ -7,6 +7,7 @@
 #   bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
 #   bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
 #   bloodfront bench <target> [--units 500,1000] [--ticks 100] [--seed S] [--fog] [--parallel] [--set k=v]...
+#   bloodfront serve-native <target>      (binary simulation server on stdin/stdout)
 #   bloodfront catalog [query]
 #   bloodfront new <directory> [--name <pkg>]
 #   bloodfront validate-asset <file.glb> [--max-tris N] [--json]
@@ -22,7 +23,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -47,7 +48,7 @@ else
   target="${1%/}"
   shift 1
   case "$command" in
-    sim|verify|capture|pick|inspect|bench) ;;
+    sim|verify|capture|pick|inspect|bench|serve-native) ;;
     *) usage ;;
   esac
 fi

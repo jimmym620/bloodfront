@@ -607,6 +607,12 @@ kbd {
   background: rgba(67, 217, 151, 0.14);
 }
 
+.prof-row .prof-badge-native {
+  color: #ffd166;
+  background: rgba(76, 201, 240, 0.16);
+  border-color: var(--accent-cyan);
+}
+
 .prof-row .prof-badge-main {
   color: var(--accent-paused);
   background: rgba(240, 177, 76, 0.14);

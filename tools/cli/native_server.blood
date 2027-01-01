@@ -1,0 +1,494 @@
+namespace bfcli
+
+// `serve-native`: plays a scenario for another process (the desktop app) on every core.
+//
+// Each message, both ways, is a `u32` byte length and that many bytes. Everything is
+// little-endian; a string, byte or float list is a `u32` count and its items. A request starts
+// with its `OP_*`, a response with 1, or with 0 and a string saying what was wrong. Responses come
+// one per request, in order. `OP_QUIT` or the end of stdin ends the program.
+//
+// The layouts are shared with the desktop host: a change here must be made there too.
+
+priv const OP_INIT: u8 = 1
+priv const OP_TICK: u8 = 2
+priv const OP_CMD: u8 = 3
+priv const OP_QUERY: u8 = 4
+priv const OP_QUIT: u8 = 5
+
+priv const DEFAULT_SEED: u64 = 42
+
+/// Longest request accepted. A longer one means that the stream is not this protocol.
+priv const MAX_REQUEST: u64 = 268435456
+
+/// What one `OP_TICK` wants done and sent.
+@derive(Copy)
+priv struct TickSpec {
+    steps: u32
+    /// VFX time to advance when `steps` is 0. Stepping the battle advances VFX itself.
+    dt_sec: f32
+    fast: bool
+    orders: bool
+    los: bool
+    vision: bool
+    hud: bool
+    hash: bool
+    known_terrain: u64
+    known_obstacles: u32
+}
+
+@derive(Show)
+priv struct BadRequest { reason: str }
+
+/// One connection: the session it plays and the buffers it reuses.
+priv struct Server {
+    /// 0 until `OP_INIT`.
+    handle: u64
+    seed: u64
+    /// Chunks an explicit read marked clean before a tick sent them.
+    owed: Vec<bool>
+    floats: Vec<f32>
+    bytes: Vec<u8>
+    out: std.bytes.Bytes
+}
+
+priv fn need<T>(move value: Option<T>) -> T fails { BadRequest } {
+    match value {
+        .Some(v) => v,
+        .None => fail BadRequest { reason: "request is too short" },
+    }
+}
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { BadRequest } { need(r.u8())? }
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { BadRequest } { need(r.u32_le())? }
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { BadRequest } { need(r.u64_le())? }
+priv fn get_f32(mut r: std.bytes.Reader) -> f32 fails { BadRequest } { std.f32.from_bits(get_u32(mut r)?) }
+
+/// A `u8` switch, as the `u32` the host ABI takes.
+priv fn get_flag(mut r: std.bytes.Reader) -> u32 fails { BadRequest } { get_u8(mut r)?.to_u32() }
+
+priv fn get_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { BadRequest } {
+    let n = get_u32(mut r)?.to_u64()
+    need(r.take(n))?.to_vec()
+}
+
+priv fn get_ids(mut r: std.bytes.Reader) -> Vec<u64> fails { BadRequest } {
+    let n = get_u32(mut r)?.to_u64()
+    if n * 8 > r.remaining() { fail BadRequest { reason: "request is too short" } }
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { ids.push(get_u64(mut r)?) }
+    ids
+}
+
+priv fn put_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(std.f32.to_bits(x)) }
+
+/// Appends a float list holding the first `n` of `floats`.
+priv fn put_floats(mut out: std.bytes.Bytes, floats: [f32], n: u64) {
+    out.push_u32_le(n.to_u32())
+    out.reserve(n * 4)
+    for x in floats[0..n] { out.push_u32_le(std.f32.to_bits(x)) }
+}
+
+/// Appends a byte list holding the first `n` of `bytes`.
+priv fn put_bytes(mut out: std.bytes.Bytes, bytes: [u8], n: u64) {
+    out.push_u32_le(n.to_u32())
+    out.push_bytes(bytes[0..n])
+}
+
+priv fn Server.room_f32(mut s: Server, n: u64) {
+    if s.floats.len() < n { s.floats = Vec.filled(n + n / 2, 0.0f32) }
+}
+
+priv fn Server.room_u8(mut s: Server, n: u64) {
+    if s.bytes.len() < n { s.bytes = Vec.filled(n + n / 2, 0u8) }
+}
+
+priv fn Server.samples(s: Server) -> u64 {
+    bfweb.grid_width(s.handle).to_u64() * bfweb.grid_depth(s.handle).to_u64()
+}
+
+priv fn Server.put_units(mut s: Server) {
+    s.room_f32(bfweb.unit_count(s.handle).to_u64() * bfweb.RENDER_UNIT_STRIDE)
+    let written = bfweb.write_render_units(s.handle, mut s.floats)
+    put_floats(mut s.out, s.floats, written.to_u64() * bfweb.RENDER_UNIT_STRIDE)
+}
+
+priv fn Server.put_vfx(mut s: Server) {
+    s.room_f32(bfweb.vfx_count(s.handle).to_u64() * bfrender.VFX_FLOATS)
+    let written = bfweb.write_vfx(s.handle, mut s.floats)
+    put_floats(mut s.out, s.floats, written.to_u64() * bfrender.VFX_FLOATS)
+}
+
+priv fn Server.put_order_lines(mut s: Server) {
+    s.room_f32(bfweb.order_line_count(s.handle).to_u64() * bfrender.OVERLAY_LINE_FLOATS)
+    let written = bfweb.write_order_lines(s.handle, mut s.floats)
+    put_floats(mut s.out, s.floats, written.to_u64() * bfrender.OVERLAY_LINE_FLOATS)
+}
+
+priv fn Server.put_audio_cues(mut s: Server) {
+    s.room_f32(bfweb.audio_cue_count(s.handle).to_u64() * bfweb.AUDIO_CUE_STRIDE)
+    let written = bfweb.drain_audio_cues(s.handle, mut s.floats)
+    put_floats(mut s.out, s.floats, written.to_u64() * bfweb.AUDIO_CUE_STRIDE)
+}
+
+priv fn Server.put_heights(mut s: Server) {
+    s.room_f32(s.samples())
+    let written = bfweb.write_heights(s.handle, mut s.floats)
+    put_floats(mut s.out, s.floats, written.to_u64())
+}
+
+priv fn Server.put_obstacles(mut s: Server) {
+    s.room_f32(bfweb.obstacle_count(s.handle).to_u64() * bfrender.OBSTACLE_FLOATS)
+    let written = bfweb.write_obstacles(s.handle, mut s.floats)
+    put_floats(mut s.out, s.floats, written.to_u64() * bfrender.OBSTACLE_FLOATS)
+}
+
+priv fn Server.put_los(mut s: Server) {
+    s.room_u8(s.samples())
+    let n = bfweb.write_los_overlay(s.handle, mut s.bytes)
+    put_bytes(mut s.out, s.bytes, n.to_u64())
+}
+
+priv fn Server.put_vision(mut s: Server) {
+    s.room_u8(s.samples())
+    let n = bfweb.write_vision_overlay(s.handle, mut s.bytes)
+    put_bytes(mut s.out, s.bytes, n.to_u64())
+}
+
+priv fn Server.put_hud(mut s: Server) {
+    s.room_u8(bfweb.hud_json_len(s.handle).to_u64())
+    let n = bfweb.write_hud_json(s.handle, mut s.bytes)
+    put_bytes(mut s.out, s.bytes, n.to_u64())
+}
+
+/// Appends the chunk count and the chunks: every one for `all`, or else those changed since they
+/// were last sent by a tick. Reading a chunk marks it clean, so chunks read by an `all` are owed
+/// to the next tick that sends changes.
+priv fn Server.put_chunks(mut s: Server, all: bool) {
+    let total = bfweb.chunk_count(s.handle).to_u64()
+    if s.owed.len() != total { s.owed = Vec.filled(total, false) }
+    let count_at = s.out.len()
+    s.out.push_u32_le(0)
+    let count: u32 = 0
+    let info: [u32; 7] = [0; 7]
+    for i in 0..total {
+        let chunk = i.to_u32()
+        let _ = bfweb.chunk_info(s.handle, chunk, mut info)
+        let dirty = info[4] != 0 || s.owed[i]
+        if !(all || dirty) { continue }
+        s.owed[i] = all && dirty
+        s.out.push_u32_le(chunk)
+        for k in 0u64..4 { s.out.push_u32_le(info[k]) }
+        s.out.push_byte(if dirty { 1u8 } else { 0u8 })
+        s.out.push_u32_le(info[5])
+        s.out.push_u32_le(info[6])
+        s.room_f32(info[5].to_u64() * bfrender.TERRAIN_VERTEX_FLOATS)
+        let written = bfweb.write_chunk_vertices(s.handle, chunk, mut s.floats)
+        put_floats(mut s.out, s.floats, written.to_u64())
+        count += 1
+    }
+    s.out.put_u32_le(count_at, count)
+}
+
+/// Plays `t.steps` ticks, then appends the frame that results.
+priv fn Server.put_frame(mut s: Server, t: TickSpec) needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let hash: Option<u64> = .None
+    if t.steps > 0 {
+        if t.fast {
+            let _ = bfweb.step_fast_parallel(s.handle, t.steps)
+        } else {
+            hash = .Some(bfweb.step_parallel(s.handle, t.steps))
+        }
+    } else if t.dt_sec > 0.0 {
+        let _ = bfweb.step_vfx(s.handle, t.dt_sec)
+    }
+    let sim_ms = ((std.perf.now_ns() - start).to_f64() / 1000000.0).to_f32()
+    if t.hash && hash.is_none() { hash = .Some(bfweb.state_hash(s.handle)) }
+
+    let terrain = bfweb.terrain_version(s.handle)
+    let obstacles = bfweb.obstacle_count(s.handle)
+    s.out.push_u64_le(bfweb.tick(s.handle))
+    s.out.push_u64_le(hash ?? 0)
+    // Live units. The list below can hold fewer: Fog of War hides some from the player.
+    s.out.push_u32_le(bfweb.unit_count(s.handle))
+    put_f32(mut s.out, sim_ms)
+    s.out.push_u64_le(terrain)
+    s.out.push_u32_le(obstacles)
+    s.put_units()
+    s.put_vfx()
+    if t.orders { s.put_order_lines() } else { s.out.push_u32_le(0) }
+    s.put_audio_cues()
+    if terrain != t.known_terrain {
+        s.put_chunks(false)
+        s.out.push_byte(1)
+        s.put_heights()
+    } else {
+        s.out.push_u32_le(0)
+        s.out.push_byte(0)
+    }
+    if obstacles != t.known_obstacles {
+        s.out.push_byte(1)
+        s.put_obstacles()
+    } else {
+        s.out.push_byte(0)
+    }
+    if t.los { s.put_los() } else { s.out.push_u32_le(0) }
+    if t.vision { s.put_vision() } else { s.out.push_u32_le(0) }
+    if t.hud { s.put_hud() } else { s.out.push_u32_le(0) }
+}
+
+/// Replaces the session with a new battle from `seed`. Keeps the old one when that fails.
+priv fn Server.open(mut s: Server, seed: u64, create: u64 -> u64) fails { BadRequest } {
+    let handle = create(seed)
+    if handle == 0 { fail BadRequest { reason: "the scenario could not be created" } }
+    let _ = bfweb.destroy(s.handle)
+    s.handle = handle
+    s.seed = seed
+    s.owed.clear()
+}
+
+priv fn Server.init(mut s: Server, seed: u64, create: u64 -> u64) needs { std.tasks.Tasks } fails { BadRequest } {
+    s.open(if seed == 0 { DEFAULT_SEED } else { seed }, create)?
+    let width = bfweb.grid_width(s.handle)
+    let depth = bfweb.grid_depth(s.handle)
+    let cell = bfweb.cell_size(s.handle)
+    s.out.push_u32_le(std.tasks.Tasks.width().to_u32())
+    s.out.push_u32_le(width)
+    s.out.push_u32_le(depth)
+    put_f32(mut s.out, cell)
+    put_f32(mut s.out, bfweb.origin_x(s.handle))
+    put_f32(mut s.out, bfweb.origin_z(s.handle))
+    put_f32(mut s.out, (width - 1).to_f32() * cell)
+    put_f32(mut s.out, (depth - 1).to_f32() * cell)
+    s.out.push_u32_le(bfweb.chunk_count(s.handle))
+    s.out.push_u32_le(bfweb.audio_sample_rate())
+    s.out.push_u32_le(bfweb.audio_sfx_count())
+    let meshes = bfweb.custom_mesh_count(s.handle)
+    s.out.push_u32_le(meshes)
+    for i in 0..meshes {
+        let uri = bfweb.custom_mesh_uri(s.handle, i)
+        put_bytes(mut s.out, std.bytes.of_str(uri), uri.len())
+    }
+    s.put_heights()
+    s.put_chunks(true)
+    s.owed.clear()
+    s.put_obstacles()
+    s.put_frame(TickSpec {
+        steps: 0, dt_sec: 0.0, fast: true, orders: true, los: false, vision: false, hud: true, hash: true
+        known_terrain: bfweb.terrain_version(s.handle)
+        known_obstacles: bfweb.obstacle_count(s.handle)
+    })
+}
+
+priv fn get_tick(mut r: std.bytes.Reader) -> TickSpec fails { BadRequest } {
+    let steps = get_u32(mut r)?
+    let dt_sec = get_f32(mut r)?
+    let flags = get_u8(mut r)?
+    TickSpec {
+        steps
+        dt_sec
+        fast: flags & 1 != 0
+        orders: flags & 2 != 0
+        los: flags & 4 != 0
+        vision: flags & 8 != 0
+        hud: flags & 16 != 0
+        hash: flags & 32 != 0
+        known_terrain: get_u64(mut r)?
+        known_obstacles: get_u32(mut r)?
+    }
+}
+
+/// Runs one `OP_CMD` and returns its result. Arguments are read in the order they are written.
+priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u64) -> u64 fails { BadRequest } {
+    let h = s.handle
+    let sub = get_u8(mut r)?
+    match sub {
+        1 => {
+            s.open(s.seed, create)?
+            1
+        },
+        2 => bfweb.set_player_faction(h, get_u32(mut r)?).to_u64(),
+        3 => bfweb.set_fog_of_war(h, get_flag(mut r)?).to_u64(),
+        4 => bfweb.control_group(h, get_u32(mut r)?, get_flag(mut r)?, get_flag(mut r)?).to_u64(),
+        5 => bfweb.order_move(h, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?).to_u64(),
+        6 => bfweb.order_focus(h, get_u64(mut r)?).to_u64(),
+        7 => bfweb.order_facing(h, get_f32(mut r)?).to_u64(),
+        8 => bfweb.order_stop(h).to_u64(),
+        9 => bfweb.call_support(h, get_u32(mut r)?, get_u32(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
+        10 => bfweb.place_structure(h, get_u32(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
+        11 => bfweb.queue_train(h, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
+        12 => bfweb.start_research(h, get_u32(mut r)?).to_u64(),
+        13 => bfweb.set_stance(h, get_u32(mut r)?).to_u64(),
+        14 => bfweb.order_move_units_for(
+            h, get_u32(mut r)?, get_ids(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?
+        ).to_u64(),
+        15 => bfweb.order_focus_units(h, get_ids(mut r)?, get_u64(mut r)?).to_u64(),
+        16 => bfweb.order_facing_units(h, get_ids(mut r)?, get_f32(mut r)?).to_u64(),
+        17 => bfweb.order_stop_units_for(h, get_u32(mut r)?, get_ids(mut r)?).to_u64(),
+        18 => bfweb.set_stance_units_for(h, get_u32(mut r)?, get_ids(mut r)?, get_u32(mut r)?).to_u64(),
+        19 => bfweb.call_support_for(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
+        20 => bfweb.place_structure_for(h, get_u32(mut r)?, get_u32(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
+        21 => bfweb.queue_train_for(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
+        22 => bfweb.start_research_for(h, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
+        23 => bfweb.sculpt_terrain(h, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_u32(mut r)?).to_u64(),
+        24 => bfweb.add_obstacle(h, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
+        25 => bfweb.spawn_unit(h, get_u32(mut r)?, get_u32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?),
+        26 => bfweb.spawn_stress_wave(h, get_u32(mut r)?).to_u64(),
+        27 => bfweb.space_step(h, get_u32(mut r)?),
+        28 => bfweb.space_order_move(h, get_u64(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
+        29 => bfweb.space_order_attack(h, get_u64(mut r)?, get_u64(mut r)?).to_u64(),
+        30 => bfweb.galaxy_step(h, get_u32(mut r)?),
+        31 => bfweb.galaxy_move_fleet(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
+        32 => bfweb.galaxy_queue_build(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
+        33 => bfweb.galaxy_launch_invasion(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
+        34 => bfweb.set_param(h, get_bytes(mut r)?).to_u64(),
+        _ => fail BadRequest { reason: "unknown command $sub" },
+    }
+}
+
+/// Answers one `OP_QUERY`.
+priv fn Server.query(mut s: Server, mut r: std.bytes.Reader) fails { BadRequest } {
+    let h = s.handle
+    let sub = get_u8(mut r)?
+    match sub {
+        1 => {
+            let id = bfweb.pick_unit(
+                h, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?
+                get_flag(mut r)?, get_flag(mut r)?
+            )
+            s.out.push_u64_le(id)
+        },
+        2 => {
+            let id = bfweb.hover_unit(h, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?)
+            s.out.push_u64_le(id)
+        },
+        3 => {
+            let vp: [f32; 16] = [0.0; 16]
+            for i in 0u64..16 { vp[i] = get_f32(mut r)? }
+            let n = bfweb.select_box(h, vp, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?)
+            s.out.push_u32_le(n)
+        },
+        4 => {
+            let at: [f32; 3] = [0.0; 3]
+            let has = bfweb.selection_center(h, mut at)
+            s.out.push_byte(has.to_u8())
+            for k in 0u64..3 { put_f32(mut s.out, at[k]) }
+        },
+        5 => {
+            let ids: Vec<u64> = Vec.filled(bfweb.selected_count(h).to_u64(), 0u64)
+            let n = bfweb.write_selected_ids(h, mut ids)
+            s.out.push_u32_le(n)
+            for id in ids { s.out.push_u64_le(id) }
+        },
+        6 => {
+            s.room_u8(bfweb.save_snapshot_len(h).to_u64())
+            let n = bfweb.write_snapshot(h, mut s.bytes)
+            put_bytes(mut s.out, s.bytes, n.to_u64())
+        },
+        7 => {
+            let ok = bfweb.load_snapshot(h, get_bytes(mut r)?)
+            if ok != 0 { s.owed.clear() }
+            s.out.push_byte(ok.to_u8())
+        },
+        8 => {
+            let kind = get_u32(mut r)?
+            s.room_f32(bfweb.audio_sfx_len(h, kind).to_u64())
+            let n = bfweb.write_audio_sfx(h, kind, mut s.floats)
+            put_floats(mut s.out, s.floats, n.to_u64())
+        },
+        9 => {
+            s.room_u8(bfweb.space_json_len(h).to_u64())
+            let n = bfweb.write_space_json(h, mut s.bytes)
+            put_bytes(mut s.out, s.bytes, n.to_u64())
+        },
+        10 => {
+            s.room_u8(bfweb.galaxy_json_len(h).to_u64())
+            let n = bfweb.write_galaxy_json(h, mut s.bytes)
+            put_bytes(mut s.out, s.bytes, n.to_u64())
+        },
+        11 => s.put_hud(),
+        12 => s.put_heights(),
+        13 => s.put_obstacles(),
+        14 => s.put_chunks(true),
+        15 => s.put_los(),
+        16 => s.put_vision(),
+        17 => s.out.push_u64_le(bfweb.state_hash(h)),
+        _ => fail BadRequest { reason: "unknown query $sub" },
+    }
+}
+
+/// Runs one request and appends its response. Returns false when it was `OP_QUIT`.
+priv fn Server.answer(mut s: Server, request: [u8], create: u64 -> u64) -> bool needs { std.tasks.Tasks } fails { BadRequest } {
+    let r = std.bytes.Reader.new(request)
+    let op = get_u8(mut r)?
+    s.out.push_byte(1)
+    if op == OP_QUIT { return false }
+    if op == OP_INIT {
+        s.init(get_u64(mut r)?, create)?
+        return true
+    }
+    if s.handle == 0 { fail BadRequest { reason: "the first request must be OP_INIT" } }
+    if op == OP_TICK {
+        s.put_frame(get_tick(mut r)?)
+    } else if op == OP_CMD {
+        let result = s.command(mut r, create)?
+        s.out.push_u64_le(result)
+    } else if op == OP_QUERY {
+        s.query(mut r)?
+    } else {
+        fail BadRequest { reason: "unknown operation $op" }
+    }
+    true
+}
+
+/// Reads exactly `n` bytes into `into`. Returns how many came before the end of input.
+priv fn read_exact(mut into: std.bytes.Bytes, n: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    into.clear()
+    while into.len() < n {
+        if std.sys.Stdio.read_in_max(mut into, n - into.len())? == 0 { break }
+    }
+    into.len()
+}
+
+/// Answers requests until `OP_QUIT` or the end of input. Returns false when the input ends inside
+/// a request or is not this protocol.
+priv fn Server.serve(mut s: Server, create: u64 -> u64) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    loop {
+        let head = read_exact(mut request, 4)?
+        if head == 0 { return true }
+        if head < 4 { return false }
+        let prefix = std.bytes.Reader.new(request)
+        let n = (prefix.u32_le() ?? 0).to_u64()
+        if n > MAX_REQUEST || read_exact(mut request, n)? < n { return false }
+
+        // The length goes in front once it is known, so that a response is one write.
+        s.out.clear()
+        s.out.push_u32_le(0)
+        let more = try { s.answer(request, create)? } catch {
+            BadRequest { reason } => {
+                s.out.clear()
+                s.out.push_u32_le(0)
+                s.out.push_byte(0)
+                put_bytes(mut s.out, std.bytes.of_str(reason), reason.len())
+                true
+            },
+        }
+        s.out.put_u32_le(0, (s.out.len() - 4).to_u32())
+        std.sys.Stdio.write_out_no_sigpipe(s.out)?
+        if !more { return true }
+    }
+}
+
+/// Plays sessions made by `create` (which takes a seed and returns a `bfweb` handle) for the
+/// process at the other end of stdin and stdout. Returns the exit code.
+pub fn serve_native(create: u64 -> u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let s = Server { handle: 0, seed: DEFAULT_SEED, owed: [], floats: [], bytes: [], out: std.bytes.Bytes.new() }
+    let clean = try { s.serve(create)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = bfweb.destroy(s.handle)
+    if clean { return 0 }
+    std.sys.Stdio.eprintln("bloodfront: serve-native: the connection broke off or is not the serve-native protocol")
+    1
+}

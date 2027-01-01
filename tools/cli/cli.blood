@@ -11,6 +11,7 @@ usage: bloodfront sim <target> [--ticks N] [--seed S] [--set k=v]... [--metrics 
        bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
        bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
        bloodfront bench <target> [--units N,N...] [--ticks N] [--seed S] [--fog] [--parallel] [--set k=v]...
+       bloodfront serve-native <target>
        bloodfront catalog [query]
 
 sim      runs the target's scenario headless and reports telemetry and the state hash
@@ -20,11 +21,13 @@ pick     exact pixel pick at X,Y returning entity ID, archetype, world coords, c
 inspect  dumps one entity's full state, armor, weapon, order, cover, and hostile exposure
 bench    times large battles on the target's terrain and unit types; one JSON object per line.
          --parallel times each again on all cores and fails if the state hash ever differs
+serve-native  plays the target on all cores for a desktop host, over length-prefixed binary
+         messages on stdin and stdout (see tools/cli/native_server.blood)
 catalog  prints structured JSON of engine modules, CLI commands, tunable --set knobs, and schemas
 """
 
 @derive(Copy, Eq, Show)
-pub enum Action { Sim, Verify, Capture, Pick, Inspect, Catalog, Bench }
+pub enum Action { Sim, Verify, Capture, Pick, Inspect, Catalog, Bench, ServeNative }
 
 @derive(Show)
 pub struct Options {
@@ -215,12 +218,14 @@ pub fn parse(args: Vec<str>) -> Options fails { BadArgs } {
         "inspect" => Action.Inspect,
         "catalog" => Action.Catalog,
         "bench" => Action.Bench,
+        "serve-native" => Action.ServeNative,
         _ => fail BadArgs { reason: "unknown subcommand '${args[0]}'" },
     }
+    if action == Action.ServeNative && args.len() > 1 { fail BadArgs { reason: "serve-native takes no flags" } }
     let default_ticks: u64 = match action {
         .Sim | .Verify => 1200,
         .Bench => 100,
-        .Capture | .Pick | .Inspect | .Catalog => 0,
+        .Capture | .Pick | .Inspect | .Catalog | .ServeNative => 0,
     }
     let o = Options {
         action
@@ -384,6 +389,7 @@ priv fn aov_png(frame: bfnative.CapturedFrame, name: str) -> Vec<u8> fails { ima
 /// text and whether the run was clean.
 pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks } {
     match o.action {
+        .ServeNative => ("bloodfront: serve-native is a conversation, not a report: start it with `run`", false),
         .Catalog => {
             let cat = bfqa.build_catalog(o.query)
             (std.json.encode(cat), true)
@@ -577,22 +583,42 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
     }
 }
 
-/// Entry point for a program's `main`: parses `args`, runs, prints, and returns the exit
-/// code (0 clean, 1 failed checks, 2 bad usage). `main` provides `std.tasks.PoolTasks`.
-pub fn run(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
-    let o = try { parse(args)? } catch {
+/// Parses `args`, or explains on stderr what is wrong with them.
+priv fn read_args(args: Vec<str>) -> Option<Options> needs { std.sys.Stdio } {
+    try { .Some(parse(args)?) } catch {
         BadArgs { reason } => {
             std.sys.Stdio.eprintln("bloodfront: $reason\n$USAGE")
-            return 2
+            .None
         },
     }
-    let report = execute(o, scenario, build)
-    let line = report.0
+}
+
+/// Runs a subcommand that answers with one report, and prints it.
+priv fn report(o: Options, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let result = execute(o, scenario, build)
+    let line = result.0
     if !line.ends_with("\n") { line.push("\n") }
     std.sys.Stdio.write_out(line) catch {
         std.sys.IoError { .. } => return 1,
     }
-    if report.1 { 0 } else { 1 }
+    if result.1 { 0 } else { 1 }
+}
+
+/// Entry point for a program's `main`: parses `args`, runs, prints, and returns the exit
+/// code (0 clean, 1 failed checks, 2 bad usage). `main` provides `std.tasks.PoolTasks`.
+pub fn run(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(o) = read_args(args) else { return 2 }
+    if o.action == Action.ServeNative { return serve_native { seed => bfweb.adopt(build(seed)) } }
+    report(o, scenario, build)
+}
+
+/// `run` for a scenario with its own look: `create` makes the host session `serve-native` plays,
+/// usually the same `bfweb.adopt_styled` call as in the scenario's `bf_create`. Under plain `run`
+/// that session has default colours, meshes and ability labels.
+pub fn run_hosted(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle, create: u64 -> u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(o) = read_args(args) else { return 2 }
+    if o.action == Action.ServeNative { return serve_native(create) }
+    report(o, scenario, build)
 }
 
 test "bench takes a list of battle sizes and refuses nonsense" {

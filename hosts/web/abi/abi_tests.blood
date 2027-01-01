@@ -606,3 +606,32 @@ test "the galaxy moves fleets, builds from its catalog and reports invasions" {
     assert json_of(handle, true).contains("{\"kind\":\"SpaceBattle\",\"planet\":4,")
     assert destroy(handle) == 1 && galaxy_step(handle, 1) == 0 && galaxy_json_len(handle) == 0
 }
+
+test "a stress wave stands both sides in their bands and plays the same through the parallel steps" {
+    let serial = adopt(duel(3))
+    let twin = adopt(duel(3))
+    let before = unit_count(serial)
+    assert spawn_stress_wave(serial, 130) == 260 && spawn_stress_wave(twin, 130) == 260
+    assert unit_count(serial) == before + 260 && spawn_stress_wave(0, 130) == 0
+    let sides = std.hot.try_with_box<HostSession, (u64, u64)>(serial) { s =>
+        let west: u64 = 0
+        let east: u64 = 0
+        let middle = s.battle.terrain.origin.x + (s.battle.terrain.width - 1).to_f32() * s.battle.terrain.cell * 0.5
+        for i in before.to_u64()..s.battle.world.capacity() {
+            if s.battle.world.faction[i] == 0 && s.battle.world.pos_x[i] < middle { west += 1 }
+            if s.battle.world.faction[i] == 1 && s.battle.world.pos_x[i] > middle { east += 1 }
+        }
+        (west, east)
+    }
+    assert sides == .Some((130, 130))
+    // One thread, as this package may not use `PoolTasks`; the test of `serve-native` in tools/cli
+    // and `bfground`'s scale tests compare real thread pools.
+    provide { std.tasks.Tasks.Deterministic } {
+        assert step_parallel(twin, 6) == step(serial, 6)
+        assert step_fast_parallel(twin, 4) == step_fast(serial, 4)
+        assert step_parallel(0, 1) == 0 && step_fast_parallel(0, 1) == 0
+    }
+    assert state_hash(twin) == state_hash(serial)
+    assert audio_cue_count(twin) == audio_cue_count(serial) && vfx_count(twin) == vfx_count(serial)
+    assert destroy(serial) == 1 && destroy(twin) == 1
+}

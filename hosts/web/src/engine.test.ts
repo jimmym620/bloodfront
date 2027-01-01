@@ -9,6 +9,7 @@ import {
   resolveBuildDefs,
   resolveHudStance,
   resolveStructureRecipes,
+  stampUnitBlips,
 } from './hud';
 import { InputActionMap } from './input';
 import {
@@ -27,8 +28,22 @@ import {
   VFX_SKY_BEAM,
   VisualParticleSystem,
 } from './particles';
-import { type FrameRequest, SimClient, type SimWorkerLike, planSteps } from './sim_client';
-import { FrameBufferPool, type FramePacket, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
+import {
+  ByteReader,
+  ByteWriter,
+  type FrameRequest,
+  NATIVE_CMD,
+  NATIVE_QUERY,
+  type NativeInvoke,
+  SimClient,
+  type SimWorkerLike,
+  decodeFrame,
+  decodeInit,
+  encodeInit,
+  encodeTick,
+  planSteps,
+} from './sim_client';
+import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import {
   type HudSnapshot,
   RENDER_UNIT_STRIDE_FLOATS,
@@ -1249,5 +1264,258 @@ describe('10. SimClient: frame packets, backpressure & main-thread fallback', ()
     expect(planSteps(dt * 20, dt, 6, 2)).toBe(6);
     expect(planSteps(dt * 6.5, dt, 6, 15)).toBe(2);
     expect(planSteps(dt * 6.5, dt, 6, 300)).toBe(1);
+  });
+});
+
+// Response fixtures, written out field by field in the order the native server sends them.
+const writeF32Vec = (w: ByteWriter, values: number[]): ByteWriter => w.u32(values.length).f32(...values);
+
+const writeChunks = (w: ByteWriter, indices: number[], dirty = true): ByteWriter => {
+  w.u32(indices.length);
+  for (const index of indices) {
+    w.u32(index, 0, 0, 1, 1).u8(dirty).u32(1, 6);
+    writeF32Vec(w, new Array<number>(9).fill(index));
+  }
+  return w;
+};
+
+interface FrameFixture {
+  tick?: number;
+  terrain?: bigint;
+  chunks?: number[];
+  heights?: number[];
+  obstacles?: number[];
+  los?: number[];
+  hud?: string;
+}
+
+/** A frame with one unit (its x is the tick), one order line and one audio cue. */
+const writeFrame = (w: ByteWriter, f: FrameFixture = {}): ByteWriter => {
+  const tick = f.tick ?? 0;
+  w.u64(BigInt(tick), BigInt(tick) * 100n).u32(3).f32(1.5).u64(f.terrain ?? 0n).u32(1);
+  writeF32Vec(w, [tick, ...new Array<number>(19).fill(0)]);
+  writeF32Vec(w, []);
+  writeF32Vec(w, new Array<number>(10).fill(2));
+  writeF32Vec(w, new Array<number>(6).fill(3));
+  writeChunks(w, f.chunks ?? [], false);
+  if (f.heights) writeF32Vec(w.u8(1), f.heights);
+  else w.u8(0);
+  if (f.obstacles) writeF32Vec(w.u8(1), f.obstacles);
+  else w.u8(0);
+  return w.blob(new Uint8Array(f.los ?? [])).blob(new Uint8Array(0)).string(f.hud ?? '');
+};
+
+const writeBoot = (w: ByteWriter): ByteWriter => {
+  w.u32(6, 2, 2).f32(2, -1, -1, 2, 2).u32(2, 22050, 3);
+  w.u32(1).string('é.glb'); // misaligns every float that follows
+  writeF32Vec(w, [1, 2, 3, 4]);
+  writeChunks(w, [0, 1]);
+  writeF32Vec(w, new Array<number>(8).fill(5));
+  return writeFrame(w, { hud: '{"tick":0,"blips":[]}' });
+};
+
+const TICK_REQUEST: TickRequest = { ...STEP_REQUEST, terrainVersionKnown: 0n, obstacleCountKnown: 1 };
+
+/** Answers `sim_rpc` like the native server, recording each request. */
+function makeNativeServer(): { invoke: NativeInvoke; sent: Uint8Array[]; commands: number[] } {
+  const sent: Uint8Array[] = [];
+  const commands: number[] = [];
+  let tick = 0;
+  let active = 0;
+  const reply = (request: Uint8Array): Uint8Array => {
+    const r = new ByteReader(request);
+    const w = new ByteWriter().u8(1);
+    switch (r.u8()) {
+      case 1:
+        tick = 0;
+        return writeBoot(w).finish();
+      case 2: {
+        tick += r.u32();
+        r.f32();
+        r.u8();
+        const stale = r.u64() !== 0n;
+        return writeFrame(w, stale ? { tick, chunks: [0], heights: [9, 9, 9, 9], obstacles: [7] } : { tick }).finish();
+      }
+      case 3: {
+        const sub = r.u8();
+        commands.push(sub);
+        if (sub === NATIVE_CMD.orderFacing) return new ByteWriter().u8(0).string('bad yaw').finish();
+        return w.u64(sub === NATIVE_CMD.spawnUnit ? 0x1_0000_0000_0001n : 7n).finish();
+      }
+      default: {
+        const sub = r.u8();
+        commands.push(100 + sub);
+        if (sub === NATIVE_QUERY.hoverUnit) return w.u64(0n).finish();
+        if (sub === NATIVE_QUERY.selectionCenter) return w.u8(1).f32(1, 2, 3).finish();
+        if (sub === NATIVE_QUERY.selectedIds) return w.ids([5n, 6n]).finish();
+        if (sub === NATIVE_QUERY.saveSnapshot) return w.blob(new Uint8Array([1, 2])).finish();
+        if (sub === NATIVE_QUERY.loadSnapshot) return w.u8(r.blob()[0] === 1).finish();
+        if (sub === NATIVE_QUERY.stateHash) return w.u64(BigInt(tick) * 100n).finish();
+        if (sub === NATIVE_QUERY.readAllChunks) return writeChunks(w, [0, 1]).finish();
+        return w.u32(0).finish();
+      }
+    }
+  };
+  const invoke: NativeInvoke = async (command, payload) => {
+    expect(command).toBe('sim_rpc');
+    expect(++active).toBe(1); // Tauri may reorder concurrent commands, so there must be none
+    sent.push(payload!);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    active--;
+    return reply(payload!).slice().buffer;
+  };
+  return { invoke, sent, commands };
+}
+
+describe('11. Native simulation: binary protocol & client mode', () => {
+  test('encodes OP_INIT and OP_TICK byte for byte', () => {
+    expect([...encodeInit(0x0102n)]).toEqual([1, 2, 1, 0, 0, 0, 0, 0, 0]);
+    const all: TickRequest = {
+      ...TICK_REQUEST,
+      steps: 0,
+      dtSec: 0.5,
+      wantLos: true,
+      wantVision: true,
+      wantHud: true,
+      wantHash: true,
+      terrainVersionKnown: 3n,
+      obstacleCountKnown: -1,
+    };
+    expect([...encodeTick(all)]).toEqual([
+      2, 0, 0, 0, 0, 0, 0, 0, 0x3f, 63, 3, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+    ]);
+    // Steps advance VFX themselves, and a full step reports its hash.
+    const full = encodeTick({ ...TICK_REQUEST, steps: 2, dtSec: 0.5, useFastStep: false, wantOrders: false });
+    expect([...full.subarray(0, 10)]).toEqual([2, 2, 0, 0, 0, 0, 0, 0, 0, 32]);
+  });
+
+  test('decodes OP_INIT with unaligned floats and a complete first frame', () => {
+    const boot = decodeInit(new ByteReader(writeBoot(new ByteWriter()).finish()));
+    expect([boot.simThreads, boot.gridWidth, boot.cellSize, boot.worldDepth]).toEqual([6, 2, 2, 2]);
+    expect([boot.chunkCount, boot.audioSampleRate, boot.audioSfxCount]).toEqual([2, 22050, 3]);
+    expect(boot.customMeshUris).toEqual(['é.glb']);
+    expect([...boot.initialHeights]).toEqual([1, 2, 3, 4]);
+    expect(boot.initialChunks.map((c) => [c.info.index, c.info.indexCount, c.vertices[8]])).toEqual([[0, 6, 0], [1, 6, 1]]);
+    expect(boot.initialFrame.hudSnapshot?.tick).toBe(0);
+    expect(boot.initialFrame.obstacles).toBe(boot.obstacles);
+  });
+
+  test('decodes OP_TICK frames, leaving out what was not sent', () => {
+    const plain = decodeFrame(new ByteReader(writeFrame(new ByteWriter(), { tick: 4 }).finish()), TICK_REQUEST);
+    expect([plain.tick, plain.unitCount, plain.orderLineCount, plain.audioCueCount]).toEqual([4, 1, 1, 1]);
+    expect([plain.units[0], plain.workerSimMs, plain.steps]).toEqual([4, 1.5, 1]);
+    expect([plain.stateHash, plain.chunks, plain.heights, plain.obstacles]).toEqual([null, null, null, null]);
+    expect([plain.losBytes, plain.visionBytes, plain.hudSnapshot]).toEqual([null, null, null]);
+
+    const bytes = writeFrame(new ByteWriter(), { tick: 4, terrain: 1n, chunks: [1], heights: [8], los: [1, 2] }).finish();
+    const full = decodeFrame(new ByteReader(bytes), { ...TICK_REQUEST, wantLos: true, wantHash: true });
+    expect(full.stateHash).toBe(400n);
+    expect(full.chunks?.map((c) => [c.info.index, c.info.dirty])).toEqual([[1, true]]);
+    expect([[...full.heights!], [...full.losBytes!]]).toEqual([[8], [1, 2]]);
+    expect(() => decodeFrame(new ByteReader(bytes.subarray(0, 60)), TICK_REQUEST)).toThrow('ends early');
+  });
+
+  test('runs in native mode with the same backpressure and call order as a worker', async () => {
+    const { invoke, sent, commands } = makeNativeServer();
+    const client = await SimClient.load('sim.wasm', { nativeInvoke: invoke });
+    expect([client.mode, client.simThreads, client.gridWidth, client.unitCount]).toEqual(['native', 6, 2, 1]);
+    expect(client.mainThreadSim).toBeNull();
+    expect(new ByteReader(sent[0]!.subarray(1)).u64()).toBe(0x51a7_c0de_2026n);
+
+    const arrived = nextFrame(client);
+    const stopped = client.orderStop();
+    expect(client.requestTick(STEP_REQUEST)).toBe(true);
+    expect(client.requestTick(STEP_REQUEST)).toBe(false);
+    expect(await stopped).toBe(7);
+    expect((await arrived).tick).toBe(1);
+    expect(client.latestFrame.units[0]).toBe(1);
+    expect(sent.map((m) => m[0])).toEqual([1, 3, 2]);
+
+    commands.length = 0;
+    await client.orderContext([0, 0, 0], [0, -1, 0], 1, 2, true);
+    expect(commands).toEqual([102, NATIVE_CMD.orderMove]);
+    expect([...sent.at(-1)!]).toEqual([3, 5, 0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 1, 0, 0, 0, 0, 0]);
+    await client.orderMoveUnits([9n], 0, 0, false, 1);
+    expect([...sent.at(-1)!]).toEqual([
+      3, 14, 255, 255, 255, 255, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x80, 0x3f,
+    ]);
+    const before = sent.length;
+    expect(await client.orderStopUnits([])).toBe(0);
+    expect(sent.length).toBe(before);
+
+    expect(await client.spawnUnit(0, 0, 0, 0, 0)).toBe(0x1_0000_0000_0001n);
+    expect(await client.setFogOfWar(true)).toBe(true);
+    expect(await client.selectedIds()).toEqual([5n, 6n]);
+    expect(await client.selectionCenter()).toEqual([1, 2, 3]);
+    expect(await client.spaceSnapshot()).toBeNull();
+    expect(await client.saveSnapshot()).toEqual({ bytes: new Uint8Array([1, 2]), tick: 1, stateHash: 100n });
+    // A refused command fails only its caller.
+    await expect(client.orderFacing(0)).rejects.toThrow('bad yaw');
+    expect(client.requestTick(STEP_REQUEST)).toBe(true);
+  });
+
+  test('replaces the world on a native reset and snapshot restore', async () => {
+    const { invoke, sent } = makeNativeServer();
+    const client = await SimClient.load('sim.wasm', { nativeInvoke: invoke });
+    let worlds = 0;
+    client.onWorld = () => worlds++;
+    expect(await client.loadSnapshot(new Uint8Array([9]))).toBeNull();
+    expect(worlds).toBe(0);
+    expect(await client.loadSnapshot(new Uint8Array([1]))).not.toBeNull();
+    expect([worlds, client.heights[0], client.obstacles[0]]).toEqual([1, 9, 7]);
+
+    client.releaseChunks();
+    await client.reset(5n);
+    expect([...sent.at(-1)!]).toEqual([...encodeInit(5n)]);
+    expect([worlds, client.heights[0]]).toEqual([2, 1]);
+    expect(client.terrainSource().readChunkInfo(1)).not.toBeNull();
+    await client.reset(undefined, 1);
+    expect(sent.slice(-4).map((m) => m[0])).toEqual([1, 3, 2, 4]);
+    expect([...sent.at(-4)!]).toEqual([...encodeInit(5n)]);
+  });
+
+  test('detects Tauri, and falls back when the native simulation cannot start', async () => {
+    const scope = globalThis as { __TAURI_INTERNALS__?: { invoke: NativeInvoke } };
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      scope.__TAURI_INTERNALS__ = { invoke: makeNativeServer().invoke };
+      expect((await SimClient.load('sim.wasm')).mode).toBe('native');
+      const chosen = await SimClient.load('sim.wasm', { useWorker: false, loadSim: async () => makeFakeSim() });
+      expect([chosen.mode, chosen.simThreads]).toEqual(['main', 1]);
+
+      // Tauri rejects with a plain string.
+      scope.__TAURI_INTERNALS__ = { invoke: () => Promise.reject('binary not found') };
+      const worker = makeLoopbackWorker(async () => makeFakeSim());
+      const fallback = await SimClient.load('sim.wasm', {
+        nativeInvoke: scope.__TAURI_INTERNALS__.invoke,
+        useWorker: true,
+        createWorker: () => worker,
+      });
+      expect(fallback.mode).toBe('worker');
+      expect((await SimClient.load('sim.wasm', { loadSim: async () => makeFakeSim() })).mode).toBe('main');
+    } finally {
+      delete scope.__TAURI_INTERNALS__;
+      console.warn = warn;
+    }
+  });
+
+  test('stamps radar blips from the unit stream, clipped to the radar', () => {
+    const units = new Float32Array(3 * RENDER_UNIT_STRIDE_FLOATS);
+    const put = (i: number, x: number, z: number, rgb: number[], flags: number): void => {
+      units.set([x, 0, z], i * RENDER_UNIT_STRIDE_FLOATS);
+      units.set(rgb, i * RENDER_UNIT_STRIDE_FLOATS + 8);
+      units[i * RENDER_UNIT_STRIDE_FLOATS + 15] = flags;
+    };
+    put(0, 0, 0, [1, 0, 0], 1 | 8); // selected infantry in the middle
+    put(1, -10, -10, [0, 0, 1], 0); // vehicle in the corner
+    put(2, 500, 0, [0, 1, 0], 0); // off the map
+    const pixels = new Uint32Array(20 * 20);
+    stampUnitBlips(pixels, 20, 20, units, 3, { originX: -10, originZ: -10, worldWidth: 20, worldDepth: 20 });
+    expect(pixels[10 * 20 + 10]).toBe(0xff0000ff);
+    expect(pixels[10 * 20 + 14]).toBe(0xffb0ff5e);
+    expect(pixels[10 * 20 + 15]).toBe(0);
+    expect(pixels[0]).toBe(0xffff0000);
+    expect(pixels.includes(0xff00ff00)).toBe(false);
   });
 });

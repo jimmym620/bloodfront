@@ -8,10 +8,12 @@
 import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
 import { type FrameRenderStats } from './renderer';
+import { type SimThreadMode } from './sim_client';
 import {
   type AbilitySlotHud,
   type HudSnapshot,
   OBSTACLE_STRIDE_FLOATS,
+  RENDER_UNIT_STRIDE_FLOATS,
   type ResourceCostHud,
   type ResourceHud,
   type RtsHud,
@@ -39,7 +41,9 @@ export interface HudCallbacks {
 
 export interface ProfilerSnapshot {
   fps: number;
-  simThread: 'worker' | 'main';
+  simThread: SimThreadMode;
+  /** CPU threads stepping the battle, shown for the native simulation. */
+  simThreads?: number;
   /** Simulation cost per tick, on whichever thread runs it. */
   simMs: number;
   /** Main-thread cost per rendered frame, without the simulation. */
@@ -161,6 +165,84 @@ export function resolveStructureRecipes(structure: StructureHud, rts: RtsHud): T
   return def?.recipes ?? [];
 }
 
+/** Bits of a render unit's flags float (`engine/render/frame.blood`). */
+const UNIT_FLAG_SELECTED = 1;
+const UNIT_FLAG_ON_FOOT = 8;
+/** Above this many units, blips shrink so that armies stay readable and cheap to draw. */
+const DENSE_BLIP_COUNT = 1500;
+const SELECTED_BLIP_PIXEL = 0xffb0_ff5e; // #5effb0
+
+/** Packs a linear 0..1 colour into an opaque canvas pixel (RGBA bytes read as a little-endian u32). */
+function packBlipPixel(r: number, g: number, b: number): number {
+  const channel = (v: number): number => Math.round(Math.sqrt(Math.min(1, Math.max(0, v))) * 255);
+  return ((255 << 24) | (channel(b) << 16) | (channel(g) << 8) | channel(r)) >>> 0;
+}
+
+/** Fills a `2 * radius + 1` pixel square without its corners, clipped to the image. */
+function stampBlip(
+  pixels: Uint32Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  radius: number,
+  pixel: number,
+): void {
+  const y1 = Math.min(height - 1, cy + radius);
+  for (let y = Math.max(0, cy - radius); y <= y1; y++) {
+    const reach = y === cy - radius || y === cy + radius ? radius - 1 : radius;
+    const row = y * width;
+    const x1 = Math.min(width - 1, cx + reach);
+    for (let x = Math.max(0, cx - reach); x <= x1; x++) pixels[row + x] = pixel;
+  }
+}
+
+/**
+ * Draws radar blips for `count` units of the 20-float render stream into `pixels`: selected units
+ * get an outline underneath, and everyone is drawn in their faction's colour.
+ */
+export function stampUnitBlips(
+  pixels: Uint32Array,
+  width: number,
+  height: number,
+  units: Float32Array,
+  count: number,
+  world: { originX: number; originZ: number; worldWidth: number; worldDepth: number },
+): void {
+  const n = Math.min(count, Math.floor(units.length / RENDER_UNIT_STRIDE_FLOATS));
+  const shrink = n > DENSE_BLIP_COUNT ? 1 : 0;
+  const scaleX = width / world.worldWidth;
+  const scaleZ = height / world.worldDepth;
+  const radiusOf = (flags: number): number => (flags & UNIT_FLAG_ON_FOOT ? 2 : 3) - shrink;
+
+  for (let i = 0; i < n; i++) {
+    const b = i * RENDER_UNIT_STRIDE_FLOATS;
+    const flags = units[b + 15]!;
+    if (!(flags & UNIT_FLAG_SELECTED)) continue;
+    const px = Math.floor((units[b]! - world.originX) * scaleX);
+    const py = Math.floor((units[b + 2]! - world.originZ) * scaleZ);
+    stampBlip(pixels, width, height, px, py, radiusOf(flags) + 2 - shrink, SELECTED_BLIP_PIXEL);
+  }
+
+  // Armies come in long runs of one colour, so only repack it when it changes.
+  let r = Number.NaN;
+  let g = Number.NaN;
+  let bl = Number.NaN;
+  let pixel = 0;
+  for (let i = 0; i < n; i++) {
+    const b = i * RENDER_UNIT_STRIDE_FLOATS;
+    if (units[b + 8] !== r || units[b + 9] !== g || units[b + 10] !== bl) {
+      r = units[b + 8]!;
+      g = units[b + 9]!;
+      bl = units[b + 10]!;
+      pixel = packBlipPixel(r, g, bl);
+    }
+    const px = Math.floor((units[b]! - world.originX) * scaleX);
+    const py = Math.floor((units[b + 2]! - world.originZ) * scaleZ);
+    stampBlip(pixels, width, height, px, py, radiusOf(units[b + 15]!), pixel);
+  }
+}
+
 export class TacticalHud {
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
@@ -168,6 +250,9 @@ export class TacticalHud {
   private fowShroudCanvas: HTMLCanvasElement | null = null;
   private fowShroudCtx: CanvasRenderingContext2D | null = null;
   private fowShroudImage: ImageData | null = null;
+  private blipCtx: CanvasRenderingContext2D | null = null;
+  private blipImage: ImageData | null = null;
+  private blipPixels: Uint32Array | null = null;
 
   private readonly factionBarEl: HTMLElement;
   private readonly rtsPanelEl: HTMLElement;
@@ -480,8 +565,10 @@ export class TacticalHud {
     visionW = 0,
     visionH = 0,
     armedBuildDefId: number | null = null,
+    unitsData: Float32Array | null = null,
+    unitCount = 0,
   ): void {
-    this.renderMinimap(snap, frustumCorners, visionBytes, visionW, visionH);
+    this.renderMinimap(snap, frustumCorners, visionBytes, visionW, visionH, unitsData, unitCount);
     this.renderFactions(snap);
     this.renderRtsPanel(snap, armedBuildDefId);
     this.renderSelectionCard(snap, attackMoveArmed);
@@ -505,7 +592,8 @@ export class TacticalHud {
       }
     }
 
-    const worker = prof.simThread === 'worker';
+    const thread = prof.simThread;
+    const badge = thread === 'native' ? `NATIVE ${prof.simThreads ?? 1}C` : thread.toUpperCase();
     const gpuMs = prof.gpuMs ?? prof.renderMs;
     const uncappedFps = prof.uncappedFps ?? Math.round(1000 / Math.max(0.1, Math.max(prof.renderMs, gpuMs)));
     this.profilerBodyEl.innerHTML = `
@@ -516,10 +604,10 @@ export class TacticalHud {
       <dl class="prof-grid">
         <div class="prof-row prof-row-wide">
           <dt>SIM THREAD</dt>
-          <dd class="prof-badge ${worker ? 'prof-badge-worker' : 'prof-badge-main'}">${worker ? 'WORKER' : 'MAIN'}</dd>
+          <dd class="prof-badge prof-badge-${thread}">${badge}</dd>
         </div>
         <div class="prof-row prof-row-wide"><dt>UNCAPPED</dt><dd>~${uncappedFps.toLocaleString('en-US')} FPS</dd></div>
-        <div class="prof-row prof-row-wide"><dt>${worker ? 'WORKER SIM' : 'MAIN SIM'}</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
+        <div class="prof-row prof-row-wide"><dt>${thread.toUpperCase()} SIM</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
         <div class="prof-row prof-row-wide"><dt>MAIN RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
         <div class="prof-row prof-row-wide"><dt>GPU FRAME</dt><dd>${gpuMs.toFixed(2)} ms/frame</dd></div>
         <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
@@ -540,6 +628,8 @@ export class TacticalHud {
     visionBytes: Uint8Array | null,
     visionW: number,
     visionH: number,
+    unitsData: Float32Array | null,
+    unitCount: number,
   ): void {
     const ctx = this.minimapCtx;
     const cw = this.minimapCanvas.width;
@@ -632,7 +722,55 @@ export class TacticalHud {
       }
     }
 
-    // Unit blips (already FoW-filtered by Blood)
+    // Unit blips (both sources are already FoW-filtered by Blood)
+    if (unitsData && unitCount > 0) this.drawUnitBlips(unitsData, unitCount);
+    else this.drawSnapshotBlips(snap);
+
+    // Camera frustum outline
+    if (frustumCorners.length === 4) {
+      ctx.strokeStyle = 'rgba(228, 240, 250, 0.72)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        const [wx, wz] = frustumCorners[i]!;
+        const x = ((wx - this.originX) / this.worldWidth) * cw;
+        const y = ((wz - this.originZ) / this.worldDepth) * ch;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    }
+  }
+
+  /** Draws every unit from the render stream through one pixel buffer, at any army size. */
+  private drawUnitBlips(units: Float32Array, count: number): void {
+    const { width, height } = this.minimapCanvas;
+    if (!this.blipCtx) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      this.blipCtx = canvas.getContext('2d');
+      if (!this.blipCtx) return;
+      this.blipImage = this.blipCtx.createImageData(width, height);
+      this.blipPixels = new Uint32Array(this.blipImage.data.buffer);
+    }
+    const pixels = this.blipPixels!;
+    pixels.fill(0);
+    stampUnitBlips(pixels, width, height, units, count, {
+      originX: this.originX,
+      originZ: this.originZ,
+      worldWidth: this.worldWidth,
+      worldDepth: this.worldDepth,
+    });
+    this.blipCtx.putImageData(this.blipImage!, 0, 0);
+    this.minimapCtx.drawImage(this.blipCtx.canvas, 0, 0);
+  }
+
+  private drawSnapshotBlips(snap: HudSnapshot): void {
+    const ctx = this.minimapCtx;
+    const cw = this.minimapCanvas.width;
+    const ch = this.minimapCanvas.height;
     for (const blip of snap.blips) {
       const px = blip.nx * cw;
       const py = blip.nz * ch;
@@ -649,22 +787,6 @@ export class TacticalHud {
         ctx.arc(px, py, r + 2.2, 0, Math.PI * 2);
         ctx.stroke();
       }
-    }
-
-    // Camera frustum outline
-    if (frustumCorners.length === 4) {
-      ctx.strokeStyle = 'rgba(228, 240, 250, 0.72)';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      for (let i = 0; i < 4; i++) {
-        const [wx, wz] = frustumCorners[i]!;
-        const x = ((wx - this.originX) / this.worldWidth) * cw;
-        const y = ((wz - this.originZ) / this.worldDepth) * ch;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.closePath();
-      ctx.stroke();
     }
   }
 

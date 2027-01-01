@@ -1,0 +1,3 @@
+# The root .gitignore drops every *.png as a QA capture; the app icon is source.
+!src-tauri/icons/*.png
+src-tauri/gen/

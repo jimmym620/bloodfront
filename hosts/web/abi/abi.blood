@@ -18,6 +18,9 @@ pub const INSTANCE_STRIDE: u64 = 8
 /// Rich 20-float unit stride written by `write_render_units`.
 pub const RENDER_UNIT_STRIDE: u64 = bfrender.UNIT_INSTANCE_FLOATS
 
+/// Floats per cue written by `drain_audio_cues`.
+pub const AUDIO_CUE_STRIDE: u64 = bfaudio.AUDIO_CUE_FLOATS
+
 pub struct HostSession {
     pub battle: bfground.Battle
     pub render: bfrender.RenderState
@@ -121,6 +124,11 @@ pub fn destroy(handle: u64) -> u32 {
 priv fn HostSession.play(mut s: HostSession, steps: u32) {
     let count = steps.to_u64()
     s.battle.run(count)
+    s.after_steps(count)
+}
+
+/// Feeds what the last `count` ticks did to VFX, audio and selection.
+priv fn HostSession.after_steps(mut s: HostSession, count: u64) {
     let evs = s.battle.take_events()
     s.render.advance(mut s.battle, evs, s.battle.world.dt * count.to_f32())
     s.audio.ingest_events(evs)
@@ -197,6 +205,29 @@ pub fn step(handle: u64, steps: u32) -> u64 {
         s.play(steps)
         s.battle.state_hash()
     } ?? 0
+}
+
+/// `step_fast` on every thread of `std.tasks.Tasks`: the same battle, sooner. Returns the new tick.
+pub fn HostSession.step_fast_parallel(mut s: HostSession, steps: u64) -> u64 needs { std.tasks.Tasks } {
+    s.battle.step_n_parallel(steps)
+    s.after_steps(steps)
+    s.battle.world.tick
+}
+
+/// `step` on every thread of `std.tasks.Tasks`. Returns the same state hash `step` would.
+pub fn HostSession.step_parallel(mut s: HostSession, steps: u64) -> u64 needs { std.tasks.Tasks } {
+    let _ = s.step_fast_parallel(steps)
+    s.battle.state_hash()
+}
+
+/// `HostSession.step_fast_parallel` for native hosts that hold a handle.
+pub fn step_fast_parallel(handle: u64, steps: u32) -> u64 needs { std.tasks.Tasks } {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.step_fast_parallel(steps.to_u64()) } ?? 0
+}
+
+/// `HostSession.step_parallel` for native hosts that hold a handle.
+pub fn step_parallel(handle: u64, steps: u32) -> u64 needs { std.tasks.Tasks } {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.step_parallel(steps.to_u64()) } ?? 0
 }
 
 /// Advances render VFX emitter lifetimes without advancing simulation ticks.
@@ -471,6 +502,11 @@ pub fn custom_mesh_count(handle: u64) -> u32 {
     std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.visuals.custom_mesh_uris.len().to_u32() } ?? 0
 }
 
+/// The URI of custom mesh `index`, or "" for an unknown index.
+pub fn custom_mesh_uri(handle: u64, index: u32) -> str {
+    std.hot.try_with_box<HostSession, str>(handle) { s => (s.render.visuals.custom_mesh_uri(index) ?? "").clone() } ?? ""
+}
+
 /// Writes the UTF-8 URI of custom mesh `index` (mesh kind `16 + index`). Returns its byte
 /// length, or 0 for an unknown index or a buffer that is too small.
 pub fn write_custom_mesh_uri(handle: u64, index: u32, mut out: [u8]) -> u32 {
@@ -725,10 +761,14 @@ pub fn order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, 
 /// `order_move_units` for only those of `units` that `faction` owns. Returns orders filed.
 pub fn order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(faction, units)
-        let cmds = chosen.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
-        s.order_all(cmds, .UiOrder, 0.62, s.hears_any(chosen))
+        s.move_units_for(faction, units, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
     } ?? 0
+}
+
+priv fn HostSession.move_units_for(mut s: HostSession, faction: u32, units: [u64], to: bfcore.Vec2, attack: bool, facing: Option<f32>) -> u32 {
+    let chosen = s.explicit_units(faction, units)
+    let cmds = chosen.build_move_commands(s.battle, to, attack, facing)
+    s.order_all(cmds, .UiOrder, 0.62, s.hears_any(chosen))
 }
 
 pub fn order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
@@ -1040,13 +1080,65 @@ pub fn add_obstacle(handle: u64, cx: f32, cz: f32, sx: f32, sy: f32, sz: f32) ->
 /// unknown archetype or faction or when there is no open ground near. (0 is also the handle of
 /// the very first unit of an empty battle.)
 pub fn spawn_unit(handle: u64, archetype: u32, faction: u32, x: f32, z: f32, yaw: f32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.spawn_at(archetype, faction, x, z, yaw) } ?? 0
+}
+
+priv fn HostSession.spawn_at(mut s: HostSession, archetype: u32, faction: u32, x: f32, z: f32, yaw: f32) -> u64 {
     if !(x.is_finite() && z.is_finite() && yaw.is_finite()) { return 0 }
-    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
-        let known = archetype.to_u64() < s.battle.registry.archetypes.len() && faction.to_u64() < s.battle.registry.factions.len()
-        if !known { return 0u64 }
-        let .Some(at) = s.battle.terrain.nearest_open(bfcore.Vec2 { x, y: z }) else { return 0u64 }
-        s.battle.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, at, yaw, bfsim.NO_SQUAD).raw()
-    } ?? 0
+    let known = archetype.to_u64() < s.battle.registry.archetypes.len() && faction.to_u64() < s.battle.registry.factions.len()
+    if !known { return 0 }
+    let .Some(at) = s.battle.terrain.nearest_open(bfcore.Vec2 { x, y: z }) else { return 0 }
+    s.battle.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, at, yaw, bfsim.NO_SQUAD).raw()
+}
+
+/// Archetype mix of a stress wave; an index the scenario lacks falls back to archetype 0.
+priv const STRESS_ARCHETYPES: [u32; 6] = [0, 1, 2, 2, 1, 3]
+
+/// Spawns `count_per_side` mixed units for each of factions 0 and 1 on facing west and east bands
+/// of the map and sends both at each other. Returns how many were placed. The arithmetic is
+/// `SimHost.spawnStressWave` of `hosts/web/src/sim_worker.ts`, in `f64` as there, so that the
+/// browser and a native host place the same wave: change both together.
+pub fn HostSession.spawn_stress_wave(mut s: HostSession, count_per_side: u32) -> u32 {
+    let per_side = count_per_side.to_u64()
+    let rows = std.num.max(1u64, (per_side.to_f64() * 2.5).sqrt().ceil().to_u64())
+    let cols = std.num.max(1u64, (per_side + rows - 1) / rows)
+    let origin_x = s.battle.terrain.origin.x.to_f64()
+    let origin_z = s.battle.terrain.origin.y.to_f64()
+    let cell = s.battle.terrain.cell.to_f64()
+    let width = (s.battle.terrain.width - 1).to_f64() * cell
+    let depth = (s.battle.terrain.depth - 1).to_f64() * cell
+    let spawned: u32 = 0
+    for faction in 0u32..2 {
+        let dir = if faction == 0 { 1.0 } else { -1.0 }
+        let yaw = (dir * std.f64.PI * 0.5).to_f32()
+        let ids: Vec<u64> = []
+        for i in 0..per_side {
+            let col = i / rows
+            let row = i % rows
+            // Bands at 14-36% and 64-86% of the width, over the middle 84% of the depth.
+            let inset = 0.36 - ((col.to_f64() + 0.5) / cols.to_f64()) * 0.22
+            let nx = if faction == 0 { inset } else { 1.0 - inset }
+            let stagger = if col % 2 == 0 { 0.35 } else { 0.65 }
+            let nz = 0.08 + ((row.to_f64() + stagger) / rows.to_f64()) * 0.84
+            let x = (origin_x + nx * width).to_f32()
+            let z = (origin_z + nz * depth).to_f32()
+            let archetype = STRESS_ARCHETYPES[i % 6]
+            let id = s.spawn_at(archetype, faction, x, z, yaw)
+            if id == 0 && archetype != 0 { id = s.spawn_at(0, faction, x, z, yaw) }
+            if id != 0 { ids.push(id) }
+        }
+        spawned += ids.len().to_u32()
+        if ids.len() > 0 {
+            let to = bfcore.Vec2 { x: (origin_x + (0.5 + dir * 0.12) * width).to_f32(), y: (origin_z + depth * 0.5).to_f32() }
+            let _ = s.move_units_for(faction, ids, to, true, .None)
+        }
+    }
+    spawned
+}
+
+/// `HostSession.spawn_stress_wave` for native hosts that hold a handle.
+pub fn spawn_stress_wave(handle: u64, count_per_side: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s => s.spawn_stress_wave(count_per_side) } ?? 0
 }
 
 // ============================================================================
