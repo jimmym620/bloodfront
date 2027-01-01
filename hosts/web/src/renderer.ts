@@ -59,7 +59,7 @@ import {
   type GraphicsQualityProfile,
   scaledSceneSize,
 } from './quality';
-import { PARTICLE_LAYER_BLEND, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
+import { PARTICLE_LAYER_BLEND, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode } from './shaders';
 import {
   type ChunkInfo,
@@ -939,10 +939,6 @@ export class WebGpuRenderer {
   private readonly orderLinePipeline: GPURenderPipeline;
   private readonly rigGizmoPipeline: GPURenderPipeline;
 
-  // What the VFX and particle passes read: scene depth, which they test against instead of attaching
-  // it, the puff atlas and the particles
-  private readonly vfxBindGroupLayout: GPUBindGroupLayout;
-  private vfxBindGroup: GPUBindGroup | null = null;
 
   // Half-resolution ambient occlusion; the textures exist only while the preset uses them
   private readonly ssaoBindGroupLayout: GPUBindGroupLayout;
@@ -1145,7 +1141,6 @@ export class WebGpuRenderer {
     unitBindGroupLayout: GPUBindGroupLayout,
     emptyBindGroup: GPUBindGroup,
     postBindGroupLayout: GPUBindGroupLayout,
-    vfxBindGroupLayout: GPUBindGroupLayout,
     particleGpu: ParticleGpu,
     ssaoBindGroupLayout: GPUBindGroupLayout,
     shadowSampler: GPUSampler,
@@ -1194,7 +1189,6 @@ export class WebGpuRenderer {
     this.unitBindGroupLayout = unitBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
-    this.vfxBindGroupLayout = vfxBindGroupLayout;
     this.ssaoBindGroupLayout = ssaoBindGroupLayout;
     this.shadowTexture = this.createShadowAtlas();
     this.shadowSampler = shadowSampler;
@@ -2320,8 +2314,7 @@ export class WebGpuRenderer {
       unitBgl,
       emptyBindGroup,
       postBgl,
-      vfxBgl,
-      await ParticleGpu.create(device, particleLayerBgl),
+      await ParticleGpu.create(device, vfxBgl, particleLayerBgl),
       ssaoBgl,
       shadowSampler,
       linearSampler,
@@ -2379,7 +2372,7 @@ export class WebGpuRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const depthView = this.depthTexture.createView();
-    this.vfxBindGroup = this.particleGpu.resize(this.vfxBindGroupLayout, depthView, w, h);
+    this.particleGpu.resize(depthView, w, h);
     this.hdrTexture = this.device.createTexture({
       label: 'HDR Scene Color',
       size: { width: w, height: h },
@@ -3106,6 +3099,7 @@ export class WebGpuRenderer {
       waterLevel: this.propWaterLevel(),
       obstacles: this.obstacleBoxes,
     };
+    this.syncParticleTerrain();
     this.scatteredProps = scatterEnvironmentProps(this.propField);
     this.propsDirty = true;
     this.propsRefreshImmediate = true;
@@ -3155,8 +3149,17 @@ export class WebGpuRenderer {
       rebuilt++;
       this.totalChunksRebuilt++;
     }
-    if (rebuilt > 0) this.farShadowDirty = true;
+    if (rebuilt > 0) {
+      this.farShadowDirty = true;
+      this.syncParticleTerrain();
+    }
     return rebuilt;
+  }
+
+  private syncParticleTerrain(): void {
+    if (!this.propField) return;
+    const { heights, gridWidth, gridDepth, cellSize, originX, originZ } = this.propField;
+    this.particleGpu.setTerrain(heights, gridWidth, gridDepth, cellSize, originX, originZ);
   }
 
   public uploadLosOverlay(bytes: Uint8Array, width: number, height: number): void {
@@ -3518,6 +3521,17 @@ export class WebGpuRenderer {
     this.frameStats.particles = frame.liveCount;
   }
 
+  /**
+   * Stores a picture or flipbook under the name a particle layer's `texture` refers to. It is stretched
+   * to a square of `PARTICLE_TEXTURE_SIZE` pixels; transparent parts do not show.
+   */
+  public async registerParticleTexture(name: string, picture: ImageBitmapSource): Promise<void> {
+    const size = PARTICLE_TEXTURE_SIZE;
+    const bitmap = await createImageBitmap(picture, { resizeWidth: size, resizeHeight: size, resizeQuality: 'high', premultiplyAlpha: 'none' });
+    this.particleGpu.registerTexture(name, bitmap);
+    bitmap.close();
+  }
+
   /** Wind over the ground in m/s, which carries smoke and embers. */
   public setWind(x: number, z: number): void {
     this.particleGpu.setWind(x, z);
@@ -3798,7 +3812,7 @@ export class WebGpuRenderer {
     timeSec: number,
   ): void {
     if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
-    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.vfxBindGroup) return;
+    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.particleGpu.sceneBindGroup) return;
 
     // Keep the camera for the next frame's selection rings, and extract planes for unit & chunk culling
     this.lastViewProj.set(viewProj);
@@ -4031,7 +4045,7 @@ export class WebGpuRenderer {
       const layerPass = this.particleGpu.beginLayer(encoder);
       layerPass.setPipeline(this.particlePipeline);
       layerPass.setBindGroup(0, this.frameBindGroup);
-      layerPass.setBindGroup(1, this.vfxBindGroup);
+      layerPass.setBindGroup(1, this.particleGpu.sceneBindGroup);
       layerPass.setVertexBuffer(0, this.vfxQuadBuffer);
       this.particleGpu.draw(layerPass);
       layerPass.end();
@@ -4046,7 +4060,7 @@ export class WebGpuRenderer {
         colorAttachments: [{ view: this.hdrTexture.createView(), loadOp: 'load', storeOp: 'store' }],
       });
       vfxPass.setBindGroup(0, this.frameBindGroup);
-      vfxPass.setBindGroup(1, this.vfxBindGroup);
+      vfxPass.setBindGroup(1, this.particleGpu.sceneBindGroup);
       vfxPass.setVertexBuffer(0, this.vfxQuadBuffer);
       vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
       const drawVfx = (first: number, count: number): void => {

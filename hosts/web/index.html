@@ -75,6 +75,9 @@
         <button id="btn-rig" class="ctrl-btn" type="button" title="Toggle Browser Rigging Studio">
           <span>RIG</span>
         </button>
+        <button id="btn-fx" class="ctrl-btn" type="button" title="Toggle Particle Effect Editor">
+          <span>FX</span>
+        </button>
         <button id="btn-play" class="ctrl-btn ctrl-btn-primary" type="button" title="Toggle Play/Pause (Space)">
           <span id="btn-play-label">PAUSE</span>
           <kbd>Space</kbd>
@@ -227,6 +230,9 @@
           <button id="btn-rig-export" class="ctrl-btn ctrl-btn-primary" type="button">EXPORT .GLB</button>
         </div>
       </section>
+
+      <!-- Collapsible Right Drawer: Particle Effect Editor, filled by particle_editor.ts -->
+      <section id="fx-panel" class="panel panel-drawer panel-fx hidden" aria-label="Particle Effect Editor"></section>
 
       <!-- Contextual Space / 4X Galaxy HUD bar (only visible in SPACE / 4X MAP mode) -->
       <section id="theater-hud" class="panel panel-theater-hud hidden" aria-label="Space and Galaxy HUD"></section>

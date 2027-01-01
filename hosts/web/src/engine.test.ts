@@ -65,7 +65,9 @@ import {
   VFX_TRACER,
   VisualParticleSystem,
 } from './particles';
-import { DEFAULT_PARTICLE_EFFECTS } from './particle_effects';
+import { DEFAULT_PARTICLE_EFFECTS, parseParticleEffect, type ParticleEffect, type ParticleLayer } from './particle_effects';
+import { effectFromJson, effectSeconds, effectToJson } from './particle_editor';
+import { CURVE_SAMPLES, MAX_PARTICLE_STYLES, PARTICLE_STYLE_FLOATS, ParticleStyleTable, packParticleStyle, sampleCurve } from './particle_styles';
 import { SORT_LOCAL, sortSize, sortSteps } from './particle_gpu';
 import {
   EMPTY_TICK_PROFILE,
@@ -81,6 +83,7 @@ import {
   groundProps,
   sampleFieldHeight,
   scatterEnvironmentProps,
+  topAt,
 } from './props';
 import {
   ByteReader,
@@ -488,7 +491,7 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
 
   test('plays an explosion once, whatever the frame rate', () => {
     for (const fps of [20, 60, 240]) {
-      const ps = new VisualParticleSystem();
+      const ps = new VisualParticleSystem({ explosion: [{ look: 'smoke', count: 5, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 }] });
       const vfx = vfxAt(5);
       let spawned = 0;
       for (let i = 0; i < fps * 0.3; i++) {
@@ -496,8 +499,8 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
         ps.reactToSimVfx(vfx, 1, 1 / fps);
         spawned += ps.takeGpuFrame().spawnCount;
       }
-      const inOneFrame = DEFAULT_PARTICLE_EFFECTS.explosion.reduce((n, layer) => n + layer.count, 0);
-      expect(spawned).toBe(inOneFrame);
+      // All layers but the tails of the burning chunks, which go on
+      expect(spawned).toBe(5);
       // Gone and back again is another explosion
       ps.reactToSimVfx(vfx, 0, 1 / fps);
       ps.reactToSimVfx(vfx, 1, 1 / fps);
@@ -520,7 +523,7 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
 
   test('a game replaces the effects it wants to, and keeps the others', () => {
     const ps = new VisualParticleSystem({
-      explosion: [{ kind: VFX_TRACER, count: 3, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 }],
+      explosion: [{ look: 'streak', count: 3, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 }],
     });
     ps.reactToSimVfx(vfxAt(0), 1, 0.016);
     expect(spawnedKinds(ps)).toEqual([VFX_TRACER, VFX_TRACER, VFX_TRACER]);
@@ -559,6 +562,134 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     expect(Math.abs(smoke(500) - first)).toBeLessThan(first * 0.25); // elsewhere there is none yet
     ps.reactToSimVfx(new Float32Array(0), 0, 10);
     expect(Math.abs(smoke(0) - first)).toBeLessThan(first * 0.25);
+  });
+
+  const layer = (fields: Partial<ParticleLayer> = {}): ParticleLayer => ({ look: 'glow', count: 0, size: [1, 1], life: [1, 1], gravity: 0, drag: 0, ...fields });
+  const nothing = new Float32Array(0);
+
+  test('an emitter spawns its rate at any frame rate, without gaps when it moves, until stopped', () => {
+    for (const fps of [15, 60, 200]) {
+      const ps = new VisualParticleSystem();
+      const emitter = ps.play([layer({ rate: 100, count: 7 })], 0, 0, 0);
+      expect(ps.takeGpuFrame().spawnCount).toBe(7);
+      const xs: number[] = [];
+      for (let i = 1; i <= fps; i++) {
+        emitter.moveTo((i / fps) * 50, 0, 0);
+        ps.reactToSimVfx(nothing, 0, 1 / fps);
+        const { data, spawnStart, spawnCount } = ps.takeGpuFrame();
+        for (let k = 0; k < spawnCount; k++) xs.push(data[(spawnStart + k) * 16]!);
+      }
+      expect(Math.abs(xs.length - 100)).toBeLessThanOrEqual(1);
+      xs.sort((a, b) => a - b);
+      const gaps = xs.slice(1).map((x, i) => x - xs[i]!);
+      expect(Math.max(...gaps)).toBeLessThan(2.5); // 0.5 m apart on average
+      emitter.stop();
+      ps.reactToSimVfx(nothing, 0, 0.5);
+      expect(ps.takeGpuFrame().spawnCount).toBe(0);
+    }
+  });
+
+  test('an emitter ends by itself after `seconds`, and with the battle', () => {
+    const ps = new VisualParticleSystem();
+    const timed = ps.play([layer({ rate: 60 })], 0, 0, 0, { seconds: 0.5 });
+    let spawned = 0;
+    for (let i = 0; i < 60; i++) {
+      ps.reactToSimVfx(nothing, 0, 1 / 60);
+      spawned += ps.takeGpuFrame().spawnCount;
+    }
+    expect(timed.playing).toBe(false);
+    expect(Math.abs(spawned - 30)).toBeLessThanOrEqual(1);
+    const endless = ps.play([layer({ rate: 60 })], 0, 0, 0);
+    ps.clear();
+    expect(endless.playing).toBe(false);
+  });
+
+  test('bounds what emitters spawn in one frame', () => {
+    const ps = new VisualParticleSystem();
+    for (let i = 0; i < 20; i++) ps.play([layer({ rate: 20000 })], i, 0, 0);
+    ps.reactToSimVfx(nothing, 0, 1);
+    expect(ps.takeGpuFrame().spawnCount).toBeLessThanOrEqual(8192);
+  });
+
+  test('a layer with a trail leaves it along its flight and stops at the ground', () => {
+    const ps = new VisualParticleSystem();
+    const effect: ParticleEffect = [layer({ look: 'debris', count: 1, life: [2, 2], rise: [10, 10], gravity: 20, collide: 'die', trail: [layer({ look: 'smoke', rate: 60 })] })];
+    ps.emit(effect, 0, 5, 0);
+    ps.takeGpuFrame();
+    const ys: number[] = [];
+    for (let i = 0; i < 120; i++) {
+      ps.reactToSimVfx(nothing, 0, 1 / 60, () => 5);
+      const { data, spawnStart, spawnCount } = ps.takeGpuFrame();
+      for (let k = 0; k < spawnCount; k++) ys.push(data[(spawnStart + k) * 16 + 1]!);
+    }
+    expect(Math.max(...ys)).toBeGreaterThan(7); // 2.5 m up and back in one second
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(4.99);
+    expect(ys.length).toBeGreaterThan(50);
+    expect(ys.length).toBeLessThan(66);
+  });
+
+  test('starts particles in the shape, and sends them along the cone', () => {
+    const burst = (fields: Partial<ParticleLayer>): number[][] => {
+      const ps = new VisualParticleSystem();
+      ps.emit([layer({ count: 400, ...fields })], 0, 0, 0, { dir: [0, 0, 1] });
+      const { data } = ps.takeGpuFrame();
+      return Array.from({ length: 400 }, (_, i) => Array.from(data.subarray(i * 16, i * 16 + 8)));
+    };
+    for (const p of burst({ shape: 'ring', spread: 3 })) expect(Math.hypot(p[0]!, p[2]!)).toBeCloseTo(3, 4);
+    const ball = burst({ shape: 'ball', spread: 3 });
+    for (const p of ball) expect(Math.hypot(p[0]!, p[1]!, p[2]!)).toBeLessThanOrEqual(3.001);
+    expect(ball.some((p) => p[1]! < -1.5) && ball.some((p) => p[1]! > 1.5)).toBe(true);
+    const aimed = burst({ forward: [10, 10], cone: 20 }).map((p) => p[6]! / 10);
+    expect(Math.min(...aimed)).toBeGreaterThanOrEqual(Math.cos((20 * Math.PI) / 180) - 1e-4);
+    expect(Math.min(...aimed)).toBeLessThan(0.97);
+    // Waiting particles have an age below 0
+    for (const p of burst({ delay: [0.5, 1] })) expect(p[3]!).toBeLessThanOrEqual(-0.5);
+  });
+
+  test('bakes curves into the style table and reuses the rows of layers long gone', () => {
+    const out = new Float32Array(PARTICLE_STYLE_FLOATS);
+    packParticleStyle(layer({ sizeCurve: [[0, 0], [0.5, 1], [1, 0]], colorCurve: [[0, 1, 0, 0], [1, 0, 0, 1]], opacityCurve: [[0, 1]], collide: 'slide' }), out, 0);
+    expect(out[3]).toBe(2);
+    expect(out[20]).toBe(0);
+    expect(out[20 + 7]!).toBeGreaterThan(0.9);
+    expect(out[20 + CURVE_SAMPLES - 1]).toBeCloseTo(0, 5);
+    expect(Array.from(out.subarray(36, 40))).toEqual([1, 0, 0, 1]);
+    expect(Array.from(out.subarray(96, 100))).toEqual([0, 0, 1, 1]);
+    // Fire is out after 0.45 of its life, or after the share the layer gives
+    packParticleStyle(layer({ look: 'fire' }), out, 0);
+    expect(1.035 / out[17]!).toBeCloseTo(0.45, 5);
+    packParticleStyle(layer({ look: 'fire', burn: 0.9 }), out, 0);
+    expect(1.035 / out[17]!).toBeCloseTo(0.9, 5);
+    expect(sampleCurve([[0.2, 3], [0.2, 5]], 0.2)).toBe(3);
+    expect(sampleCurve([[0.2, 3], [0.6, 5]], 0.9)).toBe(5);
+
+    const table = new ParticleStyleTable();
+    const layers = Array.from({ length: MAX_PARTICLE_STYLES }, () => layer());
+    layers.forEach((l, i) => table.rowOf(l, i === 40 ? 1 : 100 + i));
+    expect(table.takeDirty()).toEqual([0, MAX_PARTICLE_STYLES]);
+    expect(table.rowOf(layers[7]!, 5)).toBe(7);
+    expect(table.takeDirty()).toEqual([0, 0]);
+    expect(table.rowOf(layer(), 200)).toBe(40);
+    expect(table.takeDirty()).toEqual([40, 41]);
+  });
+
+  test('reads effects back from JSON and says what is wrong with a bad one', () => {
+    for (const [name, effect] of Object.entries(DEFAULT_PARTICLE_EFFECTS)) {
+      expect(effectFromJson(effectToJson(name, effect))).toEqual({ name, effect });
+      expect(effectSeconds(effect)).toBeGreaterThan(0);
+    }
+    const bad = (fields: object, message: RegExp): void => expect(() => parseParticleEffect([{ ...layer(), ...fields }])).toThrow(message);
+    bad({ look: 'lava' }, /\[0\]\.look must be one of/);
+    bad({ life: [0, 1] }, /life must be a number from 0\.02 to 30/);
+    bad({ size: 1 }, /size must be 2 numbers/);
+    bad({ rate: 1e9 }, /rate must be a number/);
+    bad({ drag: null }, /drag must be a number/);
+    bad({ sizeCurve: [[0.5, 1], [0.2, 1]] }, /in order/);
+    bad({ trail: [layer({ trail: [] })] }, /cannot have a trail of its own/);
+    bad({ colour: [1, 1, 1] }, /not a field/);
+    bad({ toString: 1 }, /toString is not a field/);
+    expect(() => parseParticleEffect([{ look: 'glow' }])).toThrow(/count is missing/);
+    expect(() => parseParticleEffect({})).toThrow(/must be a list/);
   });
 
   test('the GPU sort puts any number of particles in order', () => {
@@ -2220,7 +2351,7 @@ describe('graphics quality', () => {
     expect(rows).toEqual([
       ['low', 256, false, 1, 35, 85, 4096, false, false, 80, 0],
       ['medium', 512, true, 1.25, 55, 125, 16384, true, true, 110, 275],
-      ['high', 1024, true, 2, 75, 165, 32768, true, true, 220, 550],
+      ['high', 1024, true, 2, 75, 165, 131072, true, true, 220, 550],
     ]);
   });
 
@@ -2361,6 +2492,13 @@ describe('environment prop scatter', () => {
   const rows = (data: Float32Array): Float32Array[] =>
     Array.from({ length: data.length / PROP_INSTANCE_FLOATS }, (_, i) =>
       data.subarray(i * PROP_INSTANCE_FLOATS, (i + 1) * PROP_INSTANCE_FLOATS));
+
+  test('finds the roof of a building, and the ground beside it', () => {
+    const boxes = new Float32Array([0, 2, 0, 10, 4, 10, 0, 0, 0, 5, 0, 2, 2, 2, 0, 0]);
+    expect(topAt(boxes, 20, 0, 1)).toBe(1);
+    expect(topAt(boxes, 4, 4, 1)).toBe(4);
+    expect(topAt(boxes, 0, 0, 1)).toBe(6);
+  });
 
   test('the same field gives the same props, and a different one does not', () => {
     const first = scatterEnvironmentProps(makeField());
@@ -2943,7 +3081,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(4);
+    expect(SHADER_ABI_VERSION).toBe(5);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3150,7 +3288,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(4);
+    expect(sdk.SHADER_ABI_VERSION).toBe(5);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

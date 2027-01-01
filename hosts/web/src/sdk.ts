@@ -59,10 +59,15 @@ export {
 
 export {
   DEFAULT_PARTICLE_EFFECTS,
+  LAYER_LIMITS,
+  parseParticleEffect,
   type ParticleEffect,
   type ParticleEffects,
   type ParticleLayer,
+  type ParticleLook,
 } from './particle_effects';
+export { ParticleEditor, effectFromJson, effectToJson, type ParticleEditorHooks } from './particle_editor';
+export { PARTICLE_TEXTURE_SIZE } from './particle_gpu';
 
 export { MAX_WRECKS, WreckManager } from './wrecks';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';

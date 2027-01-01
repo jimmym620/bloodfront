@@ -1591,8 +1591,23 @@ struct GpuParticle {
   drag: f32,
   color: u32,
   kind: f32,
-  floorY: f32,
-  restitution: f32,
+  style: u32,
+  angle: f32,
+}
+
+// What the particles of one layer share, packed by particle_styles.ts.
+struct ParticleStyle {
+  air: vec4<f32>,
+  touch: vec4<f32>,
+  // facing (0 camera, 1 ground, 2 flight), seconds of flight it is drawn out over, brightness, picture (-1 none)
+  look: vec4<f32>,
+  // columns, rows, frames per second (0: once over its life), share added instead of covering
+  frames: vec4<f32>,
+  // x: lit, y: heat that fire loses over its life
+  light: vec4<f32>,
+  // 16 samples over its life: the way from the start size to the end size; colour and opacity
+  sizes: array<vec4<f32>, 4>,
+  colors: array<vec4<f32>, 16>,
 }
 
 @group(1) @binding(1) var puffSampler: sampler;
@@ -1600,6 +1615,8 @@ struct GpuParticle {
 @group(1) @binding(2) var puffLightA: texture_2d<f32>;
 @group(1) @binding(3) var puffLightB: texture_2d<f32>;
 @group(1) @binding(4) var<storage, read> particles: array<GpuParticle>;
+@group(1) @binding(5) var<storage, read> particleStyles: array<ParticleStyle>;
+@group(1) @binding(6) var particlePictures: texture_2d_array<f32>;
 // The particles' own render target, for `particle_layer_fs`
 @group(2) @binding(0) var particleLayer: texture_2d<f32>;
 
@@ -1617,6 +1634,8 @@ const PUFF_COLUMNS: f32 = 4.0;
 const PUFF_ROWS: f32 = 2.0;
 const PUFF_CELL: f32 = 128.0;
 const PUFF_LAST_MIP: f32 = 4.0;
+const PICTURE_SIZE: f32 = 512.0;
+const PICTURE_LAST_MIP: f32 = 6.0;
 
 struct ParticleVsOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -1631,7 +1650,13 @@ struct ParticleVsOut {
   // Light of nearby explosions, and where most of it comes from
   @location(5) @interpolate(flat) blastColor: vec3<f32>,
   @location(6) @interpolate(flat) blastDir: vec3<f32>,
-  @location(7) @interpolate(flat) fog: f32,
+  // x: fog, y: brightness, z: a number of its own, w: picture; for fire, the heat it loses over its life
+  @location(7) @interpolate(flat) extra: vec4<f32>,
+  // Debris: place on the quad in the chunk's own axes. Sprites: xy place in the next frame, z: the way to it
+  @location(8) place: vec3<f32>,
+  // Debris: direction of sight, and up, in the chunk's own axes. Sprites: x: lit, y: share added
+  @location(9) @interpolate(flat) sight: vec3<f32>,
+  @location(10) @interpolate(flat) upward: vec3<f32>,
 }
 
 /// Share of the sun that reaches a cloud of `radius` around `pos`.
@@ -1656,13 +1681,55 @@ fn puff_sun_visibility(pos: vec3<f32>, radius: f32) -> f32 {
   return mix(1.0, lit * 0.25, frame.pbrParams.x);
 }
 
+struct Blast {
+  color: vec3<f32>,
+  dir: vec3<f32>,
+}
+
+/// Light of nearby explosions at a place, and where most of it comes from.
+fn blast_light(pos: vec3<f32>) -> Blast {
+  var color = vec3<f32>(0.0);
+  var source = vec3<f32>(0.0, 1e-4, 0.0);
+  for (var i = 0u; i < min(u32(round(frame.pbrParams.w)), 16u); i++) {
+    let lamp = frame.pointLights[i];
+    let to = lamp.xyz - pos;
+    let d = length(to);
+    let falloff = clamp(1.0 - d / max(lamp.w, 0.1), 0.0, 1.0);
+    let strength = frame.pointColors[i].w * falloff * falloff / (1.0 + d * d * 0.045);
+    color += frame.pointColors[i].rgb * strength;
+    source += to / max(d, 0.5) * strength;
+  }
+  return Blast(color * 0.32, normalize(source));
+}
+
+/// The three axes of a chunk turned by `angle` around an axis of its own.
+fn tumble(seed: f32, angle: f32) -> mat3x3<f32> {
+  let a = normalize(vec3<f32>(fract(seed * 13.7) - 0.5, fract(seed * 29.3) - 0.45, fract(seed * 51.1) - 0.5));
+  let c = cos(angle);
+  let s = sin(angle);
+  let k = 1.0 - c;
+  return mat3x3<f32>(
+    vec3<f32>(c + a.x * a.x * k, a.x * a.y * k + a.z * s, a.x * a.z * k - a.y * s),
+    vec3<f32>(a.x * a.y * k - a.z * s, c + a.y * a.y * k, a.y * a.z * k + a.x * s),
+    vec3<f32>(a.x * a.z * k + a.y * s, a.y * a.z * k - a.x * s, c + a.z * a.z * k),
+  );
+}
+
 @vertex
 fn particle_vs(@location(0) corner: vec2<f32>, @location(1) slot: u32) -> ParticleVsOut {
   let p = particles[slot];
   let t = clamp(p.age / max(p.life, 1e-3), 0.0, 1.0);
-  let color = unpack4x8unorm(p.color).rgb;
   // A number of its own for each particle, the same for as long as it lives
   let seed = fract(f32(slot) * 0.61803399 + p.life * 7.31);
+
+  let look = particleStyles[p.style].look;
+  let sample = t * 15.0;
+  let first = u32(sample);
+  let second = min(first + 1u, 15u);
+  let curve = mix(particleStyles[p.style].colors[first], particleStyles[p.style].colors[second], fract(sample));
+  let sizeShare = mix(particleStyles[p.style].sizes[first / 4u][first % 4u], particleStyles[p.style].sizes[second / 4u][second % 4u], fract(sample));
+  let size = max(mix(p.startSize, p.endSize, sizeShare), 0.0);
+  let color = unpack4x8unorm(p.color).rgb;
 
   let toEye = frame.cameraPos.xyz - p.pos;
   let dist = max(length(toEye), 0.1);
@@ -1672,74 +1739,105 @@ fn particle_vs(@location(0) corner: vec2<f32>, @location(1) slot: u32) -> Partic
   // Size of a pixel in metres at this distance
   let focal = length(vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y));
   let pixel = 2.0 * dist * f32(LAYER_SCALE) / (focal * f32(textureDimensions(sceneDepthTex).y));
+  // Anything about to fill the view would only blind the player, and is the dearest to draw
+  let close = 1.0 - smoothstep(0.55, 1.0, size * focal / dist);
 
   var out: ParticleVsOut;
   out.uv = corner;
-  out.fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9;
+  out.extra = vec4<f32>(smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9, look.z, seed, select(look.w, particleStyles[p.style].light.y, p.kind > 8.5 && p.kind < 9.5));
   var world: vec3<f32>;
 
-  if (p.kind > 7.5) {
-    // Smoke and fire swell fast, then slowly
-    let growth = 1.0 - pow(1.0 - t, 2.6);
-    let radius = mix(p.startSize, p.endSize, growth);
-    let angle = (seed + (seed - 0.5) * 0.5 * t) * TWO_PI;
+  if (p.kind > 7.5 && p.kind < 9.5) {
+    // Smoke and fire
     let mirror = select(1.0, -1.0, fract(seed * 17.0) > 0.5);
-    let axisX = right * cos(angle) + up * sin(angle);
-    let axisY = up * cos(angle) - right * sin(angle);
-    world = p.pos + (axisX * corner.x + axisY * corner.y) * radius;
+    let axisX = right * cos(p.angle) + up * sin(p.angle);
+    let axisY = up * cos(p.angle) - right * sin(p.angle);
+    let alpha = curve.a * close;
+    world = p.pos + (axisX * corner.x + axisY * corner.y) * select(0.0, size, alpha >= 0.01);
 
     let variant = floor(fract(seed * 5.77) * PUFF_COLUMNS * PUFF_ROWS);
     let cell = vec2<f32>(variant % PUFF_COLUMNS, floor(variant / PUFF_COLUMNS));
     let inset = vec2<f32>(corner.x * mirror, -corner.y) * 0.5 + 0.5;
     out.cellUv = (cell + inset) / vec2<f32>(PUFF_COLUMNS, PUFF_ROWS);
-    let mip = clamp(log2(PUFF_CELL * 0.5 * pixel / max(radius, 1e-3)), 0.0, PUFF_LAST_MIP);
+    let mip = clamp(log2(PUFF_CELL * 0.5 * pixel / max(size, 1e-3)), 0.0, PUFF_LAST_MIP);
+    out.colorAlpha = vec4<f32>(pow(color, vec3<f32>(2.2)) * curve.rgb, alpha);
+    out.traits = vec4<f32>(p.kind, t, clamp(size * 0.7, 0.2, 3.0), mip);
 
-    let fadeIn = smoothstep(0.0, select(0.10, 0.015, p.kind > 8.5), t);
-    let fadeOut = 1.0 - smoothstep(0.3, 1.0, t);
-    // A puff about to fill the view would only blind the player, and is the dearest one to draw
-    let close = 1.0 - smoothstep(0.55, 1.0, radius * focal / dist);
-    let alpha = fadeIn * fadeOut * close * 0.9;
-    if (alpha < 0.01) {
-      world = p.pos;
-    }
-    out.colorAlpha = vec4<f32>(pow(color, vec3<f32>(2.2)), alpha);
-    out.traits = vec4<f32>(p.kind, t, clamp(radius * 0.7, 0.2, 3.0), mip);
-
-    let local = vec3<f32>(axisX.x * mirror, axisX.y * mirror, axisX.z * mirror);
+    let local = axisX * mirror;
     let sun = normalize(frame.sunDir.xyz);
-    out.sun = vec4<f32>(dot(sun, local), dot(sun, axisY), dot(sun, toCam), puff_sun_visibility(p.pos, radius));
-
-    var blast = vec3<f32>(0.0);
-    var source = vec3<f32>(0.0, 1e-4, 0.0);
-    for (var i = 0u; i < min(u32(round(frame.pbrParams.w)), 16u); i++) {
-      let lamp = frame.pointLights[i];
-      let to = lamp.xyz - p.pos;
-      let d = length(to);
-      let falloff = clamp(1.0 - d / max(lamp.w, 0.1), 0.0, 1.0);
-      let strength = frame.pointColors[i].w * falloff * falloff / (1.0 + d * d * 0.045);
-      blast += frame.pointColors[i].rgb * strength;
-      source += to / max(d, 0.5) * strength;
-    }
-    let dir = normalize(source);
-    out.blastColor = blast * 0.32;
-    out.blastDir = vec3<f32>(dot(dir, local), dot(dir, axisY), dot(dir, toCam));
+    out.sun = vec4<f32>(dot(sun, local), dot(sun, axisY), dot(sun, toCam), puff_sun_visibility(p.pos, size));
+    let blast = blast_light(p.pos);
+    out.blastColor = blast.color;
+    out.blastDir = vec3<f32>(dot(blast.dir, local), dot(blast.dir, axisY), dot(blast.dir, toCam));
   } else if (p.kind < 1.5) {
-    // Sparks and tracer shrapnel: a streak as long as the way travelled in a moment, never thinner than a pixel
-    let size = mix(p.startSize, p.endSize, t) * select(0.42, 1.0, p.kind < 0.5);
-    let width = max(size, pixel * 0.7);
-    let trail = p.vel * select(0.03, 0.045, p.kind < 0.5);
+    // Sparks and streaks: as long as the way travelled in a moment, never thinner than a pixel
+    let wide = size * select(0.42, 1.0, p.kind < 0.5);
+    let width = max(wide, pixel * 0.7);
+    let trail = p.vel * look.y;
     let along = trail - toCam * dot(trail, toCam);
     let alongLength = length(along);
     let dir = select(up, along / max(alongLength, 1e-4), alongLength > 1e-3);
     let side = cross(dir, toCam);
     world = p.pos + side * corner.x * width + dir * (corner.y * (width + alongLength * 0.5) - alongLength * 0.5);
-    out.colorAlpha = vec4<f32>(color, (1.0 - t * t) * min(1.0, size / width));
+    out.colorAlpha = vec4<f32>(color * curve.rgb, curve.a * min(1.0, wide / width));
     out.traits = vec4<f32>(p.kind, t, 0.05, 0.0);
+  } else if (p.kind > 9.5 && p.kind < 10.5) {
+    // Debris: a box of its own proportions, which the fragment shader finds on a quad that holds it.
+    // Never smaller than a pixel, or far chunks would flicker.
+    let half = max(size, pixel * 0.6);
+    let axes = tumble(seed, p.angle);
+    let offset = (right * corner.x + up * corner.y) * 1.75;
+    world = p.pos + offset * half;
+    let sun = normalize(frame.sunDir.xyz);
+    let blast = blast_light(p.pos);
+    out.place = offset * axes;
+    out.sight = -toCam * axes;
+    out.upward = vec3<f32>(0.0, 1.0, 0.0) * axes;
+    out.sun = vec4<f32>(sun * axes, puff_sun_visibility(p.pos, size));
+    out.blastColor = blast.color;
+    out.blastDir = blast.dir * axes;
+    out.colorAlpha = vec4<f32>(pow(color, vec3<f32>(2.2)) * curve.rgb, curve.a * min(1.0, size / half));
+    out.traits = vec4<f32>(p.kind, t, 0.04, 0.0);
   } else {
-    let radius = mix(p.startSize, p.endSize, t);
-    world = p.pos + (right * corner.x + up * corner.y) * radius;
-    out.colorAlpha = vec4<f32>(color, (1.0 - t) * (1.0 - t));
-    out.traits = vec4<f32>(p.kind, t, clamp(radius * 0.6, 0.05, 2.5), 0.0);
+    // Glows and sprites: flat, and drawn out along the flight if asked to
+    let trail = p.vel * look.y;
+    var axisX = right * cos(p.angle) + up * sin(p.angle);
+    var axisY = up * cos(p.angle) - right * sin(p.angle);
+    var normal = toCam;
+    if (look.x > 1.5) {
+      let along = p.vel - toCam * dot(p.vel, toCam);
+      axisY = select(up, normalize(along), length(along) > 1e-3);
+      axisX = cross(axisY, toCam);
+    } else if (look.x > 0.5) {
+      axisX = vec3<f32>(cos(p.angle), 0.0, sin(p.angle));
+      axisY = vec3<f32>(-sin(p.angle), 0.0, cos(p.angle));
+      normal = vec3<f32>(0.0, 1.0, 0.0);
+    }
+    let alpha = curve.a * close;
+    let shown = select(0.0, 1.0, alpha >= 0.01);
+    world = p.pos + (axisX * corner.x + axisY * corner.y) * (size * shown) + trail * (corner.y * 0.5 - 0.5) * shown;
+    out.colorAlpha = vec4<f32>(color * curve.rgb, alpha);
+    out.traits = vec4<f32>(p.kind, t, clamp(size * 0.6, 0.05, 2.5), 0.0);
+
+    if (p.kind > 10.5) {
+      let frames = particleStyles[p.style].frames;
+      let grid = frames.xy;
+      let total = grid.x * grid.y;
+      let at = select(t * (total - 1.0), (p.age * frames.z + seed * total) % total, frames.z > 0.0);
+      let now = floor(at);
+      let next = select(min(now + 1.0, total - 1.0), (now + 1.0) % total, frames.z > 0.0);
+      let inset = vec2<f32>(corner.x, -corner.y) * 0.5 + 0.5;
+      out.cellUv = (vec2<f32>(now % grid.x, floor(now / grid.x)) + inset) / grid;
+      out.place = vec3<f32>((vec2<f32>(next % grid.x, floor(next / grid.x)) + inset) / grid, at - now);
+      let texels = PICTURE_SIZE / max(grid.x, grid.y);
+      out.traits.w = clamp(log2(texels * 0.5 * pixel / max(size, 1e-3)), 0.0, PICTURE_LAST_MIP);
+      out.sight = vec3<f32>(particleStyles[p.style].light.x, frames.w, 0.0);
+      if (particleStyles[p.style].light.x > 0.5) {
+        // Lit as a whole: flat pictures have no shape of their own
+        let sun = max(dot(normalize(frame.sunDir.xyz), normal) * 0.5 + 0.5, 0.0) * puff_sun_visibility(p.pos, size);
+        out.blastColor = frame.sunRadiance.rgb * (0.6 * sun) + frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb + blast_light(p.pos).color;
+      }
+    }
   }
   out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
   return out;
@@ -1756,6 +1854,55 @@ fn six_way(d: vec3<f32>, plus: vec3<f32>, minus: vec3<f32>) -> f32 {
   return dot(select(minus, plus, d > vec3<f32>(0.0)), d * d);
 }
 
+/// A tumbling chunk: the nearest side of a box the line of sight meets. Glows where `brightness` says it is hot.
+fn debris_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
+  let seed = input.extra.z;
+  let half = vec3<f32>(1.0, 0.45 + 0.5 * fract(seed * 7.3), 0.35 + 0.45 * fract(seed * 19.9));
+  let dir = select(input.sight, vec3<f32>(1e-4), abs(input.sight) < vec3<f32>(1e-4));
+  let middle = -input.place / dir;
+  let reach = half / abs(dir);
+  let enter = middle - reach;
+  let nearest = max(enter.x, max(enter.y, enter.z));
+  let leave = middle + reach;
+  if (nearest > min(leave.x, min(leave.y, leave.z))) {
+    discard;
+  }
+  let normal = -sign(dir) * step(vec3<f32>(nearest), enter);
+  let place = input.place + dir * nearest;
+  var light = frame.sunRadiance.rgb * (max(dot(normal, input.sun.xyz), 0.0) * input.sun.w);
+  let up = dot(normal, input.upward) * 0.5 + 0.5;
+  light += mix(frame.groundBounce.rgb, frame.skyHorizon.rgb + frame.skyZenith.rgb, up);
+  light += input.blastColor * (0.3 + max(dot(normal, input.blastDir), 0.0)) * 2.0;
+  let grain = 0.65 + 0.7 * value_noise(place.xy * 3.1 + place.z * 2.3 + seed * 50.0);
+  let cooling = input.extra.y * (1.0 - input.traits.y * 2.2) * (0.55 + 0.45 * grain);
+  let color = mix(input.colorAlpha.rgb * light * grain, frame.fogColor.rgb, input.extra.x) + fire_color(cooling * 0.75);
+  let cover = input.colorAlpha.a * soft;
+  return vec4<f32>(color * cover, cover);
+}
+
+/// The game's own picture, blended between two frames of a flipbook.
+fn sprite_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
+  let layer = i32(round(input.extra.w));
+  var texel = vec4<f32>(1.0, 1.0, 1.0, max(0.0, 1.0 - dot(input.uv, input.uv)));
+  // A name nobody has registered yet is a plain soft dot
+  if (layer >= 0 && layer < i32(textureNumLayers(particlePictures))) {
+    let now = textureSampleLevel(particlePictures, puffSampler, input.cellUv, layer, input.traits.w);
+    let next = textureSampleLevel(particlePictures, puffSampler, input.place.xy, layer, input.traits.w);
+    texel = mix(now, next, input.place.z);
+  }
+  let cover = texel.a * input.colorAlpha.a * soft;
+  if (cover < 0.004) {
+    discard;
+  }
+  var color = pow(texel.rgb, vec3<f32>(2.2)) * pow(input.colorAlpha.rgb, vec3<f32>(2.2)) * input.extra.y;
+  if (input.sight.x > 0.5) {
+    color *= input.blastColor;
+  }
+  let added = input.sight.y;
+  color = mix(color, frame.fogColor.rgb * (1.0 - added), input.extra.x);
+  return vec4<f32>(color * cover, cover * (1.0 - added));
+}
+
 /// Premultiplied: smoke covers what is behind it, sparks and fire add their light.
 @fragment
 fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
@@ -1763,21 +1910,35 @@ fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
   let inFront = layer_scene_depth(vec2<i32>(input.clipPos.xy)) - linear_depth(input.clipPos.z);
   let r2 = dot(input.uv, input.uv);
   let kind = input.traits.x;
-  if (inFront <= 0.0 || (r2 >= 1.0 && kind > 1.5)) {
+  if (inFront <= 0.0 || (r2 >= 1.0 && kind > 1.5 && kind < 9.5)) {
     discard;
   }
   let soft = clamp(inFront / input.traits.z, 0.0, 1.0);
   let t = input.traits.y;
 
+  let fog = input.extra.x;
+  let brightness = input.extra.y;
+
+  if (kind > 10.5) {
+    return sprite_color(input, soft);
+  }
+  if (kind > 9.5) {
+    return debris_color(input, soft);
+  }
+
   if (kind > 7.5) {
-    let a = textureSampleLevel(puffLightA, puffSampler, input.cellUv, input.traits.w);
+    // The cloud churns as it ages: its shape is bent a little more, and elsewhere, all the time
+    let bend = input.uv * 3.4 + input.extra.z * 40.0;
+    let churn = vec2<f32>(sin(bend.y + t * 3.1) + 0.5 * sin(bend.y * 2.3 - t * 4.7), cos(bend.x - t * 2.7) + 0.5 * cos(bend.x * 2.1 + t * 5.3));
+    let cellUv = input.cellUv + churn * (1.0 - r2) * (0.02 + 0.03 * t) / vec2<f32>(PUFF_COLUMNS, PUFF_ROWS);
+    let a = textureSampleLevel(puffLightA, puffSampler, cellUv, input.traits.w);
     // Thin parts go first, so that an old puff breaks up instead of fading evenly
     let eaten = smoothstep(0.2, 1.0, t) * 0.75;
     let cover = smoothstep(eaten, eaten + 0.5, a.a) * input.colorAlpha.a * soft;
     if (cover < 0.004) {
       discard;
     }
-    let b = textureSampleLevel(puffLightB, puffSampler, input.cellUv, input.traits.w);
+    let b = textureSampleLevel(puffLightB, puffSampler, cellUv, input.traits.w);
 
     let sunlight = six_way(input.sun.xyz, a.rgb, b.rgb);
     // Thin smoke glows when the sun stands behind it
@@ -1785,12 +1946,12 @@ fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
     var light = frame.sunRadiance.rgb * (0.62 * sunlight * glow * input.sun.w);
     light += (frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb) * (0.35 + 0.65 * a.g) + frame.groundBounce.rgb * b.g;
     light += input.blastColor * (0.25 + 0.75 * six_way(input.blastDir, a.rgb, b.rgb));
-    var color = mix(input.colorAlpha.rgb * light, frame.fogColor.rgb, input.fog);
+    var color = mix(input.colorAlpha.rgb * light, frame.fogColor.rgb, fog);
 
     if (kind > 8.5) {
       // Fire burns out from the edges of its lobes inwards, and leaves the smoke
-      let heat = 1.08 - t * 2.3 - (1.0 - b.a) * 0.62 + a.b * 0.10;
-      color += fire_color(heat);
+      let heat = 1.08 - t * input.extra.w - (1.0 - b.a) * 0.62 + a.b * 0.10;
+      color += fire_color(heat) * brightness;
     }
     return vec4<f32>(color * cover, cover);
   }
@@ -1802,11 +1963,11 @@ fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
     let along = smoothstep(-1.0, 0.7, input.uv.y) * (1.0 - smoothstep(0.8, 1.0, input.uv.y));
     let core = across * across * along;
     let base = pow(input.colorAlpha.rgb, vec3<f32>(1.6));
-    glow = (base * 3.4 + vec3<f32>(2.6, 2.3, 1.7) * core * (1.0 - t)) * core;
+    glow = (base * 3.4 + mix(base, vec3<f32>(1.0), 0.6) * 2.6 * core * (1.0 - t)) * core;
   } else {
     glow = pow(input.colorAlpha.rgb, vec3<f32>(1.6)) * (3.2 * exp(-r2 * 4.0) * (1.0 - r2));
   }
-  return vec4<f32>(glow * (input.colorAlpha.a * soft * (1.0 - input.fog)), 0.0);
+  return vec4<f32>(glow * (input.colorAlpha.a * soft * brightness * (1.0 - fog)), 0.0);
 }
 
 @vertex

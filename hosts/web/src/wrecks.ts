@@ -1,7 +1,7 @@
 // Client-side fading corpses & burning vehicle wrecks for units the player saw die.
 // Purely visual (zero DOM/GPU dependency, never mutates Blood simulation state or replay hashes).
 
-import type { VisualParticleSystem } from './particles';
+import type { ParticleEmitter, VisualParticleSystem } from './particles';
 import type { StaticPropInstance } from './renderer';
 import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 
@@ -45,7 +45,8 @@ interface WreckRecord {
   life: number;
   sinkWindow: number;
   burnLife: number;
-  smokeCooldown: number;
+  /** What burns on it, once `step` has lit it. */
+  fire?: ParticleEmitter;
 }
 
 /**
@@ -86,6 +87,7 @@ export class WreckManager {
   public clear(): void {
     this.prevUnits.clear();
     this.currUnits.clear();
+    for (const wreck of this.wrecks) wreck.fire?.stop();
     this.wrecks.length = 0;
     this.outInstances.length = 0;
     this.deaths.clear();
@@ -167,7 +169,7 @@ export class WreckManager {
 
   private spawnWreck(u: TrackedUnit): void {
     if (this.wrecks.length >= this.maxWrecks) {
-      this.wrecks.shift();
+      this.wrecks.shift()?.fire?.stop();
     }
     if (u.onFoot) {
       this.wrecks.push({
@@ -186,7 +188,6 @@ export class WreckManager {
         life: 11.0 + this.nextRand() * 4.0,
         sinkWindow: 2.5,
         burnLife: 0,
-        smokeCooldown: 0,
       });
       return;
     }
@@ -207,7 +208,6 @@ export class WreckManager {
       life: 20.0 + this.nextRand() * 6.0,
       sinkWindow: 3.0,
       burnLife: 10.0 + this.nextRand() * 5.0,
-      smokeCooldown: 0.05 + this.nextRand() * 0.2,
     });
   }
 
@@ -225,30 +225,12 @@ export class WreckManager {
       w.age += dt;
       if (w.age >= w.life) continue;
 
-      // Burning vehicle wrecks emit rising alpha-blended dark battle smoke while hot
-      if (!w.onFoot && particles && dt > 0 && w.age < w.burnLife) {
-        w.smokeCooldown -= dt;
-        if (w.smokeCooldown <= 0) {
-          w.smokeCooldown = 0.22 + this.nextRand() * 0.26;
-          const tone = 0.12 + this.nextRand() * 0.08;
-          const radius = Math.max(0.8, Math.max(w.sx, w.sz) * 0.35);
-          particles.spawnSmokePuff(
-            w.x + (this.nextRand() - 0.5) * radius * 0.6,
-            w.baseY + w.sy * 0.55,
-            w.z + (this.nextRand() - 0.5) * radius * 0.6,
-            (this.nextRand() - 0.5) * 0.8,
-            1.8 + this.nextRand() * 1.4,
-            (this.nextRand() - 0.5) * 0.8,
-            tone + 0.02,
-            tone + 0.01,
-            tone,
-            radius * 0.75,
-            radius * 3.1,
-            1.5 + this.nextRand() * 1.0,
-            -0.55,
-            0.85,
-          );
-        }
+      // Vehicles burn: flames, smoke and sparks, until `burnLife`
+      if (!w.onFoot && particles && !w.fire && w.age < w.burnLife) {
+        w.fire = particles.play(particles.getEffects().burning, w.x, w.baseY + w.sy * 0.4, w.z, {
+          scale: Math.min(2.5, Math.max(0.5, Math.max(w.sx, w.sz) / 3)),
+          seconds: w.burnLife - w.age,
+        });
       }
 
       const remaining = w.life - w.age;

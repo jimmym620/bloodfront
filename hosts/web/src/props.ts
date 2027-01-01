@@ -72,6 +72,15 @@ function touchesObstacle(obstacles: Float32Array, x: number, z: number, gap: num
   return false;
 }
 
+/** Top of the highest obstacle over `(x, z)`, or `ground` where there is none. */
+export function topAt(obstacles: Float32Array, x: number, z: number, ground: number): number {
+  let top = ground;
+  for (let o = 0; o + OBSTACLE_STRIDE_FLOATS <= obstacles.length; o += OBSTACLE_STRIDE_FLOATS) {
+    if (touchesObstacle(obstacles.subarray(o, o + OBSTACLE_STRIDE_FLOATS), x, z, 0)) top = Math.max(top, obstacles[o + 1]! + obstacles[o + 4]! * 0.5);
+  }
+  return top;
+}
+
 /** FNV-1a over the field's dimensions and its heights in centimetres. */
 function fieldSeed(field: PropField): number {
   let h = 0x811c9dc5;

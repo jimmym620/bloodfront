@@ -107,6 +107,7 @@ function renderFrames(count: number): void {
       return [x, stats.centerY + 1, stats.centerZ, x, stats.centerY + (isRibbon ? 12 : 1), stats.centerZ + 2, 1, 0.6, 0.25, 0.8, isRibbon ? 0.4 : 2.5, kind];
     });
     renderer.uploadVfx(new Float32Array([...vfx.data.subarray(0, vfx.count * 12), ...extra]), vfx.count + 7);
+    particles.reactToSimVfx(new Float32Array(0), 0, dt);
     renderer.uploadParticles(particles.takeGpuFrame());
     renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
   }
@@ -395,6 +396,49 @@ for (const bursts of [0, 2, 40, 400]) {
   assert(farToNear && unique && drawn <= alive && (bursts === 0 || drawn > 0), `${alive} particles: ${drawn} in view, each drawn once from far to near`);
 }
 await check('particles');
+
+// Every look and way to collide, a game's own pictures, and where the terrain stops particles
+const { PARTICLE_TEXTURE_SIZE } = await import(join(web, 'src/particle_gpu.ts'));
+const gpuParticles = (renderer as unknown as { particleGpu: { ring: GPUBuffer; registerTexture(name: string, picture: Uint8Array): void } }).particleGpu;
+const picture = new Uint8Array(PARTICLE_TEXTURE_SIZE ** 2 * 4).fill(255);
+for (const name of ['one', 'two', 'three']) gpuParticles.registerTexture(name, picture); // the third needs more room
+particles.clear();
+const common = { count: 60, spread: 20, size: [0.3, 0.3], life: [9, 9], gravity: 20, drag: 0.1 } as const;
+const looks = ['streak', 'spark', 'glow', 'smoke', 'fire', 'debris', 'sprite'] as const;
+const collisions = ['bounce', 'slide', 'none'] as const;
+particles.emit(looks.flatMap((look) => collisions.map((collide) => ({ ...common, look, collide, wind: 0, turbulence: 0 }))), stats.centerX, stats.maxHeight + 4, stats.centerZ);
+particles.emit([
+  { ...common, look: 'sprite', texture: 'three', lit: true, frames: { columns: 4, rows: 4, fps: 12 }, facing: 'ground' },
+  { ...common, look: 'sprite', texture: 'one', blend: 'add', facing: 'flight', stretch: 0.1 },
+  { ...common, look: 'sprite', texture: 'nobody registered this' },
+  { ...common, look: 'smoke', collide: 'die', count: 500 },
+], stats.centerX, stats.maxHeight + 4, stats.centerZ);
+renderFrames(90);
+await check('every particle look');
+{
+  const raw = await readU32(gpuParticles.ring, 64 * (looks.length * 180 + 680));
+  const ring = new Float32Array(raw.buffer);
+  const heights = sim.readHeights();
+  const groundAt = (x: number, z: number): number => {
+    const gx = (x - sim.originX) / sim.cellSize;
+    const gz = (z - sim.originZ) / sim.cellSize;
+    const at = (i: number, k: number): number => heights[Math.min(sim.gridDepth - 1, k) * sim.gridWidth + Math.min(sim.gridWidth - 1, i)]!;
+    const [i, k] = [Math.floor(gx), Math.floor(gz)];
+    const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
+    return mix(mix(at(i, k), at(i + 1, k), gx - i), mix(at(i, k + 1), at(i + 1, k + 1), gx - i), gz - k);
+  };
+  let under = 0;
+  let fell = 0;
+  for (let i = 0; i < looks.length * 180; i++) {
+    const [x, y, z] = ring.subarray(i * 16, i * 16 + 3) as unknown as [number, number, number];
+    const isBelow = y < groundAt(x, z) - 0.05;
+    if (Math.floor(i / 60) % 3 === 2) fell += Number(isBelow);
+    else under += Number(isBelow);
+  }
+  const died = Array.from({ length: 500 }, (_, i) => ring[(looks.length * 180 + 180 + i) * 16 + 7]!).filter((life) => life === 0).length;
+  assert(under === 0 && fell === looks.length * 60, `terrain stops particles that collide (${under} got through) and no others (${fell} fell)`);
+  assert(died === 500, `particles that end on the ground did (${died} of 500)`);
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Backend facts behind the design: what `firstInstance` of an indirect draw does
