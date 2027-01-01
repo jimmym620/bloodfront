@@ -289,3 +289,32 @@ test "a world takes over restored slots and squad numbering" {
     assert b.capacity() == 2 && b.live_count() == 2 && b.archetype.len() == 2 && b.leash_anchor.len() == 2
     assert b.id_at(0) == a.id_at(0) && b.new_squad() == 1 && a.spawn(r, spawn) == b.spawn(r, spawn)
 }
+
+test "registry JSON accepts air locomotion with cruise_altitude and rejects negative altitudes" {
+    let ok = load_registry_json("""
+    {
+        "armors": [{ "name": "alloy", "front": 20, "side": 15, "rear": 10, "top": 10 }],
+        "archetypes": [{
+            "name": "gunship", "locomotion": "air", "max_health": 180, "speed": 18,
+            "turn_rate": 2.4, "radius": 2.0, "hull_height": 1.0, "eye_height": 2.0,
+            "size": [4, 2, 5], "sight_range": 90, "armor": "alloy", "cruise_altitude": 14.5
+        }],
+        "factions": [{ "name": "alpha", "alliance": 0 }]
+    }
+    """)?
+    assert ok.archetypes.len() == 1
+    assert ok.archetypes[0].locomotion == Locomotion.Air
+    assert (ok.archetypes[0].cruise_altitude - 14.5).abs() < 0.001
+
+    let bad = try load_registry_json("""
+    {
+        "armors": [{ "name": "alloy", "front": 20, "side": 15, "rear": 10, "top": 10 }],
+        "archetypes": [{
+            "name": "bad_air", "locomotion": "air", "max_health": 180, "speed": 18,
+            "turn_rate": 2.4, "radius": 2.0, "hull_height": 1.0, "eye_height": 2.0,
+            "size": [4, 2, 5], "sight_range": 90, "armor": "alloy", "cruise_altitude": -3.0
+        }]
+    }
+    """)
+    assert bad.is_err()
+}

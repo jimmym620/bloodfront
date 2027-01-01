@@ -178,7 +178,7 @@ priv fn read_size(n: std.json.DocNode, path: str) -> bfcore.Vec3 fails { LoadErr
 priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> ArchetypeDef fails { LoadError } {
     check_entry(n, path, [
         "name", "locomotion", "max_health", "speed", "reverse_speed", "turn_rate", "radius", "hull_height"
-        "eye_height", "size", "sight_range", "armor", "weapon"
+        "eye_height", "size", "sight_range", "armor", "weapon", "cruise_altitude"
     ])?
     let .Some(armor) = reference(n, "armor", path, r.armor_names)? else {
         fail LoadError { path: "$path.armor", reason: "missing" }
@@ -189,7 +189,8 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         locomotion: match text_of(n, "locomotion", path)? {
             "foot" => Locomotion.Foot,
             "vehicle" => Locomotion.Vehicle,
-            _ => fail bad_choice(path, "locomotion", "\"foot\" or \"vehicle\""),
+            "air" => Locomotion.Air,
+            _ => fail bad_choice(path, "locomotion", "\"foot\", \"vehicle\" or \"air\""),
         }
         max_health: number(n, "max_health", path)?
         speed: number(n, "speed", path)?
@@ -202,6 +203,7 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         sight_range: number(n, "sight_range", path)?
         armor: ArmorId { index: armor }
         weapon
+        cruise_altitude: number_or(n, "cruise_altitude", path, 0.0)?
     }
 }
 

@@ -979,6 +979,10 @@ export class WebGpuRenderer {
   private structureProps: StaticPropInstance[] = [];
   private structureMeshMap: Readonly<Record<number, StructureMeshBinding>> = {};
 
+  // Fading corpses & burning vehicle wrecks (drawn via static_prop_vs using each unit's static LOD)
+  private wreckInstanceBuffer: GPUBuffer | null = null;
+  private wreckBatches: StaticPropBatch[] = [];
+
   // Data-driven biome & atmosphere theme
   private theme: BiomeTheme = BIOME_THEMES.temperate;
   private bouldersEnabled = BIOME_THEMES.temperate.bouldersEnabled;
@@ -2679,6 +2683,7 @@ export class WebGpuRenderer {
     const bytes = packed.data.byteLength;
     if (!this.staticPropInstanceBuffer || this.staticPropInstanceBuffer.size < bytes) {
       this.staticPropInstanceBuffer?.destroy();
+    this.wreckInstanceBuffer?.destroy();
       this.staticPropInstanceBuffer = this.device.createBuffer({
         label: 'Static Prop Instance Buffer',
         size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 16),
@@ -2686,6 +2691,56 @@ export class WebGpuRenderer {
       });
     }
     this.device.queue.writeBuffer(this.staticPropInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
+  }
+
+  /** Uploads client-side fading corpses & burning vehicle wrecks (drawn with each unit's static mesh). */
+  public setWrecks(wrecks: readonly StaticPropInstance[]): void {
+    const packed = packStaticPropInstances(wrecks);
+    this.wreckBatches = packed.batches;
+    if (packed.data.length === 0) return;
+    const bytes = packed.data.byteLength;
+    if (!this.wreckInstanceBuffer || this.wreckInstanceBuffer.size < bytes) {
+      this.wreckInstanceBuffer?.destroy();
+      this.wreckInstanceBuffer = this.device.createBuffer({
+        label: 'Wreck Instance Buffer',
+        size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 32),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.wreckInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
+  }
+
+  private drawWrecks(pass: GPURenderPassEncoder, isShadow: boolean): number {
+    if (!this.wreckInstanceBuffer || this.wreckBatches.length === 0) return 0;
+    pass.setPipeline(isShadow ? this.shadowStaticPropPipeline : this.staticPropPipeline);
+    if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
+    let calls = 0;
+    for (const batch of this.wreckBatches) {
+      if (batch.count <= 0) continue;
+      const unitEntry = this.meshes.get(batch.meshId) ?? this.meshes.get(0);
+      const staticEntry = !unitEntry ? this.staticPropMeshes.get(batch.meshId) : undefined;
+      // Pick a non-skinned LOD (9-float vertex stride) so skinned glTF rigs render cleanly as corpses.
+      const mesh = unitEntry
+        ? (unitEntry.lods[1].isSkinned ? unitEntry.lods[2] : unitEntry.lods[1])
+        : staticEntry?.mesh;
+      const bindGroup = unitEntry?.bindGroup ?? staticEntry?.bindGroup ?? this.defaultUnitMatBindGroup;
+      if (!mesh) continue;
+      pass.setVertexBuffer(0, mesh.vertexBuffer);
+      pass.setVertexBuffer(1, this.wreckInstanceBuffer, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
+      pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
+      if (!isShadow && mesh.submeshes && mesh.submeshes.length > 0) {
+        for (const sub of mesh.submeshes) {
+          pass.setBindGroup(1, sub.bindGroup);
+          pass.drawIndexed(sub.indexCount, batch.count, sub.firstIndex);
+          calls++;
+        }
+      } else {
+        if (!isShadow) pass.setBindGroup(1, bindGroup);
+        pass.drawIndexed(mesh.indexCount, batch.count);
+        calls++;
+      }
+    }
+    return calls;
   }
 
   private drawObstacles(pass: GPURenderPassEncoder, isShadow: boolean): number {
@@ -3484,6 +3539,7 @@ export class WebGpuRenderer {
     }
     calls += this.drawObstacles(shadowPass, true);
     calls += this.drawStaticProps(shadowPass, true);
+    calls += this.drawWrecks(shadowPass, true);
     calls += this.drawProps(shadowPass, 'boulder', this.shadowPropPipeline);
     return calls + this.drawUnits(shadowPass, cascade);
   }
@@ -3789,6 +3845,7 @@ export class WebGpuRenderer {
 
     drawCalls += this.drawObstacles(scenePass, false);
     drawCalls += this.drawStaticProps(scenePass, false);
+    drawCalls += this.drawWrecks(scenePass, false);
 
     scenePass.setBindGroup(0, this.frameBindGroup);
     drawCalls += this.drawProps(scenePass, 'boulder', this.propPipelines.boulder);
@@ -3947,6 +4004,7 @@ export class WebGpuRenderer {
       for (const tex of entry.textures) tex.destroy();
     }
     this.staticPropInstanceBuffer?.destroy();
+    this.wreckInstanceBuffer?.destroy();
     this.propBatches.boulder.instanceBuffer?.destroy();
     this.propBatches.foliage.instanceBuffer?.destroy();
     this.vfxQuadBuffer.destroy();

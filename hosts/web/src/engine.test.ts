@@ -133,6 +133,8 @@ import {
   type WasmSim,
 } from './wasm';
 import { UnitInterpolator, lerpAngle, unitSlotTag } from './unit_interp';
+import * as sdk from './sdk';
+import { MAX_WRECKS, WreckManager } from './wrecks';
 
 function pad4(n: number): number {
   return (n + 3) & ~3;
@@ -2960,5 +2962,78 @@ describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
     expect(props[0]!.y).toBeCloseTo(3.2, 5);
     expect(props[0]!.sy).toBeCloseTo(2.0, 5); // 50% built -> 0.5 * 4
     expect(props[0]!.hpFrac).toBeCloseTo(0.5, 5);
+  });
+});
+
+describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
+  test('WreckManager spawns infantry corpses and burning vehicle wrecks that emit dark smoke and sink cleanly', () => {
+    const wrecks = new WreckManager(MAX_WRECKS);
+    const particles = new VisualParticleSystem();
+    const makeUnits = (entries: Array<{ tag: number; mesh: number; onFoot: boolean; x: number; y: number; z: number }>) => {
+      const buf = new Float32Array(entries.length * RENDER_UNIT_STRIDE_FLOATS);
+      entries.forEach((u, idx) => {
+        const o = idx * RENDER_UNIT_STRIDE_FLOATS;
+        buf[o] = u.x;
+        buf[o + 1] = u.y;
+        buf[o + 2] = u.z;
+        buf[o + 4] = 2.0;
+        buf[o + 5] = 2.0;
+        buf[o + 6] = 3.0;
+        buf[o + 8] = 0.2;
+        buf[o + 9] = 0.5;
+        buf[o + 10] = 0.9;
+        buf[o + 11] = u.mesh;
+        buf[o + 15] = (u.onFoot ? 8 : 0) | ((u.tag & 0xffff) << 8);
+      });
+      return buf;
+    };
+
+    // Tick 10: 1 tank (tag 1) + 1 trooper (tag 2) alive
+    wrecks.ingestUnits(10, makeUnits([
+      { tag: 1, mesh: 0, onFoot: false, x: 5, y: 1, z: 6 },
+      { tag: 2, mesh: 1, onFoot: true, x: -4, y: 1, z: 2 },
+    ]), 2);
+    expect(wrecks.count).toBe(0);
+
+    // Tick 11: both die -> 1 burning vehicle wreck + 1 flattened corpse
+    wrecks.ingestUnits(11, makeUnits([]), 0);
+    expect(wrecks.count).toBe(2);
+    const insts = wrecks.step(0.5, particles);
+    expect(insts.length).toBe(2);
+    const tankWreck = insts.find((w) => w.meshId === 0)!;
+    const corpse = insts.find((w) => w.meshId === 1)!;
+    expect(corpse.sy!).toBeLessThan(tankWreck.sy!);
+    // Burning tank emitted at least one alpha-blended VFX_SMOKE puff
+    const gpu = particles.takeGpuFrame();
+    let smokeCount = 0;
+    for (let s = 0; s < gpu.slotCount; s++) {
+      if (gpu.data[s * 16 + 13] === VFX_SMOKE) smokeCount++;
+    }
+    expect(smokeCount).toBeGreaterThanOrEqual(1);
+
+    // Non-contiguous tick jump (e.g. snapshot restore) never spawns phantom corpses
+    wrecks.clear();
+    wrecks.ingestUnits(10, makeUnits([{ tag: 3, mesh: 0, onFoot: false, x: 0, y: 0, z: 0 }]), 1);
+    wrecks.ingestUnits(500, makeUnits([]), 0);
+    expect(wrecks.count).toBe(0);
+
+    // Wrecks expire and sink completely after 30 seconds
+    wrecks.ingestUnits(501, makeUnits([{ tag: 4, mesh: 1, onFoot: true, x: 1, y: 1, z: 1 }]), 1);
+    wrecks.ingestUnits(502, makeUnits([]), 0);
+    expect(wrecks.count).toBe(1);
+    for (let step = 0; step < 150; step++) wrecks.step(0.2);
+    expect(wrecks.count).toBe(0);
+    expect(wrecks.instances.length).toBe(0);
+  });
+
+  test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
+    expect(sdk.SHADER_ABI_VERSION).toBe(2);
+    expect(typeof sdk.WebGpuRenderer).toBe('function');
+    expect(typeof sdk.WreckManager).toBe('function');
+    expect(typeof sdk.UnitInterpolator).toBe('function');
+    expect(typeof sdk.VisualParticleSystem).toBe('function');
+    expect(typeof sdk.SimClient).toBe('function');
+    expect(sdk.VFX_SMOKE).toBe(8);
+    expect(sdk.BIOME_THEMES.arid.name).toBe('arid');
   });
 });

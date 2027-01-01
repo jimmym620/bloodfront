@@ -1,0 +1,148 @@
+// Bloodfront Engine Web SDK Barrel
+// Downstream games import reusable engine runtime modules from this single entry point so syncing
+// Bloodfront updates shaders, renderer pipelines, culling, interpolation, particles, wrecks, and
+// simulation transport together without hand-merging host files.
+
+export {
+  BIOME_THEMES,
+  SHADER_ABI_VERSION,
+  THEME_UNIFORM_FLOATS,
+  THEME_UNIFORM_OFFSET,
+  isBiomeThemeName,
+  resolveBiomeTheme,
+  writeThemeUniforms,
+  type BiomeTheme,
+  type BiomeThemeName,
+  type Rgb3,
+} from './theme';
+
+export {
+  STATIC_PROP_INSTANCE_FLOATS,
+  WebGpuRenderer,
+  alignLodToBase,
+  bakeMaterialTexels,
+  evaluatePoseBanks,
+  matchSubmeshes,
+  packStaticPropInstances,
+  partitionObstaclesByVariant,
+  structuresToStaticProps,
+  writeProjectionTerms,
+  type DragOverlayState,
+  type FrameRenderStats,
+  type GridMode,
+  type ObstacleBatch,
+  type PbrExtraLods,
+  type StaticPropBatch,
+  type StaticPropInstance,
+  type StructureMeshBinding,
+  type TerrainStats,
+} from './renderer';
+
+export {
+  GPU_MAX_PARTICLES,
+  GPU_PARTICLE_FLOATS,
+  MAX_DECALS,
+  MAX_PARTICLES,
+  VFX_DROP_TRAIL,
+  VFX_EXPLOSION,
+  VFX_KIND_DECAL,
+  VFX_MUZZLE,
+  VFX_SHIELD_RIPPLE,
+  VFX_SHOCK_RING,
+  VFX_SKY_BEAM,
+  VFX_SMOKE,
+  VFX_TRACER,
+  VisualParticleSystem,
+  type GpuParticleFrame,
+} from './particles';
+
+export { MAX_WRECKS, WreckManager } from './wrecks';
+export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';
+export { SimClient, planSteps, tauriInvoke, type SimClientOptions, type SimThreadMode } from './sim_client';
+export {
+  AUDIO_CUE_FLOATS,
+  OBSTACLE_STRIDE_FLOATS,
+  OVERLAY_LINE_FLOATS,
+  RENDER_UNIT_STRIDE_FLOATS,
+  SPECTATOR_FACTION,
+  TERRAIN_VERTEX_FLOATS,
+  VFX_STRIDE_FLOATS,
+  WasmSim,
+  formatStateHash,
+  type AbilitySlotHud,
+  type BloodWasmExports,
+  type ChunkInfo,
+  type FactionHud,
+  type HudSnapshot,
+  type RtsHud,
+  type SelectedUnitCard,
+  type StructureDefHud,
+  type StructureHud,
+  type UnitStanceName,
+} from './wasm';
+export {
+  DEFAULT_GRAPHICS_QUALITY,
+  DynamicScaleController,
+  GRAPHICS_QUALITIES,
+  GRAPHICS_QUALITY_PROFILES,
+  RENDER_SCALE_MODES,
+  formatRenderScale,
+  loadGraphicsQuality,
+  loadRenderScaleMode,
+  saveGraphicsQuality,
+  saveRenderScaleMode,
+  scaledSceneSize,
+  type GraphicsQuality,
+  type GraphicsQualityProfile,
+  type RenderScaleMode,
+} from './quality';
+export {
+  EMPTY_TICK_PROFILE,
+  RuntimeProfiler,
+  TICK_PROFILE_U32S,
+  attributeLagCause,
+  decodeTickProfile,
+  type LagSpike,
+  type ProfilerTelemetryView,
+  type TickProfileCounters,
+} from './profiler';
+export { TacticalCamera } from './camera';
+export { AssetManager, manifestUrlForMesh } from './assets';
+export { WebAudioRuntime } from './audio';
+export { InputActionMap, type InputAction } from './input';
+export { LockstepClient, base64ToBytes, bytesToBase64, type CommittedNetCommand, type NetCommand } from './net';
+export {
+  UNIT_VERTEX_FLOATS,
+  buildBoulderMesh,
+  buildFoliageTuftMesh,
+  buildFortificationMesh,
+  buildLod2ImpostorMesh,
+  buildUnitLodSet,
+  type UnitLodSet,
+  type UnitMeshGeometry,
+} from './meshes';
+export {
+  createSkinningScratch,
+  evaluateSkinnedVertices,
+  parseGlbPbrAsset,
+  sampleAnimationClip,
+  type PbrMaterialData,
+  type PbrMeshAsset,
+  type SkinningScratch,
+} from './gltf_pbr';
+export { POSE_BANKS, resolveCanonicalClipIndices, resolveUnitClip, selectUnitAnimation } from './clips';
+export { PROP_INSTANCE_FLOATS, groundProps, sampleFieldHeight, scatterEnvironmentProps, type PropField, type PropKind, type PropSet } from './props';
+export {
+  BENCHMARK_SEED,
+  BENCHMARK_STAGES,
+  BenchmarkRunner,
+  benchmarkFilename,
+  compareBenchmarkReports,
+  computeBenchmarkScore,
+  formatBenchmarkMarkdown,
+  parseBenchmarkReportJson,
+  type BenchmarkReport,
+  type BenchmarkSample,
+  type BenchmarkStageResult,
+  type BenchmarkSystemInfo,
+} from './benchmark';

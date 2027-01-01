@@ -540,3 +540,67 @@ test "large formation march shares coarse flow fields without cache thrash" {
     assert b.world.ground_position(0).x > -29.0
     assert b.flow_count() <= 16
 }
+
+test "air units fly over solid obstacles at cruise_altitude without pushing ground units" {
+    let r = bfsim.Registry.new()
+    let arm = r.add_armor("hull", bfsim.ArmorDef { front: 20.0, side: 20.0, rear: 20.0, top: 20.0 })
+    let ground_id = r.add_archetype("tank", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 100.0, speed: 6.0, reverse_speed: 2.0, turn_rate: 2.0
+        radius: 1.5, hull_height: 1.0, eye_height: 2.0, size: v3(2.0, 2.0, 3.0), sight_range: 40.0
+        armor: arm, weapon: .None
+    })
+    let air_id = r.add_archetype("gunship", bfsim.ArchetypeDef {
+        locomotion: .Air, max_health: 120.0, speed: 16.0, reverse_speed: 0.0, turn_rate: 3.0
+        radius: 2.0, hull_height: 1.0, eye_height: 2.0, size: v3(3.0, 1.8, 4.0), sight_range: 60.0
+        armor: arm, weapon: .None, cruise_altitude: 15.0
+    })
+    let f0 = r.add_faction("alpha", bfsim.FactionDef { alliance: 0 })
+    let t = Terrain.flat(32, 32, 2.0, v2(-31.0, -31.0), 0.0)
+    // Solid wall cutting straight across the centre of the map.
+    t.add_obstacle(bfcore.Aabb { min: v3(-2.0, 0.0, -31.0), max: v3(2.0, 10.0, 31.0) })
+    let b = Battle.new(move r, move t, bforbital.OrbitalTheater.new(), 21, 1.0 / 30.0, Config.default())
+    let g_unit = b.spawn(ground_id, f0, v2(-10.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    let a_unit = b.spawn(air_id, f0, v2(-10.0, 0.0), std.f32.PI * 0.5, bfsim.NO_SQUAD)
+    assert (b.world.pos_y[1] - 15.0).abs() < 0.001
+    assert b.world.pos_y[0].abs() < 0.001
+    b.command(0, .Move { unit: a_unit, to: v2(16.0, 0.0) })
+    b.run(90)
+    // Air unit crossed the solid wall at altitude without building any ground flow field or shoving ground unit.
+    assert b.world.pos_x[1] > 10.0
+    assert (b.world.pos_y[1] - 15.0).abs() < 0.001
+    assert b.flow_count() == 0
+    assert b.world.ground_position(0).dist(v2(-10.0, 0.0)) < 0.001
+    assert b.world.index_of(g_unit).is_some()
+
+    // Two air units at the same spot separate from each other cleanly.
+    let _ = b.spawn(air_id, f0, v2(16.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.spawn(air_id, f0, v2(16.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    b.run(10)
+    assert b.world.ground_position(2).dist(b.world.ground_position(3)) > 1.0
+}
+
+test "Config.formation_width_bias spreads AttackMove squads into a wide tactical line" {
+    let b = battle_on(field(), 22)
+    b.config.formation_width_bias = 2.5
+    let sq = b.world.new_squad()
+    let leader = b.spawn(RUNNER, US, v2(-24.0, 0.0), 0.0, sq)
+    for k in 1u64..16 {
+        let _ = b.spawn(RUNNER, US, v2(-24.0 - (k % 4).to_f32(), -3.0 + (k / 4).to_f32()), 0.0, sq)
+    }
+    b.command(0, .AttackMove { unit: leader, to: v2(10.0, 0.0) })
+    b.step()
+    let min_z = 1e9f32
+    let max_z = -1e9f32
+    let min_x = 1e9f32
+    let max_x = -1e9f32
+    for i in 0u64..16 {
+        if b.world.order[i] is .AttackMove { to } {
+            if to.y < min_z { min_z = to.y }
+            if to.y > max_z { max_z = to.y }
+            if to.x < min_x { min_x = to.x }
+            if to.x > max_x { max_x = to.x }
+        }
+    }
+    // Marching East (+X): lateral line spans Z much wider than depth along X.
+    assert (max_z - min_z) > (max_x - min_x) * 1.8
+}
