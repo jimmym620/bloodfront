@@ -347,6 +347,8 @@ async function boot(): Promise<void> {
   let benchBaseline: BenchmarkReport | null = null;
   let lastGpuMs = 0;
   let newSimMs: number | null = null;
+  // Incremented on every arrived FramePacket so renderer skips per-frame unit packing between ticks.
+  let unitPacketSeq = 0;
 
   // Auto-load custom `.glb` PBR unit meshes declared by the loaded Blood scenario (mesh codes 16 + i).
   const loadCustomMeshes = async (): Promise<void> => {
@@ -867,6 +869,7 @@ async function boot(): Promise<void> {
   // Audio cues and one-shot updates are consumed as each packet lands; units, VFX and order lines
   // are drawn from `sim.latestFrame` by the render loop.
   const applyFrameUpdates = (frame: FramePacket): void => {
+    unitPacketSeq++;
     if (frame.audioCueCount > 0) {
       audio.playCues(frame.audioCues, frame.audioCueCount, camera.eye, camera.getRightAxis());
       cuesSinceFrame += frame.audioCueCount;
@@ -1977,6 +1980,7 @@ async function boot(): Promise<void> {
       dragOverlay,
       undefined,
       unitInterp,
+      unitPacketSeq,
     );
     const packElapsedMs = performance.now() - packStartMs;
 

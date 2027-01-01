@@ -5,12 +5,15 @@ import shaderCode from '../../../engine/render/shaders/tactical.wgsl?raw';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices } from './clips';
 import {
   BUCKET_TABLE_BYTES,
+  CULL_FLAG_SKIP_FAR,
   CULL_PARAMS_BYTES,
   type CullView,
   INDIRECT_ARGS_BYTES,
   MAX_MESH_SLOTS,
   PACKED_FLAGS_SHIFT,
   PACKED_FLAGS_WORD,
+  PACKED_PREV_BYTES,
+  PACKED_PREV_WORDS,
   PACKED_UNIT_BYTES,
   PACKED_UNIT_WORDS,
   UnitDrawPlan,
@@ -281,6 +284,8 @@ const SSAO_FADE_END = 340;
 const SSAO_STRENGTH = 0.9;
 const SHADOW_NEAR_RADIUS = 38;
 const SHADOW_FAR_RADIUS = 145;
+/** Far shadow cascade (145m+ static terrain & distant units) refreshes at 30 Hz instead of 144 Hz. */
+const FAR_SHADOW_INTERVAL_SEC = 1 / 30;
 const OVERLAY_VERTEX_FLOATS = 7;
 const SKINNED_UNIT_VERTEX_FLOATS = 17;
 /** Units without the turret yaw, recoil, veterancy and suppression columns. */
@@ -536,6 +541,13 @@ function isAabbInFrustum(
     }
   }
   return true;
+}
+
+function matricesDiffer(a: Float32Array, b: Float32Array): boolean {
+  for (let i = 0; i < 16; i++) {
+    if (Math.abs(a[i]! - b[i]!) > 1e-5) return true;
+  }
+  return false;
 }
 
 /**
@@ -863,8 +875,13 @@ export class WebGpuRenderer {
   private shadowTexture: GPUTexture;
   private readonly lightViewProj = new Float32Array(16);
   private readonly lightViewProjFar = new Float32Array(16);
+  private readonly prevLightViewProjFar = new Float32Array(16);
   private readonly lightViewScratch = new Float32Array(16);
   private readonly lightOrthoScratch = new Float32Array(16);
+  private readonly shadowNearFrustumPlanes = new Float32Array(24);
+  private readonly shadowFarFrustumPlanes = new Float32Array(24);
+  private farShadowDirty = true;
+  private lastFarShadowTimeSec = -1;
 
   private losTexture: GPUTexture;
   private losBindGroup: GPUBindGroup;
@@ -947,6 +964,14 @@ export class WebGpuRenderer {
   private readonly hasMesh = new Uint8Array(MAX_MESH_SLOTS);
   private unitCount = 0;
   private unitBuffer: GPUBuffer;
+  private prevUnitBuffer: GPUBuffer;
+  private unitInterpAlpha = 1.0;
+  private uploadedUnitsRef: Float32Array | null = null;
+  private uploadedUnitsCount = -1;
+  private uploadedUnitsKey = -1;
+  private uploadedHadPrev = false;
+  /** Number of unit buffer uploads performed (one per sim tick when `unitBufferVersion` is passed). */
+  public unitBufferUploads = 0;
   private visibleIndexBuffer: GPUBuffer;
   private indirectArgsBuffer: GPUBuffer;
   private readonly bucketTableBuffer: GPUBuffer;
@@ -1214,6 +1239,7 @@ export class WebGpuRenderer {
     this.vfxQuadBuffer = this.createVertexBuffer('VFX Quad VB', quadVerts);
 
     this.unitBuffer = this.createUnitBuffer(256);
+    this.prevUnitBuffer = this.createPrevUnitBuffer(256);
     this.visibleIndexBuffer = this.createVisibleIndexBuffer(2048);
     this.indirectArgsBuffer = this.createIndirectArgsBuffer(64);
     this.bucketTableBuffer = device.createBuffer({
@@ -1337,8 +1363,8 @@ export class WebGpuRenderer {
   private createShadowAtlas(): GPUTexture {
     const tile = this.profile.shadowTileSize;
     return this.device.createTexture({
-      label: `2-Cascade Directional Shadow Atlas (${tile * 2}x${tile})`,
-      size: { width: tile * 2, height: tile },
+      label: `2-Cascade Directional Shadow Array (${tile}x${tile}x2)`,
+      size: { width: tile, height: tile, depthOrArrayLayers: 2 },
       format: 'depth32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -1356,6 +1382,14 @@ export class WebGpuRenderer {
     return this.device.createBuffer({
       label: 'Packed Unit Buffer',
       size: units * PACKED_UNIT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private createPrevUnitBuffer(units: number): GPUBuffer {
+    return this.device.createBuffer({
+      label: 'Packed Prev-Pose Unit Buffer',
+      size: units * PACKED_PREV_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
   }
@@ -1379,9 +1413,12 @@ export class WebGpuRenderer {
 
   private createUnitBindGroup(): GPUBindGroup {
     return this.device.createBindGroup({
-      label: 'Packed Units BG',
+      label: 'Packed Units + Prev-Pose BG',
       layout: this.unitBindGroupLayout,
-      entries: [{ binding: 0, resource: { buffer: this.unitBuffer } }],
+      entries: [
+        { binding: 0, resource: { buffer: this.unitBuffer } },
+        { binding: 1, resource: { buffer: this.prevUnitBuffer } },
+      ],
     });
   }
 
@@ -1389,6 +1426,7 @@ export class WebGpuRenderer {
     const buffers = [
       this.cullParamsBuffer, this.unitBuffer, this.bucketTableBuffer,
       this.indirectArgsBuffer, this.visibleIndexBuffer, this.cullStatsBuffer,
+      this.prevUnitBuffer,
     ];
     return this.device.createBindGroup({
       label: 'Unit Cull BG',
@@ -1422,7 +1460,7 @@ export class WebGpuRenderer {
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
         { binding: 1, resource: this.shadowSampler },
-        { binding: 2, resource: this.shadowTexture.createView() },
+        { binding: 2, resource: this.shadowTexture.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 2 }) },
         { binding: 3, resource: this.linearSampler },
         { binding: 4, resource: this.fowTexture.createView() },
       ],
@@ -1817,7 +1855,7 @@ export class WebGpuRenderer {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
@@ -1850,9 +1888,10 @@ export class WebGpuRenderer {
     });
 
     const unitBgl = device.createBindGroupLayout({
-      label: 'Packed Units BGL',
+      label: 'Packed Units + Prev-Pose BGL',
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -1915,7 +1954,7 @@ export class WebGpuRenderer {
       bindGroupLayouts: [
         device.createBindGroupLayout({
           label: 'Unit Cull BGL',
-          entries: (['uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage'] as const).map(
+          entries: (['uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage', 'read-only-storage'] as const).map(
             (type, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } }),
           ),
         }),
@@ -2453,6 +2492,7 @@ export class WebGpuRenderer {
       this.shadowTexture.destroy();
       this.shadowTexture = this.createShadowAtlas();
       this.frameBindGroup = this.createFrameBindGroup();
+      this.farShadowDirty = true;
     }
     this.particleSlotCount = Math.min(this.particleSlotCount, this.profile.maxParticles);
     this.frameStats.particleCapacity = this.profile.maxParticles;
@@ -2553,6 +2593,7 @@ export class WebGpuRenderer {
     this.setWaterEnabled(resolved.waterEnabled, resolved.waterLevel);
     if (resolved.fogStart !== undefined) this.fogStart = resolved.fogStart;
     if (resolved.fogEnd !== undefined) this.fogEnd = resolved.fogEnd;
+    this.farShadowDirty = true;
     return resolved;
   }
 
@@ -2691,6 +2732,7 @@ export class WebGpuRenderer {
       });
     }
     this.device.queue.writeBuffer(this.staticPropInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
+    this.farShadowDirty = true;
   }
 
   /** Uploads client-side fading corpses & burning vehicle wrecks (drawn with each unit's static mesh). */
@@ -3043,6 +3085,7 @@ export class WebGpuRenderer {
     this.scatteredProps = scatterEnvironmentProps(this.propField);
     this.propsDirty = true;
     this.propsRefreshImmediate = true;
+    this.farShadowDirty = true;
     return {
       centerX,
       centerY,
@@ -3088,6 +3131,7 @@ export class WebGpuRenderer {
       rebuilt++;
       this.totalChunksRebuilt++;
     }
+    if (rebuilt > 0) this.farShadowDirty = true;
     return rebuilt;
   }
 
@@ -3126,6 +3170,7 @@ export class WebGpuRenderer {
     if (this.propField) this.propField.obstacles = this.obstacleBoxes;
     this.propsDirty = true;
     this.propsRefreshImmediate = true;
+    this.farShadowDirty = true;
     const partitioned = partitionObstaclesByVariant(this.obstacleBoxes);
     this.obstacleBatches = partitioned.batches;
     if (count <= 0) return;
@@ -3149,8 +3194,9 @@ export class WebGpuRenderer {
 
   /**
    * Packs and uploads the units, which `render` culls and sorts by LOD on the GPU, and the overlay lines.
-   * Accepts both the 20-float unit ABI and legacy 16-float buffers. `interp` places the units, and the
-   * rings under them, between two simulation ticks.
+   * Accepts both the 20-float unit ABI and legacy 16-float buffers. When `unitBufferVersion` is passed
+   * (incremented only on new sim packets, ~30 Hz), intermediate 144 Hz display frames skip re-packing
+   * and re-uploading unit storage buffers completely and interpolate on the GPU via `interp.alpha`.
    */
   public uploadUnitsAndOverlays(
     unitData: Float32Array,
@@ -3160,26 +3206,58 @@ export class WebGpuRenderer {
     dragOverlay?: DragOverlayState,
     unitStrideFloats?: number,
     interp: UnitInterpView | null = null,
+    unitBufferVersion?: number,
   ): void {
     this.overlayFloatCount = 0;
     this.unitCount = Math.max(0, unitCount);
+    const alpha = interp ? interp.alpha : 1.0;
+    this.unitInterpAlpha = alpha;
 
     if (this.unitCount > 0) {
-      const stride = unitStrideFloats
-        ?? (unitData.length >= unitCount * RENDER_UNIT_STRIDE_FLOATS ? RENDER_UNIT_STRIDE_FLOATS : LEGACY_UNIT_STRIDE_FLOATS);
-      for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
-      this.unitPacker.pack(unitData, unitCount, stride, this.hasMesh, interp);
+      const hasPrev = Boolean(interp);
+      const sameTick = unitBufferVersion !== undefined
+        && unitBufferVersion === this.uploadedUnitsKey
+        && unitData === this.uploadedUnitsRef
+        && this.unitCount === this.uploadedUnitsCount
+        && hasPrev === this.uploadedHadPrev;
 
-      const bytes = unitCount * PACKED_UNIT_BYTES;
-      if (bytes > this.unitBuffer.size) {
-        this.unitBuffer.destroy();
-        this.unitBuffer = this.createUnitBuffer(unitCount * 2);
-        this.unitBindGroup = this.createUnitBindGroup();
-        this.cullBindGroup = this.createCullBindGroup();
+      if (!sameTick) {
+        const stride = unitStrideFloats
+          ?? (unitData.length >= unitCount * RENDER_UNIT_STRIDE_FLOATS ? RENDER_UNIT_STRIDE_FLOATS : LEGACY_UNIT_STRIDE_FLOATS);
+        for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
+        this.unitPacker.packTick(unitData, unitCount, stride, this.hasMesh, interp);
+
+        const unitBytes = unitCount * PACKED_UNIT_BYTES;
+        const prevBytes = unitCount * PACKED_PREV_BYTES;
+        let resized = false;
+        if (unitBytes > this.unitBuffer.size) {
+          this.unitBuffer.destroy();
+          this.unitBuffer = this.createUnitBuffer(unitCount * 2);
+          resized = true;
+        }
+        if (prevBytes > this.prevUnitBuffer.size) {
+          this.prevUnitBuffer.destroy();
+          this.prevUnitBuffer = this.createPrevUnitBuffer(unitCount * 2);
+          resized = true;
+        }
+        if (resized) {
+          this.unitBindGroup = this.createUnitBindGroup();
+          this.cullBindGroup = this.createCullBindGroup();
+        }
+        this.device.queue.writeBuffer(this.unitBuffer, 0, this.unitPacker.f32.buffer, 0, unitBytes);
+        this.device.queue.writeBuffer(this.prevUnitBuffer, 0, this.unitPacker.prevF32.buffer, 0, prevBytes);
+        this.uploadedUnitsRef = unitData;
+        this.uploadedUnitsCount = this.unitCount;
+        this.uploadedUnitsKey = unitBufferVersion ?? -1;
+        this.uploadedHadPrev = hasPrev;
+        this.unitBufferUploads++;
       }
-      this.device.queue.writeBuffer(this.unitBuffer, 0, this.unitPacker.f32.buffer, 0, bytes);
-      this.pushUnitRings();
+      this.pushUnitRings(alpha);
     } else {
+      this.uploadedUnitsRef = null;
+      this.uploadedUnitsCount = 0;
+      this.uploadedUnitsKey = -1;
+      this.uploadedHadPrev = false;
       this.frameStats.visibleUnits = 0;
       this.frameStats.culledUnits = 0;
     }
@@ -3248,17 +3326,29 @@ export class WebGpuRenderer {
     }
   }
 
-  /** Rings under the selected and hovered units in view. */
-  private pushUnitRings(): void {
-    const { f32, u32 } = this.unitPacker;
-    const end = this.unitCount * PACKED_UNIT_WORDS;
+  /** Rings under the selected and hovered units in view (O(selected), GPU-matched interpolation). */
+  private pushUnitRings(alpha: number): void {
+    const { f32, u32, prevF32, ringUnitIndices } = this.unitPacker;
+    if (ringUnitIndices.length === 0) return;
     if (this.hasCamera) extractFrustumPlanes(this.lastViewProj, this.cullFrustumPlanes);
-    for (let at = 0; at < end; at += PACKED_UNIT_WORDS) {
+    const lerp = alpha < 0.999;
+    for (let k = 0; k < ringUnitIndices.length; k++) {
+      const idx = ringUnitIndices[k]!;
+      const at = idx * PACKED_UNIT_WORDS;
       const flags = (u32[at + PACKED_FLAGS_WORD]! >>> PACKED_FLAGS_SHIFT) & 3;
       if (flags === 0) continue;
-      const x = f32[at]!;
-      const y = f32[at + 1]!;
-      const z = f32[at + 2]!;
+      let x = f32[at]!;
+      let y = f32[at + 1]!;
+      let z = f32[at + 2]!;
+      if (lerp) {
+        const p = idx * PACKED_PREV_WORDS;
+        const px = prevF32[p]!;
+        const py = prevF32[p + 1]!;
+        const pz = prevF32[p + 2]!;
+        x = px + (x - px) * alpha;
+        y = py + (y - py) * alpha;
+        z = pz + (z - pz) * alpha;
+      }
       const ringR = Math.max(f32[at + 4]!, f32[at + 6]!) * 0.62 + 0.45;
       if (this.hasCamera && !isSphereInFrustum(this.cullFrustumPlanes, x, y, z, ringR)) continue;
       if ((flags & 1) !== 0) {
@@ -3528,9 +3618,13 @@ export class WebGpuRenderer {
   private drawShadowCasters(shadowPass: GPURenderPassEncoder, cascade: 'near' | 'far'): number {
     let calls = 0;
     if (this.terrainChunks.length > 0) {
+      const planes = cascade === 'near' ? this.shadowNearFrustumPlanes : this.shadowFarFrustumPlanes;
       shadowPass.setPipeline(this.shadowTerrainPipeline);
       for (let i = 0; i < this.terrainChunks.length; i++) {
         const chunk = this.terrainChunks[i]!;
+        if (!isAabbInFrustum(planes, chunk.minX, chunk.minY, chunk.minZ, chunk.maxX, chunk.maxY, chunk.maxZ)) {
+          continue;
+        }
         shadowPass.setVertexBuffer(0, chunk.vertexBuffer);
         shadowPass.setIndexBuffer(chunk.indexBuffer, 'uint32');
         shadowPass.drawIndexed(chunk.indexCount);
@@ -3577,8 +3671,12 @@ export class WebGpuRenderer {
     return calls;
   }
 
-  /** PASS 0.5: culls the units against the camera and both shadow cascades, and counts their draws. */
-  private encodeUnitCulling(encoder: GPUCommandEncoder, timestampWrites: GPUComputePassTimestampWrites | undefined): void {
+  /** PASS 0.5: culls the units against the camera and active shadow cascades, and counts their draws. */
+  private encodeUnitCulling(
+    encoder: GPUCommandEncoder,
+    timestampWrites: GPUComputePassTimestampWrites | undefined,
+    updateFarShadow: boolean,
+  ): void {
     const { unitPlan: plan, device } = this;
     plan.build(this.unitPacker.meshCounts, this.meshes);
 
@@ -3598,14 +3696,14 @@ export class WebGpuRenderer {
 
     const params = this.cullParamsF32;
     params.set(this.renderFrustumPlanes, 0);
-    extractFrustumPlanes(this.lightViewProj, this.cullFrustumPlanes);
-    params.set(this.cullFrustumPlanes, 24);
-    extractFrustumPlanes(this.lightViewProjFar, this.cullFrustumPlanes);
-    params.set(this.cullFrustumPlanes, 48);
+    params.set(this.shadowNearFrustumPlanes, 24);
+    params.set(this.shadowFarFrustumPlanes, 48);
     params.set(this.lastCameraEye, 72);
     params[75] = this.profile.lod0Dist ** 2;
     params[76] = this.profile.lod1Dist ** 2;
     this.cullParamsU32[77] = this.unitCount;
+    params[78] = this.unitInterpAlpha;
+    this.cullParamsU32[79] = updateFarShadow ? 0 : CULL_FLAG_SKIP_FAR;
     device.queue.writeBuffer(this.cullParamsBuffer, 0, this.cullParams);
     device.queue.writeBuffer(this.bucketTableBuffer, 0, plan.table, 0, plan.tableWords);
     device.queue.writeBuffer(this.indirectArgsBuffer, 0, plan.args, 0, plan.drawCount * (INDIRECT_ARGS_BYTES / 4));
@@ -3671,8 +3769,10 @@ export class WebGpuRenderer {
     this.hasCamera = true;
     extractFrustumPlanes(viewProj, this.renderFrustumPlanes);
 
-    // Update texel-snapped shadow frustum & animated glTF meshes
+    // Update texel-snapped shadow frustums & animated glTF meshes
     this.updateShadowFrustum(invViewProj, cameraEye);
+    extractFrustumPlanes(this.lightViewProj, this.shadowNearFrustumPlanes);
+    extractFrustumPlanes(this.lightViewProjFar, this.shadowFarFrustumPlanes);
     this.updateAnimatedPbrMeshes(timeSec);
     this.refreshScatteredProps(timeSec);
     writeProjectionTerms(viewProj, this.ssaoUniformData);
@@ -3720,38 +3820,51 @@ export class WebGpuRenderer {
     u.set(this.pointLightsPosRad, 92);
     u.set(this.pointLightsColInt, 156);
     writeThemeUniforms(this.theme, u, THEME_UNIFORM_OFFSET);
+    // Pack GPU sub-tick unit interpolation alpha into fogColor.w (zero extra uniform floats)
+    u[THEME_UNIFORM_OFFSET + 3] = this.unitInterpAlpha;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
 
-    // Shadow Far Cascade uniform buffer: identical layout with lightViewProj slot [16..31] set to Cascade 1
-    this.shadowFarUniformData.set(u);
-    this.shadowFarUniformData.set(this.lightViewProjFar, 16);
-    this.device.queue.writeBuffer(
-      this.shadowFarUniformBuffer,
-      0,
-      this.shadowFarUniformData.buffer,
-      this.shadowFarUniformData.byteOffset,
-      this.shadowFarUniformData.byteLength,
-    );
+    const updateFarShadow = this.farShadowDirty
+      || this.lastFarShadowTimeSec < 0
+      || timeSec < this.lastFarShadowTimeSec
+      || timeSec - this.lastFarShadowTimeSec >= FAR_SHADOW_INTERVAL_SEC
+      || matricesDiffer(this.lightViewProjFar, this.prevLightViewProjFar);
+
+    if (updateFarShadow) {
+      // Shadow Far Cascade uniform buffer: identical layout with lightViewProj slot [16..31] set to Cascade 1
+      this.shadowFarUniformData.set(u);
+      this.shadowFarUniformData.set(this.lightViewProjFar, 16);
+      this.device.queue.writeBuffer(
+        this.shadowFarUniformBuffer,
+        0,
+        this.shadowFarUniformData.buffer,
+        this.shadowFarUniformData.byteOffset,
+        this.shadowFarUniformData.byteLength,
+      );
+      this.prevLightViewProjFar.set(this.lightViewProjFar);
+      this.farShadowDirty = false;
+      this.lastFarShadowTimeSec = timeSec;
+    }
 
     let drawCalls = 0;
     let visibleChunks = 0;
 
     const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + 2-CSM + Bloom + FXAA Frame' });
-    const shadowView = this.shadowTexture.createView();
+    const shadowNearView = this.shadowTexture.createView({ dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 });
     const { shadowTileSize } = this.profile;
     const querySet = this.timestampQuerySet;
     const frameStart = querySet ? { querySet, beginningOfPassWriteIndex: 0 } : undefined;
     const hasUnits = this.unitCount > 0;
-    if (hasUnits) this.encodeUnitCulling(encoder, frameStart);
+    if (hasUnits) this.encodeUnitCulling(encoder, frameStart, updateFarShadow);
 
-    // PASS 1A: Cascade 0 (Near, 38m radius) -> Left tile (uniform-only bind group 0!)
+    // PASS 1A: Cascade 0 (Near, 38m radius) -> Layer 0 (uniform-only bind group 0!)
     const shadowNearPass = encoder.beginRenderPass({
       label: 'Directional Shadow Pass (Cascade 0 Near)',
       timestampWrites: hasUnits ? undefined : frameStart,
       colorAttachments: [],
       depthStencilAttachment: {
-        view: shadowView,
+        view: shadowNearView,
         depthClearValue: 1.0,
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
@@ -3763,21 +3876,25 @@ export class WebGpuRenderer {
     drawCalls += this.drawShadowCasters(shadowNearPass, 'near');
     shadowNearPass.end();
 
-    // PASS 1B: Cascade 1 (Far, 145m radius) -> Right tile (uniform-only bind group 0!)
-    const shadowFarPass = encoder.beginRenderPass({
-      label: 'Directional Shadow Pass (Cascade 1 Far)',
-      colorAttachments: [],
-      depthStencilAttachment: {
-        view: shadowView,
-        depthLoadOp: 'load',
-        depthStoreOp: 'store',
-      },
-    });
-    shadowFarPass.setViewport(shadowTileSize, 0, shadowTileSize, shadowTileSize, 0, 1);
-    shadowFarPass.setScissorRect(shadowTileSize, 0, shadowTileSize, shadowTileSize);
-    shadowFarPass.setBindGroup(0, this.shadowFarBindGroup);
-    drawCalls += this.drawShadowCasters(shadowFarPass, 'far');
-    shadowFarPass.end();
+    // PASS 1B: Cascade 1 (Far, 145m radius) -> Layer 1 (throttled to 30 Hz; layer 1 persists between updates)
+    if (updateFarShadow) {
+      const shadowFarView = this.shadowTexture.createView({ dimension: '2d', baseArrayLayer: 1, arrayLayerCount: 1 });
+      const shadowFarPass = encoder.beginRenderPass({
+        label: 'Directional Shadow Pass (Cascade 1 Far)',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: shadowFarView,
+          depthClearValue: 1.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      });
+      shadowFarPass.setViewport(0, 0, shadowTileSize, shadowTileSize, 0, 1);
+      shadowFarPass.setScissorRect(0, 0, shadowTileSize, shadowTileSize);
+      shadowFarPass.setBindGroup(0, this.shadowFarBindGroup);
+      drawCalls += this.drawShadowCasters(shadowFarPass, 'far');
+      shadowFarPass.end();
+    }
 
     // PASS 1C: GPU particle simulation. Its storage write must stay outside the pass that draws the particles.
     if (this.particleSlotCount > 0) {
@@ -4009,7 +4126,7 @@ export class WebGpuRenderer {
     this.propBatches.foliage.instanceBuffer?.destroy();
     this.vfxQuadBuffer.destroy();
     for (const buffer of [
-      this.unitBuffer, this.visibleIndexBuffer, this.indirectArgsBuffer, this.bucketTableBuffer,
+      this.unitBuffer, this.prevUnitBuffer, this.visibleIndexBuffer, this.indirectArgsBuffer, this.bucketTableBuffer,
       this.cullParamsBuffer, this.cullStatsBuffer, ...this.frameReadbacks.map((slot) => slot.buffer),
     ]) buffer.destroy();
     this.timestampResolveBuffer?.destroy();

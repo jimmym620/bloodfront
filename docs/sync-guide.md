@@ -7,20 +7,22 @@ Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). D
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 2
+import { SHADER_ABI_VERSION } from './sdk'; // currently 3
 ```
 
-- Whenever Bloodfront changes WGSL uniform layouts or bind groups (`tactical.wgsl` or `postfx.wgsl`), `SHADER_ABI_VERSION` is incremented.
+- Whenever Bloodfront changes WGSL uniform layouts or bind groups (`tactical.wgsl`, `cull_compute.wgsl`, or `postfx.wgsl`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 2` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 3` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 2`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 3`)
 - `tactical.wgsl`:
-  - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`).
-  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap`, `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
+  - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
+  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) on units/static props, OR `sceneDepthTex` on VFX/smoke passes.
   - `@group(2)`: `jointMatrices` storage buffer (16 pose banks × 64 joints) on skinned units.
-  - `@group(3)`: `units` packed 48-byte storage buffer on GPU-culled units.
+  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
+- `cull_compute.wgsl`:
+  - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
 - `postfx.wgsl`:
   - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4).
 

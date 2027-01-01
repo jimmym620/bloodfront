@@ -1,7 +1,7 @@
 // CPU side of GPU-driven unit drawing: packs units for the GPU and lays out the indirect draws that
 // `engine/render/shaders/cull_compute.wgsl` fills in. No DOM or GPU access.
 
-import { type UnitInterpView, interpolatePose, unitSlotTag } from './unit_interp';
+import { type UnitInterpView, interpolatePose, resolvePrevPose, unitSlotTag } from './unit_interp';
 
 /** Meshes are registered under codes `0..MAX_MESH_SLOTS - 1`. */
 export const MAX_MESH_SLOTS = 64;
@@ -9,6 +9,11 @@ export const MAX_MESH_SLOTS = 64;
 /** 32-bit words per unit in the GPU storage buffer: 3 x vec4 = 48 bytes (`UnitPacked` in WGSL). */
 export const PACKED_UNIT_WORDS = 12;
 export const PACKED_UNIT_BYTES = PACKED_UNIT_WORDS * 4;
+/** 32-bit words per unit in the GPU previous-pose buffer: 2 x vec4 = 32 bytes (`UnitPrevPose` in WGSL). */
+export const PACKED_PREV_WORDS = 8;
+export const PACKED_PREV_BYTES = PACKED_PREV_WORDS * 4;
+/** CullParams.flags bit 0: skip view 2 (far shadow cascade) on frames where Pass 1B is throttled. */
+export const CULL_FLAG_SKIP_FAR = 1;
 /** Floats of a unit the caller passes in, and of the older layout without the animation columns. */
 const UNIT_FLOATS = 20;
 /** Word and shift of the unit flags inside a packed unit. */
@@ -45,8 +50,22 @@ function unorm8x4(x: number, y: number, z: number, w: number): number {
 export class UnitPacker {
   public f32 = new Float32Array(0);
   public u32 = new Uint32Array(0);
+  /** Aligned previous-tick poses for GPU-side 144Hz sub-tick interpolation (8 floats / 32 bytes per unit). */
+  public prevF32 = new Float32Array(0);
+  /** Indices of selected or hovered units found during the last pack, so ring rendering is O(selected). */
+  public readonly ringUnitIndices: number[] = [];
   /** Units per mesh code after the last `pack`. */
   public readonly meshCounts = new Uint32Array(MAX_MESH_SLOTS);
+
+  private ensureCapacity(count: number): void {
+    if (this.f32.length < count * PACKED_UNIT_WORDS) {
+      const cap = Math.max(count * 2, 256);
+      const buffer = new ArrayBuffer(cap * PACKED_UNIT_BYTES);
+      this.f32 = new Float32Array(buffer);
+      this.u32 = new Uint32Array(buffer);
+      this.prevF32 = new Float32Array(cap * PACKED_PREV_WORDS);
+    }
+  }
 
   /**
    * Packs `count` units of `stride` floats, `[x, y, z, yaw, sx, sy, sz, hp, r, g, b, mesh, ar, ag, ab,
@@ -60,33 +79,97 @@ export class UnitPacker {
     hasMesh: Uint8Array,
     interp: UnitInterpView | null = null,
   ): void {
-    if (this.f32.length < count * PACKED_UNIT_WORDS) {
-      const buffer = new ArrayBuffer(Math.max(count * 2, 256) * PACKED_UNIT_BYTES);
-      this.f32 = new Float32Array(buffer);
-      this.u32 = new Uint32Array(buffer);
-    }
-    const { f32, u32, meshCounts } = this;
+    this.ensureCapacity(count);
+    const { f32, u32, prevF32, meshCounts, ringUnitIndices } = this;
     const hasAnim = stride >= UNIT_FLOATS;
     meshCounts.fill(0);
+    ringUnitIndices.length = 0;
     for (let i = 0; i < count; i++) {
       const s = i * stride;
       const d = i * PACKED_UNIT_WORDS;
+      const p = i * PACKED_PREV_WORDS;
       const rawCode = Math.round(src[s + 11]!);
       const code = hasMesh[rawCode] ? rawCode : 0;
       meshCounts[code]!++;
 
-      f32[d] = src[s]!;
-      f32[d + 1] = src[s + 1]!;
-      f32[d + 2] = src[s + 2]!;
-      f32[d + 3] = src[s + 3]!;
+      const x = src[s]!;
+      const y = src[s + 1]!;
+      const z = src[s + 2]!;
+      const yaw = src[s + 3]!;
+      const turretYaw = hasAnim ? src[s + 16]! : yaw;
+      f32[d] = x;
+      f32[d + 1] = y;
+      f32[d + 2] = z;
+      f32[d + 3] = yaw;
       f32[d + 4] = src[s + 4]!;
       f32[d + 5] = src[s + 5]!;
       f32[d + 6] = src[s + 6]!;
-      f32[d + 7] = hasAnim ? src[s + 16]! : src[s + 3]!; // without a turret yaw it follows the hull
+      f32[d + 7] = turretYaw;
       if (interp) interpolatePose(interp, unitSlotTag(src[s + 15]!), rawCode, f32, d);
+      prevF32[p] = f32[d]!;
+      prevF32[p + 1] = f32[d + 1]!;
+      prevF32[p + 2] = f32[d + 2]!;
+      prevF32[p + 3] = f32[d + 3]!;
+      prevF32[p + 4] = f32[d + 7]!;
+      prevF32[p + 5] = 0;
+      prevF32[p + 6] = 0;
+      prevF32[p + 7] = 0;
       u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
       u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
       const flags = Math.round(src[s + 15]!) & 0xff;
+      if ((flags & 3) !== 0) ringUnitIndices.push(i);
+      const vet = hasAnim ? Math.min(255, Math.max(0, Math.round(src[s + 18]!))) : 0;
+      u32[d + PACKED_FLAGS_WORD] = code | (flags << PACKED_FLAGS_SHIFT) | (vet << 24);
+      u32[d + 11] = hasAnim ? Math.round(Math.min(1, Math.max(0, src[s + 19]!)) * 65535) : 0;
+    }
+  }
+
+  /**
+   * Packs the latest simulation tick into `f32`/`u32` AND its aligned start-of-glide pose into
+   * `prevF32` once per sim tick (30 Hz). Intermediate 144 Hz display frames then interpolate on the
+   * GPU by updating only the 4-byte `interpAlpha` uniform with zero per-unit CPU work or uploads.
+   */
+  public packTick(
+    src: Float32Array,
+    count: number,
+    stride: number,
+    hasMesh: Uint8Array,
+    interp: UnitInterpView | null = null,
+  ): void {
+    this.ensureCapacity(count);
+    const { f32, u32, prevF32, meshCounts, ringUnitIndices } = this;
+    const hasAnim = stride >= UNIT_FLOATS;
+    meshCounts.fill(0);
+    ringUnitIndices.length = 0;
+    for (let i = 0; i < count; i++) {
+      const s = i * stride;
+      const d = i * PACKED_UNIT_WORDS;
+      const p = i * PACKED_PREV_WORDS;
+      const rawCode = Math.round(src[s + 11]!);
+      const code = hasMesh[rawCode] ? rawCode : 0;
+      meshCounts[code]!++;
+
+      const x = src[s]!;
+      const y = src[s + 1]!;
+      const z = src[s + 2]!;
+      const yaw = src[s + 3]!;
+      const turretYaw = hasAnim ? src[s + 16]! : yaw;
+      f32[d] = x;
+      f32[d + 1] = y;
+      f32[d + 2] = z;
+      f32[d + 3] = yaw;
+      f32[d + 4] = src[s + 4]!;
+      f32[d + 5] = src[s + 5]!;
+      f32[d + 6] = src[s + 6]!;
+      f32[d + 7] = turretYaw;
+
+      const rawFlags = src[s + 15]!;
+      resolvePrevPose(interp, unitSlotTag(rawFlags), rawCode, x, y, z, yaw, turretYaw, prevF32, p);
+
+      u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
+      u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
+      const flags = Math.round(rawFlags) & 0xff;
+      if ((flags & 3) !== 0) ringUnitIndices.push(i);
       const vet = hasAnim ? Math.min(255, Math.max(0, Math.round(src[s + 18]!))) : 0;
       u32[d + PACKED_FLAGS_WORD] = code | (flags << PACKED_FLAGS_SHIFT) | (vet << 24);
       u32[d + 11] = hasAnim ? Math.round(Math.min(1, Math.max(0, src[s + 19]!)) * 65535) : 0;

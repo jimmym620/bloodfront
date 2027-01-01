@@ -49,7 +49,7 @@ struct FrameUniforms {
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var shadowSampler: sampler_comparison;
-@group(0) @binding(2) var shadowMap: texture_depth_2d;
+@group(0) @binding(2) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(3) var fowSampler: sampler;
 @group(0) @binding(4) var fowMap: texture_2d<f32>;
 
@@ -76,7 +76,27 @@ struct UnitPacked {
   bits: vec4<u32>,
 }
 
+// Previous-tick unit pose aligned to the current tick's slot order for GPU-side 144Hz interpolation.
+struct UnitPrevPose {
+  // xyz: previous world position, w: previous hull yaw
+  posYaw: vec4<f32>,
+  // x: previous turret yaw, yzw: unused
+  turretPad: vec4<f32>,
+}
+
 @group(3) @binding(0) var<storage, read> units: array<UnitPacked>;
+@group(3) @binding(1) var<storage, read> prevUnits: array<UnitPrevPose>;
+
+const PI: f32 = 3.14159265;
+const TWO_PI: f32 = 6.28318531;
+
+fn lerp_angle(prev: f32, curr: f32, alpha: f32) -> f32 {
+  var delta = curr - prev;
+  if (delta > PI || delta < -PI) {
+    delta -= TWO_PI * round(delta / TWO_PI);
+  }
+  return prev + delta * alpha;
+}
 
 struct UnitState {
   pos: vec3<f32>,
@@ -101,6 +121,14 @@ fn load_unit(index: u32) -> UnitState {
   out.yaw = u.posYaw.w;
   out.scale = u.scaleTurret.xyz;
   out.turretYaw = u.scaleTurret.w;
+  // Sub-tick interpolation alpha lives in frame.fogColor.w (1.0 = exact latest tick).
+  let alpha = frame.fogColor.w;
+  if (alpha < 0.999) {
+    let prev = prevUnits[index];
+    out.pos = mix(prev.posYaw.xyz, out.pos, alpha);
+    out.yaw = lerp_angle(prev.posYaw.w, out.yaw, alpha);
+    out.turretYaw = lerp_angle(prev.turretPad.x, out.turretYaw, alpha);
+  }
   out.primary = primaryHp.rgb;
   out.hpFrac = primaryHp.a;
   out.accent = accentRecoil.rgb;
@@ -110,8 +138,6 @@ fn load_unit(index: u32) -> UnitState {
   out.suppression = unpack2x16unorm(u.bits.w).x;
   return out;
 }
-
-const PI: f32 = 3.14159265;
 
 // ============================================================================
 // Shared PBR, PCF Soft Shadows, Dynamic Point Lights & Fog-of-War Helpers
@@ -162,21 +188,20 @@ fn interleaved_gradient_noise(pixel: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, tileOffsetX: f32, rotation: vec2<f32>) -> f32 {
-  // Side-by-side 2-cascade atlas, twice as wide as tall: each tile is UV width 0.5, height 1.0
-  let atlasUv = vec2<f32>(tileOffsetX + localUv.x * 0.5, localUv.y);
+fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, layer: u32, rotation: vec2<f32>) -> f32 {
+  // 2-layer depth array: layer 0 = near cascade (updated every frame), layer 1 = far cascade (30 Hz)
   let texel = 1.0 / vec2<f32>(textureDimensions(shadowMap));
   let halfTexel = texel * 0.5;
-  let uvMin = vec2<f32>(tileOffsetX + halfTexel.x, halfTexel.y);
-  let uvMax = vec2<f32>(tileOffsetX + 0.5 - halfTexel.x, 1.0 - halfTexel.y);
+  let uvMin = halfTexel;
+  let uvMax = vec2<f32>(1.0) - halfTexel;
   let clampedDepth = clamp(refDepth, 0.0, 1.0);
 
   var vis = 0.0;
   for (var i: u32 = 0u; i < 9u; i = i + 1u) {
     let p = POISSON_DISK[i];
     let rotated = vec2<f32>(p.x * rotation.x - p.y * rotation.y, p.x * rotation.y + p.y * rotation.x);
-    let sampleUv = clamp(atlasUv + rotated * texel * SHADOW_FILTER_TEXELS, uvMin, uvMax);
-    vis += textureSampleCompareLevel(shadowMap, shadowSampler, sampleUv, clampedDepth);
+    let sampleUv = clamp(localUv + rotated * texel * SHADOW_FILTER_TEXELS, uvMin, uvMax);
+    vis += textureSampleCompareLevel(shadowMap, shadowSampler, sampleUv, layer, clampedDepth);
   }
   return vis / 9.0;
 }
@@ -185,14 +210,14 @@ fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f3
   let sun = normalize(frame.sunDir.xyz);
   let ndl = max(dot(worldNormal, sun), 0.0);
 
-  // Cascade 0 (Near, 38m radius, left tile [0.0..0.5]): tight normal-offset bias for crisp unit/turret shadows
+  // Cascade 0 (Near, 38m radius, layer 0): tight normal-offset bias for crisp unit/turret shadows
   let offsetNear = worldPos + worldNormal * (0.08 + (1.0 - ndl) * 0.22);
   let lightClipNear = frame.lightViewProj * vec4<f32>(offsetNear, 1.0);
   let ndcNear = lightClipNear.xyz / max(lightClipNear.w, 1e-4);
   let localUvNear = vec2<f32>(ndcNear.x * 0.5 + 0.5, 0.5 - ndcNear.y * 0.5);
   let refDepthNear = ndcNear.z - frame.pbrParams.y * 0.75;
 
-  // Cascade 1 (Far, 145m radius, right tile [0.5..1.0]): wider normal-offset bias for distant ridges
+  // Cascade 1 (Far, 145m radius, layer 1): wider normal-offset bias for distant ridges
   let offsetFar = worldPos + worldNormal * (0.22 + (1.0 - ndl) * 0.52);
   let lightClipFar = frame.lightViewProjFar * vec4<f32>(offsetFar, 1.0);
   let ndcFar = lightClipFar.xyz / max(lightClipFar.w, 1e-4);
@@ -201,8 +226,8 @@ fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f3
 
   let angle = interleaved_gradient_noise(pixel) * 2.0 * PI * frame.sunDir.w;
   let rotation = vec2<f32>(cos(angle), sin(angle));
-  let visNear = sample_cascade_pcf(localUvNear, refDepthNear, 0.0, rotation);
-  let visFar = sample_cascade_pcf(localUvFar, refDepthFar, 0.5, rotation);
+  let visNear = sample_cascade_pcf(localUvNear, refDepthNear, 0u, rotation);
+  let visFar = sample_cascade_pcf(localUvFar, refDepthFar, 1u, rotation);
 
   let farEdgeDist = min(min(localUvFar.x, 1.0 - localUvFar.x), min(localUvFar.y, 1.0 - localUvFar.y));
   let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, refDepthFar >= 0.0 && refDepthFar <= 1.0);
