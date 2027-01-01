@@ -140,11 +140,11 @@ priv fn fold_profile(acc: bfground.TickProfile, p: bfground.TickProfile) -> bfgr
 }
 
 /// Runs `steps` ticks and feeds what happened to VFX, audio and selection.
-priv fn HostSession.play(mut s: HostSession, steps: u32) {
+priv fn HostSession.play(mut s: HostSession, steps: u32, rules: bfground.GameRules) {
     let count = steps.to_u64()
     let acc = bfground.TickProfile.zero()
     for _ in 0..count {
-        s.battle.step()
+        s.battle.step(rules)
         acc = fold_profile(acc, s.battle.last_profile)
     }
     if count > 0 { s.last_profile = acc }
@@ -215,27 +215,27 @@ priv fn HostSession.hears_any(s: HostSession, chosen: bfui.SelectionState) -> bo
 
 /// `step` for the browser's frame loop: the same ticks, but returns the new tick number
 /// instead of hashing the whole battle.
-pub fn step_fast(handle: u64, steps: u32) -> u64 {
+pub fn step_fast(handle: u64, steps: u32, rules: bfground.GameRules = bfground.GameRules.none()) -> u64 {
     std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
-        s.play(steps)
+        s.play(steps, rules)
         s.battle.world.tick
     } ?? 0
 }
 
 /// Advances `steps` ticks, pipes combat events into VFX & procedural audio, prunes dead
 /// selections, and returns the canonical simulation state hash.
-pub fn step(handle: u64, steps: u32) -> u64 {
+pub fn step(handle: u64, steps: u32, rules: bfground.GameRules = bfground.GameRules.none()) -> u64 {
     std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
-        s.play(steps)
+        s.play(steps, rules)
         s.battle.state_hash()
     } ?? 0
 }
 
 /// `step_fast` on every thread of `std.tasks.Tasks`: the same battle, sooner. Returns the new tick.
-pub fn HostSession.step_fast_parallel(mut s: HostSession, steps: u64) -> u64 needs { std.tasks.Tasks } {
+pub fn HostSession.step_fast_parallel(mut s: HostSession, steps: u64, rules: bfground.GameRules = bfground.GameRules.none()) -> u64 needs { std.tasks.Tasks } {
     let acc = bfground.TickProfile.zero()
     for _ in 0..steps {
-        s.battle.step_parallel()
+        s.battle.step_parallel(rules)
         acc = fold_profile(acc, s.battle.last_profile)
     }
     if steps > 0 { s.last_profile = acc }
@@ -244,19 +244,19 @@ pub fn HostSession.step_fast_parallel(mut s: HostSession, steps: u64) -> u64 nee
 }
 
 /// `step` on every thread of `std.tasks.Tasks`. Returns the same state hash `step` would.
-pub fn HostSession.step_parallel(mut s: HostSession, steps: u64) -> u64 needs { std.tasks.Tasks } {
-    let _ = s.step_fast_parallel(steps)
+pub fn HostSession.step_parallel(mut s: HostSession, steps: u64, rules: bfground.GameRules = bfground.GameRules.none()) -> u64 needs { std.tasks.Tasks } {
+    let _ = s.step_fast_parallel(steps, rules)
     s.battle.state_hash()
 }
 
 /// `HostSession.step_fast_parallel` for native hosts that hold a handle.
-pub fn step_fast_parallel(handle: u64, steps: u32) -> u64 needs { std.tasks.Tasks } {
-    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.step_fast_parallel(steps.to_u64()) } ?? 0
+pub fn step_fast_parallel(handle: u64, steps: u32, rules: bfground.GameRules = bfground.GameRules.none()) -> u64 needs { std.tasks.Tasks } {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.step_fast_parallel(steps.to_u64(), rules) } ?? 0
 }
 
 /// `HostSession.step_parallel` for native hosts that hold a handle.
-pub fn step_parallel(handle: u64, steps: u32) -> u64 needs { std.tasks.Tasks } {
-    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.step_parallel(steps.to_u64()) } ?? 0
+pub fn step_parallel(handle: u64, steps: u32, rules: bfground.GameRules = bfground.GameRules.none()) -> u64 needs { std.tasks.Tasks } {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s => s.step_parallel(steps.to_u64(), rules) } ?? 0
 }
 
 /// Advances render VFX emitter lifetimes without advancing simulation ticks.
@@ -908,6 +908,24 @@ pub fn start_research_for(handle: u64, faction: u32, tech: u32) -> u32 {
     } ?? 0
 }
 
+/// Files the game's own command `kind` from `faction` (`bfui.SPECTATOR`: whoever gives orders
+/// here) once for each of `units` it owns, or once for no unit when `units` is empty. Returns how
+/// many were filed; the `bfground.GameRules` given to `step` carry them out or refuse them.
+pub fn game_command_for(handle: u64, faction: u32, units: [u64], kind: u32, arg: u64, x: f32, z: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        if !x.is_finite() || !z.is_finite() { return 0u32 }
+        let sender = if faction == bfui.SPECTATOR { s.commanding_faction() } else { faction }
+        let call = bfsim.GameCommand { faction: sender, kind, unit: bfcore.EntityId.none(), arg, at: bfcore.Vec2 { x, y: z } }
+        let cmds: Vec<bfsim.Command> = []
+        if units.len() == 0 { cmds.push(.Game { call }) }
+        for id in s.explicit_units(faction, units).selected {
+            call.unit = id
+            cmds.push(.Game { call })
+        }
+        s.order_all(cmds, .UiOrder, 0.65, s.hears(sender))
+    } ?? 0
+}
+
 /// Saves the battle into the session and returns the save's byte length.
 pub fn save_snapshot_len(handle: u64) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
@@ -945,7 +963,7 @@ priv fn HostSession.restore(mut s: HostSession, bytes: [u8], move theater: bforb
     }
 }
 
-/// Restores a `BFS2` binary snapshot into the running session. Returns 1 on success, 0 on error.
+/// Restores a binary snapshot into the running session. Returns 1 on success, 0 on error.
 /// The save holds the ground battle and the health of the fleet in its theater, but not the
 /// fleet battle itself: a save from the other side of the first `space_step` resets that.
 pub fn load_snapshot(handle: u64, bytes: [u8]) -> u32 {

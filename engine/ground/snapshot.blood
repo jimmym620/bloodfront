@@ -9,9 +9,12 @@ namespace bfground
 
 /// First bytes of a snapshot; bump it when the layout changes. "BFS1" saves are refused: they
 /// lack the economy, theater, handle generations and statistics.
-pub const SNAPSHOT_MAGIC: u32 = 0x42465333u32 // "BFS3"
+pub const SNAPSHOT_MAGIC: u32 = 0x42465334u32 // "BFS4"
 
-/// Still loaded. These lack the flow fields, closed ground under structures, and two `Config`
+/// Still loaded. These lack `Battle.game`, which starts empty.
+const SNAPSHOT_MAGIC_3: u32 = 0x42465333u32 // "BFS3"
+
+/// Still loaded. These also lack the flow fields, closed ground under structures, and two `Config`
 /// fields, which get their defaults; units may take other routes than in the saved battle.
 const SNAPSHOT_MAGIC_2: u32 = 0x42465332u32 // "BFS2"
 
@@ -328,6 +331,8 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     push_section(mut out, b.log.encode())
     out.push_u64_le(b.commands_played())
     push_flows(mut out, b)
+    out.push_u64_le(b.game.len())
+    for word in b.game { out.push_u64_le(word) }
 
     std.bytes.Bytes.into_vec(move out)
 }
@@ -355,8 +360,8 @@ pub fn Battle.load_snapshot_with_rts(
 ) -> Battle fails { BadSnapshot } {
     let r = SnapReader { at: 0 }
     let magic = r.u32(bytes)?
-    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_2 { fail BadSnapshot { at: 0 } }
-    let full = magic == SNAPSHOT_MAGIC
+    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_3 && magic != SNAPSHOT_MAGIC_2 { fail BadSnapshot { at: 0 } }
+    let full = magic != SNAPSHOT_MAGIC_2
     let tick = r.u64(bytes)?
     let dt = r.f32(bytes)?
     let rng_state = r.u64(bytes)?
@@ -513,6 +518,9 @@ pub fn Battle.load_snapshot_with_rts(
     if played > b.log.entries.len() { fail BadSnapshot { at: r.at } }
     for _ in 0..played { let _ = b.log.next_due(std.u64.MAX) }
     if full { b.read_flows(mut r, bytes)? }
+    if magic == SNAPSHOT_MAGIC {
+        for _ in 0..r.count(bytes, 8)? { b.game.push(r.u64(bytes)?) }
+    }
     if r.at != bytes.len() { fail BadSnapshot { at: r.at } }
 
     b

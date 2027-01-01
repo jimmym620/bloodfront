@@ -28,6 +28,19 @@ pub enum Command {
     SetRally { faction: u32, structure: u32, to: bfcore.Vec2 }
     /// Change how a unit engages enemies on its own.
     SetStance { unit: bfcore.EntityId, stance: Stance }
+    /// A command of the game's own; the engine only carries it.
+    Game { call: GameCommand }
+}
+
+/// What a game's own command says. The game gives `kind`, `arg` and `at` their meaning.
+@derive(Copy, Eq, Show)
+pub struct GameCommand {
+    pub faction: u32
+    pub kind: u32
+    /// The unit it is for, or `EntityId.none()`.
+    pub unit: bfcore.EntityId
+    pub arg: u64
+    pub at: bfcore.Vec2
 }
 
 @derive(Copy, Eq, Show)
@@ -154,6 +167,14 @@ pub fn CommandLog.encode(log: CommandLog) -> Vec<u8> {
                 push_id(mut out, unit)
                 out.push_byte(stance.tag())
             },
+            .Game { call } => {
+                out.push_byte(12)
+                out.push_u32_le(call.faction)
+                out.push_u32_le(call.kind)
+                push_id(mut out, call.unit)
+                out.push_u64_le(call.arg)
+                push_point(mut out, call.at)
+            },
         }
     }
     std.bytes.Bytes.into_vec(move out)
@@ -208,6 +229,11 @@ pub fn CommandLog.hash_pending(log: CommandLog, seed: u64) -> u64 {
             },
             .SetStance { unit, stance } => {
                 h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 11), unit.raw()), stance.tag().to_u64())
+            },
+            .Game { call } => {
+                h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 12), call.faction.to_u64()), call.kind.to_u64())
+                h = bfcore.mix_u64(bfcore.mix_u64(h, call.unit.raw()), call.arg)
+                h = bfcore.mix_f32(bfcore.mix_f32(h, call.at.x), call.at.y)
             },
         }
     }
@@ -308,6 +334,12 @@ pub fn CommandLog.decode(bytes: [u8]) -> CommandLog fails { BadReplay } {
             let unit = r.id(bytes)?
             let .Some(stance) = Stance.from_tag(r.u8(bytes)?) else { fail BadReplay { at: r.at - 1 } }
             Command.SetStance { unit, stance }
+        } else if tag == 12 {
+            let faction = r.u32(bytes)?
+            let kind = r.u32(bytes)?
+            let unit = r.id(bytes)?
+            let arg = r.u64(bytes)?
+            Command.Game { call: GameCommand { faction, kind, unit, arg, at: r.point(bytes)? } }
         } else {
             fail BadReplay { at: r.at - 1 }
         }

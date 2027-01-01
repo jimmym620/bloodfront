@@ -44,6 +44,7 @@ priv struct Server {
     /// 0 until `OP_INIT`.
     handle: u64
     seed: u64
+    rules: bfground.GameRules
     /// Chunks an explicit read marked clean before a tick sent them.
     owed: Vec<bool>
     floats: Vec<f32>
@@ -203,9 +204,9 @@ priv fn Server.put_frame(mut s: Server, t: TickSpec) needs { std.tasks.Tasks } {
     let hash: Option<u64> = .None
     if t.steps > 0 {
         if t.fast {
-            let _ = bfweb.step_fast_parallel(s.handle, t.steps)
+            let _ = bfweb.step_fast_parallel(s.handle, t.steps, s.rules)
         } else {
-            hash = .Some(bfweb.step_parallel(s.handle, t.steps))
+            hash = .Some(bfweb.step_parallel(s.handle, t.steps, s.rules))
         }
     } else if t.dt_sec > 0.0 {
         let _ = bfweb.step_vfx(s.handle, t.dt_sec)
@@ -354,6 +355,9 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
         32 => bfweb.galaxy_queue_build(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
         33 => bfweb.galaxy_launch_invasion(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?).to_u64(),
         34 => bfweb.set_param(h, get_bytes(mut r)?).to_u64(),
+        35 => bfweb.game_command_for(
+            h, get_u32(mut r)?, get_ids(mut r)?, get_u32(mut r)?, get_u64(mut r)?, get_f32(mut r)?, get_f32(mut r)?
+        ).to_u64(),
         _ => fail BadRequest { reason: "unknown command $sub" },
     }
 }
@@ -493,9 +497,9 @@ priv fn Server.serve(mut s: Server, create: u64 -> u64) -> bool needs { std.sys.
 }
 
 /// Plays sessions made by `create` (which takes a seed and returns a `bfweb` handle) for the
-/// process at the other end of stdin and stdout. Returns the exit code.
-pub fn serve_native(create: u64 -> u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
-    let s = Server { handle: 0, seed: DEFAULT_SEED, owed: [], floats: [], bytes: [], out: std.bytes.Bytes.new() }
+/// process at the other end of stdin and stdout, under the game's `rules`. Returns the exit code.
+pub fn serve_native(create: u64 -> u64, rules: bfground.GameRules = bfground.GameRules.none()) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let s = Server { handle: 0, seed: DEFAULT_SEED, rules, owed: [], floats: [], bytes: [], out: std.bytes.Bytes.new() }
     let clean = try { s.serve(create)? } catch {
         std.sys.IoError { .. } => false,
     }

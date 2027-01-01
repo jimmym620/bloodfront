@@ -534,6 +534,7 @@ export const NATIVE_CMD = {
   galaxyQueueBuild: 32,
   galaxyLaunchInvasion: 33,
   setParam: 34,
+  gameCommandFor: 35,
 } as const;
 
 /** `OP_QUERY` subqueries. */
@@ -984,6 +985,8 @@ class NativeSim {
       this.count('queueTrainFor', (w) => w.u32(faction, structure, recipe)),
     startResearch: (tech) => this.count('startResearch', (w) => w.u32(tech)),
     startResearchFor: (faction, tech) => this.count('startResearchFor', (w) => w.u32(faction, tech)),
+    gameCommandFor: (faction, ids, kind, arg, x, z) =>
+      this.count('gameCommandFor', (w) => w.u32(faction).ids(ids).u32(kind).u64(arg).f32(x, z)),
 
     setFogOfWar: async (enabled) => (await this.cmd('setFogOfWar', (w) => w.u8(enabled))) !== 0n,
     setParam: async (kv) => (await this.cmd('setParam', (w) => w.string(kv))) === 1n,

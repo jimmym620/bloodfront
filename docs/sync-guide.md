@@ -69,5 +69,29 @@ Never shoehorn buildings or landmarks into live unit slots:
 
 - **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
 - **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
-- **Snapshots are written as `BFS3`** and keep cached routes, `formation_width_bias` and `flow_refresh_budget`. `BFS2` saves still load, with defaults for what they lack.
+- **Snapshots are written as `BFS4`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget` and the game's own words (section 7). `BFS2` and `BFS3` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
+
+## 7. Your Game's Own Commands
+
+The engine has no patrol, repair or other rules of play. A game adds them in its own files with `bfground.GameRules`, two functions that run inside the tick:
+
+```blood
+const PATROL: u32 = 1
+
+fn on_command(mut b: bfground.Battle, call: bfsim.GameCommand) -> bool {
+    if call.kind != PATROL || call.unit.is_none() { return false }
+    b.game.push(call.unit.raw())                      // remember it
+    b.apply(.Move { unit: call.unit, to: call.at })   // and act on it
+}
+
+fn on_tick(mut b: bfground.Battle) { /* turn patrols around */ }
+
+pub fn rules() -> bfground.GameRules { bfground.GameRules { on_command, on_tick } }
+```
+
+- **Pass `rules()` wherever the battle is stepped**: `bfweb.step` and `bfweb.step_fast` in `web.blood`, `bfcli.run` or `bfcli.run_hosted` in `main.blood`, `bfqa.verify` and `Battle.run` in tests. New games from `./bloodfront new` already do. Left out, every game command is refused. `bench` always runs without them.
+- **Keep state in `Battle.game`**, a list of `u64` the engine saves and hashes. It is empty in a new battle and in older saves, so `on_tick` must cope with that. State kept anywhere else breaks saves and lockstep.
+- **Give orders with `Battle.apply`**, not `Battle.command`: a replay runs your rules again, so logged orders would be given twice. Draw randomness only from `world.rng`.
+- **From the browser** dispatch `{ kind: 'Game', code: PATROL, entityIds, x, z, arg }` through `applyNetCommand` or `LockstepClient.queueCommand`. It works offline, in lockstep and on the desktop host, and a player can only name their own units. Add the `bf_game_command_for` export to your `web.blood` (see `tools/scaffold.ts`).
+- `engine/ground/rules_tests.blood` has a complete patrol.

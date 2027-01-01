@@ -447,6 +447,40 @@ priv fn json_of(handle: u64, galaxy: bool) -> str {
     std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "not UTF-8" }
 }
 
+/// Notes each game command as its faction, kind, argument and unit.
+priv fn note_command(mut b: bfground.Battle, call: bfsim.GameCommand) -> bool {
+    for word in [call.faction.to_u64(), call.kind.to_u64(), call.arg, call.unit.raw()] { b.game.push(word) }
+    true
+}
+
+priv fn quiet_tick(mut b: bfground.Battle) {}
+
+priv fn noted(handle: u64) -> Vec<u64> {
+    std.hot.try_with_box<HostSession, Vec<u64>>(handle) { s => s.battle.game.clone() } ?? []
+}
+
+test "the host files a game's own commands for a faction's own units, and steps with its rules" {
+    let rules = bfground.GameRules { on_command: note_command, on_tick: quiet_tick }
+    let handle = duel_peer(0, 0)
+    let units: Vec<u64> = std.hot.try_with_box<HostSession, Vec<u64>>(handle) { s =>
+        [s.battle.world.id_at(3).raw(), s.battle.world.id_at(14).raw()]
+    } ?? []
+    assert game_command_for(handle, 0, units, 7, 9, 1.0, 2.0) == 1
+    assert game_command_for(handle, 1, [], 8, 0, 0.0, 0.0) == 1
+    assert game_command_for(handle, 1, [units[0]], 8, 0, 0.0, 0.0) == 0
+    assert game_command_for(handle, 0, units, 7, 9, std.f32.NAN, 0.0) == 0
+    let _ = step_fast(handle, 1, rules)
+    assert noted(handle) == [0, 7, 9, units[0], 1, 8, 0, bfcore.EntityId.none().raw()]
+
+    // Kept by a save, and out of reach of a host that steps without the rules.
+    let bytes = save(handle)
+    assert game_command_for(handle, bfui.SPECTATOR, units, 7, 1, 0.0, 0.0) == 2
+    let _ = step(handle, 1)
+    assert noted(handle).len() == 8
+    assert load_snapshot(handle, bytes) == 1 && noted(handle).len() == 8
+    assert destroy(handle) == 1
+}
+
 test "a faction's unit orders leave out units it does not own" {
     let handle = duel_peer(0, 0)
     let idle = duel_peer(0, 0)
