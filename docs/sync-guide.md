@@ -7,18 +7,18 @@ Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). D
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 6
+import { SHADER_ABI_VERSION } from './sdk'; // currently 7
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 6` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 7` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 6`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 7`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
-  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6).
+  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6).
   - `@group(2)`: `jointMatrices` storage buffer (16 pose banks × 64 joints) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
 - `cull_compute.wgsl`:
@@ -51,6 +51,8 @@ Never shoehorn buildings or landmarks into live unit slots:
 
 - **Device loss:** pass a third callback to `WebGpuRenderer.create(canvas, onGpuError, onDeviceLost)`; stop your render loop and offer a reload when it fires. `destroy()` does not fire it.
 - **Static landmarks:** `renderer.registerStaticPropMesh(id, geom)` or `await renderer.registerStaticPropPbrAsset(id, glbAsset)`, then `renderer.setStaticProps([...])`.
+- **Textured models keep their own colours:** a glTF material with a base colour texture, on a unit or a static prop, is drawn with that texture and its own roughness, metallic and emissive values: no team tint, and nothing changes per part id. Turret and barrel motion still work. A white model without a texture takes its team's colours as before.
+- **Normal maps** are read as glTF defines them (+X right, +Y up). Before version 7 the red channel came out mirrored, so remove any flip you added at load.
 - **RTS structures:** `renderer.setStructureMeshMap({ [defId]: { meshId, scale: [6, 4, 6] } })` + `renderer.syncStructuresFromHud(hud.rts.structures, sampleHeight)` — scales automatically with `build_remaining` and darkens with `health / max_health`.
 - Structures whose def has a mapped, registered mesh are no longer also drawn as a fortification box. `bf_write_obstacles` marks structure boxes with `-1 - defId` in slot `7`; rebuild your WASM to get the marker.
 - **Per-obstacle meshes & rotation:** Pack yaw into float slot `6` and variant ID into slot `7` of the 8-float obstacle buffer, and call `renderer.registerObstacleMesh(variant, geom)`.

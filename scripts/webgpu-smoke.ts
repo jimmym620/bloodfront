@@ -2,7 +2,8 @@
 // Renders the web host's real renderer headlessly on Dawn and fails on any WebGPU validation error.
 // Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
-// which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself and what hot air bends.
+// which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
+// how textured units are coloured and lit.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -584,6 +585,93 @@ await check('every particle look');
   await check('hot air on the low preset');
   renderer.setGraphicsQuality('high');
   particles.clear();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Textured units: their own colours on every part, and normal maps that lean the right way
+// ---------------------------------------------------------------------------------------------------
+{
+  type Rgb = readonly [number, number, number];
+  // Dawn has no image decoder, so the "image files" here are raw RGBA pixels of a square
+  Object.assign(globalThis, {
+    createImageBitmap: async (file: Blob) => {
+      const pixels = new Uint8Array(await file.arrayBuffer());
+      const side = Math.sqrt(pixels.length / 4);
+      return { width: side, height: side, pixels, close() {} };
+    },
+  });
+  device.queue.copyExternalImageToTexture = ({ source }, { texture }) => {
+    const { pixels, width } = source as unknown as { pixels: Uint8Array<ArrayBuffer>; width: number };
+    device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4 }, { width, height: width });
+  };
+  const image = (rgb: Rgb): Uint8Array => Uint8Array.from({ length: 16 }, (_, i) => (i % 4 === 3 ? 255 : rgb[i % 4]!));
+  const normalImage = (n: Rgb): Uint8Array => image([n[0] * 127.5 + 127.5, n[1] * 127.5 + 127.5, n[2] * 127.5 + 127.5]);
+
+  /** A level plate whose `u` runs along +x (or -x when `mirrored`) and `v` along +z. */
+  interface Plate { part?: number; normal?: Rgb; mirrored?: boolean; albedo?: Rgb; normalMap?: Rgb; flatColor?: Rgb }
+  const plateAsset = ({ part = 0, normal = [0, 1, 0], mirrored = false, albedo, normalMap, flatColor }: Plate) => ({
+    vertices: new Float32Array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].flatMap(([x, z]) =>
+      [x!, 0.25, z!, ...normal, mirrored ? 0.5 - x! : 0.5 + x!, 0.5 + z!, part])),
+    indices: new Uint32Array([2, 1, 0, 3, 2, 0]),
+    material: {
+      baseColorFactor: [...(flatColor ?? [1, 1, 1]), 1], metallicFactor: 0, roughnessFactor: 0.6, emissiveFactor: [0, 0, 0],
+      albedoImageBytes: albedo && image(albedo),
+      normalImageBytes: normalMap && normalImage(normalMap),
+    },
+    animations: [], hasUvs: true, skins: [], nodeCount: 1,
+  });
+  const RED: Rgb = [0.9, 0.1, 0.1];
+  const BLUE: Rgb = [0.1, 0.2, 0.9];
+  const at = [stats.centerX, stats.centerY + 12, stats.centerZ] as const;
+  renderer.setGraphicsQuality('high');
+  renderFramesQuietly(1);
+  camera.focusWorld(...at, 24);
+  for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
+
+  /** The colour in the middle of the picture with one plate there, as a unit or as a static prop. */
+  const colorOf = async (plate: Plate, team: Rgb, { asProp = false, firing = false } = {}): Promise<number[]> => {
+    if (asProp) await renderer.registerStaticPropPbrAsset(30, plateAsset(plate) as never);
+    else await renderer.registerPbrAsset(30, plateAsset(plate) as never);
+    renderer.setStaticProps(asProp ? [{ meshId: 30, x: at[0], y: at[1], z: at[2], sx: 12, sy: 12, sz: 12, primary: [...team], accent: [0.9, 0.7, 0.2] }] : []);
+    const unit = new Float32Array([...at, 0, 12, 12, 12, 1, ...team, 30, 0.9, 0.7, 0.2, firing ? 16 : 0, 0, 0, 0, 0]);
+    renderer.uploadUnitsAndOverlays(unit, asProp ? 0 : 1, new Float32Array(0), 0);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    await device.queue.onSubmittedWorkDone();
+    const { width, height, rgb } = await readPixels();
+    const sum = [0, 0, 0];
+    for (let y = height / 2 - 10; y < height / 2 + 10; y++) {
+      for (let x = width / 2 - 10; x < width / 2 + 10; x++) for (let c = 0; c < 3; c++) sum[c]! += rgb[(y * width + x) * 3 + c]!;
+    }
+    return sum.map((v) => v / 400);
+  };
+  const apart = (a: number[], b: number[]): number => Math.max(...a.map((v, c) => Math.abs(v - b[c]!)));
+
+  for (const asProp of [false, true]) {
+    const kind = asProp ? 'prop' : 'unit';
+    for (const albedo of [[252, 252, 250], [120, 140, 90]] as const) {
+      const plain = await colorOf({ albedo }, RED, { asProp });
+      let worst = apart(plain, await colorOf({ albedo }, BLUE, { asProp }));
+      for (const part of [1, 1.25, 2, 3]) worst = Math.max(worst, apart(plain, await colorOf({ albedo, part }, BLUE, { asProp, firing: true })));
+      assert(worst < 1, `a textured ${kind} of colour ${albedo} looks the same on every team and part (off by ${worst.toFixed(1)}, at ${plain.map(Math.round)})`);
+    }
+    for (const part of [0, 1, 2]) {
+      const change = apart(await colorOf({ part }, RED, { asProp }), await colorOf({ part }, BLUE, { asProp }));
+      assert(change > 10, `part ${part} of an untextured ${kind} takes its team's colour (${change.toFixed(0)} apart)`);
+    }
+    // A normal map has to light a level plate as real geometry leaning that way is lit
+    for (const mirrored of [false, true]) {
+      for (const lean of [[0.5, 0, 0.866], [-0.5, 0, 0.866], [0, 0.5, 0.866], [0, -0.5, 0.866]] as const) {
+        const towards = (sign: number): Rgb => [(mirrored ? -1 : 1) * sign * lean[0], lean[2], -sign * lean[1]];
+        const albedo: Rgb = [120, 120, 120];
+        const mapped = await colorOf({ albedo, mirrored, normalMap: lean }, RED, { asProp });
+        const right = apart(mapped, await colorOf({ albedo, mirrored, normal: towards(1) }, RED, { asProp }));
+        const wrong = apart(mapped, await colorOf({ albedo, mirrored, normal: towards(-1) }, RED, { asProp }));
+        assert(right < 3 && wrong > right * 2, `a normal map leaning ${lean} on a ${mirrored ? 'mirrored ' : ''}${kind} is lit like geometry (off by ${right.toFixed(1)}, the other way ${wrong.toFixed(1)})`);
+      }
+    }
+  }
+  renderer.setStaticProps([]);
+  await check('textured units');
 }
 
 // ---------------------------------------------------------------------------------------------------

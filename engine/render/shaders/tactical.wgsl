@@ -59,6 +59,12 @@ struct FrameUniforms {
 @group(1) @binding(3) var mrTexture: texture_2d<f32>;
 @group(1) @binding(4) var emissiveTexture: texture_2d<f32>;
 
+struct UnitMaterial {
+  // 1 when `auxTexture` is the asset's own albedo map: its colours are final, with no team or part colours
+  hasAlbedoMap: u32,
+}
+@group(1) @binding(5) var<uniform> unitMaterial: UnitMaterial;
+
 // Opaque scene depth for the VFX pass, which has no depth attachment of its own.
 @group(1) @binding(0) var sceneDepthTex: texture_depth_2d;
 
@@ -1031,12 +1037,16 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let duv2 = dpdy(input.uv);
   let dp2perp = cross(dp2, baseN);
   let dp1perp = cross(baseN, dp1);
-  let T = dp2perp * duv1.x + dp1perp * duv2.x;
-  let B = dp2perp * duv1.y + dp1perp * duv2.y;
+  // Framebuffer y points down, so on a surface facing the camera this determinant is negative and would
+  // turn both axes around. T follows u. B follows -v, as glTF normal maps have +Y up and v down.
+  let facing = sign(dot(dp1, dp2perp));
+  let T = (dp2perp * duv1.x + dp1perp * duv2.x) * facing;
+  let B = (dp2perp * duv1.y + dp1perp * duv2.y) * -facing;
   let maxLenSq = max(dot(T, T), dot(B, B));
   var n = baseN;
   let nDev = length(normalSample - vec3<f32>(0.5, 0.5, 1.0));
-  if (nDev > 0.015 && maxLenSq > 1e-8) {
+  // Zero where the uv is constant. Close up it is tiny but valid, so any real threshold would drop the map there.
+  if (nDev > 0.015 && maxLenSq > 1e-24) {
     let invMax = inverseSqrt(maxLenSq);
     let mapN = normalSample * 2.0 - vec3<f32>(1.0);
     n = normalize(T * (invMax * mapN.x) + B * (invMax * mapN.y) + baseN * max(mapN.z, 0.05));
@@ -1049,8 +1059,8 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let vetBoost = smoothstep(0.5, 3.0, vetLevel);
   let vetAccent = mix(accLin, vec3<f32>(1.15, 0.88, 0.32), vetBoost * 0.55);
 
-  // Preserve authored glTF 2.0 PBR colors (skin, cloth, metal) with a subtle faction
-  // tint instead of crushing opposing hues to black, while keeping procedural white meshes 100% faction-colored.
+  // Materials without an albedo map: white takes the team's colour, and a flat glTF colour (skin, cloth, metal)
+  // keeps its own with a subtle team tint.
   let authoredWeight = smoothstep(0.015, 0.06, length(texSample - vec3<f32>(1.0)));
   let authoredAlbedo = mix(texSample, texSample * (vec3<f32>(0.82) + primLin * 0.36), 0.35);
   var albedo = mix(primLin * texSample, authoredAlbedo, authoredWeight);
@@ -1058,7 +1068,9 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   var roughness = 0.44;
   var emissive = vec3<f32>(0.0);
 
-  if (input.partId > 0.5 && input.partId < 1.15) {
+  if (unitMaterial.hasAlbedoMap != 0u) {
+    albedo = texSample;
+  } else if (input.partId > 0.5 && input.partId < 1.15) {
     // Part 1.0: tracks, wheels, dark undercarriage
     albedo = primLin * 0.32 * texSample;
     metallic = 0.25;
@@ -1083,9 +1095,9 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
     emissive = vetAccent * (select(0.70, 2.9, isFiring) + vetBoost * 0.45);
   }
 
-  // Authored glTF PBR textures carry direct 0..1 roughness (G) & metallic (B) with A=1;
+  // glTF materials carry direct 0..1 roughness (G) & metallic (B) with A=1;
   // the procedural fallback uses A=0 so procedural per-part metallic/roughness defaults stay intact.
-  if (mrSample.a > 0.5) {
+  if (unitMaterial.hasAlbedoMap != 0u || mrSample.a > 0.5) {
     roughness = clamp(mrSample.g, 0.06, 0.98);
     metallic = clamp(mrSample.b, 0.0, 1.0);
   }

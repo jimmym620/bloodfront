@@ -151,7 +151,7 @@ interface SubmeshDraw {
   bindGroup: GPUBindGroup;
 }
 
-/** One material of a multi-material unit. `textures` are the ones it owns, possibly shared with its siblings. */
+/** One authored material of an asset. `textures` are the ones it owns, possibly shared with its siblings. */
 interface UnitMaterial {
   materialIndex: number;
   bindGroup: GPUBindGroup;
@@ -829,9 +829,7 @@ function srgb8(linear: number): number {
 
 /**
  * 1x1 stand-ins for the textures a material lacks, so that flat-coloured materials need no shader
- * support. `unit_fs` scales its own 0.44 roughness and 0.42 metallic by the MR map relative to the
- * default texel (140, 40); the MR texel undoes that so that the authored values come out. Roughness
- * tops out at 0.8 that way.
+ * support. The MR texel's alpha of 255 tells `unit_fs` to use its roughness and metallic as they are.
  */
 export function bakeMaterialTexels(mat: PbrMaterialData): { albedo: Texel; mr: Texel; emissive: Texel | null } {
   const [r, g, b] = mat.baseColorFactor;
@@ -892,6 +890,9 @@ export class WebGpuRenderer {
   private readonly defaultNormalTexture: GPUTexture;
   private readonly defaultMrTexture: GPUTexture;
   private readonly defaultEmissiveTexture: GPUTexture;
+  /** `UnitMaterial` uniforms of `tactical.wgsl`, shared by all materials without and with an albedo map. */
+  private readonly plainMaterialBuffer: GPUBuffer;
+  private readonly texturedMaterialBuffer: GPUBuffer;
   private readonly defaultUnitMatBindGroup: GPUBindGroup;
 
   private quality: GraphicsQuality = DEFAULT_GRAPHICS_QUALITY;
@@ -1242,6 +1243,8 @@ export class WebGpuRenderer {
     this.defaultNormalTexture = this.createSolid1x1Texture('Default Flat Normal', 'rgba8unorm', [128, 128, 255, 255]);
     this.defaultMrTexture = this.createSolid1x1Texture('Default MetallicRoughness', 'rgba8unorm', [255, 140, 40, 0]);
     this.defaultEmissiveTexture = this.createSolid1x1Texture('Default Black Emissive', 'rgba8unorm-srgb', [0, 0, 0, 255]);
+    this.plainMaterialBuffer = this.createUnitMaterialBuffer(false);
+    this.texturedMaterialBuffer = this.createUnitMaterialBuffer(true);
     this.defaultUnitMatBindGroup = this.createUnitMatBindGroup(
       this.whiteTexture,
       this.defaultNormalTexture,
@@ -1500,6 +1503,7 @@ export class WebGpuRenderer {
     normalTex: GPUTexture,
     mrTex: GPUTexture,
     emissiveTex: GPUTexture,
+    hasAlbedoMap = false,
   ): GPUBindGroup {
     return this.device.createBindGroup({
       label: 'Unit PBR Material BindGroup',
@@ -1510,8 +1514,19 @@ export class WebGpuRenderer {
         { binding: 2, resource: normalTex.createView() },
         { binding: 3, resource: mrTex.createView() },
         { binding: 4, resource: emissiveTex.createView() },
+        { binding: 5, resource: { buffer: hasAlbedoMap ? this.texturedMaterialBuffer : this.plainMaterialBuffer } },
       ],
     });
+  }
+
+  private createUnitMaterialBuffer(hasAlbedoMap: boolean): GPUBuffer {
+    const buffer = this.device.createBuffer({
+      label: `Unit Material (${hasAlbedoMap ? 'textured' : 'plain'})`,
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(buffer, 0, new Uint32Array([hasAlbedoMap ? 1 : 0]));
+    return buffer;
   }
 
   private createVertexBuffer(label: string, data: Float32Array): GPUBuffer {
@@ -1567,7 +1582,7 @@ export class WebGpuRenderer {
   }
 
   /**
-   * Registers a full 3-tier LOD set for a unit mesh code. A multi-material unit passes its materials in
+   * Registers a full 3-tier LOD set for a unit mesh code. An asset with authored materials passes them in
    * `materials` instead of `customTex` and `extraTextures`.
    */
   public registerUnitLodSet(
@@ -1714,6 +1729,7 @@ export class WebGpuRenderer {
    * Registers a full glTF 2.0 PBR asset including all 4 embedded PBR maps, material factors, and animation clips.
    * `extraLods` supply its LOD1 and LOD2, drawn with the asset's own textures; without them LOD1 is the
    * asset itself and LOD2 a generic prism. An asset with several materials is drawn once per material.
+   * A material with an albedo map keeps its own colours on every team and part; others take the team's.
    */
   public async registerPbrAsset(meshCode: number, asset: PbrMeshAsset, extraLods: PbrExtraLods = {}): Promise<void> {
     const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
@@ -1723,18 +1739,16 @@ export class WebGpuRenderer {
       lod2: extraLods.lod2 ? alignLodToBase(asset, extraLods.lod2) : buildLod2ImpostorMesh(),
     };
     const textures: TextureCache = new Map();
-    if (asset.submeshes && asset.submeshes.length > 1) {
-      const materials = await Promise.all(
-        asset.submeshes.map(({ material, materialIndex }) => this.uploadUnitMaterial(material, materialIndex, textures)),
-      );
+    const materials = await this.uploadAuthoredMaterials(asset, textures);
+    if (materials) {
       this.registerUnitLodSet(meshCode, geometry, null, asset, undefined, extraLods, materials);
       return;
     }
-    const [albedoTex, normalTexture, mrTexture, emissiveTexture] = await this.loadMaterialTextures(asset.material, textures);
+    const [, normalTexture, mrTexture, emissiveTexture] = await this.loadMaterialTextures(asset.material, textures);
     this.registerUnitLodSet(
       meshCode,
       geometry,
-      albedoTex,
+      null,
       asset,
       { normalTexture, mrTexture, emissiveTexture },
       extraLods,
@@ -1759,7 +1773,18 @@ export class WebGpuRenderer {
     ]);
   }
 
-  /** Uploads one material of a multi-material unit, baking its factors where it has no texture. */
+  /**
+   * The materials of an asset that `unit_fs` has to take as authored: any with several, or with an albedo
+   * map. Null for a single untextured material, which is drawn in its team's colours.
+   */
+  private uploadAuthoredMaterials(asset: PbrMeshAsset, cache: TextureCache): Promise<UnitMaterial[]> | null {
+    const { material, submeshes = [] } = asset;
+    if (submeshes.length <= 1 && !material.albedoImageBytes) return null;
+    const sources = submeshes.length > 1 ? submeshes : [{ material, materialIndex: submeshes[0]?.materialIndex ?? -1 }];
+    return Promise.all(sources.map((s) => this.uploadUnitMaterial(s.material, s.materialIndex, cache)));
+  }
+
+  /** Uploads one material of an asset, baking its factors where it has no texture. */
   private async uploadUnitMaterial(mat: PbrMaterialData, materialIndex: number, cache: TextureCache): Promise<UnitMaterial> {
     const [albedo, normal, mr, emissive] = await this.loadMaterialTextures(mat, cache);
     const baked = bakeMaterialTexels(mat);
@@ -1774,6 +1799,7 @@ export class WebGpuRenderer {
         normal ?? this.defaultNormalTexture,
         mrTex,
         emissiveTex ?? this.defaultEmissiveTexture,
+        albedo !== null,
       ),
       textures: [albedoTex, normal, mrTex, emissiveTex].filter((t) => t !== null && t !== undefined),
     };
@@ -1893,6 +1919,7 @@ export class WebGpuRenderer {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       ],
     });
 
@@ -2717,10 +2744,8 @@ export class WebGpuRenderer {
     const mesh = this.uploadLodMesh(`Static Prop PBR ${meshId}`, baseGeom);
     const textures: TextureCache = new Map();
     try {
-      if (asset.submeshes && asset.submeshes.length > 1) {
-        const materials = await Promise.all(
-          asset.submeshes.map(({ material, materialIndex }) => this.uploadUnitMaterial(material, materialIndex, textures)),
-        );
+      const materials = await this.uploadAuthoredMaterials(asset, textures);
+      if (materials) {
         const draws = matchSubmeshes(asset, materials.map((m) => m.materialIndex));
         if (draws) {
           mesh.submeshes = draws.map(({ material, ...range }) => ({ ...range, bindGroup: materials[material]!.bindGroup }));
@@ -2731,11 +2756,11 @@ export class WebGpuRenderer {
           textures: Array.from(new Set(materials.flatMap((m) => m.textures))),
         };
       }
-      const [albedoTex, normalTex, mrTex, emissiveTex] = await this.loadMaterialTextures(asset.material, textures);
-      const owned = [albedoTex, normalTex, mrTex, emissiveTex].filter((t): t is GPUTexture => t !== null);
+      const [, normalTex, mrTex, emissiveTex] = await this.loadMaterialTextures(asset.material, textures);
+      const owned = [normalTex, mrTex, emissiveTex].filter((t): t is GPUTexture => t !== null);
       const bindGroup = owned.length > 0
         ? this.createUnitMatBindGroup(
-            albedoTex ?? this.whiteTexture,
+            this.whiteTexture,
             normalTex ?? this.defaultNormalTexture,
             mrTex ?? this.defaultMrTexture,
             emissiveTex ?? this.defaultEmissiveTexture,
@@ -4256,6 +4281,8 @@ export class WebGpuRenderer {
     this.defaultNormalTexture.destroy();
     this.defaultMrTexture.destroy();
     this.defaultEmissiveTexture.destroy();
+    this.plainMaterialBuffer.destroy();
+    this.texturedMaterialBuffer.destroy();
     this.shadowTexture.destroy();
     this.losTexture.destroy();
     this.fowTexture.destroy();
