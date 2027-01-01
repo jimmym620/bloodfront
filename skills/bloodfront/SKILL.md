@@ -45,6 +45,33 @@ Use this workflow whenever building or tuning a game on the **Bloodfront** engin
    ./scripts/build-hot.sh <target> --notify-ws ws://127.0.0.1:7337
    ```
 
+## 3D Assets via Bloodlathe (Optional Companion Pipeline)
+
+[Bloodlathe](https://github.com/Sstobo/bloodlathe) turns concept art into an animated `.glb`. It is a separate checkout: nothing in Bloodfront depends on it, and the importer accepts any `.glb`.
+
+1. **Point Bloodfront at your checkout** (a sibling `../bloodlathe` is found without this). Read Bloodlathe's own `AGENTS.md` before building a model:
+   ```bash
+   export BLOODLATHE_DIR=/path/to/bloodlathe
+   ./bloodfront lathe setup
+   ```
+2. **Concept art to `.glb`** (`lathe` passes everything through; use absolute paths):
+   ```bash
+   ./bloodfront lathe make turtle-gladiator /abs/turtle.png "a snapping turtle gladiator"
+   ```
+   People land in `$BLOODLATHE_DIR/out/figure/NAME/NAME.glb`, creatures in `out/beast/`, props in `out/prop/`.
+3. **Import as a 3-LOD unit**:
+   ```bash
+   ./bloodfront import-bloodlathe "$BLOODLATHE_DIR/out/figure/turtle-gladiator/turtle-gladiator.glb" \
+     --name turtle_gladiator --out-dir <web-public>/models --budget hero --json
+   ```
+   This writes `turtle_gladiator_lod0.glb` (full), `_lod1.glb` (skinned, up to 1200 tris), `_lod2.glb` (static, up to 160 tris) and merges the unit into `manifest.json`. Clips such as `Idle_Loop`, `Run` or `Sword_Attack` gain `idle`/`walk`/`fire`/`die` aliases. Add `--preset humanoid|mech|tank|turret|ship` to rig a static prop, and `--strict` to fail when LOD0 is over budget.
+4. **Register it** in your game's visual registry. The web host finds `manifest.json` beside the file and loads the other tiers:
+   ```blood
+   let turtle = vis.add_custom_mesh("/models/turtle_gladiator_lod0.glb")
+   ```
+
+Read `warnings` in the report. The renderer draws **one material per unit**, so bake a multi-material model into one atlas first, and it skins at most **64 weighted bones**.
+
 ## Multi-Provider T3 Code Loop
 
 - **Systems / Simulation / Engine Code (Claude)**: Author pure Blood sim modules, archetype/weapon/map registries, `blood test` + `std.Tape` property tests, and run 200-seed balance sweeps via `run_scenario`.

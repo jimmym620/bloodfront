@@ -1,4 +1,4 @@
-import { AssetManager } from './assets';
+import { AssetManager, manifestUrlForMesh } from './assets';
 import { WebAudioRuntime } from './audio';
 import {
   BENCHMARK_SEED,
@@ -316,10 +316,16 @@ async function boot(): Promise<void> {
   const loadCustomMeshes = async (): Promise<void> => {
     const uris = sim.customMeshUris;
     if (uris.length === 0) return;
+    const manifestUrls = new Set(uris.map(manifestUrlForMesh).filter((url) => url !== null));
+    await Promise.all(
+      Array.from(manifestUrls, (url) =>
+        assets.loadManifest(url).catch((err) => console.warn(`[assets] ${url} not loaded; using LOD0 only`, err)),
+      ),
+    );
     await Promise.all(
       uris.map(async (uri, idx) => {
-        const mesh = await assets.acquireMesh(uri, 0, idx % 5);
-        await renderer.registerPbrAsset(16 + idx, mesh);
+        const { lod0, lod1, lod2 } = await assets.acquireMeshLodSet(uri, idx % 5);
+        await renderer.registerPbrAsset(16 + idx, lod0, { lod1, lod2 });
       }),
     );
   };

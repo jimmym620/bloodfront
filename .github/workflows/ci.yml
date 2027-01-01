@@ -134,6 +134,7 @@ jobs:
         run: |
           bun test tools/net/lockstep.test.ts
           bun test tools/rig-asset.test.ts
+          bun test tools/import-bloodlathe.test.ts
 
       - name: Test and build hosts/web
         working-directory: hosts/web

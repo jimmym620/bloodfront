@@ -1,6 +1,6 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { afterEach, describe, expect, test } from 'bun:test';
-import { AssetManager } from './assets';
+import { AssetManager, manifestUrlForMesh } from './assets';
 import {
   BENCHMARK_STAGES,
   type BenchmarkReport,
@@ -56,6 +56,7 @@ import {
   encodeTick,
   planSteps,
 } from './sim_client';
+import { alignLodToBase, selectShadowLodTier } from './renderer';
 import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import {
   type HudSnapshot,
@@ -491,6 +492,80 @@ describe('3. AssetManager: dedupe, refcounting, manifest resolution & fallback',
     expect(fallbackMesh.isFallback).toBe(true);
     expect(fallbackMesh.vertices.length).toBeGreaterThan(0);
     expect(fallbackMesh.indices.length).toBeGreaterThan(0);
+  });
+
+  test('acquireMeshLodSet loads 3-tier LODs from a fetched manifest by key or LOD0 URI', async () => {
+    const glb = buildTestSkinnedAnimatedGlb();
+    const requested: string[] = [];
+    let missing = '';
+    globalThis.fetch = (async (url: string) => {
+      requested.push(url);
+      if (url.endsWith('manifest.json')) {
+        return Response.json({
+          version: 1,
+          assets: {
+            turtle: {
+              uri: 'turtle_lod0.glb',
+              kind: 'mesh',
+              lod: { lod0: 'turtle_lod0.glb', lod1: 'turtle_lod1.glb', lod2: 'turtle_lod2.glb', distances: [75, 165] },
+              fallbackKind: 1,
+            },
+          },
+        });
+      }
+      return url === missing ? new Response('', { status: 404 }) : new Response(glb.slice(0));
+    }) as unknown as typeof fetch;
+
+    const uri = '/models/turtle_lod0.glb';
+    expect(manifestUrlForMesh(uri)).toBe('/models/manifest.json');
+    expect(manifestUrlForMesh('turtle')).toBe('manifest.json');
+    expect(manifestUrlForMesh('/models/plain.glb')).toBeNull();
+
+    const mgr = new AssetManager();
+    await mgr.loadManifest(manifestUrlForMesh(uri)!);
+    const byKey = await mgr.acquireMeshLodSet('turtle');
+    expect(requested.slice(1).sort()).toEqual([0, 1, 2].map((n) => `/models/turtle_lod${n}.glb`));
+    expect([byKey.lod0, byKey.lod1, byKey.lod2].map((m) => m?.isFallback)).toEqual([false, false, false]);
+
+    // The LOD0 URI finds the same entry and the same cached meshes.
+    const byUri = await mgr.acquireMeshLodSet(uri);
+    expect(byUri.lod2).toBe(byKey.lod2!);
+    expect(mgr.getRefCount('turtle', 'mesh', 2)).toBe(2);
+
+    // Without a manifest entry only LOD0 loads, and a missing tier is dropped instead of faked.
+    const plain = await mgr.acquireMeshLodSet('/models/plain.glb', 2);
+    expect([plain.lod1, plain.lod2]).toEqual([undefined, undefined]);
+    missing = '/models/turtle_lod1.glb';
+    const fresh = new AssetManager();
+    await fresh.loadManifest('/models/manifest.json');
+    const partial = await fresh.acquireMeshLodSet('turtle');
+    expect(partial.lod0.isFallback).toBe(false);
+    expect(partial.lod1).toBeUndefined();
+    expect(partial.lod2).toBeDefined();
+    expect(fresh.getRefCount('turtle', 'mesh', 1)).toBe(0);
+  });
+
+  test('renderer helpers keep LODs aligned with LOD0 and pick light shadow casters', () => {
+    const skinned = parseGlbPbrAsset(buildTestSkinnedAnimatedGlb());
+    const base = { ...skinned, normOffset: [0, 0, 0] as [number, number, number], normScale: [2, 4, 1] as [number, number, number] };
+    const lod = {
+      ...skinned,
+      vertices: new Float32Array([0.5, 1, 0.5, 0, 1, 0, 0, 0, 0]),
+      indices: new Uint32Array([0, 0, 0]),
+      normOffset: [0, 0, 0] as [number, number, number],
+      normScale: [1, 2, 1] as [number, number, number],
+    };
+    // The model-space corner (0.5, 2, 0.5): uniform scale under a skinned base, unit box under a static one.
+    expect(Array.from(alignLodToBase(base, lod).vertices.slice(0, 3))).toEqual([0.125, 0.5, 0.125]);
+    expect(Array.from(alignLodToBase({ ...base, skins: [] }, lod).vertices.slice(0, 3))).toEqual([0.25, 0.5, 0.5]);
+
+    expect(selectShadowLodTier('far', 0, 30000, 3600, true)).toBe(2);
+    expect(selectShadowLodTier('far', 0, 30000, 3600, false)).toBe(1);
+    expect(selectShadowLodTier('far', 2, 30000, 3600, false)).toBe(2);
+    expect(selectShadowLodTier('near', 0, 30000, 3600, true)).toBe(1);
+    expect(selectShadowLodTier('near', 0, 6000, 3600, true)).toBe(0);
+    expect(selectShadowLodTier('near', 0, 30000, 30000, false)).toBe(0);
+    expect(selectShadowLodTier('near', 2, 30000, 3600, true)).toBe(2);
   });
 });
 

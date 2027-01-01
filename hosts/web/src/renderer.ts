@@ -96,6 +96,12 @@ interface GpuLodMesh {
   isSkinned?: boolean;
 }
 
+/** Coarser versions of a PBR asset, authored in the same model space as the asset itself. */
+export interface PbrExtraLods {
+  lod1?: PbrMeshAsset;
+  lod2?: PbrMeshAsset;
+}
+
 interface PbrExtraTextures {
   normalTexture?: GPUTexture | null;
   mrTexture?: GPUTexture | null;
@@ -104,6 +110,8 @@ interface PbrExtraTextures {
 
 interface UnitMeshEntry {
   lods: [GpuLodMesh, GpuLodMesh, GpuLodMesh];
+  /** True when LOD2 follows the unit's real shape rather than being the generic impostor prism. */
+  hasAuthoredLod2?: boolean;
   albedoTexture: GPUTexture | null;
   normalTexture: GPUTexture | null;
   mrTexture: GPUTexture | null;
@@ -331,6 +339,50 @@ function fillIdentityMatrices(out: Float32Array, matrixCount: number): void {
     out[off + 10] = 1;
     out[off + 15] = 1;
   }
+}
+
+function isGpuSkinnable(asset: PbrMeshAsset): boolean {
+  return Boolean(asset.skins[0]?.joints.length && asset.skinning?.joints.length && asset.skinning.weights.length);
+}
+
+/**
+ * Re-expresses a static LOD in the normalized space its base mesh is drawn in. Each parsed GLB is
+ * normalized to its own bounds, and skinned bases keep their proportions while static ones fill the
+ * unit box, so without this an LOD would change size when it switches in.
+ */
+export function alignLodToBase(base: PbrMeshAsset, lod: PbrMeshAsset): UnitMeshGeometry {
+  const { indices } = lod;
+  if (!base.normOffset || !base.normScale || !lod.normOffset || !lod.normScale) {
+    return { vertices: lod.vertices, indices };
+  }
+  const uniformSpan = Math.max(...base.normScale, 1e-4);
+  const vertices = lod.vertices.slice();
+  for (let i = 0; i < vertices.length; i += UNIT_VERTEX_FLOATS) {
+    for (let k = 0; k < 3; k++) {
+      const model = vertices[i + k]! * lod.normScale[k]! + lod.normOffset[k]!;
+      vertices[i + k] = (model - base.normOffset[k]!) / (isGpuSkinnable(base) ? uniformSpan : base.normScale[k]!);
+    }
+  }
+  return { vertices, indices };
+}
+
+/** Near-cascade casters with more indices than this (2000 triangles) use their LOD1 instead. */
+const SHADOW_PROXY_MIN_INDICES = 6000;
+
+/**
+ * Picks the LOD that casts a unit's shadow; never finer than the one drawn. The far cascade uses the
+ * coarsest mesh with the unit's real shape. The near one only swaps heavy LOD0s for a lighter LOD1.
+ */
+export function selectShadowLodTier(
+  cascade: 'near' | 'far',
+  drawnTier: 0 | 1 | 2,
+  lod0Indices: number,
+  lod1Indices: number,
+  hasAuthoredLod2: boolean,
+): 0 | 1 | 2 {
+  if (cascade === 'far') return hasAuthoredLod2 ? 2 : drawnTier === 0 ? 1 : drawnTier;
+  const swap = drawnTier === 0 && lod0Indices > SHADOW_PROXY_MIN_INDICES && lod1Indices < lod0Indices;
+  return swap ? 1 : drawnTier;
 }
 
 function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
@@ -919,6 +971,15 @@ export class WebGpuRenderer {
     };
   }
 
+  private uploadSkinnedMesh(label: string, asset: PbrMeshAsset): GpuLodMesh {
+    return {
+      vertexBuffer: this.createVertexBuffer(`${label} VB`, packSkinnedVertices(asset)),
+      indexBuffer: this.createIndexBuffer32(`${label} IB`, asset.indices),
+      indexCount: asset.indices.length,
+      isSkinned: true,
+    };
+  }
+
   private destroyMeshEntry(entry: UnitMeshEntry): void {
     const seenVb = new Set<GPUBuffer>();
     const seenIb = new Set<GPUBuffer>();
@@ -946,6 +1007,7 @@ export class WebGpuRenderer {
     customTex: GPUTexture | null = null,
     pbrAsset?: PbrMeshAsset,
     extraTextures?: PbrExtraTextures,
+    extraLods: PbrExtraLods = {},
   ): void {
     const prev = this.meshes.get(meshCode);
     if (prev) this.destroyMeshEntry(prev);
@@ -963,23 +1025,19 @@ export class WebGpuRenderer {
         )
       : this.defaultUnitMatBindGroup;
 
-    const isGpuSkinned = Boolean(
-      pbrAsset &&
-      pbrAsset.skins.length > 0 &&
-      pbrAsset.skins[0]!.joints.length > 0 &&
-      pbrAsset.skinning &&
-      pbrAsset.skinning.joints.length > 0 &&
-      pbrAsset.skinning.weights.length > 0,
-    );
+    const hasAuthoredLod2 = Boolean(extraLods.lod2);
 
-    if (isGpuSkinned && pbrAsset) {
-      const skinnedVerts = packSkinnedVertices(pbrAsset);
-      const skinnedLod0: GpuLodMesh = {
-        vertexBuffer: this.createVertexBuffer(`Unit Mesh ${meshCode} Skinned LOD0 VB`, skinnedVerts),
-        indexBuffer: this.createIndexBuffer32(`Unit Mesh ${meshCode} Skinned LOD0 IB`, pbrAsset.indices),
-        indexCount: pbrAsset.indices.length,
-        isSkinned: true,
-      };
+    if (pbrAsset && isGpuSkinnable(pbrAsset)) {
+      const skinnedLod0 = this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset);
+      // LOD1 shares LOD0's joint matrices when its skeleton matches, otherwise it draws unskinned.
+      const sharesSkeleton = extraLods.lod1
+        && isGpuSkinnable(extraLods.lod1)
+        && extraLods.lod1.skins[0]!.joints.length === pbrAsset.skins[0]!.joints.length;
+      const lod1 = !extraLods.lod1
+        ? skinnedLod0
+        : sharesSkeleton
+          ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1)
+          : this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1);
       const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
 
       const jointBuffer = this.device.createBuffer({
@@ -1003,7 +1061,8 @@ export class WebGpuRenderer {
       this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, SKIN_JOINT_BUFFER_BYTES);
 
       this.meshes.set(meshCode, {
-        lods: [skinnedLod0, skinnedLod0, lod2],
+        lods: [skinnedLod0, lod1, lod2],
+        hasAuthoredLod2,
         albedoTexture: customTex,
         normalTexture: normalTex,
         mrTexture: mrTex,
@@ -1027,6 +1086,7 @@ export class WebGpuRenderer {
     const hasAnim = Boolean(pbrAsset && pbrAsset.animations.length > 0);
     this.meshes.set(meshCode, {
       lods: [lod0, lod1, lod2],
+      hasAuthoredLod2,
       albedoTexture: customTex,
       normalTexture: normalTex,
       mrTexture: mrTex,
@@ -1066,8 +1126,12 @@ export class WebGpuRenderer {
     });
   }
 
-  /** Registers a full glTF 2.0 PBR asset including all 4 embedded PBR maps, material factors, and animation clips. */
-  public async registerPbrAsset(meshCode: number, asset: PbrMeshAsset): Promise<void> {
+  /**
+   * Registers a full glTF 2.0 PBR asset including all 4 embedded PBR maps, material factors, and animation clips.
+   * `extraLods` supply its LOD1 and LOD2, drawn with the asset's own textures; without them LOD1 is the
+   * asset itself and LOD2 a generic prism.
+   */
+  public async registerPbrAsset(meshCode: number, asset: PbrMeshAsset, extraLods: PbrExtraLods = {}): Promise<void> {
     const mat = asset.material;
     const [albedoTex, normalTex, mrTex, emissiveTex] = await Promise.all([
       mat.albedoImageBytes
@@ -1086,10 +1150,15 @@ export class WebGpuRenderer {
     const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
     this.registerUnitLodSet(
       meshCode,
-      { lod0: baseGeom, lod1: baseGeom, lod2: buildLod2ImpostorMesh() },
+      {
+        lod0: baseGeom,
+        lod1: extraLods.lod1 ? alignLodToBase(asset, extraLods.lod1) : baseGeom,
+        lod2: extraLods.lod2 ? alignLodToBase(asset, extraLods.lod2) : buildLod2ImpostorMesh(),
+      },
       albedoTex,
       asset,
       { normalTexture: normalTex, mrTexture: mrTex, emissiveTexture: emissiveTex },
+      extraLods,
     );
   }
 
@@ -2331,7 +2400,9 @@ export class WebGpuRenderer {
       if (!entry.animVertices) continue;
       const out = evaluateSkinnedVertices(asset, animTime, entry.animVertices, clipIdx, entry.skinScratch);
       this.device.queue.writeBuffer(entry.lods[0].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
-      if (entry.lods[1].vertexBuffer !== entry.lods[0].vertexBuffer) {
+      // Only when LOD1 is a second copy of LOD0; an authored LOD1 has its own, smaller vertex buffer.
+      const [lod0, lod1] = entry.lods;
+      if (lod1.vertexBuffer !== lod0.vertexBuffer && lod1.vertexBuffer.size === lod0.vertexBuffer.size) {
         this.device.queue.writeBuffer(entry.lods[1].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
       }
     }
@@ -2388,7 +2459,7 @@ export class WebGpuRenderer {
     );
   }
 
-  private drawShadowCasters(shadowPass: GPURenderPassEncoder): number {
+  private drawShadowCasters(shadowPass: GPURenderPassEncoder, cascade: 'near' | 'far'): number {
     let calls = 0;
     if (this.terrainChunks.length > 0) {
       shadowPass.setPipeline(this.shadowTerrainPipeline);
@@ -2415,7 +2486,14 @@ export class WebGpuRenderer {
         const bucket = this.unitBuckets[i]!;
         const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
         if (!entry) continue;
-        const lodMesh = entry.lods[bucket.lodTier];
+        const tier = selectShadowLodTier(
+          cascade,
+          bucket.lodTier,
+          entry.lods[0].indexCount,
+          entry.lods[1].indexCount,
+          Boolean(entry.hasAuthoredLod2),
+        );
+        const lodMesh = entry.lods[tier];
         const useSkinned = Boolean(lodMesh.isSkinned && entry.skinBindGroup);
         if (activeSkinned !== useSkinned) {
           shadowPass.setPipeline(useSkinned ? this.shadowSkinnedUnitPipeline : this.shadowUnitPipeline);
@@ -2533,7 +2611,7 @@ export class WebGpuRenderer {
     shadowNearPass.setViewport(0, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE, 0, 1);
     shadowNearPass.setScissorRect(0, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
     shadowNearPass.setBindGroup(0, this.shadowFrameBindGroup);
-    drawCalls += this.drawShadowCasters(shadowNearPass);
+    drawCalls += this.drawShadowCasters(shadowNearPass, 'near');
     shadowNearPass.end();
 
     // PASS 1B: Cascade 1 (Far, 145m radius) -> Right 1024x1024 tile (uniform-only bind group 0!)
@@ -2549,7 +2627,7 @@ export class WebGpuRenderer {
     shadowFarPass.setViewport(SHADOW_TILE_SIZE, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE, 0, 1);
     shadowFarPass.setScissorRect(SHADOW_TILE_SIZE, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
     shadowFarPass.setBindGroup(0, this.shadowFarBindGroup);
-    drawCalls += this.drawShadowCasters(shadowFarPass);
+    drawCalls += this.drawShadowCasters(shadowFarPass, 'far');
     shadowFarPass.end();
 
     // PASS 1C: GPU particle simulation. Its storage write must stay outside the pass that draws the particles.

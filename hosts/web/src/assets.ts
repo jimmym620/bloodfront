@@ -44,6 +44,12 @@ export interface MeshAsset extends PbrMeshAsset {
   lod?: LodHint;
 }
 
+export interface MeshLodSet {
+  lod0: MeshAsset;
+  lod1?: MeshAsset;
+  lod2?: MeshAsset;
+}
+
 export interface TextureAsset {
   bitmap: ImageBitmap | null;
   width: number;
@@ -119,6 +125,15 @@ function joinBaseUrl(baseUrl: string | undefined, uri: string): string {
   if (/^(https?:|data:|blob:|\/)/i.test(uri)) return uri;
   const trimmedBase = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
   return `${trimmedBase}/${uri}`;
+}
+
+/**
+ * Where to look for the manifest of a custom mesh: beside an importer-written `<name>_lod0.glb`, or
+ * beside the page for a bare manifest key. Any other `.glb` stands alone and needs none.
+ */
+export function manifestUrlForMesh(keyOrUri: string): string | null {
+  if (inferAssetKind(keyOrUri) === 'mesh' && !/_lod0\.glb$/i.test(keyOrUri)) return null;
+  return `${keyOrUri.slice(0, keyOrUri.lastIndexOf('/') + 1)}manifest.json`;
 }
 
 function withCacheBust(uri: string, version: number): string {
@@ -272,7 +287,8 @@ export class AssetManager {
 
   /**
    * Loads an asset manifest from a JSON URL or in-memory object, mapping logical asset keys
-   * to concrete URIs and optional LOD hints.
+   * to concrete URIs and optional LOD hints. Relative URIs in a fetched manifest without a `baseUrl`
+   * resolve against the manifest's own directory.
    */
   public async loadManifest(urlOrObj: string | AssetManifest): Promise<AssetManifest> {
     let parsed: AssetManifest;
@@ -286,7 +302,8 @@ export class AssetManager {
       parsed = urlOrObj;
     }
 
-    const baseUrl = parsed.baseUrl;
+    const baseUrl = parsed.baseUrl
+      ?? (typeof urlOrObj === 'string' ? urlOrObj.slice(0, urlOrObj.lastIndexOf('/') + 1) : undefined);
     const entries = parsed.assets ?? {};
     for (const [key, raw] of Object.entries(entries)) {
       if (typeof raw === 'string') {
@@ -395,6 +412,29 @@ export class AssetManager {
 
   public acquireMesh(keyOrUri: string, lodLevel?: 0 | 1 | 2, fallbackKind?: number): Promise<MeshAsset> {
     return this.acquire('mesh', keyOrUri, { lodLevel, fallbackKind });
+  }
+
+  /**
+   * Acquires every LOD tier the manifest lists for a key, or for the `.glb` URI of its LOD0, in
+   * parallel. Tiers that are missing or fail to load are left out, so only `lod0` can be a fallback.
+   */
+  public async acquireMeshLodSet(keyOrUri: string, fallbackKind?: number): Promise<MeshLodSet> {
+    const key = this.manifest.has(keyOrUri)
+      ? keyOrUri
+      : this.listManifestKeys().find((k) => this.resolveUri(k, 0).uri === keyOrUri) ?? keyOrUri;
+    const entry = this.manifest.get(key);
+    const kind = entry?.fallbackKind ?? fallbackKind;
+    const [lod0, lod1, lod2] = await Promise.all([
+      this.acquireMesh(key, 0, kind),
+      entry?.lod?.lod1 ? this.acquireMesh(key, 1, kind) : undefined,
+      entry?.lod?.lod2 ? this.acquireMesh(key, 2, kind) : undefined,
+    ]);
+    const keep = (mesh: MeshAsset | undefined, lodLevel: 1 | 2): MeshAsset | undefined => {
+      if (!mesh || (!mesh.isFallback && !lod0.isFallback)) return mesh;
+      this.release(key, 'mesh', lodLevel);
+      return undefined;
+    };
+    return { lod0, lod1: keep(lod1, 1), lod2: keep(lod2, 2) };
   }
 
   public acquireTexture(keyOrUri: string): Promise<TextureAsset> {
