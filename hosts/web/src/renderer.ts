@@ -284,6 +284,8 @@ const SHADOW_FAR_RADIUS = 145;
 /** Far shadow cascade (145m+ static terrain & distant units) refreshes at 30 Hz instead of 144 Hz. */
 const FAR_SHADOW_INTERVAL_SEC = 1 / 30;
 const OVERLAY_VERTEX_FLOATS = 7;
+/** Vertices `order_line_vs` makes of one order line: the line, and a ring of 10 sides at its end. */
+const ORDER_LINE_VERTICES = 2 + 10 * 2;
 const SKINNED_UNIT_VERTEX_FLOATS = 17;
 /** Units without the turret yaw, recoil, veterancy and suppression columns. */
 const LEGACY_UNIT_STRIDE_FLOATS = 16;
@@ -932,6 +934,7 @@ export class WebGpuRenderer {
   private readonly gpuParticlePipeline: GPURenderPipeline;
   private readonly particleComputePipeline: GPUComputePipeline;
   private readonly overlayPipeline: GPURenderPipeline;
+  private readonly orderLinePipeline: GPURenderPipeline;
   private readonly rigGizmoPipeline: GPURenderPipeline;
 
   // Scene depth for the soft VFX pass, which reads it instead of attaching it
@@ -1075,6 +1078,12 @@ export class WebGpuRenderer {
   private overlayFloatCount = 0;
   private overlayVertCount = 0;
 
+  // Order lines, as the simulation wrote them: `order_line_vs` turns each into a line and a ring.
+  private orderLineBuffer: GPUBuffer | null = null;
+  private orderLineCount = 0;
+  private uploadedOrderLines: Float32Array | null = null;
+  private uploadedOrderLinesKey = -1;
+
   // Dedicated 3D Rig Studio skeleton gizmo line buffer (depth-always overlay)
   private rigGizmoVertexBuffer: GPUBuffer;
   private rigGizmoCapVerts = 512;
@@ -1165,6 +1174,7 @@ export class WebGpuRenderer {
       particleCompute: GPUComputePipeline;
       cull: GPUComputePipeline;
       overlay: GPURenderPipeline;
+      orderLine: GPURenderPipeline;
       rigGizmo: GPURenderPipeline;
       bloomExtract: GPURenderPipeline;
       bloomBlur: GPURenderPipeline;
@@ -1213,6 +1223,7 @@ export class WebGpuRenderer {
     this.particleComputePipeline = pipelines.particleCompute;
     this.cullPipeline = pipelines.cull;
     this.overlayPipeline = pipelines.overlay;
+    this.orderLinePipeline = pipelines.orderLine;
     this.rigGizmoPipeline = pipelines.rigGizmo;
     this.bloomExtractPipeline = pipelines.bloomExtract;
     this.bloomBlurPipeline = pipelines.bloomBlur;
@@ -2099,6 +2110,15 @@ export class WebGpuRenderer {
       },
     ];
 
+    const orderLineVbLayout: GPUVertexBufferLayout = {
+      arrayStride: OVERLAY_LINE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+        { shaderLocation: 2, offset: 24, format: 'float32x4' },
+      ],
+    };
     const overlayVbLayout: GPUVertexBufferLayout = {
       arrayStride: OVERLAY_VERTEX_FLOATS * 4,
       stepMode: 'vertex',
@@ -2130,6 +2150,7 @@ export class WebGpuRenderer {
       particleCompute,
       cull,
       overlay,
+      orderLine,
       rigGizmo,
       bloomExtract,
       bloomBlur,
@@ -2291,6 +2312,14 @@ export class WebGpuRenderer {
         depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
       }),
       device.createRenderPipelineAsync({
+        label: 'Order Line Pipeline',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'order_line_vs', buffers: [orderLineVbLayout] },
+        fragment: { module: shaderModule, entryPoint: 'overlay_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
+        primitive: { topology: 'line-list' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+      }),
+      device.createRenderPipelineAsync({
         label: 'Rig Skeleton Gizmo Overlay Pipeline (Depth-Always)',
         layout: sharedLayout,
         vertex: { module: shaderModule, entryPoint: 'overlay_vs', buffers: [overlayVbLayout] },
@@ -2376,6 +2405,7 @@ export class WebGpuRenderer {
         particleCompute,
         cull,
         overlay,
+        orderLine,
         rigGizmo,
         bloomExtract,
         bloomBlur,
@@ -3333,21 +3363,7 @@ export class WebGpuRenderer {
       this.frameStats.culledUnits = 0;
     }
 
-    if (this.orderOverlayEnabled && orderLineCount > 0) {
-      for (let i = 0; i < orderLineCount; i++) {
-        const b = i * OVERLAY_LINE_FLOATS;
-        const r = orderLineData[b + 6]!;
-        const g = orderLineData[b + 7]!;
-        const bl = orderLineData[b + 8]!;
-        const a = orderLineData[b + 9]!;
-        this.pushLine(
-          orderLineData[b]!, orderLineData[b + 1]!, orderLineData[b + 2]!,
-          orderLineData[b + 3]!, orderLineData[b + 4]!, orderLineData[b + 5]!,
-          r, g, bl, a,
-        );
-        this.pushGroundRing(orderLineData[b + 3]!, orderLineData[b + 4]!, orderLineData[b + 5]!, 0.9, 10, r, g, bl, a * 0.8);
-      }
-    }
+    this.uploadOrderLines(orderLineData, this.orderOverlayEnabled ? orderLineCount : 0, unitBufferVersion);
 
     if (dragOverlay?.facingStart && dragOverlay.facingEnd) {
       const s = dragOverlay.facingStart, e = dragOverlay.facingEnd;
@@ -3395,6 +3411,25 @@ export class WebGpuRenderer {
         vertCount * OVERLAY_VERTEX_FLOATS * 4,
       );
     }
+  }
+
+  /** Uploads the order lines, unless `version` says the same ones are on the GPU already. */
+  private uploadOrderLines(data: Float32Array, count: number, version: number | undefined): void {
+    this.orderLineCount = Math.max(0, count);
+    if (this.orderLineCount === 0) return;
+    if (version !== undefined && version === this.uploadedOrderLinesKey && data === this.uploadedOrderLines) return;
+    const bytes = this.orderLineCount * OVERLAY_LINE_FLOATS * 4;
+    if (!this.orderLineBuffer || this.orderLineBuffer.size < bytes) {
+      this.orderLineBuffer?.destroy();
+      this.orderLineBuffer = this.device.createBuffer({
+        label: 'Order Line Buffer',
+        size: Math.max(bytes * 2, 256 * OVERLAY_LINE_FLOATS * 4),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.orderLineBuffer, 0, data.buffer, data.byteOffset, bytes);
+    this.uploadedOrderLines = data;
+    this.uploadedOrderLinesKey = version ?? -1;
   }
 
   /** Rings under the selected and hovered units in view (O(selected), GPU-matched interpolation). */
@@ -4041,6 +4076,14 @@ export class WebGpuRenderer {
 
     drawCalls += this.drawUnits(scenePass, 'camera');
 
+    if (this.orderLineCount > 0 && this.orderLineBuffer) {
+      scenePass.setPipeline(this.orderLinePipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(0, this.orderLineBuffer);
+      scenePass.draw(ORDER_LINE_VERTICES, this.orderLineCount);
+      drawCalls++;
+    }
+
     if (this.overlayVertCount > 0) {
       scenePass.setPipeline(this.overlayPipeline);
       scenePass.setBindGroup(0, this.frameBindGroup);
@@ -4208,6 +4251,7 @@ export class WebGpuRenderer {
     this.decalInstanceBuffer.destroy();
     this.gpuParticleBuffer.destroy();
     this.particleParamsBuffer.destroy();
+    this.orderLineBuffer?.destroy();
     this.overlayVertexBuffer.destroy();
     this.rigGizmoVertexBuffer.destroy();
     this.whiteTexture.destroy();
