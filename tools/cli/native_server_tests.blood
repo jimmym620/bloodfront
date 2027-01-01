@@ -101,6 +101,71 @@ test "serve-native answers a whole conversation and matches the serial battle" {
     assert bfweb.destroy(serial) == 1
 }
 
+priv fn note_command(mut b: bfground.Battle, call: bfsim.GameCommand) -> bool {
+    for word in [call.faction.to_u64(), call.kind.to_u64(), call.arg, call.unit.raw()] { b.game.push(word) }
+    true
+}
+
+priv fn note_tick(mut b: bfground.Battle) { b.game.push(b.world.tick) }
+
+test "serve-native carries a game's own commands and plays by its rules" {
+    let rules = bfground.GameRules { on_command: note_command, on_tick: note_tick }
+    let serial = bfweb.adopt(tiny(DEFAULT_SEED))
+    let unit = bfweb.spawn_unit(serial, 0, 0, 2.0, 1.0, 0.0)
+    assert unit != 0 && bfweb.game_command_for(serial, 0, [unit], 7, 0x1_0000_0002, 3.0, -4.0) == 1
+    let without = bfweb.step(serial, 0)
+    let expected = bfweb.step(serial, 3, rules)
+    assert expected != without
+
+    let wire = std.bytes.Bytes.new()
+    ask(mut wire) { mut b =>
+        b.push_byte(OP_INIT)
+        b.push_u64_le(0)
+    }
+    ask(mut wire) { mut b =>
+        b.push_bytes([OP_CMD, 25])
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+        put_f32(mut b, 2.0)
+        put_f32(mut b, 1.0)
+        put_f32(mut b, 0.0)
+    }
+    ask(mut wire) { mut b =>
+        b.push_bytes([OP_CMD, 35])
+        b.push_u32_le(0)
+        b.push_u32_le(1)
+        b.push_u64_le(unit)
+        b.push_u32_le(7)
+        b.push_u64_le(0x1_0000_0002)
+        put_f32(mut b, 3.0)
+        put_f32(mut b, -4.0)
+    }
+    ask(mut wire) { mut b =>
+        b.push_byte(OP_TICK)
+        b.push_u32_le(3)
+        put_f32(mut b, 0.0)
+        b.push_byte(63)
+        b.push_u64_le(0)
+        b.push_u32_le(0)
+    }
+    ask(mut wire) { mut b => b.push_byte(OP_QUIT) }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(wire)
+            assert run(["serve-native"], "tiny", { seed => tiny(seed) }, rules) == 0
+            let got = replies(std.sys.Stdio.Capture.stdout_bytes())?
+            let placed = std.bytes.Reader.new(got[1])
+            assert get_u8(mut placed)? == 1 && get_u64(mut placed)? == unit
+            let filed = std.bytes.Reader.new(got[2])
+            assert get_u8(mut filed)? == 1 && get_u64(mut filed)? == 1
+            let frame = std.bytes.Reader.new(got[3])
+            assert get_u8(mut frame)? == 1
+            assert read_frame(mut frame)?.1 == expected
+        }
+    }
+    assert bfweb.destroy(serial) == 1
+}
+
 test "serve-native ends cleanly between requests and reports a broken one" {
     provide { std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {

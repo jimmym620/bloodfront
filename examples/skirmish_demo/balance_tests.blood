@@ -1,0 +1,74 @@
+namespace skirmish_demo
+
+// Fights without orbit or economy: the engine must not favour a side, and no unit type may beat
+// all the others at equal cost.
+
+/// Plays two armies marching at each other on open ground until one is gone. Each is a list of
+/// archetype indices, in ranks of twelve; `first` spawns first and `west_faction` is its owner
+/// when it stands in the west. Returns the health each has left: west, east.
+priv fn clash(seed: u64, west: [u32], east: [u32], west_faction: u32, west_first: bool) -> (f32, f32) {
+    let field = bfground.Terrain.flat(WIDTH, DEPTH, CELL, v2(0.0 - HALF_X, 0.0 - HALF_Z), 0.0)
+    let b = bfground.Battle.new(registry(), move field, bforbital.OrbitalTheater.new(), seed, DT, bfground.Config.default())
+    for k in 0..std.num.max(west.len(), east.len()) {
+        for turn in 0u32..2 {
+            let is_west = (turn == 0) == west_first
+            let army = if is_west { west } else { east }
+            if k >= army.len() { continue }
+            let rank = (k / 12).to_f32() * 4.0
+            let row = ((k % 12).to_f32() - (std.num.min(army.len(), 12u64) - 1).to_f32() * 0.5) * 5.0
+            // The east is the west turned half way round.
+            let side: f32 = if is_west { 1.0 } else { -1.0 }
+            let at = v2(0.0 - side * (54.0 + rank), side * row)
+            let owner = bfsim.FactionId { index: if is_west { west_faction } else { 1 - west_faction } }
+            let id = b.spawn(bfsim.ArchetypeId { index: army[k] }, owner, at, side * std.f32.PI * 0.5, bfsim.NO_SQUAD)
+            b.command(0, .AttackMove { unit: id, to: v2(0.0 - at.x, at.y) })
+        }
+    }
+    while b.world.tick < 3600 && b.alive(0) > 0 && b.alive(1) > 0 { b.step() }
+    let left: [f32; 2] = [0.0, 0.0]
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { left[b.world.faction[i].to_u64()] += b.world.health[i] }
+    }
+    (left[west_faction.to_u64()], left[1 - west_faction.to_u64()])
+}
+
+priv const MIXED: [u32; 10] = [0, 2, 1, 2, 3, 3, 2, 1, 2, 0]
+
+test "which faction an army belongs to changes nothing about how it fights" {
+    for seed in 1u64..7 {
+        assert clash(seed, MIXED, MIXED, 0, true) == clash(seed, MIXED, MIXED, 1, true)
+    }
+}
+
+test "equal armies win about equally often from either side and in either spawn order" {
+    let west: u64 = 0
+    let first: u64 = 0
+    for seed in 1u64..101 {
+        let west_first = seed % 2 == 0
+        let r = clash(seed, MIXED, MIXED, 0, west_first)
+        if r.0 > r.1 { west += 1 }
+        if (r.0 > r.1) == west_first { first += 1 }
+    }
+    // Three standard deviations of a fair coin either way.
+    assert west >= 35 && west <= 65 && first >= 35 && first <= 65
+}
+
+/// Fights out of ten that `n` of kind `a` win against `m` of kind `c`, from alternate sides.
+priv fn wins(a: bfsim.ArchetypeId, n: u64, c: bfsim.ArchetypeId, m: u64) -> u64 {
+    let ours: Vec<u32> = Vec.filled(n, a.index)
+    let theirs: Vec<u32> = Vec.filled(m, c.index)
+    let won: u64 = 0
+    for seed in 1u64..11 {
+        let west = seed % 2 == 0
+        let r = if west { clash(seed, ours, theirs, 0, true) } else { clash(seed, theirs, ours, 0, true) }
+        if (if west { r.0 > r.1 } else { r.1 > r.0 }) { won += 1 }
+    }
+    won
+}
+
+test "every unit type that fights in the open is beaten by another at equal cost" {
+    // Each side costs 1,200 credits and alloys.
+    assert wins(ASSAULT_SQUAD, 24, HEAVY_ARMOR, 4) >= 7
+    assert wins(HEAVY_ARMOR, 4, RECON_SCOUT, 10) >= 7
+    assert wins(RECON_SCOUT, 10, ASSAULT_SQUAD, 24) >= 7
+}
