@@ -1,7 +1,3 @@
-import cullCode from '../../../engine/render/shaders/cull_compute.wgsl?raw';
-import particlesCode from '../../../engine/render/shaders/particles_compute.wgsl?raw';
-import postfxCode from '../../../engine/render/shaders/postfx.wgsl?raw';
-import shaderCode from '../../../engine/render/shaders/tactical.wgsl?raw';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices } from './clips';
 import {
   BUCKET_TABLE_BYTES,
@@ -63,6 +59,7 @@ import {
   type GraphicsQualityProfile,
   scaledSceneSize,
 } from './quality';
+import { cullCode, particlesCode, postfxCode, shaderCode } from './shaders';
 import {
   type ChunkInfo,
   OBSTACLE_STRIDE_FLOATS,
