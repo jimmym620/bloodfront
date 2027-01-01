@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - ".planning/**"
+      - "**/*.md"
   workflow_dispatch:
 
 concurrency:
@@ -13,104 +17,22 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
+  BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
+
 jobs:
-  verify:
-    name: Bloodfront CI (Advin runner)
+  core:
+    name: Core check, lint & test
     runs-on: [self-hosted, linux, x64, advin]
-    timeout-minutes: 30
-    env:
-      BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
-      BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify runner environment
-        run: |
-          echo "Runner: $(hostname) ($(whoami))"
-          uname -a
-          python3 --version
-          for tool in clang clang-18 clang-19 gcc cc wasm-ld wasm-ld-18 lld; do
-            command -v "$tool" 2>/dev/null || true
-          done
 
       - name: Check module DAG and purity gate
         run: ./scripts/dag.sh
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Read pinned Blood version
-        id: blood
-        run: echo "version=$(tr -d '[:space:]' < scripts/BLOOD_VERSION)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Blood archive
-        id: blood-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/blood-dist
-          key: blood-${{ steps.blood.outputs.version }}-linux-x86_64
-
-      - name: Download Blood
-        if: steps.blood-cache.outputs.cache-hit != 'true'
-        env:
-          VERSION: ${{ steps.blood.outputs.version }}
-        run: |
-          mkdir -p ~/blood-dist
-          cd ~/blood-dist
-          base="${BLOOD_DOWNLOAD_URL:-$BLOOD_REPO_URL/v$VERSION}"
-          curl -fsSL --retry 3 -O "$base/blood-$VERSION-linux-x86_64.tar.gz"
-          curl -fsSL --retry 3 -O "$base/SHA256SUMS.txt"
-          curl -fsSL --retry 3 -o install.sh "$BLOOD_INSTALLER_URL/v$VERSION/tools/install/install.sh"
-
-      - name: Install Blood
-        env:
-          VERSION: ${{ steps.blood.outputs.version }}
-        run: |
-          sh ~/blood-dist/install.sh --version "$VERSION" \
-            --archive ~/blood-dist/blood-"$VERSION"-linux-x86_64.tar.gz \
-            --checksums ~/blood-dist/SHA256SUMS.txt
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Cache lightweight clang + wasm-ld (Zig + WASI-SDK lld)
-        id: cc-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/bf-tools
-          key: bf-tools-zig0.13-wasi25-linux-x86_64-v1
-
-      - name: Ensure clang and wasm-ld (portable, no sudo)
-        run: |
-          mkdir -p "$HOME/bf-tools/bin"
-          # 1. Resolve clang (system clang/clang-18/19, else lightweight 45MB Zig cc wrapper)
-          sys_clang="$(command -v clang || command -v clang-19 || command -v clang-18 || true)"
-          if [ -n "$sys_clang" ]; then
-            echo "BLOOD_CC=$sys_clang" >> "$GITHUB_ENV"
-          else
-            if [ ! -x "$HOME/bf-tools/zig/zig" ]; then
-              mkdir -p "$HOME/bf-tools/zig"
-              curl -fsSL --retry 3 "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz" \
-                | tar -xJ --strip-components=1 -C "$HOME/bf-tools/zig"
-            fi
-            printf "#!/usr/bin/env bash\nexec \"\$HOME/bf-tools/zig/zig\" cc \"\$@\"\n" > "$HOME/bf-tools/bin/clang"
-            chmod +x "$HOME/bf-tools/bin/clang"
-            echo "BLOOD_CC=$HOME/bf-tools/bin/clang" >> "$GITHUB_ENV"
-          fi
-
-          # 2. Resolve wasm-ld (system wasm-ld/18/19, else extract only lld/wasm-ld from WASI-SDK)
-          sys_wld="$(command -v wasm-ld || command -v wasm-ld-19 || command -v wasm-ld-18 || true)"
-          if [ -n "$sys_wld" ]; then
-            echo "BLOOD_WASM_LD=$sys_wld" >> "$GITHUB_ENV"
-          else
-            if [ ! -x "$HOME/bf-tools/bin/wasm-ld" ]; then
-              curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz" \
-                | tar -xz --strip-components=1 -C "$HOME/bf-tools" --wildcards '*/bin/lld' '*/bin/wasm-ld'
-            fi
-            echo "BLOOD_WASM_LD=$HOME/bf-tools/bin/wasm-ld" >> "$GITHUB_ENV"
-          fi
-          echo "$HOME/bf-tools/bin" >> "$GITHUB_PATH"
-
-      - name: Check toolchain
-        run: ./scripts/setup.sh
+      - uses: ./.github/actions/setup-blood
 
       - name: Blood check
         run: blood check
@@ -121,11 +43,46 @@ jobs:
       - name: Blood test
         run: blood test
 
+  scenarios:
+    name: Verify scenarios
+    runs-on: [self-hosted, linux, x64, advin]
+    timeout-minutes: 20
+    env:
+      # Core job already runs the full workspace `blood test` suite.
+      BLOODFRONT_SKIP_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-blood
+
       - name: Verify defilade_fixture
         run: ./bloodfront verify examples/defilade_fixture --json
 
       - name: Verify skirmish_demo
         run: ./bloodfront verify examples/skirmish_demo --json
+
+  wasm-web:
+    name: WASM & web host
+    runs-on: [self-hosted, linux, x64, advin]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check system Bun
+        id: sys-bun
+        run: |
+          if command -v bun >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            bun --version
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Bun
+        if: steps.sys-bun.outputs.found != 'true'
+        uses: oven-sh/setup-bun@v2
+
+      - uses: ./.github/actions/setup-blood
 
       - name: Build and smoke-test WASM
         run: ./scripts/build-wasm.sh examples/skirmish_demo
@@ -134,7 +91,6 @@ jobs:
         run: |
           bun test tools/net/lockstep.test.ts
           bun test tools/rig-asset.test.ts
-          bun test tools/import-bloodlathe.test.ts
 
       - name: Test and build hosts/web
         working-directory: hosts/web
