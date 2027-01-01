@@ -17,7 +17,10 @@ import {
 import { TacticalCamera } from './camera';
 import { POSE_BANKS, resolveCanonicalClipIndices, resolveUnitClip, selectUnitAnimation } from './clips';
 import {
+  CULL_FLAG_SKIP_FAR,
   INDIRECT_ARGS_WORDS,
+  PACKED_PREV_BYTES,
+  PACKED_PREV_WORDS,
   PACKED_UNIT_BYTES,
   PACKED_UNIT_WORDS,
   type PlannedMesh,
@@ -2820,7 +2823,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(2);
+    expect(SHADER_ABI_VERSION).toBe(3);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3027,7 +3030,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(2);
+    expect(sdk.SHADER_ABI_VERSION).toBe(3);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');
@@ -3035,5 +3038,66 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
     expect(typeof sdk.SimClient).toBe('function');
     expect(sdk.VFX_SMOKE).toBe(8);
     expect(sdk.BIOME_THEMES.arid.name).toBe('arid');
+  });
+
+  test('UnitPacker.packTick packs aligned prev-poses for GPU interpolation and O(selected) ring indices', () => {
+    expect(PACKED_PREV_BYTES).toBe(32);
+    expect(CULL_FLAG_SKIP_FAR).toBe(1);
+
+    const interp = new UnitInterpolator();
+    const hasMesh = new Uint8Array(64);
+    hasMesh[0] = 1;
+    hasMesh[1] = 1;
+
+    const makeRow = (x: number, z: number, yaw: number, turret: number, tag: number, flagsLow: number) => {
+      const row = new Float32Array(RENDER_UNIT_STRIDE_FLOATS);
+      row[0] = x;
+      row[1] = 2;
+      row[2] = z;
+      row[3] = yaw;
+      row[4] = 2;
+      row[5] = 2;
+      row[6] = 3;
+      row[7] = 1;
+      row[8] = 0.2;
+      row[9] = 0.6;
+      row[10] = 1.0;
+      row[11] = 0;
+      row[15] = flagsLow | (tag << 8);
+      row[16] = turret;
+      return row;
+    };
+
+    const t0 = new Float32Array(2 * RENDER_UNIT_STRIDE_FLOATS);
+    t0.set(makeRow(10, 20, 0.2, 0.5, 7, 1), 0); // selected
+    t0.set(makeRow(50, 60, 1.0, 1.2, 8, 0), RENDER_UNIT_STRIDE_FLOATS);
+    const v0 = interp.tickVersion;
+    interp.ingest(t0, 2, RENDER_UNIT_STRIDE_FLOATS, 1, 1000, 33.33);
+    expect(interp.tickVersion).toBe(v0 + 1);
+
+    // Tick 2: unit 7 moves +2m, unit 8 moves +4m, unit 9 spawns brand new (hovered)
+    const t1 = new Float32Array(3 * RENDER_UNIT_STRIDE_FLOATS);
+    t1.set(makeRow(12, 20, 0.4, 0.8, 7, 1), 0);
+    t1.set(makeRow(54, 60, 1.1, 1.3, 8, 0), RENDER_UNIT_STRIDE_FLOATS);
+    t1.set(makeRow(90, 90, 0.0, 0.0, 9, 2), 2 * RENDER_UNIT_STRIDE_FLOATS);
+    interp.ingest(t1, 3, RENDER_UNIT_STRIDE_FLOATS, 2, 1033.33, 33.33);
+    expect(interp.tickVersion).toBe(v0 + 2);
+
+    const view = interp.packView(0.5);
+    expect(view).not.toBeNull();
+    const packer = new UnitPacker();
+    packer.packTick(t1, 3, RENDER_UNIT_STRIDE_FLOATS, hasMesh, view);
+
+    // Current buffer holds exact latest tick poses (GPU applies alpha)
+    expect(packer.f32[0]).toBeCloseTo(12, 5);
+    expect(packer.f32[PACKED_UNIT_WORDS]).toBeCloseTo(54, 5);
+    // Prev buffer holds aligned start-of-glide poses (and falls back to curr for newly spawned unit 9)
+    expect(packer.prevF32[0]).toBeCloseTo(10, 5);
+    expect(packer.prevF32[3]).toBeCloseTo(0.2, 5);
+    expect(packer.prevF32[4]).toBeCloseTo(0.5, 5);
+    expect(packer.prevF32[PACKED_PREV_WORDS]).toBeCloseTo(50, 5);
+    expect(packer.prevF32[2 * PACKED_PREV_WORDS]).toBeCloseTo(90, 5);
+    // Only selected (0) and hovered (2) units are tracked in ringUnitIndices (O(selected))
+    expect(packer.ringUnitIndices).toEqual([0, 2]);
   });
 });

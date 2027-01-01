@@ -66,6 +66,49 @@ export function lerpAngle(prev: number, curr: number, alpha: number): number {
 }
 
 /**
+ * Writes the start-of-glide pose `[px, py, pz, pyaw, pturret, 0, 0, 0]` for GPU-side interpolation
+ * into `out[at..at+8]`. Falls back to the current pose for new, mesh-changed, or teleported units.
+ */
+export function resolvePrevPose(
+  view: UnitInterpView | null,
+  slotTag: number,
+  meshCode: number,
+  currX: number,
+  currY: number,
+  currZ: number,
+  currYaw: number,
+  currTurret: number,
+  out: Float32Array,
+  at: number,
+): void {
+  if (view && slotTag !== 0 && view.prev.stamp[slotTag] === view.prevEpoch && view.prev.mesh[slotTag] === meshCode) {
+    const px = view.prev.x[slotTag]!;
+    const pz = view.prev.z[slotTag]!;
+    const dx = currX - px;
+    const dz = currZ - pz;
+    if (dx * dx + dz * dz <= MAX_JUMP_SQ) {
+      out[at] = px;
+      out[at + 1] = view.prev.y[slotTag]!;
+      out[at + 2] = pz;
+      out[at + 3] = view.prev.yaw[slotTag]!;
+      out[at + 4] = view.prev.turret[slotTag]!;
+      out[at + 5] = 0;
+      out[at + 6] = 0;
+      out[at + 7] = 0;
+      return;
+    }
+  }
+  out[at] = currX;
+  out[at + 1] = currY;
+  out[at + 2] = currZ;
+  out[at + 3] = currYaw;
+  out[at + 4] = currTurret;
+  out[at + 5] = 0;
+  out[at + 6] = 0;
+  out[at + 7] = 0;
+}
+
+/**
  * Moves the pose at `pose[at]`, `[x, y, z, yaw, -, -, -, turretYaw]` as in a packed unit, from the
  * latest tick back towards the previous one. Leaves it alone if the unit was not there then.
  */
@@ -101,6 +144,8 @@ export class UnitInterpolator {
   private epoch = 0;
   /** Epoch of `prev`, or 0 while there is no tick to come from. */
   private prevEpoch = 0;
+  /** Monotonic version bumped whenever a new tick is ingested or `reset()` is called. */
+  private version = 0;
   private lastTick = -1;
   private currArrivalMs = 0;
   /** Average of how long ticks take to arrive, relative to how long they should. */
@@ -150,6 +195,12 @@ export class UnitInterpolator {
     this.currArrivalMs = nowMs;
     this.advanceEpoch();
     this.store(units, count, stride);
+    this.version = (this.version + 1) >>> 0;
+  }
+
+  /** Monotonic tick version for skipping redundant per-frame unit packing on the GPU path. */
+  public get tickVersion(): number {
+    return this.version;
   }
 
   /** How far units are from the previous tick (0) to the latest (1); 1 when there is nothing to glide. */
@@ -180,6 +231,7 @@ export class UnitInterpolator {
   public reset(): void {
     this.lastTick = -1;
     this.prevEpoch = 0;
+    this.version = (this.version + 1) >>> 0;
   }
 
   private advanceEpoch(): void {
