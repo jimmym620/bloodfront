@@ -24,6 +24,10 @@ pub const FLAG_MOVING: u32 = 32u32
 /// it never changes while the unit lives, whoever else dies.
 pub const ANIM_PHASE_SHIFT: u32 = 6u32
 pub const ANIM_PHASE_MASK: u32 = 3u32
+/// Bits 8 to 23 hold `unit_slot_tag`, so a host can follow a unit from one frame to the next. With
+/// them the flags use 24 bits, which is as many as an `f32` holds exactly.
+pub const UNIT_SLOT_SHIFT: u32 = 8u32
+pub const UNIT_SLOT_MASK: u32 = 0xFFFFu32
 
 /// Squared horizontal speed (m^2/s^2) above which a unit counts as moving.
 const MOVING_SPEED_SQ: f32 = 0.06
@@ -343,6 +347,10 @@ pub fn slot_mask(slots: [u64], capacity: u64) -> Vec<bool> {
     mask
 }
 
+/// Tag of the unit in world slot `slot`: `1..65535`, unique among the first 65535 slots. 0 is never
+/// used, so hosts can tell frames from builds that had no tags.
+pub fn unit_slot_tag(slot: u64) -> u32 { (slot % UNIT_SLOT_MASK.to_u64()).to_u32() + 1u32 }
+
 /// `write_unit_instances_for_faction` for a viewer that sees everything.
 pub fn RenderState.write_unit_instances(
     r: RenderState,
@@ -392,6 +400,7 @@ pub fn RenderState.write_unit_instances_for_faction(
             }
             if i < r.moving.len() && r.moving[i] { flags = flags | FLAG_MOVING }
             flags = flags | ((i.to_u32() & ANIM_PHASE_MASK) << ANIM_PHASE_SHIFT)
+            flags = flags | (unit_slot_tag(i) << UNIT_SLOT_SHIFT)
             let hp_frac = std.f32.clamp(battle.world.health[i] / def.max_health, 0.0, 1.0)
             let at = written * UNIT_INSTANCE_FLOATS
             out[at] = battle.world.pos_x[i]

@@ -69,6 +69,7 @@ import {
   VFX_STRIDE_FLOATS,
   type WasmSim,
 } from './wasm';
+import type { UnitInterpView } from './unit_interp';
 
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
 
@@ -2612,7 +2613,8 @@ export class WebGpuRenderer {
 
   /**
    * Packs and uploads the units, which `render` culls and sorts by LOD on the GPU, and the overlay lines.
-   * Accepts both the 20-float unit ABI and legacy 16-float buffers.
+   * Accepts both the 20-float unit ABI and legacy 16-float buffers. `interp` places the units, and the
+   * rings under them, between two simulation ticks.
    */
   public uploadUnitsAndOverlays(
     unitData: Float32Array,
@@ -2621,6 +2623,7 @@ export class WebGpuRenderer {
     orderLineCount: number,
     dragOverlay?: DragOverlayState,
     unitStrideFloats?: number,
+    interp: UnitInterpView | null = null,
   ): void {
     this.overlayFloatCount = 0;
     this.unitCount = Math.max(0, unitCount);
@@ -2629,7 +2632,7 @@ export class WebGpuRenderer {
       const stride = unitStrideFloats
         ?? (unitData.length >= unitCount * RENDER_UNIT_STRIDE_FLOATS ? RENDER_UNIT_STRIDE_FLOATS : LEGACY_UNIT_STRIDE_FLOATS);
       for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
-      this.unitPacker.pack(unitData, unitCount, stride, this.hasMesh);
+      this.unitPacker.pack(unitData, unitCount, stride, this.hasMesh, interp);
 
       const bytes = unitCount * PACKED_UNIT_BYTES;
       if (bytes > this.unitBuffer.size) {
