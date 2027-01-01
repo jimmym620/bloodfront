@@ -1,7 +1,21 @@
+import cullCode from '../../../engine/render/shaders/cull_compute.wgsl?raw';
 import particlesCode from '../../../engine/render/shaders/particles_compute.wgsl?raw';
 import postfxCode from '../../../engine/render/shaders/postfx.wgsl?raw';
 import shaderCode from '../../../engine/render/shaders/tactical.wgsl?raw';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices } from './clips';
+import {
+  BUCKET_TABLE_BYTES,
+  CULL_PARAMS_BYTES,
+  type CullView,
+  INDIRECT_ARGS_BYTES,
+  MAX_MESH_SLOTS,
+  PACKED_FLAGS_SHIFT,
+  PACKED_FLAGS_WORD,
+  PACKED_UNIT_BYTES,
+  PACKED_UNIT_WORDS,
+  UnitDrawPlan,
+  UnitPacker,
+} from './gpu_cull';
 import {
   type PbrMaterialData,
   type PbrMeshAsset,
@@ -44,6 +58,7 @@ import {
   GRAPHICS_QUALITY_PROFILES,
   type GraphicsQuality,
   type GraphicsQualityProfile,
+  scaledSceneSize,
 } from './quality';
 import {
   type ChunkInfo,
@@ -58,9 +73,6 @@ import {
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
 
 export type GridMode = 0 | 1 | 2;
-
-/** GPU instance buffer always uses the upgraded 20-float (5 x vec4 = 80 byte) ABI layout. */
-export const GPU_UNIT_INSTANCE_FLOATS = 20;
 
 const FALLBACK_ADAPTER_LABEL = 'WebGPU GPU';
 
@@ -97,7 +109,9 @@ export interface DragOverlayState {
 }
 
 export interface FrameRenderStats {
+  /** Draws issued. Indirect unit draws count even if the GPU culled all of their instances. */
   drawCalls: number;
+  /** Units inside and outside the camera's view. Counted on the GPU, so a few frames old. */
   visibleUnits: number;
   culledUnits: number;
   visibleChunks: number;
@@ -191,11 +205,10 @@ interface PropBatch {
   count: number;
 }
 
-interface UnitBucketDraw {
-  meshCode: number;
-  lodTier: 0 | 1 | 2;
-  firstInstance: number;
-  instanceCount: number;
+/** One slot of the ring that brings the GPU's counters back without waiting for them. */
+interface FrameReadback {
+  buffer: GPUBuffer;
+  busy: boolean;
 }
 
 // FrameUniforms layout (std140):
@@ -214,6 +227,8 @@ const SHADOW_NEAR_RADIUS = 38;
 const SHADOW_FAR_RADIUS = 145;
 const OVERLAY_VERTEX_FLOATS = 7;
 const SKINNED_UNIT_VERTEX_FLOATS = 17;
+/** Units without the turret yaw, recoil, veterancy and suppression columns. */
+const LEGACY_UNIT_STRIDE_FLOATS = 16;
 const MAX_SKIN_JOINTS = 64;
 const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
 /** One palette per clip and phase bucket: 16 banks of 64 joints, 64 KB. */
@@ -222,8 +237,10 @@ const MAX_POINT_LIGHTS = 16;
 const GPU_PARTICLE_BYTES = GPU_PARTICLE_FLOATS * 4;
 const PARTICLE_WORKGROUP_SIZE = 64; // matches `particles_cs`
 const PARTICLE_PARAMS_BYTES = 16;
-const MAX_MESH_SLOTS = 64;
-const MAX_BUCKETS = MAX_MESH_SLOTS * 3;
+const CULL_WORKGROUP_SIZE = 64; // matches `cull_cs`
+const CULL_STATS_BYTES = 8; // visible and culled units, u32 each
+const FRAME_TIMESTAMP_BYTES = 16; // start and end of the frame's GPU work, u64 each
+const FRAME_READBACK_SLOTS = 4;
 const SUN_DIR: [number, number, number] = [0.56, 0.72, 0.41];
 
 function buildChunkIndices(widthSamples: number, depthSamples: number): Uint32Array {
@@ -436,25 +453,6 @@ export function alignLodToBase(base: PbrMeshAsset, lod: PbrMeshAsset): UnitMeshG
     }
   }
   return { vertices, indices };
-}
-
-/** Near-cascade casters with more indices than this (2000 triangles) use their LOD1 instead. */
-const SHADOW_PROXY_MIN_INDICES = 6000;
-
-/**
- * Picks the LOD that casts a unit's shadow; never finer than the one drawn. The far cascade uses the
- * coarsest mesh with the unit's real shape. The near one only swaps heavy LOD0s for a lighter LOD1.
- */
-export function selectShadowLodTier(
-  cascade: 'near' | 'far',
-  drawnTier: 0 | 1 | 2,
-  lod0Indices: number,
-  lod1Indices: number,
-  hasAuthoredLod2: boolean,
-): 0 | 1 | 2 {
-  if (cascade === 'far') return hasAuthoredLod2 ? 2 : drawnTier === 0 ? 1 : drawnTier;
-  const swap = drawnTier === 0 && lod0Indices > SHADOW_PROXY_MIN_INDICES && lod1Indices < lod0Indices;
-  return swap ? 1 : drawnTier;
 }
 
 function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
@@ -742,19 +740,30 @@ export class WebGpuRenderer {
   private readonly fortificationMesh: GpuLodMesh;
   private readonly vfxQuadBuffer: GPUBuffer;
 
-  // Zero-alloc unit upload & LOD bucketing pools
-  private unitInstanceBuffer: GPUBuffer;
-  private unitInstanceCap = 256;
-  private sortedUnitScratch = new Float32Array(256 * GPU_UNIT_INSTANCE_FLOATS);
-  private readonly bucketLists: number[][] = Array.from({ length: MAX_BUCKETS }, () => []);
-  private readonly activeBucketKeys = new Int32Array(MAX_BUCKETS);
-  private readonly unitBuckets: UnitBucketDraw[] = Array.from({ length: MAX_BUCKETS }, () => ({
-    meshCode: 0,
-    lodTier: 0,
-    firstInstance: 0,
-    instanceCount: 0,
-  }));
-  private unitBucketCount = 0;
+  // Units, culled and sorted into LOD buckets on the GPU. The buffers grow with the battle.
+  private readonly unitPacker = new UnitPacker();
+  private readonly unitPlan = new UnitDrawPlan();
+  private readonly hasMesh = new Uint8Array(MAX_MESH_SLOTS);
+  private unitCount = 0;
+  private unitBuffer: GPUBuffer;
+  private visibleIndexBuffer: GPUBuffer;
+  private indirectArgsBuffer: GPUBuffer;
+  private readonly bucketTableBuffer: GPUBuffer;
+  private readonly cullParamsBuffer: GPUBuffer;
+  private readonly cullStatsBuffer: GPUBuffer;
+  private readonly cullParams = new ArrayBuffer(CULL_PARAMS_BYTES);
+  private readonly cullParamsF32 = new Float32Array(this.cullParams);
+  private readonly cullParamsU32 = new Uint32Array(this.cullParams);
+  private readonly cullPipeline: GPUComputePipeline;
+  private readonly unitBindGroupLayout: GPUBindGroupLayout;
+  private unitBindGroup: GPUBindGroup;
+  private cullBindGroup: GPUBindGroup;
+
+  // Counters and timestamps on their way back from the GPU
+  private readonly timestampQuerySet: GPUQuerySet | null;
+  private readonly timestampResolveBuffer: GPUBuffer | null;
+  private readonly frameReadbacks: FrameReadback[];
+  private gpuFrameMs: number | null = null;
 
   private obstacleInstanceBuffer: GPUBuffer;
   private obstacleCap = 32;
@@ -829,6 +838,10 @@ export class WebGpuRenderer {
   private depthTexture: GPUTexture | null = null;
   private width = 1;
   private height = 1;
+  // The 3D scene may be drawn smaller than the canvas, which the composite pass then scales up
+  private renderScale = 1;
+  private sceneWidth = 1;
+  private sceneHeight = 1;
 
   private gridMode: GridMode = 0;
   private losOverlayEnabled = false;
@@ -858,6 +871,7 @@ export class WebGpuRenderer {
     auxBindGroupLayout: GPUBindGroupLayout,
     unitMatBindGroupLayout: GPUBindGroupLayout,
     skinBindGroupLayout: GPUBindGroupLayout,
+    unitBindGroupLayout: GPUBindGroupLayout,
     emptyBindGroup: GPUBindGroup,
     postBindGroupLayout: GPUBindGroupLayout,
     vfxDepthBindGroupLayout: GPUBindGroupLayout,
@@ -881,6 +895,7 @@ export class WebGpuRenderer {
       vfx: GPURenderPipeline;
       gpuParticle: GPURenderPipeline;
       particleCompute: GPUComputePipeline;
+      cull: GPUComputePipeline;
       overlay: GPURenderPipeline;
       rigGizmo: GPURenderPipeline;
       bloomExtract: GPURenderPipeline;
@@ -901,6 +916,7 @@ export class WebGpuRenderer {
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
     this.skinBindGroupLayout = skinBindGroupLayout;
+    this.unitBindGroupLayout = unitBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
     this.vfxDepthBindGroupLayout = vfxDepthBindGroupLayout;
@@ -924,6 +940,7 @@ export class WebGpuRenderer {
     this.vfxPipeline = pipelines.vfx;
     this.gpuParticlePipeline = pipelines.gpuParticle;
     this.particleComputePipeline = pipelines.particleCompute;
+    this.cullPipeline = pipelines.cull;
     this.overlayPipeline = pipelines.overlay;
     this.rigGizmoPipeline = pipelines.rigGizmo;
     this.bloomExtractPipeline = pipelines.bloomExtract;
@@ -970,11 +987,42 @@ export class WebGpuRenderer {
     const quadVerts = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
     this.vfxQuadBuffer = this.createVertexBuffer('VFX Quad VB', quadVerts);
 
-    this.unitInstanceBuffer = device.createBuffer({
-      label: 'Unit Instance Buffer',
-      size: this.unitInstanceCap * GPU_UNIT_INSTANCE_FLOATS * 4,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    this.unitBuffer = this.createUnitBuffer(256);
+    this.visibleIndexBuffer = this.createVisibleIndexBuffer(2048);
+    this.indirectArgsBuffer = this.createIndirectArgsBuffer(64);
+    this.bucketTableBuffer = device.createBuffer({
+      label: 'Unit Bucket Table',
+      size: BUCKET_TABLE_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    this.cullParamsBuffer = this.createUniformBuffer('Unit Cull UB', CULL_PARAMS_BYTES);
+    this.cullStatsBuffer = device.createBuffer({
+      label: 'Unit Cull Stats',
+      size: CULL_STATS_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.unitBindGroup = this.createUnitBindGroup();
+    this.cullBindGroup = this.createCullBindGroup();
+
+    const canTime = device.features.has('timestamp-query');
+    this.timestampQuerySet = canTime
+      ? device.createQuerySet({ label: 'Frame Timestamps', type: 'timestamp', count: 2 })
+      : null;
+    this.timestampResolveBuffer = canTime
+      ? device.createBuffer({
+          label: 'Frame Timestamps Resolved',
+          size: FRAME_TIMESTAMP_BYTES,
+          usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        })
+      : null;
+    this.frameReadbacks = Array.from({ length: FRAME_READBACK_SLOTS }, (_, i) => ({
+      buffer: device.createBuffer({
+        label: `Frame Readback ${i}`,
+        size: CULL_STATS_BYTES + FRAME_TIMESTAMP_BYTES,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      }),
+      busy: false,
+    }));
     this.obstacleInstanceBuffer = device.createBuffer({
       label: 'Obstacle Instance Buffer',
       size: this.obstacleCap * OBSTACLE_STRIDE_FLOATS * 4,
@@ -1075,6 +1123,51 @@ export class WebGpuRenderer {
       label,
       size,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private createUnitBuffer(units: number): GPUBuffer {
+    return this.device.createBuffer({
+      label: 'Packed Unit Buffer',
+      size: units * PACKED_UNIT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  private createVisibleIndexBuffer(slots: number): GPUBuffer {
+    return this.device.createBuffer({
+      label: 'Visible Unit Indices',
+      size: slots * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
+    });
+  }
+
+  private createIndirectArgsBuffer(draws: number): GPUBuffer {
+    return this.device.createBuffer({
+      label: 'Unit Indirect Draw Args',
+      size: draws * INDIRECT_ARGS_BYTES,
+      // COPY_SRC lets `scripts/webgpu-smoke.ts` check the counts
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+  }
+
+  private createUnitBindGroup(): GPUBindGroup {
+    return this.device.createBindGroup({
+      label: 'Packed Units BG',
+      layout: this.unitBindGroupLayout,
+      entries: [{ binding: 0, resource: { buffer: this.unitBuffer } }],
+    });
+  }
+
+  private createCullBindGroup(): GPUBindGroup {
+    const buffers = [
+      this.cullParamsBuffer, this.unitBuffer, this.bucketTableBuffer,
+      this.indirectArgsBuffer, this.visibleIndexBuffer, this.cullStatsBuffer,
+    ];
+    return this.device.createBindGroup({
+      label: 'Unit Cull BG',
+      layout: this.cullPipeline.getBindGroupLayout(0),
+      entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
   }
 
@@ -1414,7 +1507,9 @@ export class WebGpuRenderer {
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('Failed to acquire a WebGPU graphics adapter.');
-    const device = await adapter.requestDevice();
+    const device = await adapter.requestDevice({
+      requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [],
+    });
     device.addEventListener('uncapturederror', (event) => {
       const msg = event.error?.message ?? String(event.error);
       console.error('[WebGPU uncapturederror]', msg);
@@ -1426,15 +1521,17 @@ export class WebGpuRenderer {
     const swapFormat = navigator.gpu.getPreferredCanvasFormat();
     context.configure({ device, format: swapFormat, alphaMode: 'opaque' });
 
-    const [shaderModule, postModule, particlesModule] = [
+    const [shaderModule, postModule, particlesModule, cullModule] = [
       device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: shaderCode }),
       device.createShaderModule({ label: 'Bloodfront HDR PostFX WGSL', code: postfxCode }),
       device.createShaderModule({ label: 'Bloodfront Particle Compute WGSL', code: particlesCode }),
+      device.createShaderModule({ label: 'Bloodfront Unit Culling WGSL', code: cullCode }),
     ];
     for (const [label, mod] of [
       ['tactical.wgsl', shaderModule],
       ['postfx.wgsl', postModule],
       ['particles_compute.wgsl', particlesModule],
+      ['cull_compute.wgsl', cullModule],
     ] as const) {
       const info = await mod.getCompilationInfo();
       const errs = info.messages
@@ -1526,8 +1623,15 @@ export class WebGpuRenderer {
       ],
     });
 
+    const unitBgl = device.createBindGroupLayout({
+      label: 'Packed Units BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
     const emptyBgl = device.createBindGroupLayout({
-      label: 'Empty Placeholder BGL (Shadow Skinned Group 1)',
+      label: 'Empty Placeholder BGL (groups a unit pipeline does not use)',
       entries: [],
     });
     const emptyBindGroup = device.createBindGroup({
@@ -1563,11 +1667,12 @@ export class WebGpuRenderer {
     });
 
     const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl] });
-    const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl] });
+    const shadowUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, emptyBgl, unitBgl] });
+    const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl, unitBgl] });
     const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
     const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
-    const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
-    const skinnedUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, skinBgl] });
+    const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, emptyBgl, unitBgl] });
+    const skinnedUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, skinBgl, unitBgl] });
     const particleComputeLayout = device.createPipelineLayout({
       bindGroupLayouts: [
         device.createBindGroupLayout({
@@ -1576,6 +1681,16 @@ export class WebGpuRenderer {
             { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
             { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
           ],
+        }),
+      ],
+    });
+    const cullLayout = device.createPipelineLayout({
+      bindGroupLayouts: [
+        device.createBindGroupLayout({
+          label: 'Unit Cull BGL',
+          entries: (['uniform', 'read-only-storage', 'read-only-storage', 'storage', 'storage', 'storage'] as const).map(
+            (type, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } }),
+          ),
         }),
       ],
     });
@@ -1632,16 +1747,11 @@ export class WebGpuRenderer {
         { shaderLocation: 10, offset: 52, format: 'float32x4' },
       ],
     };
-    const unitInstVbLayout: GPUVertexBufferLayout = {
-      arrayStride: GPU_UNIT_INSTANCE_FLOATS * 4,
+    /** A bucket's slice of `visibleIndices`: the unit each instance draws. */
+    const unitIndexVbLayout: GPUVertexBufferLayout = {
+      arrayStride: 4,
       stepMode: 'instance',
-      attributes: [
-        { shaderLocation: 4, offset: 0, format: 'float32x4' },
-        { shaderLocation: 5, offset: 16, format: 'float32x4' },
-        { shaderLocation: 6, offset: 32, format: 'float32x4' },
-        { shaderLocation: 7, offset: 48, format: 'float32x4' },
-        { shaderLocation: 8, offset: 64, format: 'float32x4' },
-      ],
+      attributes: [{ shaderLocation: 4, offset: 0, format: 'uint32' }],
     };
     const obstacleInstVb: GPUVertexBufferLayout = {
       arrayStride: OBSTACLE_STRIDE_FLOATS * 4,
@@ -1713,6 +1823,7 @@ export class WebGpuRenderer {
       vfx,
       gpuParticle,
       particleCompute,
+      cull,
       overlay,
       rigGizmo,
       bloomExtract,
@@ -1737,15 +1848,15 @@ export class WebGpuRenderer {
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Unit Pipeline',
-        layout: shadowLayout,
-        vertex: { module: shaderModule, entryPoint: 'shadow_unit_vs', buffers: [unitMeshVbLayout, unitInstVbLayout] },
+        layout: shadowUnitLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_unit_vs', buffers: [unitMeshVbLayout, unitIndexVbLayout] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Skinned Unit Pipeline',
         layout: shadowSkinnedLayout,
-        vertex: { module: shaderModule, entryPoint: 'shadow_skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitInstVbLayout] },
+        vertex: { module: shaderModule, entryPoint: 'shadow_skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitIndexVbLayout] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
       }),
@@ -1783,7 +1894,7 @@ export class WebGpuRenderer {
       device.createRenderPipelineAsync({
         label: 'PBR Instanced Unit Pipeline',
         layout: unitLayout,
-        vertex: { module: shaderModule, entryPoint: 'unit_vs', buffers: [unitMeshVbLayout, unitInstVbLayout] },
+        vertex: { module: shaderModule, entryPoint: 'unit_vs', buffers: [unitMeshVbLayout, unitIndexVbLayout] },
         fragment: { module: shaderModule, entryPoint: 'unit_fs', targets: [{ format: hdrFormat }] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
@@ -1791,7 +1902,7 @@ export class WebGpuRenderer {
       device.createRenderPipelineAsync({
         label: 'PBR GPU-Skinned Instanced Unit Pipeline',
         layout: skinnedUnitLayout,
-        vertex: { module: shaderModule, entryPoint: 'skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitInstVbLayout] },
+        vertex: { module: shaderModule, entryPoint: 'skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitIndexVbLayout] },
         fragment: { module: shaderModule, entryPoint: 'unit_fs', targets: [{ format: hdrFormat }] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
@@ -1838,6 +1949,11 @@ export class WebGpuRenderer {
         label: 'Particle Compute Pipeline',
         layout: particleComputeLayout,
         compute: { module: particlesModule, entryPoint: 'particles_cs' },
+      }),
+      device.createComputePipelineAsync({
+        label: 'Unit Culling Pipeline',
+        layout: cullLayout,
+        compute: { module: cullModule, entryPoint: 'cull_cs' },
       }),
       device.createRenderPipelineAsync({
         label: 'Overlay Line Pipeline',
@@ -1904,6 +2020,7 @@ export class WebGpuRenderer {
       auxBgl,
       unitMatBgl,
       skinBgl,
+      unitBgl,
       emptyBindGroup,
       postBgl,
       vfxDepthBgl,
@@ -1927,6 +2044,7 @@ export class WebGpuRenderer {
         vfx,
         gpuParticle,
         particleCompute,
+        cull,
         overlay,
         rigGizmo,
         bloomExtract,
@@ -2036,13 +2154,13 @@ export class WebGpuRenderer {
   }
 
   private writeCompositeUniform(): void {
-    // Composite pass uses full-resolution texel size for crisp FXAA anti-aliasing
+    // FXAA looks for edges between the scene's own pixels, whatever size they end up on screen
     const bloom = this.profile.bloomEnabled ? BLOOM_INTENSITY : 0;
     const ao = this.profile.ssaoEnabled ? SSAO_STRENGTH : 0;
     this.device.queue.writeBuffer(
       this.postUniformComposite,
       0,
-      new Float32Array([1 / this.width, 1 / this.height, 0.92, bloom, 1.08, 0.24, ao, 0]),
+      new Float32Array([1 / this.sceneWidth, 1 / this.sceneHeight, 0.92, bloom, 1.08, 0.24, ao, this.renderScale]),
     );
   }
 
@@ -2072,19 +2190,48 @@ export class WebGpuRenderer {
     this.resize();
   }
 
+  /**
+   * Sets the resolution of the 3D scene relative to the canvas, from 0.5 to 1. The canvas, and with it
+   * picking and the camera's aspect ratio, stays as it is.
+   */
+  public setRenderScale(scale: number): void {
+    const next = Math.min(1, Math.max(0.5, scale));
+    if (next === this.renderScale) return;
+    this.renderScale = next;
+    this.writeCompositeUniform();
+    this.resize();
+  }
+
+  /** The render scale in use and the size of the scene's textures, in pixels. */
+  public getRenderResolution(): { scale: number; width: number; height: number } {
+    return { scale: this.renderScale, width: this.sceneWidth, height: this.sceneHeight };
+  }
+
+  /** How long the GPU worked on a recent frame, or null where it cannot tell. */
+  public getGpuFrameMs(): number | null {
+    return this.gpuFrameMs;
+  }
+
   public resize(): { width: number; height: number; aspect: number } {
     const dpr = Math.min(window.devicePixelRatio || 1, this.profile.maxDpr);
     const rect = this.canvas.getBoundingClientRect();
     const nextW = Math.max(1, Math.round(rect.width * dpr));
     const nextH = Math.max(1, Math.round(rect.height * dpr));
 
-    const ssaoChanged = Boolean(this.ssaoTexture) !== this.profile.ssaoEnabled;
-    if (nextW !== this.width || nextH !== this.height || ssaoChanged || !this.depthTexture || !this.hdrTexture) {
+    if (nextW !== this.width || nextH !== this.height) {
       this.width = nextW;
       this.height = nextH;
       this.canvas.width = nextW;
       this.canvas.height = nextH;
-      this.rebuildRenderTargets(nextW, nextH);
+    }
+
+    const scene = scaledSceneSize(nextW, nextH, this.renderScale);
+    const ssaoChanged = Boolean(this.ssaoTexture) !== this.profile.ssaoEnabled;
+    const sceneChanged = scene.width !== this.sceneWidth || scene.height !== this.sceneHeight;
+    if (sceneChanged || ssaoChanged || !this.depthTexture || !this.hdrTexture) {
+      this.sceneWidth = scene.width;
+      this.sceneHeight = scene.height;
+      this.rebuildRenderTargets(scene.width, scene.height);
     }
     return { width: this.width, height: this.height, aspect: this.width / this.height };
   }
@@ -2237,7 +2384,7 @@ export class WebGpuRenderer {
     );
   }
 
-  /** Optional early camera hook if a caller wants exact same-frame culling before uploadUnitsAndOverlays. */
+  /** Optional early camera hook if a caller wants exact same-frame culling of selection rings. Units are culled in `render`. */
   public setCameraForCulling(viewProj: Float32Array, cameraEye: Float32Array): void {
     this.lastViewProj.set(viewProj);
     this.lastCameraEye[0] = cameraEye[0] ?? 0;
@@ -2464,8 +2611,8 @@ export class WebGpuRenderer {
   }
 
   /**
-   * Zero-allocation unit frustum culling, 3-tier distance LOD bucketing, and overlay upload.
-   * Accepts both the upgraded 20-float unit ABI and legacy 16-float buffers seamlessly.
+   * Packs and uploads the units, which `render` culls and sorts by LOD on the GPU, and the overlay lines.
+   * Accepts both the 20-float unit ABI and legacy 16-float buffers.
    */
   public uploadUnitsAndOverlays(
     unitData: Float32Array,
@@ -2475,142 +2622,28 @@ export class WebGpuRenderer {
     dragOverlay?: DragOverlayState,
     unitStrideFloats?: number,
   ): void {
-    this.unitBucketCount = 0;
     this.overlayFloatCount = 0;
-    let visibleUnits = 0;
-    let culledUnits = 0;
+    this.unitCount = Math.max(0, unitCount);
 
-    if (unitCount > 0) {
-      if (unitCount > this.unitInstanceCap) {
-        this.unitInstanceCap = Math.max(unitCount * 2, 256);
-        this.unitInstanceBuffer.destroy();
-        this.unitInstanceBuffer = this.device.createBuffer({
-          label: 'Unit Instance Buffer',
-          size: this.unitInstanceCap * GPU_UNIT_INSTANCE_FLOATS * 4,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-        });
-        this.sortedUnitScratch = new Float32Array(this.unitInstanceCap * GPU_UNIT_INSTANCE_FLOATS);
+    if (this.unitCount > 0) {
+      const stride = unitStrideFloats
+        ?? (unitData.length >= unitCount * RENDER_UNIT_STRIDE_FLOATS ? RENDER_UNIT_STRIDE_FLOATS : LEGACY_UNIT_STRIDE_FLOATS);
+      for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
+      this.unitPacker.pack(unitData, unitCount, stride, this.hasMesh);
+
+      const bytes = unitCount * PACKED_UNIT_BYTES;
+      if (bytes > this.unitBuffer.size) {
+        this.unitBuffer.destroy();
+        this.unitBuffer = this.createUnitBuffer(unitCount * 2);
+        this.unitBindGroup = this.createUnitBindGroup();
+        this.cullBindGroup = this.createCullBindGroup();
       }
-
-      const inStride = unitStrideFloats
-        ?? (unitData.length >= unitCount * GPU_UNIT_INSTANCE_FLOATS
-          ? GPU_UNIT_INSTANCE_FLOATS
-          : RENDER_UNIT_STRIDE_FLOATS);
-      const hasAnimCols = inStride >= GPU_UNIT_INSTANCE_FLOATS;
-
-      const doCull = this.hasCamera;
-      if (doCull) {
-        extractFrustumPlanes(this.lastViewProj, this.cullFrustumPlanes);
-      }
-      const camX = this.lastCameraEye[0]!;
-      const camY = this.lastCameraEye[1]!;
-      const camZ = this.lastCameraEye[2]!;
-
-      const lod0MaxDistSq = this.profile.lod0Dist ** 2;
-      const lod1MaxDistSq = this.profile.lod1Dist ** 2;
-
-      let activeKeyCount = 0;
-
-      for (let i = 0; i < unitCount; i++) {
-        const base = i * inStride;
-        const ux = unitData[base]!;
-        const uy = unitData[base + 1]!;
-        const uz = unitData[base + 2]!;
-        const sx = unitData[base + 4]!;
-        const sy = unitData[base + 5]!;
-        const sz = unitData[base + 6]!;
-
-        if (doCull) {
-          const boundR = Math.max(sx, sy, sz) * 1.45 + 2.5;
-          if (!isSphereInFrustum(this.cullFrustumPlanes, ux, uy + sy * 0.5, uz, boundR)) {
-            culledUnits++;
-            continue;
-          }
-        }
-        visibleUnits++;
-
-        // Distance-based 3-tier LOD selection (thresholds from the graphics preset)
-        let lodTier: 0 | 1 | 2 = 0;
-        if (doCull) {
-          const dx = ux - camX;
-          const dy = uy - camY;
-          const dz = uz - camZ;
-          const distSq = dx * dx + dy * dy + dz * dz;
-          if (distSq > lod1MaxDistSq) lodTier = 2;
-          else if (distSq > lod0MaxDistSq) lodTier = 1;
-        }
-
-        const rawCode = Math.round(unitData[base + 11] ?? 0);
-        const resolvedCode = rawCode >= 0 && rawCode < MAX_MESH_SLOTS && this.meshes.has(rawCode) ? rawCode : 0;
-        const bucketKey = resolvedCode * 3 + lodTier;
-        const list = this.bucketLists[bucketKey]!;
-        if (list.length === 0) {
-          this.activeBucketKeys[activeKeyCount++] = bucketKey;
-        }
-        list.push(i);
-
-        const flags = Math.round(unitData[base + 15] ?? 0);
-        const isSelected = (flags & 1) !== 0;
-        const isHovered = (flags & 2) !== 0;
-        if (isSelected || isHovered) {
-          const ringR = Math.max(sx, sz) * 0.62 + 0.45;
-          if (isSelected) {
-            this.pushGroundRing(ux, uy + 0.18, uz, ringR, 20, 0.35, 1.0, 0.68, 0.92);
-          } else {
-            this.pushGroundRing(ux, uy + 0.18, uz, ringR, 20, 0.88, 0.95, 1.0, 0.62);
-          }
-        }
-      }
-
-      let cursor = 0;
-      const dst = this.sortedUnitScratch;
-      for (let b = 0; b < activeKeyCount; b++) {
-        const key = this.activeBucketKeys[b]!;
-        const list = this.bucketLists[key]!;
-        const count = list.length;
-        const firstInstance = cursor;
-
-        for (let j = 0; j < count; j++) {
-          const srcOff = list[j]! * inStride;
-          const dstOff = cursor * GPU_UNIT_INSTANCE_FLOATS;
-          for (let k = 0; k < 16; k++) {
-            dst[dstOff + k] = unitData[srcOff + k]!;
-          }
-          if (hasAnimCols) {
-            dst[dstOff + 16] = unitData[srcOff + 16]!;
-            dst[dstOff + 17] = unitData[srcOff + 17]!;
-            dst[dstOff + 18] = unitData[srcOff + 18]!;
-            dst[dstOff + 19] = unitData[srcOff + 19]!;
-          } else {
-            dst[dstOff + 16] = unitData[srcOff + 3]!; // turret_yaw defaults to hull_yaw
-            dst[dstOff + 17] = 0; // recoil
-            dst[dstOff + 18] = 0; // vet_level
-            dst[dstOff + 19] = 0; // suppression
-          }
-          cursor++;
-        }
-
-        const drawSlot = this.unitBuckets[this.unitBucketCount++]!;
-        drawSlot.meshCode = Math.floor(key / 3);
-        drawSlot.lodTier = (key % 3) as 0 | 1 | 2;
-        drawSlot.firstInstance = firstInstance;
-        drawSlot.instanceCount = count;
-        list.length = 0;
-      }
-
-      if (cursor > 0) {
-        this.device.queue.writeBuffer(
-          this.unitInstanceBuffer,
-          0,
-          this.sortedUnitScratch.buffer,
-          0,
-          cursor * GPU_UNIT_INSTANCE_FLOATS * 4,
-        );
-      }
+      this.device.queue.writeBuffer(this.unitBuffer, 0, this.unitPacker.f32.buffer, 0, bytes);
+      this.pushUnitRings();
+    } else {
+      this.frameStats.visibleUnits = 0;
+      this.frameStats.culledUnits = 0;
     }
-
-    this.frameStats.visibleUnits = visibleUnits;
-    this.frameStats.culledUnits = culledUnits;
 
     if (this.orderOverlayEnabled && orderLineCount > 0) {
       for (let i = 0; i < orderLineCount; i++) {
@@ -2673,6 +2706,27 @@ export class WebGpuRenderer {
         0,
         vertCount * OVERLAY_VERTEX_FLOATS * 4,
       );
+    }
+  }
+
+  /** Rings under the selected and hovered units in view. */
+  private pushUnitRings(): void {
+    const { f32, u32 } = this.unitPacker;
+    const end = this.unitCount * PACKED_UNIT_WORDS;
+    if (this.hasCamera) extractFrustumPlanes(this.lastViewProj, this.cullFrustumPlanes);
+    for (let at = 0; at < end; at += PACKED_UNIT_WORDS) {
+      const flags = (u32[at + PACKED_FLAGS_WORD]! >>> PACKED_FLAGS_SHIFT) & 3;
+      if (flags === 0) continue;
+      const x = f32[at]!;
+      const y = f32[at + 1]!;
+      const z = f32[at + 2]!;
+      const ringR = Math.max(f32[at + 4]!, f32[at + 6]!) * 0.62 + 0.45;
+      if (this.hasCamera && !isSphereInFrustum(this.cullFrustumPlanes, x, y, z, ringR)) continue;
+      if ((flags & 1) !== 0) {
+        this.pushGroundRing(x, y + 0.18, z, ringR, 20, 0.35, 1.0, 0.68, 0.92);
+      } else {
+        this.pushGroundRing(x, y + 0.18, z, ringR, 20, 0.88, 0.95, 1.0, 0.62);
+      }
     }
   }
 
@@ -2953,39 +3007,117 @@ export class WebGpuRenderer {
       calls++;
     }
     calls += this.drawProps(shadowPass, 'boulder', this.shadowPropPipeline);
-    if (this.unitBucketCount > 0) {
-      let activeSkinned: boolean | null = null;
-      shadowPass.setVertexBuffer(1, this.unitInstanceBuffer);
-      for (let i = 0; i < this.unitBucketCount; i++) {
-        const bucket = this.unitBuckets[i]!;
-        const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
-        if (!entry) continue;
-        const tier = selectShadowLodTier(
-          cascade,
-          bucket.lodTier,
-          entry.lods[0].indexCount,
-          entry.lods[1].indexCount,
-          Boolean(entry.hasAuthoredLod2),
-        );
-        const lodMesh = entry.lods[tier];
-        const useSkinned = Boolean(lodMesh.isSkinned && entry.skinBindGroup);
-        if (activeSkinned !== useSkinned) {
-          shadowPass.setPipeline(useSkinned ? this.shadowSkinnedUnitPipeline : this.shadowUnitPipeline);
-          if (useSkinned) {
-            shadowPass.setBindGroup(1, this.emptyBindGroup);
-          }
-          activeSkinned = useSkinned;
-        }
-        if (useSkinned) {
-          shadowPass.setBindGroup(2, entry.skinBindGroup!);
-        }
-        shadowPass.setVertexBuffer(0, lodMesh.vertexBuffer);
-        shadowPass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
-        shadowPass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
+    return calls + this.drawUnits(shadowPass, cascade);
+  }
+
+  /** Draws the buckets that `cull_cs` filled for one view. Returns the draw calls made. */
+  private drawUnits(pass: GPURenderPassEncoder, view: CullView): number {
+    if (this.unitCount === 0) return 0;
+    const isShadow = view !== 'camera';
+    const [staticPipeline, skinnedPipeline] = isShadow
+      ? [this.shadowUnitPipeline, this.shadowSkinnedUnitPipeline]
+      : [this.unitPipeline, this.skinnedUnitPipeline];
+    let calls = 0;
+    let activeSkinned: boolean | null = null;
+    if (isShadow) pass.setBindGroup(1, this.emptyBindGroup);
+    pass.setBindGroup(3, this.unitBindGroup);
+    for (const bucket of this.unitPlan.buckets[view]) {
+      const entry = this.meshes.get(bucket.meshCode)!;
+      const mesh = entry.lods[bucket.tier];
+      const useSkinned = Boolean(mesh.isSkinned && entry.skinBindGroup);
+      if (activeSkinned !== useSkinned) {
+        pass.setPipeline(useSkinned ? skinnedPipeline : staticPipeline);
+        if (!useSkinned) pass.setBindGroup(2, this.emptyBindGroup);
+        activeSkinned = useSkinned;
+      }
+      if (useSkinned) pass.setBindGroup(2, entry.skinBindGroup!);
+      pass.setVertexBuffer(0, mesh.vertexBuffer);
+      pass.setVertexBuffer(1, this.visibleIndexBuffer, bucket.visibleBase * 4);
+      pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
+      for (let i = 0; i < bucket.drawCount; i++) {
+        if (!isShadow) pass.setBindGroup(1, mesh.submeshes?.[i]?.bindGroup ?? entry.bindGroup);
+        pass.drawIndexedIndirect(this.indirectArgsBuffer, (bucket.firstDraw + i) * INDIRECT_ARGS_BYTES);
         calls++;
       }
     }
     return calls;
+  }
+
+  /** PASS 0.5: culls the units against the camera and both shadow cascades, and counts their draws. */
+  private encodeUnitCulling(encoder: GPUCommandEncoder, timestampWrites: GPUComputePassTimestampWrites | undefined): void {
+    const { unitPlan: plan, device } = this;
+    plan.build(this.unitPacker.meshCounts, this.meshes);
+
+    const argsBytes = plan.drawCount * INDIRECT_ARGS_BYTES;
+    const visibleBytes = plan.visibleSlots * 4;
+    if (argsBytes > this.indirectArgsBuffer.size || visibleBytes > this.visibleIndexBuffer.size) {
+      if (argsBytes > this.indirectArgsBuffer.size) {
+        this.indirectArgsBuffer.destroy();
+        this.indirectArgsBuffer = this.createIndirectArgsBuffer(plan.drawCount * 2);
+      }
+      if (visibleBytes > this.visibleIndexBuffer.size) {
+        this.visibleIndexBuffer.destroy();
+        this.visibleIndexBuffer = this.createVisibleIndexBuffer(plan.visibleSlots * 2);
+      }
+      this.cullBindGroup = this.createCullBindGroup();
+    }
+
+    const params = this.cullParamsF32;
+    params.set(this.renderFrustumPlanes, 0);
+    extractFrustumPlanes(this.lightViewProj, this.cullFrustumPlanes);
+    params.set(this.cullFrustumPlanes, 24);
+    extractFrustumPlanes(this.lightViewProjFar, this.cullFrustumPlanes);
+    params.set(this.cullFrustumPlanes, 48);
+    params.set(this.lastCameraEye, 72);
+    params[75] = this.profile.lod0Dist ** 2;
+    params[76] = this.profile.lod1Dist ** 2;
+    this.cullParamsU32[77] = this.unitCount;
+    device.queue.writeBuffer(this.cullParamsBuffer, 0, this.cullParams);
+    device.queue.writeBuffer(this.bucketTableBuffer, 0, plan.table, 0, plan.tableWords);
+    device.queue.writeBuffer(this.indirectArgsBuffer, 0, plan.args, 0, plan.drawCount * (INDIRECT_ARGS_BYTES / 4));
+    encoder.clearBuffer(this.cullStatsBuffer);
+
+    const pass = encoder.beginComputePass({ label: 'GPU Unit Culling', timestampWrites });
+    pass.setPipeline(this.cullPipeline);
+    pass.setBindGroup(0, this.cullBindGroup);
+    pass.dispatchWorkgroups(Math.ceil(this.unitCount / CULL_WORKGROUP_SIZE));
+    pass.end();
+  }
+
+  /** Copies the frame's counters into a free readback slot; skips the frame if all are in flight. */
+  private encodeReadback(encoder: GPUCommandEncoder): FrameReadback | null {
+    const slot = this.frameReadbacks.find((s) => !s.busy);
+    if (!slot || (this.unitCount === 0 && !this.timestampQuerySet)) return null;
+    if (this.unitCount > 0) encoder.copyBufferToBuffer(this.cullStatsBuffer, 0, slot.buffer, 0, CULL_STATS_BYTES);
+    if (this.timestampQuerySet && this.timestampResolveBuffer) {
+      encoder.resolveQuerySet(this.timestampQuerySet, 0, 2, this.timestampResolveBuffer, 0);
+      encoder.copyBufferToBuffer(this.timestampResolveBuffer, 0, slot.buffer, CULL_STATS_BYTES, FRAME_TIMESTAMP_BYTES);
+    }
+    return slot;
+  }
+
+  /** Publishes a slot's counters once the GPU has written them. Never waited for. */
+  private async collectReadback(slot: FrameReadback, hadUnits: boolean): Promise<void> {
+    slot.busy = true;
+    try {
+      await slot.buffer.mapAsync(GPUMapMode.READ);
+      const mapped = slot.buffer.getMappedRange();
+      // A frame without units has reset the counts in the meantime
+      if (hadUnits && this.unitCount > 0) {
+        const [visible, culled] = new Uint32Array(mapped, 0, 2);
+        this.frameStats.visibleUnits = visible!;
+        this.frameStats.culledUnits = culled!;
+      }
+      if (this.timestampQuerySet) {
+        const [start, end] = new BigUint64Array(mapped, CULL_STATS_BYTES, 2);
+        // Timestamps can jump when the GPU changes power state
+        if (end! > start!) this.gpuFrameMs = Number(end! - start!) / 1e6;
+      }
+      slot.buffer.unmap();
+      slot.busy = false;
+    } catch {
+      // The device was lost or destroyed: the slot stays out of use.
+    }
   }
 
   public render(
@@ -2997,7 +3129,7 @@ export class WebGpuRenderer {
     if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
     if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.vfxDepthBindGroup) return;
 
-    // Cache camera for next frame's unit culling & LOD bucketing, and extract planes for chunk culling
+    // Keep the camera for the next frame's selection rings, and extract planes for unit & chunk culling
     this.lastViewProj.set(viewProj);
     this.lastCameraEye[0] = cameraEye[0] ?? 0;
     this.lastCameraEye[1] = cameraEye[1] ?? 0;
@@ -3073,10 +3205,15 @@ export class WebGpuRenderer {
     const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + 2-CSM + Bloom + FXAA Frame' });
     const shadowView = this.shadowTexture.createView();
     const { shadowTileSize } = this.profile;
+    const querySet = this.timestampQuerySet;
+    const frameStart = querySet ? { querySet, beginningOfPassWriteIndex: 0 } : undefined;
+    const hasUnits = this.unitCount > 0;
+    if (hasUnits) this.encodeUnitCulling(encoder, frameStart);
 
     // PASS 1A: Cascade 0 (Near, 38m radius) -> Left tile (uniform-only bind group 0!)
     const shadowNearPass = encoder.beginRenderPass({
       label: 'Directional Shadow Pass (Cascade 0 Near)',
+      timestampWrites: hasUnits ? undefined : frameStart,
       colorAttachments: [],
       depthStencilAttachment: {
         view: shadowView,
@@ -3184,38 +3321,7 @@ export class WebGpuRenderer {
     drawCalls += this.drawProps(scenePass, 'boulder', this.propPipelines.boulder);
     drawCalls += this.drawProps(scenePass, 'foliage', this.propPipelines.foliage);
 
-    if (this.unitBucketCount > 0) {
-      let activeSkinned: boolean | null = null;
-      scenePass.setBindGroup(0, this.frameBindGroup);
-      scenePass.setVertexBuffer(1, this.unitInstanceBuffer);
-      for (let i = 0; i < this.unitBucketCount; i++) {
-        const bucket = this.unitBuckets[i]!;
-        const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
-        if (!entry) continue;
-        const lodMesh = entry.lods[bucket.lodTier];
-        const useSkinned = Boolean(lodMesh.isSkinned && entry.skinBindGroup);
-        if (activeSkinned !== useSkinned) {
-          scenePass.setPipeline(useSkinned ? this.skinnedUnitPipeline : this.unitPipeline);
-          activeSkinned = useSkinned;
-        }
-        if (useSkinned) {
-          scenePass.setBindGroup(2, entry.skinBindGroup!);
-        }
-        scenePass.setVertexBuffer(0, lodMesh.vertexBuffer);
-        scenePass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
-        if (lodMesh.submeshes) {
-          for (const sub of lodMesh.submeshes) {
-            scenePass.setBindGroup(1, sub.bindGroup);
-            scenePass.drawIndexed(sub.indexCount, bucket.instanceCount, sub.firstIndex, 0, bucket.firstInstance);
-            drawCalls++;
-          }
-        } else {
-          scenePass.setBindGroup(1, entry.bindGroup);
-          scenePass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
-          drawCalls++;
-        }
-      }
-    }
+    drawCalls += this.drawUnits(scenePass, 'camera');
 
     if (this.overlayVertCount > 0) {
       scenePass.setPipeline(this.overlayPipeline);
@@ -3315,6 +3421,7 @@ export class WebGpuRenderer {
     // PASS 5 (its uniform zeroes AO and bloom when passes 3 and 4 are off): FXAA + AO + ACES Filmic Tonemap + Bloom Composite -> Swapchain
     const compPass = encoder.beginRenderPass({
       label: 'FXAA + ACES Composite',
+      timestampWrites: querySet ? { querySet, endOfPassWriteIndex: 1 } : undefined,
       colorAttachments: [
         {
           view: this.context.getCurrentTexture().createView(),
@@ -3333,7 +3440,9 @@ export class WebGpuRenderer {
     this.frameStats.drawCalls = drawCalls;
     this.frameStats.visibleChunks = visibleChunks;
 
+    const readback = this.encodeReadback(encoder);
     this.device.queue.submit([encoder.finish()]);
+    if (readback) void this.collectReadback(readback, hasUnits);
   }
 
   public destroy(): void {
@@ -3351,7 +3460,12 @@ export class WebGpuRenderer {
     this.propBatches.boulder.instanceBuffer?.destroy();
     this.propBatches.foliage.instanceBuffer?.destroy();
     this.vfxQuadBuffer.destroy();
-    this.unitInstanceBuffer.destroy();
+    for (const buffer of [
+      this.unitBuffer, this.visibleIndexBuffer, this.indirectArgsBuffer, this.bucketTableBuffer,
+      this.cullParamsBuffer, this.cullStatsBuffer, ...this.frameReadbacks.map((slot) => slot.buffer),
+    ]) buffer.destroy();
+    this.timestampResolveBuffer?.destroy();
+    this.timestampQuerySet?.destroy();
     this.obstacleInstanceBuffer.destroy();
     this.vfxInstanceBuffer.destroy();
     this.decalInstanceBuffer.destroy();

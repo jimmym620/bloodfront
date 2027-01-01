@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Renders the web host's real renderer headlessly on Dawn and fails on any WebGPU validation error.
-// Covers every graphics preset, live switches between them, resizes, terrain edits and props.
+// Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
+// and GPU culling of up to 10,000 units, whose counts it checks against a CPU reference.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -41,6 +42,9 @@ const { WebGpuRenderer } = await import(join(web, 'src/renderer.ts'));
 const { TacticalCamera } = await import(join(web, 'src/camera.ts'));
 const { VisualParticleSystem } = await import(join(web, 'src/particles.ts'));
 const { WasmSim } = await import(join(web, 'src/wasm.ts'));
+const { parseGlbPbrAsset } = await import(join(web, 'src/gltf_pbr.ts'));
+const { generateRiggedPresetGlb } = await import(join(web, 'src/rigging.ts'));
+const { RENDER_SCALE_MODES, DynamicScaleController } = await import(join(web, 'src/quality.ts'));
 
 const size = { width: 1280, height: 720 };
 let device: GPUDevice;
@@ -79,6 +83,8 @@ camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX,
 const particles = new VisualParticleSystem();
 
 let time = 0;
+/** Units to draw instead of the simulation's. */
+let crowd: Float32Array | null = null;
 function renderFrames(count: number): void {
   for (let i = 0; i < count; i++) {
     const dt = 1 / 30;
@@ -90,7 +96,7 @@ function renderFrames(count: number): void {
     camera.update(dt, aspect);
     renderer.syncDirtyTerrainChunks(sim);
     renderer.uploadObstacles(sim.readObstacles());
-    const units = sim.readRenderUnits();
+    const units = crowd ? { data: crowd, count: crowd.length / 20 } : sim.readRenderUnits();
     renderer.uploadUnitsAndOverlays(units.data, units.count, new Float32Array(0), 0);
     const vfx = sim.readVfx();
     // One of every kind, so that each branch of `vfx_fs` runs even in a quiet battle
@@ -189,6 +195,251 @@ renderer.setEnvironmentPropsEnabled(true);
 renderer.uploadCustomProps(new Float32Array([stats.centerX, stats.centerY, stats.centerZ, 0, 3, 3, 3, 0.5]), new Float32Array(0));
 renderFrames(2);
 await check('custom props');
+
+function assert(ok: boolean, label: string): void {
+  failed ||= !ok;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Render scale
+// ---------------------------------------------------------------------------------------------------
+for (const [width, height] of [[1280, 720], [801, 455], [1, 1]] as const) {
+  Object.assign(size, { width, height });
+  for (const quality of ['low', 'medium', 'high'] as const) {
+    renderer.setGraphicsQuality(quality);
+    for (const mode of [...RENDER_SCALE_MODES.slice(1), '100'] as const) {
+      const scale = new DynamicScaleController(mode).getScale();
+      renderer.setRenderScale(scale);
+      renderFrames(2);
+      const scene = renderer.getRenderResolution();
+      const label = `${quality} at ${mode}% of ${width}x${height}: scene ${scene.width}x${scene.height}`;
+      if (width > 1) await check(label);
+      else await device.queue.onSubmittedWorkDone();
+      const expected = [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))];
+      const sizesOk = canvas.width === width && canvas.height === height && scene.width === expected[0] && scene.height === expected[1];
+      if (!sizesOk) assert(false, `${label}: wrong sizes`);
+    }
+  }
+}
+Object.assign(size, { width: 1280, height: 720 });
+renderFrames(1);
+
+// ---------------------------------------------------------------------------------------------------
+// GPU culling
+// ---------------------------------------------------------------------------------------------------
+
+/** A skinned three-material unit with authored LODs: LOD1 keeps two of the materials, LOD2 is static. */
+async function registerMultiMaterialUnit(meshCode: number): Promise<void> {
+  const base = parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('humanoid')).buffer);
+  const withMaterials = (indexCount: number, materials: number): typeof base => {
+    const share = Math.floor(indexCount / materials / 3) * 3;
+    return {
+      ...base,
+      indices: base.indices.slice(0, share * materials),
+      submeshes: Array.from({ length: materials }, (_, i) => ({
+        firstIndex: i * share,
+        indexCount: share,
+        materialIndex: i,
+        material: { ...base.material, baseColorFactor: [i === 0 ? 0.9 : 0.1, i === 1 ? 0.9 : 0.1, i === 2 ? 0.9 : 0.1, 1] },
+      })),
+    };
+  };
+  const total = base.indices.length;
+  const lod2 = { ...withMaterials(total / 4, 1), skins: [], skinning: undefined };
+  await renderer.registerPbrAsset(meshCode, withMaterials(total, 3), { lod1: withMaterials(total / 2, 2), lod2 });
+}
+
+/** `count` units of every mesh on a grid reaching well past the edges of the view. */
+function makeCrowd(count: number, spacing: number, meshCodes: readonly number[]): Float32Array {
+  const side = Math.ceil(Math.sqrt(count));
+  const data = new Float32Array(count * 20);
+  for (let i = 0; i < count; i++) {
+    const x = stats.centerX + ((i % side) - side / 2) * spacing;
+    const z = stats.centerZ + (Math.floor(i / side) - side / 2) * spacing;
+    data.set([
+      x, stats.centerY, z, i * 0.7, 1.2, 1.4, 1.8, (i % 11) / 10, (i % 3) / 2, 0.6, 1 - (i % 5) / 4, meshCodes[i % meshCodes.length]!,
+      0.9, 0.7, 0.2, (i % 256) & ~3, i * 0.3, (i % 7) / 6, i % 4, (i % 9) / 8,
+    ], i * 20);
+  }
+  data[15] = 1; // one selection ring
+  return data;
+}
+
+async function readU32(source: GPUBuffer, bytes: number): Promise<Uint32Array> {
+  const buffer = device.createBuffer({ size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(source, 0, buffer, 0, bytes);
+  device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);
+  const out = new Uint32Array(buffer.getMappedRange().slice(0));
+  buffer.destroy();
+  return out;
+}
+
+/** Units in view by `mesh * 3 + LOD`, and how many are too close to a plane or LOD distance to call. */
+function referenceCull(data: Float32Array): { buckets: Map<number, number>; visible: number; unsure: number } {
+  const m = camera.viewProj as Float32Array;
+  const row = (r: number): number[] => [0, 1, 2, 3].map((c) => m[c * 4 + r]!);
+  const [x, y, z, w] = [row(0), row(1), row(2), row(3)] as [number[], number[], number[], number[]];
+  const combine = (a: number[], sign: number): number[] => w.map((v, i) => v + sign * a[i]!);
+  const planes = [combine(x, 1), combine(x, -1), combine(y, 1), combine(y, -1), z, combine(z, -1)].map((p) => {
+    const length = Math.hypot(p[0]!, p[1]!, p[2]!);
+    return p.map((v) => v / length);
+  });
+  const { lod0Dist, lod1Dist } = renderer.getGraphicsProfile();
+  const buckets = new Map<number, number>();
+  let visible = 0;
+  let unsure = 0;
+  for (let at = 0; at < data.length; at += 20) {
+    const [ux, uy, uz, , sx, sy, sz] = data.subarray(at, at + 7) as unknown as number[];
+    const radius = Math.max(sx!, sy!, sz!) * 1.45 + 2.5;
+    const margin = Math.min(...planes.map((p) => p[0]! * ux! + p[1]! * (uy! + sy! * 0.5) + p[2]! * uz! + p[3]! + radius));
+    const dist = Math.hypot(ux! - camera.eye[0]!, uy! - camera.eye[1]!, uz! - camera.eye[2]!);
+    if (Math.min(Math.abs(margin), Math.abs(dist - lod0Dist), Math.abs(dist - lod1Dist)) < 0.01) unsure++;
+    if (margin < 0) continue;
+    visible++;
+    const key = data[at + 11]! * 3 + (dist > lod1Dist ? 2 : dist > lod0Dist ? 1 : 0);
+    buckets.set(key, (buckets.get(key) ?? 0) + 1);
+  }
+  return { buckets, visible, unsure };
+}
+
+/** Compares the counters and every indirect draw of the last frame with the CPU reference. */
+async function checkCulling(label: string, data: Float32Array): Promise<void> {
+  const inner = renderer as unknown as {
+    indirectArgsBuffer: GPUBuffer;
+    cullStatsBuffer: GPUBuffer;
+    unitPlan: { drawCount: number; buckets: Record<'camera' | 'near' | 'far', Array<{ meshCode: number; tier: number; firstDraw: number; drawCount: number }>> };
+  };
+  // A burst of frames fills the readback ring, which then skips the last ones: draw one more on its own
+  await new Promise((done) => setTimeout(done, 20));
+  renderFrames(1);
+  const total = data.length / 20;
+  const expected = referenceCull(data);
+  const args = await readU32(inner.indirectArgsBuffer, inner.unitPlan.drawCount * 20);
+  const [visible, culled] = await readU32(inner.cullStatsBuffer, 8);
+  const instances = (b: { firstDraw: number; drawCount: number }): number[] =>
+    Array.from({ length: b.drawCount }, (_, i) => args[(b.firstDraw + i) * 5 + 1]!);
+
+  let wrong = 0;
+  let drawn = 0;
+  for (const bucket of inner.unitPlan.buckets.camera) {
+    const counts = instances(bucket);
+    drawn += counts[0]!;
+    wrong += Math.abs(counts[0]! - (expected.buckets.get(bucket.meshCode * 3 + bucket.tier) ?? 0));
+    if (new Set(counts).size !== 1) wrong += total; // materials of one LOD must draw the same units
+  }
+  const casters = (['near', 'far'] as const).map((v) => inner.unitPlan.buckets[v].reduce((n, b) => n + instances(b)[0]!, 0));
+  // The HUD's counters arrive on their own a few frames later
+  await new Promise((done) => setTimeout(done, 20));
+  const hud = renderer.getFrameStats();
+  assert(visible! + culled! === total && drawn === visible, `${label}: ${visible} visible + ${culled} culled = ${total}`);
+  assert(wrong <= expected.unsure * 2, `${label}: LOD buckets match the CPU reference (off by ${wrong}, ${expected.unsure} borderline)`);
+  assert(hud.visibleUnits === visible && hud.culledUnits === culled, `${label}: readback ring delivers the same counts`);
+  assert(casters.every((n) => n > 0 && n <= total), `${label}: ${casters[0]} near and ${casters[1]} far shadow casters`);
+}
+
+await registerMultiMaterialUnit(20);
+const meshCodes = [0, 1, 2, 3, 4, 20];
+for (const quality of ['low', 'medium', 'high'] as const) {
+  renderer.setGraphicsQuality(quality);
+  for (const [count, spacing] of [[1000, 4], [10000, 2.4]] as const) {
+    crowd = makeCrowd(count, spacing, meshCodes);
+    renderFrames(3);
+    await check(`${count} units, ${quality}`);
+    await checkCulling(`${count} units, ${quality}`, crowd);
+  }
+}
+
+// A close-up, where the skinned LOD0 with all three materials fills the view
+crowd = makeCrowd(400, 3, [20]);
+camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 18);
+renderFrames(40);
+await check('multi-material close-up');
+await checkCulling('multi-material close-up', crowd);
+
+crowd = new Float32Array(0);
+renderFrames(3);
+await check('no units');
+await new Promise((done) => setTimeout(done, 20));
+const none = renderer.getFrameStats();
+assert(none.visibleUnits === 0 && none.culledUnits === 0, 'no units: counters read zero');
+crowd = makeCrowd(1, 1, [20]);
+renderFrames(2);
+await check('a single unit after none');
+
+// ---------------------------------------------------------------------------------------------------
+// Backend facts behind the design: what `firstInstance` of an indirect draw does
+// ---------------------------------------------------------------------------------------------------
+async function probeFirstInstance(features: GPUFeatureName[]): Promise<number[]> {
+  const adapter = (await navigator.gpu.requestAdapter())!;
+  const probe = await adapter.requestDevice({ requiredFeatures: features });
+  const code = `
+    struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) id: u32 }
+    @vertex fn vs(@builtin(instance_index) i: u32) -> Out {
+      return Out(vec4<f32>((f32(i) + 0.5) / 4.0 - 1.0, 0.0, 0.0, 1.0), i);
+    }
+    @fragment fn fs(in: Out) -> @location(0) vec4<u32> { return vec4<u32>(in.id + 1u); }`;
+  const module = probe.createShaderModule({ code });
+  const pipeline = probe.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs' },
+    fragment: { module, entryPoint: 'fs', targets: [{ format: 'r8uint' }] },
+    primitive: { topology: 'point-list' },
+  });
+  const upload = (values: number[], usage: number): GPUBuffer => {
+    const buffer = probe.createBuffer({ size: values.length * 4, usage: usage | GPUBufferUsage.COPY_DST });
+    probe.queue.writeBuffer(buffer, 0, new Uint32Array(values));
+    return buffer;
+  };
+  const texture = probe.createTexture({ size: [8, 1], format: 'r8uint', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  const out = probe.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = probe.createCommandEncoder();
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{ view: texture.createView(), loadOp: 'clear', storeOp: 'store' }],
+  });
+  pass.setPipeline(pipeline);
+  pass.setIndexBuffer(upload([0], GPUBufferUsage.INDEX), 'uint32');
+  pass.drawIndexedIndirect(upload([1, 3, 0, 0, 4], GPUBufferUsage.INDIRECT), 0);
+  pass.end();
+  encoder.copyTextureToBuffer({ texture }, { buffer: out, bytesPerRow: 256 }, [8, 1]);
+  probe.queue.submit([encoder.finish()]);
+  await out.mapAsync(GPUMapMode.READ);
+  const pixels = Array.from(new Uint8Array(out.getMappedRange(), 0, 8));
+  probe.destroy();
+  return pixels;
+}
+const withFeature = await probeFirstInstance(['indirect-first-instance']);
+assert(withFeature.join() === '0,0,0,0,5,6,7,0', `firstInstance 4 with its feature: instance_index starts at 4 (${withFeature})`);
+// Without the feature the draw is skipped, which is why the renderer binds bucket slices by offset
+const withoutFeature = await probeFirstInstance([]);
+assert(withoutFeature.every((v) => v === 0), `firstInstance 4 without its feature: nothing is drawn (${withoutFeature})`);
+
+// ---------------------------------------------------------------------------------------------------
+// Cost per frame, high preset
+// ---------------------------------------------------------------------------------------------------
+const median = (values: number[]): number => values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
+camera.update(1, renderer.resize().aspect);
+for (const count of [1000, 10000]) {
+  crowd = makeCrowd(count, 2.4, meshCodes);
+  const cpu: number[] = [];
+  const frame: number[] = [];
+  for (let i = 0; i < 90; i++) {
+    const start = performance.now();
+    renderer.uploadUnitsAndOverlays(crowd, count, new Float32Array(0), 0);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    const encoded = performance.now();
+    await device.queue.onSubmittedWorkDone();
+    if (i < 30) continue; // let the JIT and the GPU clock settle
+    cpu.push(encoded - start);
+    frame.push(performance.now() - start);
+  }
+  const gpu = renderer.getGpuFrameMs();
+  console.log(`     ${count} units: CPU ${median(cpu).toFixed(2)} ms, frame ${median(frame).toFixed(2)} ms, GPU timer ${gpu === null ? 'n/a' : `${gpu.toFixed(2)} ms`}`);
+}
+assert(errors.length === 0, `no late validation errors${errors.length ? `: ${errors.join('\n')}` : ''}`);
 
 renderer.destroy();
 console.log(failed ? 'webgpu smoke FAILED' : 'webgpu smoke ok: no validation errors');

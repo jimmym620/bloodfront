@@ -7,7 +7,7 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 ## Vision
 
 - **General-purpose RTS & 4X foundation**: Deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, shared flow-fields, spatial hash grid, Fog of War, directional armor, independent turrets, squads, arbitrary resources/buildings/production queues/capture points/tech trees, built-in skirmish AI, binary save/load snapshots) plus optional Space/Orbital and 4X Grand-Strategy layers (diplomacy, treaties, empire tech, upkeep, strategic AI).
-- **WebGPU PBR + Deterministic Diagnostic Native AOVs**: Canonical WGSL PBR shaders (`tactical.wgsl` + `postfx.wgsl`) power the 144 FPS browser WebGPU runtime (`hosts/web`) with 2-cascade Poisson soft shadows, procedural sky IBL, half-res GTAO, depth-tested soft particles, armored structures with scattered rocks and foliage, atmospheric skybox, HDR bloom + ACES tonemapping, visual particles, multi-material glTF 2.0 PBR assets with per-unit idle/walk/fire/die animation, and live LOW/MED/HIGH graphics presets (F3 panel), alongside a pure-Blood deterministic software 4-AOV rasterizer (`hosts/native`) for driver-independent pixel-exact agent QA.
+- **WebGPU PBR + Deterministic Diagnostic Native AOVs**: Canonical WGSL PBR shaders (`tactical.wgsl` + `postfx.wgsl`) power the 144 FPS browser WebGPU runtime (`hosts/web`) with 2-cascade Poisson soft shadows, procedural sky IBL, half-res GTAO, depth-tested soft particles, armored structures with scattered rocks and foliage, atmospheric skybox, HDR bloom + ACES tonemapping, visual particles, multi-material glTF 2.0 PBR assets with per-unit idle/walk/fire/die animation, GPU-driven unit culling and LOD selection (`cull_compute.wgsl` + indirect draws over 48-byte units), dynamic render scaling, and live LOW/MED/HIGH graphics presets (F3 panel), alongside a pure-Blood deterministic software 4-AOV rasterizer (`hosts/native`) for driver-independent pixel-exact agent QA.
 - **Agent-native & provider-agnostic**: Pure fixed-tick simulation with zero hidden scene YAML/GUIDs, 200-seed balance sweeps, `std.Tape` property tests, `--set key=value` live tuning, deterministic `albedo`/`id`/`depth`/`los` captures, exact pixel picking, a self-describing JSON catalog, and `engine-mcp` (`tools/mcp`).
 - **Pure engine repo**: `bloodfront` contains only reusable engine subsystems, host adapters, agent tooling, and minimal verification fixtures (`examples/`). Actual games live in standalone repositories scaffolded with `./bloodfront new`.
 
@@ -32,6 +32,12 @@ blood check && blood lint && blood test
 ./scripts/build-wasm.sh examples/skirmish_demo
 (cd hosts/web && bun install && bun run dev)
 ```
+
+### Render scale
+
+The F3 panel's `SCALE` row sets the resolution of the 3D scene, not of the HUD. `AUTO`, the default, starts at 100% and steps between 50% and 100% to keep the GPU under about 10 ms a frame; `100%`, `75%` and `50%` are fixed. The choice is saved. `?scale=auto|100|75|50` overrides it for one page load. Benchmark reports record the mode and the scale in use when the run ended; compare runs made at a fixed scale.
+
+`scripts/webgpu-smoke.ts` renders the web host headlessly on Dawn and checks culling, presets and scaling; its header explains how to run it.
 
 Create a standalone external game repo:
 

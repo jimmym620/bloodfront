@@ -17,10 +17,19 @@ import {
   formatMachine,
   formatResolution,
   formatSimMode,
+  formatSystemScale,
 } from './benchmark';
 import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
-import { GRAPHICS_QUALITIES, GRAPHICS_QUALITY_LABELS, type GraphicsQuality } from './quality';
+import {
+  GRAPHICS_QUALITIES,
+  GRAPHICS_QUALITY_LABELS,
+  type GraphicsQuality,
+  RENDER_SCALE_LABELS,
+  RENDER_SCALE_MODES,
+  type RenderScaleMode,
+  formatRenderScale,
+} from './quality';
 import { type FrameRenderStats } from './renderer';
 import { type SimThreadMode } from './sim_client';
 import {
@@ -53,6 +62,7 @@ export interface HudCallbacks {
   onSpawnStressUnits?: (countPerSide: number) => void;
   onRunBenchmark?: () => void;
   onSetGraphicsQuality?: (quality: GraphicsQuality) => void;
+  onSetRenderScale?: (mode: RenderScaleMode) => void;
 }
 
 export interface ProfilerSnapshot {
@@ -69,7 +79,50 @@ export interface ProfilerSnapshot {
   /** True uncapped render throughput (`1000 / max(renderMs, gpuMs)`), independent of display VSync. */
   uncappedFps?: number;
   renderStats: FrameRenderStats;
+  /** Resolution the 3D scene is drawn at. */
+  renderScale: { mode: RenderScaleMode; scale: number; width: number; height: number };
   lockstep: LockstepStats | null;
+}
+
+/** Radio-like row of labelled buttons in the profiler, one of them active. */
+class SegmentedRow<T extends string> {
+  public readonly el = document.createElement('div');
+  private readonly buttons = new Map<T, HTMLButtonElement>();
+
+  constructor(
+    label: string,
+    ariaLabel: string,
+    idPrefix: string,
+    labels: ReadonlyArray<readonly [T, string]>,
+    onPick: (value: T) => void,
+  ) {
+    this.el.className = 'prof-seg-row';
+    this.el.setAttribute('role', 'group');
+    this.el.setAttribute('aria-label', ariaLabel);
+    const labelEl = document.createElement('span');
+    labelEl.textContent = label;
+    this.el.append(labelEl);
+    for (const [value, text] of labels) {
+      const btn = document.createElement('button');
+      btn.id = `${idPrefix}-${value}`;
+      btn.type = 'button';
+      btn.className = 'ctrl-btn prof-stress-btn';
+      btn.textContent = text;
+      btn.addEventListener('click', () => {
+        btn.blur(); // keep SPACE (pause) from pressing it again
+        onPick(value);
+      });
+      this.buttons.set(value, btn);
+      this.el.append(btn);
+    }
+  }
+
+  public setActive(active: T): void {
+    for (const [value, btn] of this.buttons) {
+      btn.classList.toggle('active', value === active);
+      btn.setAttribute('aria-pressed', String(value === active));
+    }
+  }
 }
 
 /** Total units added by each profiler stress button, split evenly between both sides. */
@@ -274,7 +327,8 @@ export class TacticalHud {
   private readonly rtsPanelEl: HTMLElement;
   private readonly profilerPanelEl: HTMLElement;
   private readonly profilerBodyEl: HTMLElement;
-  private readonly gfxButtons = new Map<GraphicsQuality, HTMLButtonElement>();
+  private readonly gfxRow: SegmentedRow<GraphicsQuality>;
+  private readonly scaleRow: SegmentedRow<RenderScaleMode>;
   private readonly selectionCardEl: HTMLElement;
   private readonly abilityBarEl: HTMLElement;
   private readonly orbitalStatusEl: HTMLElement;
@@ -334,7 +388,17 @@ export class TacticalHud {
     benchBtn.className = 'ctrl-btn ctrl-btn-primary prof-stress-btn';
     benchBtn.textContent = 'RUN BENCHMARK';
     benchBtn.addEventListener('click', () => this.callbacks.onRunBenchmark?.());
-    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, this.buildGraphicsRow(), stressRow, benchBtn);
+    this.gfxRow = new SegmentedRow(
+      'GFX:', 'Graphics quality', 'btn-gfx',
+      GRAPHICS_QUALITIES.map((q) => [q, GRAPHICS_QUALITY_LABELS[q]] as const),
+      (quality) => this.callbacks.onSetGraphicsQuality?.(quality),
+    );
+    this.scaleRow = new SegmentedRow(
+      'SCALE:', 'Render scale', 'btn-scale',
+      RENDER_SCALE_MODES.map((m) => [m, RENDER_SCALE_LABELS[m]] as const),
+      (mode) => this.callbacks.onSetRenderScale?.(mode),
+    );
+    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, this.gfxRow.el, this.scaleRow.el, stressRow, benchBtn);
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -348,36 +412,14 @@ export class TacticalHud {
     this.bindMinimapEvents();
   }
 
-  private buildGraphicsRow(): HTMLElement {
-    const row = document.createElement('div');
-    row.className = 'prof-gfx-row';
-    row.setAttribute('role', 'group');
-    row.setAttribute('aria-label', 'Graphics quality');
-    const label = document.createElement('span');
-    label.textContent = 'GFX:';
-    row.append(label);
-    for (const quality of GRAPHICS_QUALITIES) {
-      const btn = document.createElement('button');
-      btn.id = `btn-gfx-${quality}`;
-      btn.type = 'button';
-      btn.className = 'ctrl-btn prof-stress-btn';
-      btn.textContent = GRAPHICS_QUALITY_LABELS[quality];
-      btn.addEventListener('click', () => {
-        btn.blur(); // keep SPACE (pause) from pressing it again
-        this.callbacks.onSetGraphicsQuality?.(quality);
-      });
-      this.gfxButtons.set(quality, btn);
-      row.append(btn);
-    }
-    return row;
-  }
-
   /** Marks the graphics preset in use. */
   public setGraphicsQuality(quality: GraphicsQuality): void {
-    for (const [value, btn] of this.gfxButtons) {
-      btn.classList.toggle('active', value === quality);
-      btn.setAttribute('aria-pressed', String(value === quality));
-    }
+    this.gfxRow.setActive(quality);
+  }
+
+  /** Marks the render scale mode in use. */
+  public setRenderScaleMode(mode: RenderScaleMode): void {
+    this.scaleRow.setActive(mode);
   }
 
   public bindKeybindEditor(inputMap: InputActionMap): void {
@@ -632,6 +674,7 @@ export class TacticalHud {
 
   public renderProfiler(prof: ProfilerSnapshot): void {
     const s = prof.renderStats;
+    const scale = prof.renderScale;
     const totalUnits = s.visibleUnits + s.culledUnits;
     const net = prof.lockstep;
     let netText = 'OFFLINE (LOCAL)';
@@ -665,6 +708,7 @@ export class TacticalHud {
         <div class="prof-row prof-row-wide"><dt>${thread.toUpperCase()} SIM</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
         <div class="prof-row prof-row-wide"><dt>MAIN RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
         <div class="prof-row prof-row-wide"><dt>GPU FRAME</dt><dd>${gpuMs.toFixed(2)} ms/frame</dd></div>
+        <div class="prof-row prof-row-wide"><dt>RENDER SCALE</dt><dd>${formatRenderScale(scale.mode, scale.scale)} (${scale.width}×${scale.height})</dd></div>
         <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
         <div class="prof-row"><dt>CHUNKS</dt><dd>${s.visibleChunks}</dd></div>
         <div class="prof-row"><dt>UNITS</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>
@@ -1361,6 +1405,7 @@ export class BenchmarkModal {
       ['SIM MODE', formatSimMode(system)],
       ['RESOLUTION', formatResolution(system)],
       ['GRAPHICS', formatGraphics(system)],
+      ['RENDER SCALE', formatSystemScale(system)],
     ];
     this.systemEl.replaceChildren(
       ...entries.map(([name, value]) => {
@@ -1417,6 +1462,12 @@ export class BenchmarkModal {
         const warning = document.createElement('p');
         warning.className = 'bench-note';
         warning.textContent = 'The two runs used different resolutions, so FPS and GPU times are not directly comparable.';
+        this.resultsEl.append(warning);
+      }
+      if (!cmp.sameRenderScale) {
+        const warning = document.createElement('p');
+        warning.className = 'bench-note';
+        warning.textContent = 'The two runs used different render scales, so FPS and GPU times are not directly comparable.';
         this.resultsEl.append(warning);
       }
       const rows = cmp.stages.flatMap((stage) => {
