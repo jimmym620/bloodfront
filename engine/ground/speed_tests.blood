@@ -76,3 +76,72 @@ test "the ground is blended exactly as std.f32.lerp would" (seed: u64) {
         assert t.height_at(x, z).to_bits() == std.f32.lerp(near, far, z).to_bits()
     }
 }
+
+priv const AROUND: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+
+priv fn around(t: Terrain, cell: u64, n: u64) -> Option<u64> {
+    let x = (cell % t.width).to_i64() + AROUND[n].0
+    let z = (cell / t.width).to_i64() + AROUND[n].1
+    if x < 0 || z < 0 || x >= t.width.to_i64() || z >= t.depth.to_i64() { return .None }
+    .Some(z.to_u64() * t.width + x.to_u64())
+}
+
+/// The textbook Dijkstra, with a binary heap.
+priv fn plain_costs(t: Terrain, goal: u64) -> Vec<u32> {
+    let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
+    // The heap pops its largest key, so keys hold the inverted cost above the cell index.
+    let open: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    if t.cost[goal] != 0 {
+        cost[goal] = 0
+        open.push((UNREACHABLE.to_u64() << 32) | goal)
+    }
+    while open.pop() is .Some(key) {
+        let cell = key & 0xffff_ffff
+        let here = UNREACHABLE - (key >> 32).to_u32()
+        if here != cost[cell] { continue }
+        for n in 0u64..8 {
+            if around(t, cell, n) is .Some(from) {
+                if t.step_cost(from, cell) is .Some(step) {
+                    let total = here + step
+                    if total < cost[from] {
+                        cost[from] = total
+                        open.push(((UNREACHABLE - total).to_u64() << 32) | from)
+                    }
+                }
+            }
+        }
+    }
+    cost
+}
+
+test "flow fields hold the costs a binary heap finds, and walk the same way" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    for round in 0..40u64 {
+        let t = rough(mut rng)
+        t.max_climb = 3.0
+        // Closed, cheap and very dear cells, and on some rounds only ones.
+        for i in 0..t.cost.len() {
+            if round % 4 != 0 && rng.next_u64() % 3 == 0 { t.cost[i] = (rng.next_u64() % 256).to_u8() }
+        }
+        let goal = rng.next_u64() % t.cost.len()
+        let field = FlowField.build(t, t.cell_center(goal))
+        let plain = plain_costs(t, goal)
+        assert field.cost.len() == plain.len()
+        for cell in 0..plain.len() {
+            assert field.cost[cell] == plain[cell]
+            let best: Option<u64> = .None
+            let best_cost = plain[cell]
+            if plain[cell] != UNREACHABLE && cell != goal {
+                for n in 0u64..8 {
+                    if around(t, cell, n) is .Some(to) {
+                        if plain[to] < best_cost && t.step_cost(cell, to).is_some() {
+                            best = .Some(to)
+                            best_cost = plain[to]
+                        }
+                    }
+                }
+            }
+            assert (field.next_cell(t, cell) ?? t.cost.len()) == (best ?? t.cost.len())
+        }
+    }
+}

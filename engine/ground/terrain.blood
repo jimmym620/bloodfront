@@ -310,13 +310,19 @@ priv fn Terrain.too_steep(t: Terrain, a: u64, b: u64) -> bool {
 /// when the step is closed: `to` is shut, the climb is too steep, or a diagonal would cut
 /// the corner of a closed cell.
 pub fn Terrain.step_cost(t: Terrain, from: u64, to: u64) -> Option<u32> {
-    if t.cost[to] == 0 || t.too_steep(from, to) { return .None }
     let fx = from % t.width
     let tx = to % t.width
     let diagonal = fx != tx && from / t.width != to / t.width
+    let side_a = if diagonal { (from / t.width) * t.width + tx } else { from }
+    let side_b = if diagonal { (to / t.width) * t.width + fx } else { from }
+    t.step_over(from, to, diagonal, side_a, side_b)
+}
+
+/// `step_cost` for a caller that already knows how the cells lie: a diagonal step passes
+/// between `side_a` (the row of `from`) and `side_b` (the row of `to`).
+@inline(always) fn Terrain.step_over(t: Terrain, from: u64, to: u64, diagonal: bool, side_a: u64, side_b: u64) -> Option<u32> {
+    if t.cost[to] == 0 || t.too_steep(from, to) { return .None }
     if diagonal {
-        let side_a = (from / t.width) * t.width + tx
-        let side_b = (to / t.width) * t.width + fx
         if t.cost[side_a] == 0 || t.cost[side_b] == 0 || t.too_steep(from, side_a) || t.too_steep(from, side_b) {
             return .None
         }
