@@ -19,6 +19,8 @@ import {
 } from './net';
 import {
   MAX_DECALS,
+  GPU_MAX_PARTICLES,
+  MAX_EVENT_SPAWNS_PER_FRAME,
   MAX_PARTICLES,
   VFX_DROP_TRAIL,
   VFX_KIND_DECAL,
@@ -26,7 +28,7 @@ import {
   VisualParticleSystem,
 } from './particles';
 import { type FrameRequest, SimClient, type SimWorkerLike, planSteps } from './sim_client';
-import { type FramePacket, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
+import { FrameBufferPool, type FramePacket, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import {
   type HudSnapshot,
   RENDER_UNIT_STRIDE_FLOATS,
@@ -296,7 +298,8 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     expect(ps.getCounts().decals).toBeGreaterThan(0);
 
     const merged = ps.mergeWithSimVfx(beamVfx, 1);
-    expect(merged.count).toBe(1 + ps.getCounts().particles + ps.getCounts().decals);
+    // Particles are drawn from the GPU ring, so only sim VFX and decals are merged.
+    expect(merged.count).toBe(1 + ps.getCounts().decals);
     // First entry preserves sim VFX (kind 6), last entry is decal (kind 7)
     expect(merged.data[11]).toBe(VFX_SKY_BEAM);
     expect(merged.data[(merged.count - 1) * VFX_STRIDE_FLOATS + 11]).toBe(VFX_KIND_DECAL);
@@ -315,6 +318,54 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     expect(ps.getCounts().particles).toBe(MAX_PARTICLES);
     ps.reactToSimVfx(new Float32Array(0), 0, 0.5);
     expect(ps.getCounts().particles).toBe(0);
+  });
+
+  test('stages only newly spawned particles for the GPU, wrapping around the ring', () => {
+    const ps = new VisualParticleSystem();
+    const tracer = (life: number): void => ps.spawnTracer(1, 2, 3, 4, 5, 6, 1, 0.5, 0, 0.1, life);
+
+    for (let i = 0; i < 10; i++) tracer(1);
+    let frame = ps.takeGpuFrame();
+    expect([frame.spawnStart, frame.spawnCount, frame.slotCount, frame.liveCount]).toEqual([0, 10, 10, 10]);
+    expect(Array.from(frame.data.subarray(0, 8))).toEqual([1, 2, 3, 0, 4, 5, 6, 1]);
+    expect(new Uint32Array(frame.data.buffer)[12]).toBe(0xff0080ff); // little-endian rgba8
+
+    // Nothing new: no upload, but the GPU still gets the time step.
+    ps.reactToSimVfx(new Float32Array(0), 0, 0.25);
+    frame = ps.takeGpuFrame();
+    expect([frame.spawnCount, frame.liveCount, frame.dt]).toEqual([0, 10, 0.25]);
+    expect(ps.takeGpuFrame().dt).toBe(0);
+
+    // Fill up to 4 slots short of the end, then spawn across the wrap.
+    for (let i = 10; i < GPU_MAX_PARTICLES - 4; i++) tracer(1);
+    ps.takeGpuFrame();
+    for (let i = 0; i < 9; i++) tracer(2);
+    frame = ps.takeGpuFrame();
+    expect([frame.spawnStart, frame.spawnCount]).toEqual([GPU_MAX_PARTICLES - 4, 9]);
+    expect([frame.slotCount, frame.liveCount]).toEqual([GPU_MAX_PARTICLES, GPU_MAX_PARTICLES]);
+
+    // The short-lived particles expire first; replaced ones were not counted twice.
+    ps.reactToSimVfx(new Float32Array(0), 0, 1.1);
+    expect(ps.getCounts().particles).toBe(9);
+    ps.reactToSimVfx(new Float32Array(0), 0, 1.0);
+    expect(ps.takeGpuFrame().slotCount).toBe(0);
+  });
+
+  test('bounds the particles one frame of heavy combat can spawn', () => {
+    const ps = new VisualParticleSystem();
+    const count = 4000;
+    const vfx = new Float32Array(count * VFX_STRIDE_FLOATS);
+    for (let i = 0; i < count; i++) {
+      const o = i * VFX_STRIDE_FLOATS;
+      vfx[o + 3] = 1;
+      vfx[o + 9] = 0.95;
+      vfx[o + 10] = 3;
+      vfx[o + 11] = 2; // VFX_EXPLOSION
+    }
+    ps.reactToSimVfx(vfx, count, 0.016);
+    const { spawnCount } = ps.takeGpuFrame();
+    expect(spawnCount).toBeGreaterThanOrEqual(MAX_EVENT_SPAWNS_PER_FRAME);
+    expect(spawnCount).toBeLessThan(MAX_EVENT_SPAWNS_PER_FRAME + 64); // at most one burst over
   });
 });
 
@@ -948,8 +999,8 @@ function makeLoopbackWorker(loadSim: (url: string) => Promise<WasmSim>): SimWork
     onmessage: null,
     onerror: null,
     terminate: () => {},
-    postMessage: (msg: unknown) => {
-      const data = structuredClone(msg) as WorkerRequest;
+    postMessage: (msg: unknown, transfer?: Transferable[] | StructuredSerializeOptions) => {
+      const data = structuredClone(msg, Array.isArray(transfer) ? { transfer } : transfer) as WorkerRequest;
       worker.sent.push(data);
       setTimeout(() => scope.onmessage?.({ data } as MessageEvent<WorkerRequest>), 0);
     },
@@ -1002,6 +1053,71 @@ describe('10. SimClient: frame packets, backpressure & main-thread fallback', ()
     expect([first.units[0], second.units[0]]).toEqual([1, 2]);
     expect(second.losBytes?.length).toBe(16);
     expect(client.latestFrame).toBe(second);
+  });
+
+  test('recycles packet buffers through the worker instead of allocating every tick', async () => {
+    const sim = makeFakeSim();
+    const worker = makeLoopbackWorker(async () => sim);
+    const client = await SimClient.load('sim.wasm', { useWorker: true, createWorker: () => worker });
+    const step = async (): Promise<FramePacket> => {
+      const arrived = nextFrame(client);
+      client.requestTick({ ...STEP_REQUEST, wantVision: client.tick === 0 });
+      return arrived;
+    };
+
+    const first = await step();
+    const firstBuffer = first.units.buffer;
+    const vision = first.visionBytes!;
+    await step();
+    expect(firstBuffer.byteLength).toBeGreaterThan(0); // still on loan until the next request
+    for (let i = 0; i < 20; i++) {
+      const frame = await step();
+      expect(frame.units[0]).toBe(frame.tick);
+      expect(frame.units.length).toBe(2 * RENDER_UNIT_STRIDE_FLOATS);
+    }
+    expect(firstBuffer.byteLength).toBe(0); // transferred back
+    expect(vision.length).toBe(16); // no newer vision arrived, so the minimap may still read it
+
+    const ticks = worker.sent.filter((m) => m.type === 'tick');
+    for (const msg of ticks.slice(2)) {
+      expect(msg.recycled.map((e) => e.stream)).toEqual(['units', 'orderLines', 'audioCues']);
+    }
+  });
+
+  test('reuses buffers in main-thread mode without touching the packet being drawn', async () => {
+    const client = await SimClient.load('sim.wasm', { useWorker: false, loadSim: async () => makeFakeSim() });
+    const seen = new Set<ArrayBufferLike>();
+    for (let i = 1; i <= 20; i++) {
+      const before = client.latestFrame;
+      client.requestTick(STEP_REQUEST);
+      expect(client.latestFrame.units.buffer).not.toBe(before.units.buffer);
+      expect([before.units[0], client.latestFrame.units[0]]).toEqual([i - 1, i]);
+      seen.add(client.latestFrame.units.buffer);
+    }
+    expect(seen.size).toBe(2);
+  });
+
+  test('pools a bounded number of buffers per stream and grows only when outgrown', () => {
+    const pool = new FrameBufferPool();
+    const a = pool.copyF32('units', new Float32Array(100));
+    expect(a.buffer.byteLength).toBe(400);
+    pool.give({ stream: 'units', buffer: a.buffer as ArrayBuffer });
+
+    const smaller = pool.copyF32('units', new Float32Array(60).fill(7));
+    expect(smaller.buffer).toBe(a.buffer);
+    expect([smaller.length, smaller[59]]).toEqual([60, 7]);
+    pool.give({ stream: 'units', buffer: smaller.buffer as ArrayBuffer });
+
+    const grown = pool.copyF32('units', new Float32Array(120));
+    expect([grown.length, grown.buffer.byteLength]).toEqual([120, 720]);
+    pool.give({ stream: 'units', buffer: grown.buffer as ArrayBuffer });
+    expect(pool.copyF32('units', new Float32Array(150)).buffer).toBe(grown.buffer);
+    expect(pool.allocations).toBe(2);
+
+    for (let i = 0; i < 10; i++) pool.give({ stream: 'vfx', buffer: new ArrayBuffer(8) });
+    expect(pool.pooled('vfx')).toBe(3);
+    expect(pool.copyF32('vfx', new Float32Array(0)).buffer.byteLength).toBe(0);
+    expect(pool.pooled('vfx')).toBe(3);
   });
 
   test('collects each packet buffer once and never an empty one', () => {

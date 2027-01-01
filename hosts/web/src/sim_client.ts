@@ -4,13 +4,18 @@
 // the same `SimHost` runs in-process. Either way:
 //   - `requestTick` allows one tick in flight, so a slow battle never stalls or queues up frames.
 //   - Completed packets are cached here for synchronous, zero-await reads in the render loop.
+//   - A superseded packet's buffers ride back with the next tick request and are filled again, so a
+//     steady battle allocates no packet buffers.
 //   - Everything in `SIM_API` is an async method (`await sim.pickUnit(...)`). Calls and ticks are
 //     executed in the order they were issued.
 
 import {
   type BootPacket,
   type ChunkPacket,
+  FRAME_STREAMS,
   type FramePacket,
+  type FrameStream,
+  type RecycledBuffer,
   SIM_API,
   type SimApi,
   SimHost,
@@ -117,6 +122,10 @@ export class SimClient {
   private readonly pending: Map<number, PendingReply>;
   private readonly chunkCount: number;
   private readonly freshChunks = new Map<number, ChunkPacket>();
+  /** Buffers of superseded packets, waiting for the next tick request to carry them back. */
+  private recycled: RecycledBuffer[] = [];
+  /** Kept out of `recycled` until replaced: the minimap redraws fog from the last vision bytes. */
+  private visionBytes: Uint8Array | null;
   private terrainVersion: bigint;
   private obstacleCount: number;
   private nextId = 1;
@@ -154,6 +163,7 @@ export class SimClient {
 
     const first = boot.initialFrame;
     this.latestFrame = first;
+    this.visionBytes = first.visionBytes;
     this.heights = boot.initialHeights;
     this.obstacles = boot.obstacles;
     this.stateHash = first.stateHash;
@@ -248,7 +258,11 @@ export class SimClient {
       obstacleCountKnown: this.obstacleCount,
     };
 
+    const recycled = this.recycled;
+    this.recycled = [];
+
     if (this.host) {
+      for (const entry of recycled) this.host.buffers.give(entry);
       let frame: FramePacket;
       try {
         frame = this.host.tick(req);
@@ -258,7 +272,10 @@ export class SimClient {
       }
       this.finishTick(frame);
     } else {
-      this.post((id) => ({ type: 'tick', id, req })).then(
+      this.post(
+        (id) => ({ type: 'tick', id, req, recycled }),
+        recycled.map((entry) => entry.buffer),
+      ).then(
         (frame) => this.finishTick(frame as FramePacket),
         (err: Error) => this.fail(err.message),
       );
@@ -337,12 +354,12 @@ export class SimClient {
     }
   }
 
-  private post(build: (id: number) => WorkerRequest): Promise<unknown> {
+  private post(build: (id: number) => WorkerRequest, transfer: Transferable[] = []): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
-        this.worker!.postMessage(build(id));
+        this.worker!.postMessage(build(id), transfer);
       } catch (err) {
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -364,6 +381,13 @@ export class SimClient {
   }
 
   private ingest(frame: FramePacket): void {
+    for (const stream of FRAME_STREAMS) {
+      if (stream !== 'visionBytes') this.recycle(stream, this.latestFrame[stream]);
+    }
+    if (frame.visionBytes) {
+      this.recycle('visionBytes', this.visionBytes);
+      this.visionBytes = frame.visionBytes;
+    }
     this.latestFrame = frame;
     this.terrainVersion = frame.terrainVersion;
     this.obstacleCount = frame.obstacleCount;
@@ -372,6 +396,10 @@ export class SimClient {
     if (frame.heights) this.heights = frame.heights;
     if (frame.obstacles) this.obstacles = frame.obstacles;
     for (const chunk of frame.chunks ?? []) this.freshChunks.set(chunk.info.index, chunk);
+  }
+
+  private recycle(stream: FrameStream, view: Float32Array | Uint8Array | null): void {
+    if (view && view.byteLength > 0) this.recycled.push({ stream, buffer: view.buffer as ArrayBuffer });
   }
 
   private fail(message: string): void {

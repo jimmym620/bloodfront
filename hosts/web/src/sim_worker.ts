@@ -29,7 +29,13 @@ export interface ChunkPacket {
   vertices: Float32Array;
 }
 
-/** Everything the renderer needs for one frame. Nullable fields are sent only when they changed. */
+/**
+ * Everything the renderer needs for one frame. Nullable fields are sent only when they changed.
+ *
+ * The `FRAME_STREAMS` arrays are on loan: once a newer packet has arrived, the next tick request
+ * hands their buffers back to the host. Copy them to keep them longer (`visionBytes` stays valid
+ * until newer vision bytes arrive).
+ */
 export interface FramePacket {
   tick: number;
   stateHash: bigint | null;
@@ -103,7 +109,70 @@ const WORLD_REQUEST: TickRequest = {
 /** Archetype mix of a stress wave; an index the scenario lacks falls back to archetype 0. */
 const STRESS_ARCHETYPES = [0, 1, 2, 2, 1, 3] as const;
 
+/** Per-frame packet fields whose buffers travel back to the host to be filled again. */
+export const FRAME_STREAMS = ['units', 'vfx', 'orderLines', 'audioCues', 'losBytes', 'visionBytes'] as const;
+export type FrameStream = (typeof FRAME_STREAMS)[number];
+
+/** A packet buffer the render thread has finished with. */
+export interface RecycledBuffer {
+  stream: FrameStream;
+  buffer: ArrayBuffer;
+}
+
+/** Two frames are in circulation at a time; the spare covers a reset or restore in between. */
+const MAX_POOLED_PER_STREAM = 3;
+/** Headroom when a buffer is outgrown, so a growing army does not reallocate every tick. */
+const POOL_GROWTH = 1.5;
+
+const EMPTY_F32 = new Float32Array(0);
+const EMPTY_U8 = new Uint8Array(0);
+
+/**
+ * Buffers for packet fields, reused as the render thread hands them back. Each stream keeps its
+ * own list, so small streams never claim the large unit buffers.
+ */
+export class FrameBufferPool {
+  private readonly free = new Map<FrameStream, ArrayBuffer[]>();
+  /** Buffers allocated so far; flat once the battle has stopped growing. */
+  public allocations = 0;
+
+  public give({ stream, buffer }: RecycledBuffer): void {
+    if (buffer.byteLength === 0) return;
+    const list = this.free.get(stream);
+    if (!list) this.free.set(stream, [buffer]);
+    else if (list.length < MAX_POOLED_PER_STREAM) list.push(buffer);
+  }
+
+  public pooled(stream: FrameStream): number {
+    return this.free.get(stream)?.length ?? 0;
+  }
+
+  public copyF32(stream: FrameStream, src: Float32Array): Float32Array {
+    // Empty views are never transferred, so giving one a pooled buffer would clone that buffer.
+    if (src.length === 0) return EMPTY_F32;
+    const out = new Float32Array(this.take(stream, src.byteLength), 0, src.length);
+    out.set(src);
+    return out;
+  }
+
+  public copyU8(stream: FrameStream, src: Uint8Array): Uint8Array {
+    if (src.length === 0) return EMPTY_U8;
+    const out = new Uint8Array(this.take(stream, src.byteLength), 0, src.length);
+    out.set(src);
+    return out;
+  }
+
+  private take(stream: FrameStream, bytes: number): ArrayBuffer {
+    const buffer = this.free.get(stream)?.pop();
+    if (buffer && buffer.byteLength >= bytes) return buffer;
+    // Nothing to reuse: fit exactly. Outgrown: drop the small buffer and leave headroom.
+    this.allocations++;
+    return new ArrayBuffer(buffer ? Math.ceil((bytes * POOL_GROWTH) / 4) * 4 : bytes);
+  }
+}
+
 export class SimHost {
+  public readonly buffers = new FrameBufferPool();
   /** Chunks whose WASM dirty flag an explicit `readAllChunks` cleared before a frame sent them. */
   private readonly owedChunks = new Set<number>();
 
@@ -132,7 +201,7 @@ export class SimHost {
   }
 
   public tick(req: TickRequest): FramePacket {
-    const { sim } = this;
+    const { sim, buffers } = this;
     const startMs = performance.now();
     let stateHash: bigint | null = null;
     if (req.steps > 0) {
@@ -148,7 +217,7 @@ export class SimHost {
     const obstacleCount = sim.obstacleCount();
     const units = sim.readRenderUnits();
     const vfx = sim.readVfx();
-    const orders = req.wantOrders ? sim.readOrderLines() : { data: new Float32Array(0), count: 0 };
+    const orders = req.wantOrders ? sim.readOrderLines() : { data: EMPTY_F32, count: 0 };
     const cues = sim.drainAudioCues();
 
     // `WasmSim` returns views of reused scratch arenas: copy once into buffers we can give away.
@@ -157,21 +226,21 @@ export class SimHost {
       stateHash: stateHash ?? (req.wantHash ? sim.stateHash() : null),
       steps: req.steps,
       workerSimMs,
-      units: units.data.slice(),
+      units: buffers.copyF32('units', units.data),
       unitCount: units.count,
-      vfx: vfx.data.slice(),
+      vfx: buffers.copyF32('vfx', vfx.data),
       vfxCount: vfx.count,
-      orderLines: orders.data.slice(),
+      orderLines: buffers.copyF32('orderLines', orders.data),
       orderLineCount: orders.count,
-      audioCues: cues.data.slice(),
+      audioCues: buffers.copyF32('audioCues', cues.data),
       audioCueCount: cues.count,
       terrainVersion,
       chunks: terrainChanged ? this.takeDirtyChunks() : null,
       heights: terrainChanged ? sim.readHeights() : null,
       obstacleCount,
       obstacles: obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null,
-      losBytes: req.wantLos ? sim.readLosOverlay().slice() : null,
-      visionBytes: req.wantVision ? sim.readVisionOverlay().slice() : null,
+      losBytes: req.wantLos ? buffers.copyU8('losBytes', sim.readLosOverlay()) : null,
+      visionBytes: req.wantVision ? buffers.copyU8('visionBytes', sim.readVisionOverlay()) : null,
       hudSnapshot: req.wantHud ? sim.readHudSnapshot() : null,
     };
   }
@@ -383,7 +452,7 @@ export function callSimApi(host: SimHost, method: SimMethod, args: unknown[]): u
 
 export type WorkerRequest =
   | { type: 'init'; id: number; wasmUrl: string }
-  | { type: 'tick'; id: number; req: TickRequest }
+  | { type: 'tick'; id: number; req: TickRequest; recycled: RecycledBuffer[] }
   | { type: 'call'; id: number; method: SimMethod; args: unknown[] };
 
 export type WorkerResponse =
@@ -421,7 +490,10 @@ export function serveSim(
 
   const handle = (msg: WorkerRequest): unknown => {
     if (!host) throw new Error('Simulation worker used before init.');
-    if (msg.type === 'tick') return host.tick(msg.req);
+    if (msg.type === 'tick') {
+      for (const entry of msg.recycled) host.buffers.give(entry);
+      return host.tick(msg.req);
+    }
     if (msg.type === 'call') return callSimApi(host, msg.method, msg.args);
     throw new Error('Simulation worker is already initialised.');
   };

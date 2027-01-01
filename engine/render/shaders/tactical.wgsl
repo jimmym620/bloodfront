@@ -1056,15 +1056,16 @@ struct VfxVsOut {
   @location(2) kind: f32,
 }
 
-@vertex
-fn vfx_vs(input: VfxVsIn) -> VfxVsOut {
-  let a = input.v0.xyz;
-  let b = vec3<f32>(input.v0.w, input.v1.x, input.v1.y);
-  let col = vec3<f32>(input.v1.z, input.v1.w, input.v2.x);
-  let alpha = input.v2.y;
-  let radius = input.v2.z;
-  let kind = input.v2.w;
-
+/// Places one quad corner of a VFX primitive; shared by sim VFX and GPU-simulated particles.
+fn vfx_quad(
+  corner: vec2<f32>,
+  a: vec3<f32>,
+  b: vec3<f32>,
+  col: vec3<f32>,
+  alpha: f32,
+  radius: f32,
+  kind: f32,
+) -> VfxVsOut {
   var worldPos = a;
 
   // Kind 0: Tracer ribbon | Kind 5: Drop-pod plasma streak | Kind 6: Orbital sky beam column
@@ -1080,26 +1081,68 @@ fn vfx_vs(input: VfxVsIn) -> VfxVsOut {
     } else {
       side = normalize(side);
     }
-    let alongT = input.corner.y * 0.5 + 0.5;
+    let alongT = corner.y * 0.5 + 0.5;
     let along = mix(a, b, alongT);
     // Drop-pod re-entry streak widens slightly toward the leading pod end (`a`)
     let widthScale = select(1.0, mix(1.25, 0.55, alongT), kind > 4.5 && kind < 5.5);
-    worldPos = along + side * (input.corner.x * radius * widthScale);
+    worldPos = along + side * (corner.x * radius * widthScale);
   } else if (kind > 2.5 && kind < 4.5) {
-    worldPos = a + vec3<f32>(input.corner.x * radius, 0.0, input.corner.y * radius);
+    worldPos = a + vec3<f32>(corner.x * radius, 0.0, corner.y * radius);
   } else {
     let toCam = normalize(frame.cameraPos.xyz - a);
     let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), toCam));
     let up = cross(toCam, right);
-    worldPos = a + (right * input.corner.x + up * input.corner.y) * radius;
+    worldPos = a + (right * corner.x + up * corner.y) * radius;
   }
 
   var out: VfxVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
-  out.uv = input.corner;
+  out.uv = corner;
   out.colorAlpha = vec4<f32>(col, alpha);
   out.kind = kind;
   return out;
+}
+
+@vertex
+fn vfx_vs(input: VfxVsIn) -> VfxVsOut {
+  let a = input.v0.xyz;
+  let b = vec3<f32>(input.v0.w, input.v1.x, input.v1.y);
+  let col = vec3<f32>(input.v1.z, input.v1.w, input.v2.x);
+  return vfx_quad(input.corner, a, b, col, input.v2.y, input.v2.z, input.v2.w);
+}
+
+// One instance per ring slot of the buffer `particles_compute.wgsl` integrates.
+struct GpuParticleVsIn {
+  @location(0) corner: vec2<f32>,
+  @location(1) posAge: vec4<f32>,
+  @location(2) velLife: vec4<f32>,
+  // x: startSize, y: endSize
+  @location(3) sizes: vec2<f32>,
+  @location(4) color: vec4<f32>,
+  @location(5) kind: f32,
+}
+
+// Seconds of travel a tracer-ribbon particle's tail trails behind it.
+const PARTICLE_RIBBON_SEC: f32 = 0.045;
+
+@vertex
+fn gpu_particle_vs(input: GpuParticleVsIn) -> VfxVsOut {
+  let age = input.posAge.w;
+  let life = input.velLife.w;
+  if (life <= 0.0 || age >= life) {
+    // Dead slot: park the whole quad outside the clip volume.
+    var dead: VfxVsOut;
+    dead.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    return dead;
+  }
+
+  let t = age / life;
+  let fade = (1.0 - t) * (1.0 - t);
+  let alpha = fade * select(0.92, 0.36, input.kind > 1.5);
+  let radius = mix(input.sizes.x, input.sizes.y, t);
+  let pos = input.posAge.xyz;
+  let tail = select(pos, pos - input.velLife.xyz * PARTICLE_RIBBON_SEC, input.kind < 0.5);
+  return vfx_quad(input.corner, pos, tail, input.color.rgb, alpha, radius, input.kind);
 }
 
 @fragment

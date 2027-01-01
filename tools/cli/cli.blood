@@ -76,7 +76,7 @@ pub struct CaptureReport {
 }
 
 /// Most units one `bench` battle may hold.
-pub const MAX_BENCH_UNITS: u64 = 20000
+pub const MAX_BENCH_UNITS: u64 = 50000
 
 /// One timed battle of `bench`. Field names are the JSON keys.
 @derive(std.Json)
@@ -601,6 +601,6 @@ test "bench takes a list of battle sizes and refuses nonsense" {
     let set = parse(["bench", "--units", "20, 40", "--ticks", "5", "--fog", "--parallel"])?
     assert set.units == [20, 40] && set.ticks == 5 && set.fog && set.parallel
     assert (try parse(["bench", "--units", "0"])).is_err() && (try parse(["bench", "--units", "5,x"])).is_err()
-    assert (try parse(["bench", "--units", "20001"])).is_err() && (try parse(["bench", "--ticks", "0"])).is_err()
+    assert (try parse(["bench", "--units", "50001"])).is_err() && (try parse(["bench", "--ticks", "0"])).is_err()
     assert (try parse(["sim", "--fog"])).is_err() && (try parse(["sim", "--parallel"])).is_err() && (try parse(["sim", "--units", "5"])).is_err()
 }

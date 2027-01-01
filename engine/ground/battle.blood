@@ -8,6 +8,7 @@ pub struct Config {
     /// Metres between neighbours in a squad formation.
     pub formation_spacing: f32
     /// Ticks a unit that found nothing to shoot waits before looking again.
+    /// From `WATCH_THRESHOLD` live units on it looks every fourth tick at the latest.
     pub acquire_ticks: u32
     /// A vehicle backs up to a goal behind it when the goal is no further than this.
     pub reverse_range: f32
@@ -137,15 +138,122 @@ priv const LANE_SLOTS: u64 = 64
 /// Live units below which `step_parallel` runs on the calling thread alone.
 pub const PARALLEL_THRESHOLD: u64 = 256
 
-/// What the read-only phases work out for `LANE_SLOTS` neighbouring slots, plus the query
-/// buffer they use to do it. Each lane is written by one thread; the results are applied in
-/// slot order afterwards. Derived every tick and never part of the battle's state.
+/// Shots in flight below which they are traced on the calling thread alone, and how many one
+/// thread traces at a time.
+priv const PARALLEL_SHOTS: u64 = 128
+priv const SHOT_CHUNK: u64 = 32
+
+/// Live units from which a unit that is not in a fight looks for targets only on its own turn,
+/// one tick in `WATCH_TURNS`. Below it every unit looks as soon as its weapon is ready.
+pub const WATCH_THRESHOLD: u64 = 256
+priv const WATCH_TURNS: u64 = 4
+
+/// A unit as the neighbour searches see it: enough to rule it out without touching the world.
+@derive(Copy)
+priv struct Mark {
+    x: f32
+    z: f32
+    radius: f32
+    slot: u32
+}
+
+priv fn Battle.mark(b: Battle, slot: u64) -> Mark {
+    Mark {
+        x: b.world.pos_x[slot], z: b.world.pos_z[slot]
+        radius: b.registry.archetypes[b.world.archetype[slot].to_u64()].radius, slot: slot.to_u32()
+    }
+}
+
+/// Makes `v` hold `value` `count` times over, keeping its buffer.
+priv fn refill<T: Copy>(mut v: Vec<T>, count: u64, value: T) {
+    v.clear()
+    v.reserve(count)
+    for _ in 0..count {
+        v.push(value)
+    }
+}
+
+/// Rows and columns of `SpatialGrid` cells, both ends included.
+@derive(Copy)
+priv struct CellBox {
+    min_x: u64
+    max_x: u64
+    min_z: u64
+    max_z: u64
+}
+
+/// The cells `SpatialGrid.query_box` would visit for the box `lo..hi`.
+priv fn cell_box(g: SpatialGrid, lo: bfcore.Vec2, hi: bfcore.Vec2) -> CellBox {
+    CellBox {
+        min_x: cell_coord(lo.x - g.origin.x, g.cell_size, g.cols)
+        max_x: cell_coord(hi.x - g.origin.x, g.cell_size, g.cols)
+        min_z: cell_coord(lo.y - g.origin.y, g.cell_size, g.rows)
+        max_z: cell_coord(hi.y - g.origin.y, g.cell_size, g.rows)
+    }
+}
+
+priv fn cell_coord(offset: f32, size: f32, count: u64) -> u64 {
+    // Float to integer saturates, so only the upper end needs clamping.
+    std.num.min((offset / size).floor().to_u64(), count - 1)
+}
+
+/// The units in `Battle.spatial` sorted by alliance first and cell second, so that a search for
+/// hostiles never walks through the searcher's own side.
+priv struct Roster {
+    /// Distinct alliances, and for each faction the index of its own.
+    alliances: Vec<u32>
+    side_of: Vec<u64>
+    /// First mark of every cell, one alliance's cells after another's; one extra at the end.
+    starts: Vec<u64>
+    marks: Vec<Mark>
+}
+
+/// What a unit does about its march this tick, worked out without touching the battle.
+@derive(Copy)
+priv struct Stride {
+    pos: bfcore.Vec2
+    yaw: f32
+    state: Advance
+}
+
+/// What the read-only phases work out for `LANE_SLOTS` neighbouring slots, plus the buffer
+/// they use to do it. Each lane is written by one thread; the results are applied in slot
+/// order afterwards. Derived every tick and never part of the battle's state.
 priv struct Lane {
     /// Where the unit in each slot aims, or `.None` when it has nothing to shoot this tick.
     aims: Vec<Option<bfcore.Vec3>>
-    /// How far separation shoves the unit in each slot.
-    pushes: Vec<bfcore.Vec2>
-    scratch: Vec<u64>
+    /// The march of the unit in each slot, where `plan_lane` could settle it. `step` leaves
+    /// this empty and works each one out when it gets there.
+    strides: Vec<Option<Stride>>
+    /// Where separation leaves the unit in each slot.
+    places: Vec<bfcore.Vec2>
+    /// Where the unit in each slot stands at the end of the tick.
+    footing: Vec<bfcore.Vec3>
+    near: Vec<Candidate>
+}
+
+/// A hostile in range and how far off it is.
+@derive(Copy)
+priv struct Candidate {
+    distance: f32
+    slot: u64
+}
+
+/// One tick of a shot's flight, up to what it runs into (at fraction `at` of the way; above 1
+/// when nothing is in the way).
+@derive(Copy)
+priv struct Flight {
+    pos: bfcore.Vec3
+    vel: bfcore.Vec3
+    at: f32
+    struck: Struck
+}
+
+/// Ground a crater changed while this tick's shots were landing.
+@derive(Copy)
+priv struct Scar {
+    lo: bfcore.Vec2
+    hi: bfcore.Vec2
 }
 
 /// A ground battle: caller-supplied definitions, the entity world, the terrain it is fought
@@ -169,9 +277,21 @@ pub struct Battle {
     priv engaged_until: Vec<u64>
     priv flows: Vec<FlowField>
     priv flow_next: u64
+    /// Per terrain cell: where in `flows` the field leading there was last put.
+    priv flow_at: Vec<u64>
+    /// Goal cells of the flow fields `plan_moves` found missing.
+    priv flows_wanted: Vec<u64>
     priv releases: Vec<bforbital.Release>
     priv query_scratch: Vec<u64>
     priv lanes: Vec<Lane>
+    priv hostiles: Roster
+    /// The unit behind each entry of `spatial`, where it stood when separation began.
+    priv spots: Vec<Mark>
+    priv spot_reach: f32
+    priv flights: Vec<Flight>
+    /// What the shots resolved so far this tick changed for the ones still to come.
+    priv scars: Vec<Scar>
+    priv upheaval: bool
     /// Largest unit radius in the registry: how far from its cell a unit can still be struck.
     priv max_radius: f32
 }
@@ -207,9 +327,17 @@ pub fn Battle.new(
         engaged_until: []
         flows: []
         flow_next: 0
+        flow_at: []
+        flows_wanted: []
         releases: []
         query_scratch: []
         lanes: []
+        hostiles: Roster { alliances: [], side_of: [], starts: [], marks: [] }
+        spots: []
+        spot_reach: 0.0
+        flights: []
+        scars: []
+        upheaval: false
         max_radius: 0.0
     }
 }
@@ -473,14 +601,15 @@ const ACQUIRE_TRIES: u64 = 32
 /// A focused unit engages only its focus. Units in `HoldFire` stance never fire autonomously.
 /// Anyone else takes the nearest hostile within weapon range (and sight range for direct fire)
 /// that it can actually engage, or failing that the nearest hostile structure. Searches the
-/// spatial grid in widening rings, so a unit in contact only ever looks at its neighbourhood.
+/// hostile units' cells in widening rings, so a unit in contact only ever looks at its
+/// neighbourhood, and nothing out of range or on its own side costs a sightline.
 priv fn Battle.pick_target(
     b: Battle,
     i: u64,
     def: bfsim.ArchetypeDef,
     weapon: bfsim.WeaponDef,
     muzzle: bfcore.Vec3,
-    mut near: Vec<u64>,
+    mut near: Vec<Candidate>,
 ) -> Option<bfcore.Vec3> {
     let faction = b.world.faction[i]
     match b.world.order[i] {
@@ -500,41 +629,108 @@ priv fn Battle.pick_target(
     let inner: f32 = -1.0
     let ring = std.f32.min(max_d, std.f32.max(b.spatial.cell_size, weapon.min_range + b.spatial.cell_size))
     while true {
-        b.spatial.query_box(here, ring, mut near)
-        let kept: u64 = 0
-        for q in 0..near.len() {
-            let j = near[q]
-            if !b.registry.hostile(faction, b.world.faction[j]) { continue }
-            let d = b.world.ground_position(j).dist(here)
-            if d > inner && d >= weapon.min_range && d <= ring {
-                near[kept] = j
-                kept += 1
-            }
-        }
+        b.hostiles_within(faction, here, std.f32.max(0.0, weapon.min_range), inner, ring, mut near)
         // Nearest first; equal distances go to the lower slot.
-        while kept > 0 {
+        while near.len() > 0 {
             if tries == ACQUIRE_TRIES { return b.pick_structure(faction, def, weapon, muzzle) }
             let at: u64 = 0
-            let best_distance = b.world.ground_position(near[0]).dist(here)
-            for q in 1..kept {
-                let j = near[q]
-                let d = b.world.ground_position(j).dist(here)
-                if d < best_distance || (d == best_distance && j < near[at]) {
+            let best = near[0]
+            for q in 1..near.len() {
+                let c = near[q]
+                if c.distance < best.distance || (c.distance == best.distance && c.slot < best.slot) {
                     at = q
-                    best_distance = d
+                    best = c
                 }
             }
-            let best = near[at]
-            if b.aim_point(faction, best, weapon, muzzle, def.sight_range) is .Some(aim) { return .Some(aim) }
+            if b.aim_point(faction, best.slot, weapon, muzzle, def.sight_range) is .Some(aim) { return .Some(aim) }
             tries += 1
-            kept -= 1
-            near[at] = near[kept]
+            near[at] = near[near.len() - 1]
+            near.truncate(near.len() - 1)
         }
         if ring >= max_d { return b.pick_structure(faction, def, weapon, muzzle) }
         inner = ring
         ring = std.f32.min(max_d, ring * 2.0)
     }
     .None
+}
+
+/// Sorts the units in `spatial`, which must be up to date, by alliance and cell.
+priv fn Battle.rebuild_hostiles(mut b: Battle) {
+    b.hostiles.alliances.clear()
+    b.hostiles.side_of.clear()
+    for f in b.registry.factions {
+        let side = b.hostiles.alliances.len()
+        for k in 0..b.hostiles.alliances.len() {
+            if b.hostiles.alliances[k] == f.alliance { side = k }
+        }
+        if side == b.hostiles.alliances.len() { b.hostiles.alliances.push(f.alliance) }
+        b.hostiles.side_of.push(side)
+    }
+    let cells = b.spatial.cols * b.spatial.rows
+    let total = cells * b.hostiles.alliances.len()
+    // Counted two places up and summed, each start sits one place above its own cell; placing
+    // the cell's marks then advances it to where the next cell begins.
+    let starts = std.mem.take(mut b.hostiles.starts)
+    let marks = std.mem.take(mut b.hostiles.marks)
+    refill(mut starts, total + 2, 0u64)
+    for slot in b.spatial.entries {
+        starts[b.hostile_cell(slot) + 2] += 1
+    }
+    let sum: u64 = 0
+    for c in 0..starts.len() {
+        sum += starts[c]
+        starts[c] = sum
+    }
+    refill(mut marks, b.spatial.entries.len(), Mark { x: 0.0, z: 0.0, radius: 0.0, slot: 0 })
+    for slot in b.spatial.entries {
+        let at = b.hostile_cell(slot) + 1
+        marks[starts[at]] = b.mark(slot)
+        starts[at] += 1
+    }
+    b.hostiles.starts = move starts
+    b.hostiles.marks = move marks
+}
+
+/// Which entry of `Roster.starts` covers the unit in `slot`.
+priv fn Battle.hostile_cell(b: Battle, slot: u64) -> u64 {
+    let p = b.world.ground_position(slot)
+    let g = b.spatial
+    let row = b.hostiles.side_of[b.world.faction[slot].to_u64()] * g.rows + cell_coord(p.y - g.origin.y, g.cell_size, g.rows)
+    row * g.cols + cell_coord(p.x - g.origin.x, g.cell_size, g.cols)
+}
+
+/// Lists the units hostile to `faction` that are at least `least`, more than `inner` and at
+/// most `ring` metres from `here`.
+priv fn Battle.hostiles_within(
+    b: Battle,
+    faction: u32,
+    here: bfcore.Vec2,
+    least: f32,
+    inner: f32,
+    ring: f32,
+    mut out: Vec<Candidate>,
+) {
+    out.clear()
+    if !(ring >= 0.0) { return }
+    let reach = bfcore.Vec2 { x: ring, y: ring }
+    let c = cell_box(b.spatial, here.sub(reach), here.add(reach))
+    let own = b.hostiles.side_of[faction.to_u64()]
+    // Generous, so that rounding never rules out what the exact test below would keep.
+    let far = ring * ring * 1.001
+    for side in 0..b.hostiles.alliances.len() {
+        if side == own { continue }
+        for cz in c.min_z..(c.max_z + 1) {
+            let row = (side * b.spatial.rows + cz) * b.spatial.cols
+            for m in b.hostiles.marks[b.hostiles.starts[row + c.min_x]..b.hostiles.starts[row + c.max_x + 1]] {
+                let apart = bfcore.Vec2 { x: m.x - here.x, y: m.z - here.y }
+                if apart.len_sq() > far { continue }
+                let distance = apart.len()
+                if distance > inner && distance >= least && distance <= ring {
+                    out.push(Candidate { distance, slot: m.slot.to_u64() })
+                }
+            }
+        }
+    }
 }
 
 /// Aim point on the nearest live hostile structure the weapon can engage. Range is measured
@@ -571,18 +767,35 @@ priv fn Battle.pick_structure(b: Battle, faction: u32, def: bfsim.ArchetypeDef, 
 priv fn Battle.acquire_lane(b: Battle, k: u64, mut lane: Lane) {
     lane.aims.clear()
     // Held locally so that threads filling neighbouring lanes do not share a cache line.
-    let near = std.mem.take(mut lane.scratch)
+    let near = std.mem.take(mut lane.near)
     for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
         lane.aims.push(b.acquire(i, mut near))
     }
-    lane.scratch = move near
+    lane.near = move near
 }
 
-priv fn Battle.acquire(b: Battle, i: u64, mut near: Vec<u64>) -> Option<bfcore.Vec3> {
+/// Ticks a unit that found nothing to shoot waits before looking again. Where units take turns
+/// it is never longer than until the unit's next turn.
+priv fn Battle.look_again_ticks(b: Battle) -> u32 {
+    if b.world.live_count() < WATCH_THRESHOLD { b.config.acquire_ticks } else { std.num.min(b.config.acquire_ticks, WATCH_TURNS.to_u32() - 1) }
+}
+
+/// Whether unit `i` may look for a target this tick. In a big battle units that have not fired
+/// lately take turns, which spreads the searches evenly over the ticks; a unit in a fight or
+/// with an explicit target never waits. Depends only on saved state, so a restored battle
+/// keeps the same turns.
+priv fn Battle.on_watch(b: Battle, i: u64) -> bool {
+    b.world.live_count() < WATCH_THRESHOLD
+        || b.engaged_until[i] > b.world.tick
+        || (b.world.tick + i) % WATCH_TURNS == 0
+        || b.world.order[i] is .Focus { .. }
+}
+
+priv fn Battle.acquire(b: Battle, i: u64, mut near: Vec<Candidate>) -> Option<bfcore.Vec3> {
     if !b.world.is_live_at(i) || b.world.cooldown[i] > 0 { return .None }
     let def = b.registry.archetype(b.world.archetype[i])
     let weapon = b.registry.weapon(def.weapon?)
-    if weapon.orbit_damage > 0.0 { return .None }
+    if weapon.orbit_damage > 0.0 || !b.on_watch(i) { return .None }
     b.pick_target(i, def, weapon, raised(b.world.position(i), def.eye_height), mut near)
 }
 
@@ -607,7 +820,12 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64, target: Option<bfcore.Vec3>) {
     let weapon = b.registry.weapon(weapon_id)
     let faction = b.world.faction[i]
     let tick = b.world.tick
-    b.world.cooldown[i] = b.config.acquire_ticks
+    // A unit waiting for its turn to look keeps its weapon ready.
+    if weapon.orbit_damage > 0.0 {
+        b.world.cooldown[i] = b.config.acquire_ticks
+    } else if b.on_watch(i) {
+        b.world.cooldown[i] = b.look_again_ticks()
+    }
     if weapon.orbit_damage > 0.0 {
         // Ground-to-orbit weapons engage whatever hostile asset is on station.
         let .Some(asset) = b.theater.first_target(tick) { f => b.registry.hostile(f, faction) } else { return }
@@ -670,23 +888,30 @@ priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2) -> bfcore.Vec2 {
     goal
 }
 
-/// Index into `flows` of an up-to-date field for `goal`, building or refreshing as needed.
-priv fn Battle.flow_index(mut b: Battle, goal: bfcore.Vec2) -> u64 {
-    let cell = b.terrain.index_at(goal)
-    for k in 0..b.flows.len() {
-        if b.flows[k].goal == cell {
-            if b.flows[k].nav_version != b.terrain.nav_version { b.flows[k] = FlowField.build(b.terrain, goal) }
-            return k
+/// Index into `flows` of the up-to-date field leading to `cell`, if there is one.
+priv fn Battle.find_flow(b: Battle, cell: u64) -> Option<u64> {
+    if cell >= b.flow_at.len() { return .None }
+    let k = b.flow_at[cell]
+    if k < b.flows.len() && b.flows[k].goal == cell && b.flows[k].nav_version == b.terrain.nav_version { .Some(k) } else { .None }
+}
+
+/// Keeps `field` for reuse, in place of a stale one for the same goal, or of the oldest when
+/// the cache is full.
+priv fn Battle.keep_flow(mut b: Battle, move field: FlowField) {
+    let cell = field.goal
+    if b.flow_at.len() < b.terrain.cost.len() { refill(mut b.flow_at, b.terrain.cost.len(), std.u64.MAX) }
+    let k = b.flow_at[cell]
+    if k >= b.flows.len() || b.flows[k].goal != cell {
+        if b.flows.len() < std.num.max(1u64, b.config.flow_cache) {
+            b.flow_at[cell] = b.flows.len()
+            b.flows.push(move field)
+            return
         }
+        k = b.flow_next % b.flows.len()
+        b.flow_next += 1
+        b.flow_at[cell] = k
     }
-    if b.flows.len() < std.num.max(1u64, b.config.flow_cache) {
-        b.flows.push(FlowField.build(b.terrain, goal))
-        return b.flows.len() - 1
-    }
-    let k = b.flow_next % b.flows.len()
-    b.flow_next += 1
-    b.flows[k] = FlowField.build(b.terrain, goal)
-    k
+    b.flows[k] = move field
 }
 
 @derive(Copy, Eq)
@@ -694,14 +919,18 @@ priv enum Advance {
     Moving
     Arrived
     Blocked
+    /// Undecided until `flows` holds an up-to-date field leading to `cell`.
+    NoField { cell: u64 }
 }
 
-/// Moves unit `i` one tick toward `goal` along the shared flow field.
-priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32) -> Advance {
+/// Works out one tick of unit `i`'s march toward `goal` along the shared flow field. Reads
+/// nothing another unit's march changes, so marches can be worked out in any order.
+priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32) -> Stride {
     let pos = b.world.ground_position(i)
+    let yaw = b.world.yaw[i]
     let distance = pos.dist(goal)
-    if distance <= arrive { return .Arrived }
-    if def.speed <= 0.0 { return .Blocked }
+    if distance <= arrive { return Stride { pos, yaw, state: .Arrived } }
+    if def.speed <= 0.0 { return Stride { pos, yaw, state: .Blocked } }
     let here = b.terrain.index_at(pos)
     // If a crater closed the goal cell after the order was issued, snap to the nearest open cell.
     let eff_goal = if b.terrain.cost[b.terrain.index_at(goal)] != 0 {
@@ -710,27 +939,26 @@ priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfc
         b.terrain.nearest_open(goal) ?? goal
     }
     let eff_dist = pos.dist(eff_goal)
-    if eff_dist <= arrive { return .Arrived }
+    if eff_dist <= arrive { return Stride { pos, yaw, state: .Arrived } }
     let dir = if here == b.terrain.index_at(eff_goal) || (eff_dist <= b.config.direct_range && b.terrain.walkable_line(pos, eff_goal)) {
         eff_goal.sub(pos).normalized()
     } else {
         let bucket = b.shared_flow_goal(eff_goal)
-        let field = b.flow_index(bucket)
+        // At the shared bucket center, route directly to the exact goal cell.
+        let at_bucket = here == b.terrain.index_at(bucket)
+        let cell = b.terrain.index_at(if at_bucket { eff_goal } else { bucket })
+        let .Some(field) = b.find_flow(cell) else {
+            return Stride { pos, yaw, state: .NoField { cell } }
+        }
         if b.flows[field].direction(b.terrain, pos) is .Some(d) {
             d
-        } else if here == b.flows[field].goal {
-            // Reached the shared bucket center; now route directly to the exact goal cell.
-            let exact = b.flow_index(eff_goal)
-            if b.flows[exact].direction(b.terrain, pos) is .Some(d2) {
-                d2
-            } else if b.terrain.walkable_line(pos, eff_goal) {
-                eff_goal.sub(pos).normalized()
-            } else {
-                return .Arrived
-            }
-        } else {
+        } else if !at_bucket {
             // Unreachable goal (e.g. walled-off island): stop instead of freezing forever.
-            return .Blocked
+            return Stride { pos, yaw, state: .Blocked }
+        } else if b.terrain.walkable_line(pos, eff_goal) {
+            eff_goal.sub(pos).normalized()
+        } else {
+            return Stride { pos, yaw, state: .Arrived }
         }
     }
     let on_foot = def.locomotion == bfsim.Locomotion.Foot
@@ -738,26 +966,39 @@ priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfc
     let pace = b.rts.modifiers(b.world.faction[i]).speed_mult * pinned
     let paced = bfsim.ArchetypeDef { speed: def.speed * pace, reverse_speed: def.reverse_speed * pace, ..def }
     let moved = if on_foot {
-        step_foot(pos, b.world.yaw[i], dir, paced, b.world.dt)
+        step_foot(pos, yaw, dir, paced, b.world.dt)
     } else {
-        step_vehicle(pos, b.world.yaw[i], dir, distance, b.config.reverse_range, paced, b.world.dt)
+        step_vehicle(pos, yaw, dir, distance, b.config.reverse_range, paced, b.world.dt)
     }
-    b.world.yaw[i] = moved.yaw
     let next = b.terrain.clamp(moved.pos)
     // Never drive into a closed cell; a unit already inside one may drive out.
-    if b.terrain.cost[b.terrain.index_at(next)] != 0 || b.terrain.cost[here] == 0 {
-        b.world.pos_x[i] = next.x
-        b.world.pos_z[i] = next.y
-    }
-    .Moving
+    let open = b.terrain.cost[b.terrain.index_at(next)] != 0 || b.terrain.cost[here] == 0
+    Stride { pos: if open { next } else { pos }, yaw: moved.yaw, state: .Moving }
 }
+
+/// Moves unit `i` one tick toward `goal`: by `planned` if it is there, else as worked out now.
+priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32, planned: Option<Stride>) -> Advance {
+    let stride = planned ?? b.stride(i, def, goal, arrive)
+    // A stride follows one field at most, so this builds no more than that one.
+    while stride.state is .NoField { cell } {
+        b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
+        stride = b.stride(i, def, goal, arrive)
+    }
+    b.world.pos_x[i] = stride.pos.x
+    b.world.pos_z[i] = stride.pos.y
+    b.world.yaw[i] = stride.yaw
+    stride.state
+}
+
+/// How close to its goal a unit has to come to have arrived.
+priv fn arrival_radius(def: bfsim.ArchetypeDef) -> f32 { std.f32.max(0.75, def.radius * 0.5) }
 
 priv fn Battle.finish_march(mut b: Battle, i: u64, res: Advance) {
     if res == Advance.Moving { return }
     // Also when blocked: a defensive unit that cannot get back must not keep trying.
     b.anchor_here(i)
     match res {
-        .Moving => (),
+        .Moving | .NoField { .. } => (),
         .Arrived => {
             if b.world.arrive_facing[i] is .Some(yaw) {
                 b.world.arrive_facing[i] = .None
@@ -773,27 +1014,77 @@ priv fn Battle.finish_march(mut b: Battle, i: u64, res: Advance) {
     }
 }
 
-/// Sends a `Defensive` unit that is idle or attack-moving back to its anchor once it is past
-/// the leash. An explicit `Move` or `Focus` is obeyed at any distance.
-priv fn Battle.enforce_leash(mut b: Battle, i: u64, def: bfsim.ArchetypeDef) {
-    if b.world.stance[i] != bfsim.Stance.Defensive || def.speed <= 0.0 { return }
+/// Whether unit `i` is a `Defensive` one, idle or attack-moving, past its leash. An explicit
+/// `Move` or `Focus` is obeyed at any distance.
+priv fn Battle.past_leash(b: Battle, i: u64, def: bfsim.ArchetypeDef) -> bool {
+    if b.world.stance[i] != bfsim.Stance.Defensive || def.speed <= 0.0 { return false }
     match b.world.order[i] {
-        .Idle | .AttackMove { .. } => {
-            let anchor = b.world.leash_anchor[i]
-            if b.world.ground_position(i).dist(anchor) > DEFENSIVE_LEASH {
-                b.world.order[i] = bfsim.Order.Move { to: anchor }
-                b.world.arrive_facing[i] = .None
-            }
-        },
-        .Move { .. } | .Focus { .. } | .Face { .. } => (),
+        .Idle | .AttackMove { .. } => b.world.ground_position(i).dist(b.world.leash_anchor[i]) > DEFENSIVE_LEASH,
+        .Move { .. } | .Focus { .. } | .Face { .. } => false,
     }
 }
 
-priv fn Battle.move_unit(mut b: Battle, i: u64) {
+/// Plans the marches of lane `k`. With `again`, only those still waiting for a flow field.
+priv fn Battle.plan_lane(b: Battle, k: u64, mut lane: Lane, again: bool) {
+    if !again { lane.strides.clear() }
+    for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
+        if !again {
+            lane.strides.push(b.plan_unit(i))
+        } else if missing_field(lane.strides[i % LANE_SLOTS]) is .Some(_) {
+            lane.strides[i % LANE_SLOTS] = b.plan_unit(i)
+        }
+    }
+}
+
+priv fn missing_field(stride: Option<Stride>) -> Option<u64> {
+    match stride?.state {
+        .NoField { cell } => .Some(cell),
+        .Moving | .Arrived | .Blocked => .None,
+    }
+}
+
+/// The stride `move_unit` will take for unit `i`, or `.None` when it marches nowhere or its goal
+/// is a moving unit, whose place depends on the units moved before.
+priv fn Battle.plan_unit(b: Battle, i: u64) -> Option<Stride> {
+    if !b.world.is_live_at(i) { return .None }
     let def = b.registry.archetype(b.world.archetype[i])
-    b.enforce_leash(i, def)
+    let arrive = arrival_radius(def)
+    if b.past_leash(i, def) { return .Some(b.stride(i, def, b.world.leash_anchor[i], arrive)) }
+    match b.world.order[i] {
+        .Move { to } => .Some(b.stride(i, def, to, arrive)),
+        .AttackMove { to } => if b.engaged_until[i] <= b.world.tick { .Some(b.stride(i, def, to, arrive)) } else { .None },
+        .Idle | .Face { .. } | .Focus { .. } => .None,
+    }
+}
+
+/// Plans every march on all threads. Flow fields that turn out to be missing are built, also
+/// on all threads, and the marches that need them planned again; any that still lack one
+/// (more goals than `Config.flow_cache`) are left to `advance`.
+priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.plan_lane(k, mut lane[0], false) }
+    b.flows_wanted.clear()
+    for k in 0..lanes.len() {
+        for q in 0..lanes[k].strides.len() {
+            if missing_field(lanes[k].strides[q]) is .Some(cell) {
+                if !b.flows_wanted.contains(cell) && b.flows_wanted.len() < b.config.flow_cache { b.flows_wanted.push(cell) }
+            }
+        }
+    }
+    if b.flows_wanted.len() == 0 { return }
+    let built = std.tasks.par_map(b.flows_wanted) { cell => FlowField.build(b.terrain, b.terrain.cell_center(cell)) }
+    for field in move built { b.keep_flow(move field) }
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.plan_lane(k, mut lane[0], true) }
+}
+
+/// Carries out unit `i`'s order for a tick; `planned` is what `plan_unit` found for it, if it
+/// was asked.
+priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
+    let def = b.registry.archetype(b.world.archetype[i])
+    if b.past_leash(i, def) {
+        b.world.order[i] = bfsim.Order.Move { to: b.world.leash_anchor[i] }
+        b.world.arrive_facing[i] = .None
+    }
     let free = b.engaged_until[i] <= b.world.tick
-    let arrive = std.f32.max(0.75, def.radius * 0.5)
     match b.world.order[i] {
         .Idle => (),
         .Face { yaw } => {
@@ -801,13 +1092,13 @@ priv fn Battle.move_unit(mut b: Battle, i: u64) {
             if b.world.yaw[i] == yaw { b.world.order[i] = bfsim.Order.Idle }
         },
         .Move { to } => {
-            let res = b.advance(i, def, to, arrive)
+            let res = b.advance(i, def, to, arrival_radius(def), planned)
             b.finish_march(i, res)
         },
         .AttackMove { to } => {
             // Halt to fight while there is something to shoot at.
             if free {
-                let res = b.advance(i, def, to, arrive)
+                let res = b.advance(i, def, to, arrival_radius(def), planned)
                 b.finish_march(i, res)
             }
         },
@@ -816,7 +1107,7 @@ priv fn Battle.move_unit(mut b: Battle, i: u64) {
                 // Close in until the target can be engaged, then hold and fire.
                 if free {
                     let reach = def.radius + b.registry.archetype(b.world.archetype[j]).radius + 1.0
-                    let _ = b.advance(i, def, b.world.ground_position(j), reach)
+                    let _ = b.advance(i, def, b.world.ground_position(j), reach, .None)
                 }
             } else {
                 b.world.order[i] = bfsim.Order.Idle
@@ -825,66 +1116,89 @@ priv fn Battle.move_unit(mut b: Battle, i: u64) {
     }
 }
 
-priv fn Battle.try_nudge(mut b: Battle, i: u64, dx: f32, dz: f32) {
-    let here = b.terrain.index_at(b.world.ground_position(i))
-    let cand = b.terrain.clamp(bfcore.Vec2 { x: b.world.pos_x[i] + dx, y: b.world.pos_z[i] + dz })
-    if b.terrain.cost[b.terrain.index_at(cand)] != 0 || b.terrain.cost[here] == 0 {
-        b.world.pos_x[i] = cand.x
-        b.world.pos_z[i] = cand.y
-    }
+/// Where unit `i` ends up when shoved by `push`: never inside a closed obstacle cell, unless it
+/// is in one already.
+priv fn Battle.nudged(b: Battle, i: u64, push: bfcore.Vec2) -> bfcore.Vec2 {
+    let pos = b.world.ground_position(i)
+    if push.x == 0.0 && push.y == 0.0 { return pos }
+    let cand = b.terrain.clamp(pos.add(push))
+    if b.terrain.cost[b.terrain.index_at(cand)] != 0 || b.terrain.cost[b.terrain.index_at(pos)] == 0 { cand } else { pos }
 }
 
-/// Works out how far overlapping neighbours shove each unit in lane `k`, using `SpatialGrid`
+/// Works out where overlapping neighbours shove each unit in lane `k`, using `SpatialGrid`
 /// for O(N) scaling at 5,000+ units. Every push is measured from where units stood when the
 /// phase began, so the order lanes are worked in cannot matter.
 priv fn Battle.separate_lane(b: Battle, k: u64, mut lane: Lane) {
-    lane.pushes.clear()
-    let near = std.mem.take(mut lane.scratch)
+    lane.places.clear()
     for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
-        lane.pushes.push(b.separation(i, mut near))
+        lane.places.push(if b.world.is_live_at(i) { b.nudged(i, b.separation(i)) } else { bfcore.Vec2 { x: 0.0, y: 0.0 } })
     }
-    lane.scratch = move near
 }
 
-/// Sum of the pushes on unit `i`: a quarter of each overlap, away from that neighbour.
+/// Notes where the units of `spatial` stand now, and how far from a unit's edge the cells of
+/// those touching it can be, for `separation` to read.
+priv fn Battle.note_spots(mut b: Battle) {
+    b.spots.clear()
+    let widest: f32 = 0.0
+    for slot in b.spatial.entries {
+        let m = b.mark(slot)
+        widest = std.f32.max(widest, m.radius)
+        b.spots.push(m)
+    }
+    // The grid dates from the start of the tick, so a neighbour may have left its cell by as
+    // far as the fastest unit gets in one.
+    let pace: f32 = 0.0
+    for a in b.registry.archetypes {
+        pace = std.f32.max(pace, std.f32.max(a.speed, a.reverse_speed))
+    }
+    let boost: f32 = 1.0
+    for f in 0..b.registry.factions.len() {
+        boost = std.f32.max(boost, b.rts.modifiers(f.to_u32()).speed_mult)
+    }
+    b.spot_reach = widest + pace * boost * b.world.dt + 0.01
+}
+
+/// Sum of the pushes on live unit `i`: a quarter of each overlap, away from that neighbour.
 /// Exact zero-gap overlaps break ties deterministically by unit slot index.
-priv fn Battle.separation(b: Battle, i: u64, mut near: Vec<u64>) -> bfcore.Vec2 {
+priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let total = bfcore.Vec2 { x: 0.0, y: 0.0 }
-    if !b.world.is_live_at(i) { return total }
     let a = b.registry.archetype(b.world.archetype[i])
     if a.speed <= 0.0 { return total }
     let here = b.world.ground_position(i)
-    // The grid dates from the start of the tick; the margin covers movement since then.
-    b.spatial.query_box(here, a.radius + b.max_radius + 2.0, mut near)
-    for j in near {
-        if j == i || !b.world.is_live_at(j) { continue }
-        let apart = here.sub(b.world.ground_position(j))
-        let gap = apart.len()
-        let room = a.radius + b.registry.archetype(b.world.archetype[j]).radius
-        if gap >= room { continue }
-        if gap > 0.0001 {
-            total = total.add(apart.scale((room - gap) * 0.25 / gap))
-        } else {
-            // Both units derive the same direction; the lower slot goes against it.
-            let lo = std.num.min(i, j)
-            let hi = std.num.max(i, j)
-            let angle = (((lo * 7 + hi * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
-            let reach = if i == lo { room * -0.25 } else { room * 0.25 }
-            total = total.add(bfcore.Vec2 { x: angle.cos() * reach, y: angle.sin() * reach })
+    let margin = a.radius + b.spot_reach
+    let reach = bfcore.Vec2 { x: margin, y: margin }
+    let c = cell_box(b.spatial, here.sub(reach), here.add(reach))
+    for cz in c.min_z..(c.max_z + 1) {
+        let row = cz * b.spatial.cols
+        for m in b.spots[b.spatial.offsets[row + c.min_x]..b.spatial.offsets[row + c.max_x + 1]] {
+            let apart = bfcore.Vec2 { x: here.x - m.x, y: here.y - m.z }
+            let room = a.radius + m.radius
+            // Generous, so that rounding never rules out what the exact test below would keep.
+            if apart.len_sq() > room * room * 1.001 { continue }
+            let j = m.slot.to_u64()
+            let gap = apart.len()
+            if j == i || gap >= room { continue }
+            if gap > 0.0001 {
+                total = total.add(apart.scale((room - gap) * 0.25 / gap))
+            } else {
+                // Both units derive the same direction; the lower slot goes against it.
+                let lo = std.num.min(i, j)
+                let hi = std.num.max(i, j)
+                let angle = (((lo * 7 + hi * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
+                let shove = if i == lo { room * -0.25 } else { room * 0.25 }
+                total = total.add(bfcore.Vec2 { x: angle.cos() * shove, y: angle.sin() * shove })
+            }
         }
     }
     total
 }
 
-/// Puts every unit back on the field and on the ground under it (craters may have moved it).
-priv fn Battle.ground_units(mut b: Battle) {
-    for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) {
-            let p = b.terrain.clamp(b.world.ground_position(i))
-            b.world.pos_x[i] = p.x
-            b.world.pos_z[i] = p.y
-            b.world.pos_y[i] = b.terrain.height_at(p.x, p.y)
-        }
+/// Finds where each unit in lane `k` stands: on the field and on the ground under it (craters
+/// may have moved it).
+priv fn Battle.foot_lane(b: Battle, k: u64, mut lane: Lane) {
+    lane.footing.clear()
+    for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
+        lane.footing.push(b.terrain.on_ground(b.terrain.clamp(b.world.ground_position(i))))
     }
 }
 
@@ -957,6 +1271,8 @@ priv fn Battle.land_pod(mut b: Battle, faction: u32, archetype: u32, count: u32,
         let _ = b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, spot, 0.0, squad)
     }
     b.stats.pod_units += count.to_u64()
+    // The new units may sit in slots that were someone else's when the shots were traced.
+    b.upheaval = true
 }
 
 /// What a shot ran into. Units and structures are given by index.
@@ -1029,62 +1345,126 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
     if shot.crater_radius > 0.0 && reaches_ground && b.terrain.contains(at.ground()) {
         if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth) > 0 {
             b.stats.craters += 1
+            b.note_scar(at.ground(), shot.crater_radius)
             b.emit(.Crater { at, radius: shot.crater_radius, depth: shot.crater_depth })
         }
     }
 }
 
-/// Flies one shot for a tick. Returns it while it is still in the air.
-priv fn Battle.fly_shot(mut b: Battle, shot: Shot) -> Option<Shot> {
+/// Records that the ground around a fresh crater moved.
+priv fn Battle.note_scar(mut b: Battle, at: bfcore.Vec2, radius: f32) {
+    // A sample shapes the ground up to one cell away from it.
+    let reach = bfcore.Vec2 { x: radius + b.terrain.cell, y: radius + b.terrain.cell }
+    let scar = Scar { lo: at.sub(reach), hi: at.add(reach) }
+    b.scars.push(scar)
+    // A structure stands on the ground under its centre, so it has moved too.
+    for s in b.rts.structures {
+        if s.alive && scar.touches(s.pos, s.pos) { b.upheaval = true }
+    }
+}
+
+/// False only when the box `lo..hi` is certainly clear of the scar.
+priv fn Scar.touches(s: Scar, lo: bfcore.Vec2, hi: bfcore.Vec2) -> bool {
+    !(lo.x > s.hi.x || hi.x < s.lo.x || lo.y > s.hi.y || hi.y < s.lo.y)
+}
+
+/// Follows one shot for a tick, up to the first thing in its way. Changes nothing, so shots can
+/// be traced in any order.
+priv fn Battle.trace(b: Battle, shot: Shot) -> Flight {
     let step = fly(shot.pos, shot.vel, b.config.gravity, b.world.dt)
     let nearest: f32 = b.terrain.first_hit(shot.pos, step.0) ?? 2.0
     let struck = Struck.Nothing
-    match shot.cargo {
-        .Shell => {
-            b.spatial.query_segment(shot.pos.ground(), step.0.ground(), b.max_radius, mut b.query_scratch)
-            let first = std.u64.MAX
-            for q in 0..b.query_scratch.len() {
-                let j = b.query_scratch[q]
-                if b.world.is_live_at(j) && b.registry.hostile(shot.faction, b.world.faction[j]) {
-                    let def = b.registry.archetype(b.world.archetype[j])
-                    if cylinder_hit(shot.pos, step.0, b.world.position(j), def.radius, def.eye_height) is .Some(at) {
-                        // Struck at the same instant: the lower slot, whatever cell it is in.
-                        if at < nearest || (at == nearest && first != std.u64.MAX && j < first) {
-                            nearest = at
-                            first = j
-                            struck = .Unit { slot: j }
-                        }
+    if shot.cargo is .Shell {
+        if b.nearest_struck(shot, step.0, nearest) is .Some(hit) {
+            nearest = hit.0
+            struck = .Unit { slot: hit.1 }
+        }
+        for si in 0..b.rts.structures.len() {
+            let s = b.rts.structures[si]
+            if s.alive && b.registry.hostile(shot.faction, s.faction) {
+                let radius = b.rts.structure_defs[s.def.to_u64()].radius
+                if cylinder_hit(shot.pos, step.0, b.terrain.on_ground(s.pos), radius, structure_height(radius)) is .Some(at) {
+                    if at < nearest {
+                        nearest = at
+                        struck = .Building { index: si }
                     }
                 }
             }
-            for si in 0..b.rts.structures.len() {
-                let s = b.rts.structures[si]
-                if s.alive && b.registry.hostile(shot.faction, s.faction) {
-                    let radius = b.rts.structure_defs[s.def.to_u64()].radius
-                    if cylinder_hit(shot.pos, step.0, b.terrain.on_ground(s.pos), radius, structure_height(radius)) is .Some(at) {
-                        if at < nearest {
-                            nearest = at
-                            struck = .Building { index: si }
-                        }
-                    }
-                }
-            }
-        },
-        .Pod { .. } => (),
+        }
     }
-    if nearest > 1.0 {
-        if shot.age.to_u32() >= std.num.min(b.config.max_shot_ticks, std.u16.MAX.to_u32()) || !step.0.is_finite() { return .None }
-        return .Some(Shot { pos: step.0, vel: step.1, age: shot.age + 1, ..shot })
-    }
-    b.impact(shot, shot.pos.lerp(step.0, nearest), step.1, struck)
-    .None
+    Flight { pos: step.0, vel: step.1, at: nearest, struck }
 }
 
-priv fn Battle.fly_shots(mut b: Battle) {
+/// The first live hostile unit a shot hits on its way to `to` before fraction `limit` of it, and
+/// where. Of several struck at the same instant the lowest slot counts, whatever cell it is in.
+priv fn Battle.nearest_struck(b: Battle, shot: Shot, to: bfcore.Vec3, limit: f32) -> Option<(f32, u64)> {
+    if b.hostiles.marks.len() == 0 || !shot.pos.is_finite() || !to.is_finite() { return .None }
+    let a = shot.pos.ground()
+    let z = to.ground()
+    let lo = bfcore.Vec2 { x: std.f32.min(a.x, z.x), y: std.f32.min(a.y, z.y) }
+    let hi = bfcore.Vec2 { x: std.f32.max(a.x, z.x), y: std.f32.max(a.y, z.y) }
+    let reach = bfcore.Vec2 { x: b.max_radius, y: b.max_radius }
+    let c = cell_box(b.spatial, lo.sub(reach), hi.add(reach))
+    let own = b.hostiles.side_of[shot.faction.to_u64()]
+    let first: Option<(f32, u64)> = .None
+    for side in 0..b.hostiles.alliances.len() {
+        if side == own { continue }
+        for cz in c.min_z..(c.max_z + 1) {
+            let row = (side * b.spatial.rows + cz) * b.spatial.cols
+            for m in b.hostiles.marks[b.hostiles.starts[row + c.min_x]..b.hostiles.starts[row + c.max_x + 1]] {
+                // A little wide, so that rounding never rules out a graze.
+                let r = m.radius + 0.01
+                if m.x < lo.x - r || m.x > hi.x + r || m.z < lo.y - r || m.z > hi.y + r { continue }
+                let j = m.slot.to_u64()
+                // Someone this tick's earlier shots killed, or a newcomer in their slot.
+                if !b.world.is_live_at(j) || !b.registry.hostile(shot.faction, b.world.faction[j]) { continue }
+                let def = b.registry.archetype(b.world.archetype[j])
+                if cylinder_hit(shot.pos, to, b.world.position(j), def.radius, def.eye_height) is .Some(at) {
+                    let best = first ?? (limit, 0u64)
+                    if at < best.0 || (at == best.0 && j < best.1) { first = .Some((at, j)) }
+                }
+            }
+        }
+    }
+    first
+}
+
+/// Whether tracing `shot` again now would still give `f`, after the shots resolved since.
+/// Those only ever take units and structures away, lower the ground, or land newcomers.
+priv fn Battle.still_holds(b: Battle, shot: Shot, f: Flight) -> bool {
+    if b.upheaval { return false }
+    let standing = match f.struck {
+        .Nothing => true,
+        .Unit { slot } => b.world.is_live_at(slot),
+        .Building { index } => b.rts.structures[index].alive,
+    }
+    if !standing { return false }
+    if b.scars.len() == 0 { return true }
+    // Off the field the ground reads as its edge.
+    let p = b.terrain.clamp(shot.pos.ground())
+    let q = b.terrain.clamp(f.pos.ground())
+    let lo = bfcore.Vec2 { x: std.f32.min(p.x, q.x), y: std.f32.min(p.y, q.y) }
+    let hi = bfcore.Vec2 { x: std.f32.max(p.x, q.x), y: std.f32.max(p.y, q.y) }
+    for s in b.scars {
+        if s.touches(lo, hi) { return false }
+    }
+    true
+}
+
+/// Flies every shot for a tick and resolves them in order, dropping the ones that came down.
+/// `flights` holds what was traced beforehand for each shot, or nothing at all; a trace that an
+/// earlier shot has overtaken is done again.
+priv fn Battle.fly_shots(mut b: Battle, flights: Vec<Flight>) {
+    b.scars.clear()
+    b.upheaval = false
     let kept: u64 = 0
     for s in 0..b.shots.len() {
-        if b.fly_shot(b.shots[s]) is .Some(next) {
-            b.shots[kept] = next
+        let shot = b.shots[s]
+        let f = if s < flights.len() && b.still_holds(shot, flights[s]) { flights[s] } else { b.trace(shot) }
+        if f.at <= 1.0 {
+            b.impact(shot, shot.pos.lerp(f.pos, f.at), f.vel, f.struck)
+        } else if shot.age.to_u32() < std.num.min(b.config.max_shot_ticks, std.u16.MAX.to_u32()) && f.pos.is_finite() {
+            b.shots[kept] = Shot { pos: f.pos, vel: f.vel, age: shot.age + 1, ..shot }
             kept += 1
         }
     }
@@ -1119,18 +1499,29 @@ pub fn Battle.step(mut b: Battle) {
     if b.begin_step() { b.refresh_vision() }
     b.begin_fire()
     let lanes = std.mem.take(mut b.lanes)
+    b.add_lanes(mut lanes)
     for k in 0..lanes.len() {
         b.acquire_lane(k, mut lanes[k])
     }
-    b.fire_and_move(lanes)
+    b.fire_units(lanes)
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { b.move_unit(i, .None) }
+    }
+    b.note_spots()
     for k in 0..lanes.len() {
         b.separate_lane(k, mut lanes[k])
+    }
+    b.push_apart(lanes)
+    b.fly_shots([])
+    b.add_lanes(mut lanes)
+    for k in 0..lanes.len() {
+        b.foot_lane(k, mut lanes[k])
     }
     b.end_step(lanes)
     b.lanes = move lanes
 }
 
-/// `step` with its read-only phases (fog of war, target acquisition, separation) spread over
+/// `step` with its read-only phases (fog of war, target acquisition, marches, separation, shots in flight) spread over
 /// the threads of `std.tasks.Tasks`. Leaves exactly the state `step` would, for any number of
 /// threads. Small battles and single-threaded hosts take the serial path.
 pub fn Battle.step_parallel(mut b: Battle) needs { std.tasks.Tasks } {
@@ -1141,11 +1532,37 @@ pub fn Battle.step_parallel(mut b: Battle) needs { std.tasks.Tasks } {
     if b.begin_step() { b.vision.refresh_parallel(b.terrain, b.registry, b.world, b.rts) }
     b.begin_fire()
     let lanes = std.mem.take(mut b.lanes)
+    b.add_lanes(mut lanes)
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.acquire_lane(k, mut lane[0]) }
-    b.fire_and_move(lanes)
+    b.fire_units(lanes)
+    b.plan_moves(mut lanes)
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { b.move_unit(i, lanes[i / LANE_SLOTS].strides[i % LANE_SLOTS]) }
+    }
+    b.note_spots()
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.separate_lane(k, mut lane[0]) }
+    b.push_apart(lanes)
+    let flights = std.mem.take(mut b.flights)
+    b.trace_shots(mut flights)
+    b.fly_shots(flights)
+    b.flights = move flights
+    b.add_lanes(mut lanes)
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.foot_lane(k, mut lane[0]) }
     b.end_step(lanes)
     b.lanes = move lanes
+}
+
+/// Traces every shot on all threads, or none when they are too few to be worth it.
+priv fn Battle.trace_shots(b: Battle, mut flights: Vec<Flight>) needs { std.tasks.Tasks } {
+    flights.clear()
+    if b.shots.len() < PARALLEL_SHOTS { return }
+    let origin = bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    refill(mut flights, b.shots.len(), Flight { pos: origin, vel: origin, at: 2.0, struck: .Nothing })
+    std.tasks.par_for_chunks_mut(mut flights, SHOT_CHUNK) { k, mut chunk =>
+        for q in 0..chunk.len() {
+            chunk[q] = b.trace(b.shots[k * SHOT_CHUNK + q])
+        }
+    }
 }
 
 /// Everything before Fog of War. Returns whether fog is due for a refresh this tick.
@@ -1164,44 +1581,61 @@ priv fn Battle.begin_step(mut b: Battle) -> bool {
     }
     // Nobody moves, arrives or dies between here and fire control, so this one rebuild serves both.
     b.spatial.rebuild(b.world)
+    b.rebuild_hostiles()
     step_territory(mut b.rts, b.world, b.spatial)
     b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0
 }
 
-/// Orbital arrivals, and a lane for every `LANE_SLOTS` slots.
+/// Orbital arrivals, and the largest unit radius as the registry has it now.
 priv fn Battle.begin_fire(mut b: Battle) {
     b.receive_support()
     b.max_radius = 0.0
     for a in b.registry.archetypes {
         b.max_radius = std.f32.max(b.max_radius, a.radius)
     }
-    while b.lanes.len() * LANE_SLOTS < b.world.capacity() {
-        b.lanes.push(Lane { aims: [], pushes: [], scratch: [] })
-    }
 }
 
-/// Fires every unit at the aim its lane holds, then moves them all, in slot order.
-priv fn Battle.fire_and_move(mut b: Battle, lanes: Vec<Lane>) {
+/// Fires every unit at the aim its lane holds, in slot order.
+priv fn Battle.fire_units(mut b: Battle, lanes: Vec<Lane>) {
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { b.fire_unit(i, lanes[i / LANE_SLOTS].aims[i % LANE_SLOTS]) }
     }
+}
+
+/// Moves every unit to where separation leaves it, then sorts the units anew: shells are tested
+/// against where they stand now.
+priv fn Battle.push_apart(mut b: Battle, lanes: Vec<Lane>) {
     for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) { b.move_unit(i) }
+        if b.world.is_live_at(i) {
+            let p = lanes[i / LANE_SLOTS].places[i % LANE_SLOTS]
+            b.world.pos_x[i] = p.x
+            b.world.pos_z[i] = p.y
+        }
+    }
+    if b.shots.len() > 0 {
+        b.spatial.rebuild(b.world)
+        b.rebuild_hostiles()
     }
 }
 
-/// Applies separation in slot order, without ever shoving a unit into a closed obstacle cell,
-/// then resolves everything in flight.
+/// A lane for every `LANE_SLOTS` slots. Slots can be added twice a tick: by production at its
+/// start and by drop pods landing at its end.
+priv fn Battle.add_lanes(b: Battle, mut lanes: Vec<Lane>) {
+    while lanes.len() * LANE_SLOTS < b.world.capacity() {
+        lanes.push(Lane { aims: [], strides: [], places: [], footing: [], near: Vec.with_capacity(128) })
+    }
+}
+
+/// Stands every unit on its footing and ends the tick.
 priv fn Battle.end_step(mut b: Battle, lanes: Vec<Lane>) {
     for i in 0..b.world.capacity() {
-        if !b.world.is_live_at(i) { continue }
-        let push = lanes[i / LANE_SLOTS].pushes[i % LANE_SLOTS]
-        if push.x != 0.0 || push.y != 0.0 { b.try_nudge(i, push.x, push.y) }
+        if b.world.is_live_at(i) {
+            let p = lanes[i / LANE_SLOTS].footing[i % LANE_SLOTS]
+            b.world.pos_x[i] = p.x
+            b.world.pos_y[i] = p.y
+            b.world.pos_z[i] = p.z
+        }
     }
-    // Shells are tested against where units stand now.
-    if b.shots.len() > 0 { b.spatial.rebuild(b.world) }
-    b.fly_shots()
-    b.ground_units()
     b.world.tick += 1
 }
 

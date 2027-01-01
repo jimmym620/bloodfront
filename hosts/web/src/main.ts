@@ -42,7 +42,6 @@ const HASH_REFRESH_INTERVAL_TICKS = 15;
 const LOS_REFRESH_INTERVAL_TICKS = 6;
 const VISION_REFRESH_INTERVAL_TICKS = 3;
 const HUD_REFRESH_INTERVAL_MS = 66;
-const STRESS_UNITS_PER_SIDE = 100;
 const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
 const GRID_MODE_LABELS: Record<GridMode, string> = {
   0: 'CONTOURS',
@@ -208,6 +207,8 @@ async function boot(): Promise<void> {
   let lastFps = 0;
   let smoothSimMs = 0;
   let smoothRenderMs = 0;
+  let smoothGpuMs = 0;
+  let gpuTimingInFlight = false;
 
   // Auto-load custom `.glb` PBR unit meshes declared by the loaded Blood scenario (mesh codes 16 + i).
   const loadCustomMeshes = async (): Promise<void> => {
@@ -447,13 +448,13 @@ async function boot(): Promise<void> {
       dispatchCommand({ kind: attackMoveArmed ? 'AttackMove' : 'Move', x: wx, z: wz });
       clearArmedModes();
     },
-    onSpawnStressUnits: () => {
+    onSpawnStressUnits: (countPerSide) => {
       audio.unlock(sim);
       if (lockstep && lockstep.connected) {
         hud.showToast('STRESS TEST IS OFFLINE ONLY — IT WOULD DESYNC LOCKSTEP');
         return;
       }
-      void sim.spawnStressWave(STRESS_UNITS_PER_SIDE).then((count) => {
+      void sim.spawnStressWave(countPerSide).then((count) => {
         hud.showToast(count > 0 ? `STRESS WAVE: +${count} UNITS` : 'STRESS WAVE: NO UNITS COULD BE PLACED');
         hashDirty = true;
         hudDirty = true;
@@ -1611,11 +1612,28 @@ async function boot(): Promise<void> {
     particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight);
     const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
+    renderer.uploadParticles(particles.takeGpuFrame());
 
     renderer.render(camera.viewProj, camera.invViewProj, camera.eye, nowMs * 0.001);
 
     const renderElapsedMs = performance.now() - renderStartMs;
     smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
+
+    if (profilerVisible && !gpuTimingInFlight) {
+      gpuTimingInFlight = true;
+      const gpuStartMs = performance.now();
+      void renderer
+        .getDevice()
+        .queue.onSubmittedWorkDone()
+        .then(() => {
+          const gpuElapsedMs = performance.now() - gpuStartMs;
+          smoothGpuMs = smoothGpuMs === 0 ? gpuElapsedMs : smoothGpuMs * 0.8 + gpuElapsedMs * 0.2;
+          gpuTimingInFlight = false;
+        })
+        .catch(() => {
+          gpuTimingInFlight = false;
+        });
+    }
 
     // Redraw the HUD immediately on user input, and whenever a fresh snapshot (~15 Hz) arrived.
     if (hudDirty || hudFresh || nowMs - hudTimerMs >= HUD_REFRESH_INTERVAL_MS) {
@@ -1636,11 +1654,14 @@ async function boot(): Promise<void> {
         );
       }
       if (profilerVisible) {
+        const frameCostMs = Math.max(0.1, Math.max(smoothRenderMs, smoothGpuMs));
         hud.renderProfiler({
           fps: lastFps,
           simThread: sim.mode,
           simMs: smoothSimMs,
           renderMs: smoothRenderMs,
+          gpuMs: smoothGpuMs > 0 ? smoothGpuMs : smoothRenderMs,
+          uncappedFps: Math.round(1000 / frameCostMs),
           renderStats: renderer.getFrameStats(),
           lockstep: lockstep ? lockstep.getStats() : null,
         });

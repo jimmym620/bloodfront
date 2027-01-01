@@ -34,7 +34,7 @@ export interface HudCallbacks {
   onStartResearch: (techIndex: number) => void;
   onMinimapPan: (worldX: number, worldZ: number) => void;
   onMinimapOrder: (worldX: number, worldZ: number) => void;
-  onSpawnStressUnits?: () => void;
+  onSpawnStressUnits?: (countPerSide: number) => void;
 }
 
 export interface ProfilerSnapshot {
@@ -44,9 +44,16 @@ export interface ProfilerSnapshot {
   simMs: number;
   /** Main-thread cost per rendered frame, without the simulation. */
   renderMs: number;
+  /** GPU queue submit-to-completion time per frame (ms). */
+  gpuMs?: number;
+  /** True uncapped render throughput (`1000 / max(renderMs, gpuMs)`), independent of display VSync. */
+  uncappedFps?: number;
   renderStats: FrameRenderStats;
   lockstep: LockstepStats | null;
 }
+
+/** Total units added by each profiler stress button, split evenly between both sides. */
+const STRESS_WAVE_SIZES = [200, 1000] as const;
 
 const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
 
@@ -199,20 +206,27 @@ export class TacticalHud {
     this.factionBarEl = document.getElementById('faction-switcher')!;
     this.rtsPanelEl = document.getElementById('rts-panel')!;
     this.profilerPanelEl = document.getElementById('profiler-panel')!;
-    // The stats are rebuilt ~15x a second; the button lives outside them so clicks always land.
+    // The stats are rebuilt ~15x a second; the buttons live outside them so clicks always land.
     this.profilerBodyEl = document.createElement('div');
     this.profilerBodyEl.className = 'prof-body';
-    const btnStress = document.createElement('button');
-    btnStress.id = 'btn-stress-units';
-    btnStress.type = 'button';
-    btnStress.className = 'ctrl-btn prof-stress-btn';
-    btnStress.title = 'Spawn 100 extra units per side to stress-test the simulation';
-    btnStress.textContent = '+200 UNITS';
-    btnStress.addEventListener('click', () => {
-      btnStress.blur(); // keep SPACE (pause) from pressing it again
-      this.callbacks.onSpawnStressUnits?.();
-    });
-    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, btnStress);
+    const stressRow = document.createElement('div');
+    stressRow.style.cssText = 'display:flex;gap:5px';
+    for (const total of STRESS_WAVE_SIZES) {
+      const perSide = total / 2;
+      const btn = document.createElement('button');
+      btn.id = `btn-stress-${total}`;
+      btn.type = 'button';
+      btn.className = 'ctrl-btn prof-stress-btn';
+      btn.style.flex = '1';
+      btn.title = `Spawn ${perSide} extra units per side to stress-test the simulation`;
+      btn.textContent = `+${total} UNITS`;
+      btn.addEventListener('click', () => {
+        btn.blur(); // keep SPACE (pause) from pressing it again
+        this.callbacks.onSpawnStressUnits?.(perSide);
+      });
+      stressRow.append(btn);
+    }
+    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, stressRow);
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -492,23 +506,28 @@ export class TacticalHud {
     }
 
     const worker = prof.simThread === 'worker';
+    const gpuMs = prof.gpuMs ?? prof.renderMs;
+    const uncappedFps = prof.uncappedFps ?? Math.round(1000 / Math.max(0.1, Math.max(prof.renderMs, gpuMs)));
     this.profilerBodyEl.innerHTML = `
       <div class="prof-header">
         <span>PROFILER</span>
-        <span>${prof.fps} FPS</span>
+        <span>${prof.fps} FPS (VSYNC)</span>
       </div>
       <dl class="prof-grid">
         <div class="prof-row prof-row-wide">
           <dt>SIM THREAD</dt>
           <dd class="prof-badge ${worker ? 'prof-badge-worker' : 'prof-badge-main'}">${worker ? 'WORKER' : 'MAIN'}</dd>
         </div>
+        <div class="prof-row prof-row-wide"><dt>UNCAPPED</dt><dd>~${uncappedFps.toLocaleString('en-US')} FPS</dd></div>
         <div class="prof-row prof-row-wide"><dt>${worker ? 'WORKER SIM' : 'MAIN SIM'}</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
         <div class="prof-row prof-row-wide"><dt>MAIN RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
+        <div class="prof-row prof-row-wide"><dt>GPU FRAME</dt><dd>${gpuMs.toFixed(2)} ms/frame</dd></div>
         <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
         <div class="prof-row"><dt>CHUNKS</dt><dd>${s.visibleChunks}</dd></div>
         <div class="prof-row"><dt>UNITS</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>
         <div class="prof-row"><dt>CULLED</dt><dd>${s.culledUnits}</dd></div>
-        <div class="prof-row"><dt>PARTICLES</dt><dd>${s.particles}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>GPU COMPUTE</dt><dd>${s.particles.toLocaleString('en-US')} / ${s.particleCapacity.toLocaleString('en-US')} particles</dd></div>
+        <div class="prof-row"><dt>SIM VFX</dt><dd>${s.vfx}</dd></div>
         <div class="prof-row"><dt>DECALS</dt><dd>${s.decals}</dd></div>
         <div class="prof-row prof-row-full"><dt>LOCKSTEP</dt><dd class="${netClass}">${netText}</dd></div>
       </dl>
