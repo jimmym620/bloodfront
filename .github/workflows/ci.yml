@@ -130,8 +130,10 @@ jobs:
       - name: Build and smoke-test WASM
         run: ./scripts/build-wasm.sh examples/skirmish_demo
 
-      - name: Test lockstep relay
-        run: bun test tools/net/lockstep.test.ts
+      - name: Test lockstep relay and rigging pipeline
+        run: |
+          bun test tools/net/lockstep.test.ts
+          bun test tools/rig-asset.test.ts
 
       - name: Test and build hosts/web
         working-directory: hosts/web

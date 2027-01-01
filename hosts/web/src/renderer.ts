@@ -3,9 +3,11 @@ import shaderCode from '../../../engine/render/shaders/tactical.wgsl?raw';
 import {
   type PbrMeshAsset,
   type SkinningScratch,
+  computeNodeWorldMatrices,
   createGltfGpuTexture,
   createSkinningScratch,
   evaluateSkinnedVertices,
+  sampleAnimationClip,
 } from './gltf_pbr';
 import {
   type UnitLodSet,
@@ -70,6 +72,7 @@ interface GpuLodMesh {
   vertexBuffer: GPUBuffer;
   indexBuffer: GPUBuffer;
   indexCount: number;
+  isSkinned?: boolean;
 }
 
 interface PbrExtraTextures {
@@ -87,8 +90,12 @@ interface UnitMeshEntry {
   bindGroup: GPUBindGroup;
   pbrAsset?: PbrMeshAsset;
   animClipIndex: number;
+  animSpeed: number;
   skinScratch?: SkinningScratch;
   animVertices?: Float32Array;
+  jointBuffer?: GPUBuffer;
+  skinBindGroup?: GPUBindGroup;
+  gpuJointMatrices?: Float32Array;
 }
 
 interface TerrainChunkGpu {
@@ -122,6 +129,9 @@ const SHADOW_ATLAS_HEIGHT = SHADOW_TILE_SIZE;
 const SHADOW_NEAR_RADIUS = 38;
 const SHADOW_FAR_RADIUS = 145;
 const OVERLAY_VERTEX_FLOATS = 7;
+const SKINNED_UNIT_VERTEX_FLOATS = 17;
+const MAX_SKIN_JOINTS = 64;
+const SKIN_JOINT_BUFFER_BYTES = MAX_SKIN_JOINTS * 16 * 4;
 const MAX_POINT_LIGHTS = 16;
 const MAX_MESH_SLOTS = 64;
 const MAX_BUCKETS = MAX_MESH_SLOTS * 3;
@@ -288,6 +298,122 @@ function writeTexelSnappedLightViewProj(
   }
 }
 
+function fillIdentityMatrices(out: Float32Array, matrixCount: number): void {
+  out.fill(0);
+  for (let i = 0; i < matrixCount; i++) {
+    const off = i * 16;
+    out[off] = 1;
+    out[off + 5] = 1;
+    out[off + 10] = 1;
+    out[off + 15] = 1;
+  }
+}
+
+function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
+  const useRawBind = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
+  const src = useRawBind ? asset.rawBindVertices! : asset.vertices;
+  const vCount = Math.floor(src.length / UNIT_VERTEX_FLOATS);
+  const packed = new Float32Array(vCount * SKINNED_UNIT_VERTEX_FLOATS);
+  const joints = asset.skinning?.joints;
+  const weights = asset.skinning?.weights;
+
+  for (let i = 0; i < vCount; i++) {
+    const sOff = i * UNIT_VERTEX_FLOATS;
+    const dOff = i * SKINNED_UNIT_VERTEX_FLOATS;
+    const jOff = i * 4;
+    packed[dOff] = src[sOff]!;
+    packed[dOff + 1] = src[sOff + 1]!;
+    packed[dOff + 2] = src[sOff + 2]!;
+    packed[dOff + 3] = src[sOff + 3]!;
+    packed[dOff + 4] = src[sOff + 4]!;
+    packed[dOff + 5] = src[sOff + 5]!;
+    packed[dOff + 6] = asset.vertices[sOff + 6]!;
+    packed[dOff + 7] = asset.vertices[sOff + 7]!;
+    packed[dOff + 8] = asset.vertices[sOff + 8]!;
+    if (joints && weights) {
+      packed[dOff + 9] = joints[jOff] ?? 0;
+      packed[dOff + 10] = joints[jOff + 1] ?? 0;
+      packed[dOff + 11] = joints[jOff + 2] ?? 0;
+      packed[dOff + 12] = joints[jOff + 3] ?? 0;
+      packed[dOff + 13] = weights[jOff] ?? 1;
+      packed[dOff + 14] = weights[jOff + 1] ?? 0;
+      packed[dOff + 15] = weights[jOff + 2] ?? 0;
+      packed[dOff + 16] = weights[jOff + 3] ?? 0;
+    } else {
+      packed[dOff + 9] = 0;
+      packed[dOff + 10] = 0;
+      packed[dOff + 11] = 0;
+      packed[dOff + 12] = 0;
+      packed[dOff + 13] = 1;
+      packed[dOff + 14] = 0;
+      packed[dOff + 15] = 0;
+      packed[dOff + 16] = 0;
+    }
+  }
+  return packed;
+}
+
+/**
+ * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning.
+ * Returns the number of populated joints (`<= MAX_SKIN_JOINTS`).
+ */
+function computeGpuJointMatrices(
+  asset: PbrMeshAsset,
+  worlds: Float32Array,
+  outJointMats: Float32Array,
+): number {
+  const skin = asset.skins[0];
+  if (!skin || skin.joints.length === 0) return 0;
+
+  const nodeCount = Math.max(asset.nodeCount, 1);
+  const jointCount = Math.min(skin.joints.length, MAX_SKIN_JOINTS);
+  const ibms = skin.inverseBindMatrices;
+  const useNorm = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
+  // Uniform aspect-preserving normalization so rigged humanoids/mechs/ships keep exact 3D proportions
+  const uniformSpan = useNorm
+    ? Math.max(asset.normScale![0], asset.normScale![1], asset.normScale![2], 1e-4)
+    : 1;
+  const invSpan = useNorm ? 1 / uniformSpan : 1;
+  const tx = useNorm ? -asset.normOffset![0] * invSpan : 0;
+  const ty = useNorm ? -asset.normOffset![1] * invSpan : 0;
+  const tz = useNorm ? -asset.normOffset![2] * invSpan : 0;
+
+  for (let j = 0; j < jointCount; j++) {
+    const nodeIdx = skin.joints[j]!;
+    const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
+    const aOff = clampedNode * 16;
+    const bOff = j * 16;
+    const oOff = j * 16;
+
+    const a0 = worlds[aOff]!, a1 = worlds[aOff + 1]!, a2 = worlds[aOff + 2]!, a3 = worlds[aOff + 3]!;
+    const a4 = worlds[aOff + 4]!, a5 = worlds[aOff + 5]!, a6 = worlds[aOff + 6]!, a7 = worlds[aOff + 7]!;
+    const a8 = worlds[aOff + 8]!, a9 = worlds[aOff + 9]!, a10 = worlds[aOff + 10]!, a11 = worlds[aOff + 11]!;
+    const a12 = worlds[aOff + 12]!, a13 = worlds[aOff + 13]!, a14 = worlds[aOff + 14]!, a15 = worlds[aOff + 15]!;
+
+    for (let c = 0; c < 4; c++) {
+      const bc = bOff + c * 4;
+      const b0 = ibms[bc]!, b1 = ibms[bc + 1]!, b2 = ibms[bc + 2]!, b3 = ibms[bc + 3]!;
+      const m0 = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+      const m1 = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+      const m2 = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+      const m3 = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+      const oc = oOff + c * 4;
+      if (useNorm) {
+        outJointMats[oc] = m0 * invSpan + tx * m3;
+        outJointMats[oc + 1] = m1 * invSpan + ty * m3;
+        outJointMats[oc + 2] = m2 * invSpan + tz * m3;
+        outJointMats[oc + 3] = m3;
+      } else {
+        outJointMats[oc] = m0;
+        outJointMats[oc + 1] = m1;
+        outJointMats[oc + 2] = m2;
+        outJointMats[oc + 3] = m3;
+      }
+    }
+  }
+  return jointCount;
+}
+
 export class WebGpuRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: GPUCanvasContext;
@@ -304,6 +430,8 @@ export class WebGpuRenderer {
 
   private readonly auxBindGroupLayout: GPUBindGroupLayout;
   private readonly unitMatBindGroupLayout: GPUBindGroupLayout;
+  private readonly skinBindGroupLayout: GPUBindGroupLayout;
+  private readonly emptyBindGroup: GPUBindGroup;
   private readonly linearSampler: GPUSampler;
   private readonly shadowSampler: GPUSampler;
   private readonly whiteTexture: GPUTexture;
@@ -332,15 +460,18 @@ export class WebGpuRenderer {
   private readonly shadowTerrainPipeline: GPURenderPipeline;
   private readonly shadowObstaclePipeline: GPURenderPipeline;
   private readonly shadowUnitPipeline: GPURenderPipeline;
+  private readonly shadowSkinnedUnitPipeline: GPURenderPipeline;
 
   // Main HDR scene pipelines
   private readonly skyboxPipeline: GPURenderPipeline;
   private readonly terrainPipeline: GPURenderPipeline;
   private readonly decalPipeline: GPURenderPipeline;
   private readonly unitPipeline: GPURenderPipeline;
+  private readonly skinnedUnitPipeline: GPURenderPipeline;
   private readonly obstaclePipeline: GPURenderPipeline;
   private readonly vfxPipeline: GPURenderPipeline;
   private readonly overlayPipeline: GPURenderPipeline;
+  private readonly rigGizmoPipeline: GPURenderPipeline;
 
   // Post-processing (Bloom + FXAA + ACES Filmic Tonemapping)
   private readonly postBindGroupLayout: GPUBindGroupLayout;
@@ -408,6 +539,11 @@ export class WebGpuRenderer {
   private overlayFloatCount = 0;
   private overlayVertCount = 0;
 
+  // Dedicated 3D Rig Studio skeleton gizmo line buffer (depth-always overlay)
+  private rigGizmoVertexBuffer: GPUBuffer;
+  private rigGizmoCapVerts = 512;
+  private rigGizmoVertCount = 0;
+
   // Frustum & camera state for culling + LOD distance bucketing
   private readonly lastViewProj = new Float32Array(16);
   private readonly lastCameraEye = new Float32Array(3);
@@ -456,6 +592,8 @@ export class WebGpuRenderer {
     frameBgl: GPUBindGroupLayout,
     auxBindGroupLayout: GPUBindGroupLayout,
     unitMatBindGroupLayout: GPUBindGroupLayout,
+    skinBindGroupLayout: GPUBindGroupLayout,
+    emptyBindGroup: GPUBindGroup,
     postBindGroupLayout: GPUBindGroupLayout,
     shadowTexture: GPUTexture,
     shadowSampler: GPUSampler,
@@ -464,13 +602,16 @@ export class WebGpuRenderer {
       shadowTerrain: GPURenderPipeline;
       shadowObstacle: GPURenderPipeline;
       shadowUnit: GPURenderPipeline;
+      shadowSkinnedUnit: GPURenderPipeline;
       skybox: GPURenderPipeline;
       terrain: GPURenderPipeline;
       decal: GPURenderPipeline;
       unit: GPURenderPipeline;
+      skinnedUnit: GPURenderPipeline;
       obstacle: GPURenderPipeline;
       vfx: GPURenderPipeline;
       overlay: GPURenderPipeline;
+      rigGizmo: GPURenderPipeline;
       bloomExtract: GPURenderPipeline;
       bloomBlur: GPURenderPipeline;
       composite: GPURenderPipeline;
@@ -486,6 +627,8 @@ export class WebGpuRenderer {
     this.frameBgl = frameBgl;
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
+    this.skinBindGroupLayout = skinBindGroupLayout;
+    this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
     this.shadowTexture = shadowTexture;
     this.shadowSampler = shadowSampler;
@@ -494,13 +637,16 @@ export class WebGpuRenderer {
     this.shadowTerrainPipeline = pipelines.shadowTerrain;
     this.shadowObstaclePipeline = pipelines.shadowObstacle;
     this.shadowUnitPipeline = pipelines.shadowUnit;
+    this.shadowSkinnedUnitPipeline = pipelines.shadowSkinnedUnit;
     this.skyboxPipeline = pipelines.skybox;
     this.terrainPipeline = pipelines.terrain;
     this.decalPipeline = pipelines.decal;
     this.unitPipeline = pipelines.unit;
+    this.skinnedUnitPipeline = pipelines.skinnedUnit;
     this.obstaclePipeline = pipelines.obstacle;
     this.vfxPipeline = pipelines.vfx;
     this.overlayPipeline = pipelines.overlay;
+    this.rigGizmoPipeline = pipelines.rigGizmo;
     this.bloomExtractPipeline = pipelines.bloomExtract;
     this.bloomBlurPipeline = pipelines.bloomBlur;
     this.compositePipeline = pipelines.composite;
@@ -564,6 +710,11 @@ export class WebGpuRenderer {
     this.overlayVertexBuffer = device.createBuffer({
       label: 'Overlay Vertex Buffer',
       size: this.overlayCapVerts * OVERLAY_VERTEX_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.rigGizmoVertexBuffer = device.createBuffer({
+      label: 'Rig Gizmo Vertex Buffer',
+      size: this.rigGizmoCapVerts * OVERLAY_VERTEX_FLOATS * 4,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
 
@@ -723,6 +874,7 @@ export class WebGpuRenderer {
     entry.normalTexture?.destroy();
     entry.mrTexture?.destroy();
     entry.emissiveTexture?.destroy();
+    entry.jointBuffer?.destroy();
   }
 
   /** Registers a full 3-tier LOD set for a unit mesh code. */
@@ -735,10 +887,6 @@ export class WebGpuRenderer {
   ): void {
     const prev = this.meshes.get(meshCode);
     if (prev) this.destroyMeshEntry(prev);
-
-    const lod0 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0);
-    const lod1 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1);
-    const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
 
     const normalTex = extraTextures?.normalTexture ?? null;
     const mrTex = extraTextures?.mrTexture ?? null;
@@ -753,6 +901,67 @@ export class WebGpuRenderer {
         )
       : this.defaultUnitMatBindGroup;
 
+    const isGpuSkinned = Boolean(
+      pbrAsset &&
+      pbrAsset.skins.length > 0 &&
+      pbrAsset.skins[0]!.joints.length > 0 &&
+      pbrAsset.skinning &&
+      pbrAsset.skinning.joints.length > 0 &&
+      pbrAsset.skinning.weights.length > 0,
+    );
+
+    if (isGpuSkinned && pbrAsset) {
+      const skinnedVerts = packSkinnedVertices(pbrAsset);
+      const skinnedLod0: GpuLodMesh = {
+        vertexBuffer: this.createVertexBuffer(`Unit Mesh ${meshCode} Skinned LOD0 VB`, skinnedVerts),
+        indexBuffer: this.createIndexBuffer32(`Unit Mesh ${meshCode} Skinned LOD0 IB`, pbrAsset.indices),
+        indexCount: pbrAsset.indices.length,
+        isSkinned: true,
+      };
+      const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
+
+      const jointBuffer = this.device.createBuffer({
+        label: `Unit Mesh ${meshCode} Skin Joint Matrices`,
+        size: SKIN_JOINT_BUFFER_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const skinBindGroup = this.device.createBindGroup({
+        label: `Unit Mesh ${meshCode} Skin BG`,
+        layout: this.skinBindGroupLayout,
+        entries: [{ binding: 0, resource: { buffer: jointBuffer } }],
+      });
+
+      const skinScratch = createSkinningScratch(pbrAsset);
+      const gpuJointMatrices = new Float32Array(MAX_SKIN_JOINTS * 16);
+      fillIdentityMatrices(gpuJointMatrices, MAX_SKIN_JOINTS);
+
+      // Initialize bind-pose joint matrices so skinned meshes render cleanly immediately (even with 0 clips)
+      const restWorlds = computeNodeWorldMatrices(pbrAsset, skinScratch.trsPose, skinScratch.worldMatrices);
+      computeGpuJointMatrices(pbrAsset, restWorlds, gpuJointMatrices);
+      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, SKIN_JOINT_BUFFER_BYTES);
+
+      this.meshes.set(meshCode, {
+        lods: [skinnedLod0, skinnedLod0, lod2],
+        albedoTexture: customTex,
+        normalTexture: normalTex,
+        mrTexture: mrTex,
+        emissiveTexture: emissiveTex,
+        bindGroup,
+        pbrAsset,
+        animClipIndex: 0,
+        animSpeed: 1.0,
+        skinScratch,
+        jointBuffer,
+        skinBindGroup,
+        gpuJointMatrices,
+      });
+      return;
+    }
+
+    const lod0 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0);
+    const lod1 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1);
+    const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
+
     const hasAnim = Boolean(pbrAsset && pbrAsset.animations.length > 0);
     this.meshes.set(meshCode, {
       lods: [lod0, lod1, lod2],
@@ -763,6 +972,7 @@ export class WebGpuRenderer {
       bindGroup,
       pbrAsset,
       animClipIndex: 0,
+      animSpeed: 1.0,
       skinScratch: hasAnim ? createSkinningScratch(pbrAsset!) : undefined,
       animVertices: hasAnim ? new Float32Array(pbrAsset!.vertices.length) : undefined,
     });
@@ -790,6 +1000,7 @@ export class WebGpuRenderer {
       emissiveTexture: null,
       bindGroup,
       animClipIndex: 0,
+      animSpeed: 1.0,
     });
   }
 
@@ -938,6 +1149,23 @@ export class WebGpuRenderer {
       ],
     });
 
+    const skinBgl = device.createBindGroupLayout({
+      label: 'GPU Skeletal Skinning Joint Matrices BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    const emptyBgl = device.createBindGroupLayout({
+      label: 'Empty Placeholder BGL (Shadow Skinned Group 1)',
+      entries: [],
+    });
+    const emptyBindGroup = device.createBindGroup({
+      label: 'Empty Placeholder BG',
+      layout: emptyBgl,
+      entries: [],
+    });
+
     const postBgl = device.createBindGroupLayout({
       label: 'PostFX BGL',
       entries: [
@@ -949,9 +1177,11 @@ export class WebGpuRenderer {
     });
 
     const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl] });
+    const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl] });
     const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
     const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
     const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
+    const skinnedUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, skinBgl] });
     const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl] });
 
     const hdrFormat: GPUTextureFormat = 'rgba16float';
@@ -986,6 +1216,18 @@ export class WebGpuRenderer {
         { shaderLocation: 1, offset: 12, format: 'float32x3' },
         { shaderLocation: 2, offset: 24, format: 'float32x2' },
         { shaderLocation: 3, offset: 32, format: 'float32' },
+      ],
+    };
+    const skinnedUnitMeshVbLayout: GPUVertexBufferLayout = {
+      arrayStride: SKINNED_UNIT_VERTEX_FLOATS * 4,
+      stepMode: 'vertex',
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+        { shaderLocation: 2, offset: 24, format: 'float32x2' },
+        { shaderLocation: 3, offset: 32, format: 'float32' },
+        { shaderLocation: 9, offset: 36, format: 'float32x4' },
+        { shaderLocation: 10, offset: 52, format: 'float32x4' },
       ],
     };
     const unitInstVbLayout: GPUVertexBufferLayout = {
@@ -1028,17 +1270,29 @@ export class WebGpuRenderer {
       },
     ];
 
+    const overlayVbLayout: GPUVertexBufferLayout = {
+      arrayStride: OVERLAY_VERTEX_FLOATS * 4,
+      stepMode: 'vertex',
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x4' },
+      ],
+    };
+
     const [
       shadowTerrain,
       shadowObstacle,
       shadowUnit,
+      shadowSkinnedUnit,
       skybox,
       terrain,
       decal,
       unit,
+      skinnedUnit,
       obstacle,
       vfx,
       overlay,
+      rigGizmo,
       bloomExtract,
       bloomBlur,
       composite,
@@ -1061,6 +1315,13 @@ export class WebGpuRenderer {
         label: 'Shadow Unit Pipeline',
         layout: shadowLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_unit_vs', buffers: [unitMeshVbLayout, unitInstVbLayout] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Shadow Skinned Unit Pipeline',
+        layout: shadowSkinnedLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitInstVbLayout] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
       }),
@@ -1097,6 +1358,14 @@ export class WebGpuRenderer {
         depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
+        label: 'PBR GPU-Skinned Instanced Unit Pipeline',
+        layout: skinnedUnitLayout,
+        vertex: { module: shaderModule, entryPoint: 'skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitInstVbLayout] },
+        fragment: { module: shaderModule, entryPoint: 'unit_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
         label: 'PBR Obstacle Pipeline',
         layout: sharedLayout,
         vertex: { module: shaderModule, entryPoint: 'obstacle_vs', buffers: [obstacleCubeVb, obstacleInstVb] },
@@ -1115,23 +1384,18 @@ export class WebGpuRenderer {
       device.createRenderPipelineAsync({
         label: 'Overlay Line Pipeline',
         layout: sharedLayout,
-        vertex: {
-          module: shaderModule,
-          entryPoint: 'overlay_vs',
-          buffers: [
-            {
-              arrayStride: OVERLAY_VERTEX_FLOATS * 4,
-              stepMode: 'vertex',
-              attributes: [
-                { shaderLocation: 0, offset: 0, format: 'float32x3' },
-                { shaderLocation: 1, offset: 12, format: 'float32x4' },
-              ],
-            },
-          ],
-        },
+        vertex: { module: shaderModule, entryPoint: 'overlay_vs', buffers: [overlayVbLayout] },
         fragment: { module: shaderModule, entryPoint: 'overlay_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
         primitive: { topology: 'line-list' },
         depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Rig Skeleton Gizmo Overlay Pipeline (Depth-Always)',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'overlay_vs', buffers: [overlayVbLayout] },
+        fragment: { module: shaderModule, entryPoint: 'overlay_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
+        primitive: { topology: 'line-list' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
       }),
       device.createRenderPipelineAsync({
         label: 'Bloom Extract Pipeline',
@@ -1167,6 +1431,8 @@ export class WebGpuRenderer {
       frameBgl,
       auxBgl,
       unitMatBgl,
+      skinBgl,
+      emptyBindGroup,
       postBgl,
       shadowTexture,
       shadowSampler,
@@ -1175,13 +1441,16 @@ export class WebGpuRenderer {
         shadowTerrain,
         shadowObstacle,
         shadowUnit,
+        shadowSkinnedUnit,
         skybox,
         terrain,
         decal,
         unit,
+        skinnedUnit,
         obstacle,
         vfx,
         overlay,
+        rigGizmo,
         bloomExtract,
         bloomBlur,
         composite,
@@ -1284,6 +1553,58 @@ export class WebGpuRenderer {
   public setWaterEnabled(enabled: boolean, waterLevel = -1.8): void {
     this.waterEnabled = enabled;
     this.waterLevel = waterLevel;
+  }
+
+  /** Switches the active animation clip and playback speed for a registered unit mesh code. */
+  public setActiveClipForMesh(meshCode: number, clipName: string, speed = 1.0): void {
+    const entry = this.meshes.get(meshCode);
+    if (!entry) return;
+    entry.animSpeed = Number.isFinite(speed) ? speed : 1.0;
+    const anims = entry.pbrAsset?.animations;
+    if (!anims || anims.length === 0) return;
+
+    const target = clipName.trim().toLowerCase();
+    if (!target) return;
+    let idx = anims.findIndex((c) => c.name.toLowerCase() === target);
+    if (idx < 0) {
+      idx = anims.findIndex((c) => c.name.toLowerCase().includes(target));
+    }
+    if (idx >= 0) {
+      entry.animClipIndex = idx;
+    }
+  }
+
+  /** Returns the registered `PbrMeshAsset` for a mesh code (used by Rig Studio inspector). */
+  public getMeshAsset(meshCode: number): PbrMeshAsset | null {
+    return this.meshes.get(meshCode)?.pbrAsset ?? null;
+  }
+
+  /**
+   * Uploads 7-float overlay line vertices (`[x, y, z, r, g, b, a]`) for 3D Rig Studio skeleton
+   * bones & joints, rendered on top of scene geometry with `rigGizmoPipeline`.
+   */
+  public uploadRigGizmos(lineData: Float32Array, vertexCount: number): void {
+    const maxVerts = Math.floor(lineData.length / OVERLAY_VERTEX_FLOATS);
+    const count = Math.max(0, Math.min(vertexCount, maxVerts));
+    this.rigGizmoVertCount = count;
+    if (count <= 0) return;
+
+    if (count > this.rigGizmoCapVerts) {
+      this.rigGizmoCapVerts = Math.max(count * 2, 512);
+      this.rigGizmoVertexBuffer.destroy();
+      this.rigGizmoVertexBuffer = this.device.createBuffer({
+        label: 'Rig Gizmo Vertex Buffer',
+        size: this.rigGizmoCapVerts * OVERLAY_VERTEX_FLOATS * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(
+      this.rigGizmoVertexBuffer,
+      0,
+      lineData.buffer,
+      lineData.byteOffset,
+      count * OVERLAY_VERTEX_FLOATS * 4,
+    );
   }
 
   /** Optional early camera hook if a caller wants exact same-frame culling before uploadUnitsAndOverlays. */
@@ -1848,17 +2169,42 @@ export class WebGpuRenderer {
     }
   }
 
-  /** Evaluates active glTF hierarchical TRS & skeletal skinning clips and updates animated mesh vertex buffers. */
+  /**
+   * Evaluates active glTF animation clips:
+   * - GPU-skinned meshes: computes only the small joint matrix palette (`<= 64` mat4 = 4 KB) on CPU
+   *   and uploads to `entry.jointBuffer` (zero CPU per-vertex deformation!).
+   * - Rigid animated meshes: evaluates hierarchical TRS transforms and updates vertex buffers.
+   */
   private updateAnimatedPbrMeshes(timeSec: number): void {
     for (const entry of this.meshes.values()) {
       const asset = entry.pbrAsset;
-      if (!asset || asset.animations.length === 0 || !entry.animVertices) {
+      if (!asset || asset.animations.length === 0) {
         continue;
       }
-      const clip = asset.animations[entry.animClipIndex % asset.animations.length];
+      const clipIdx = ((entry.animClipIndex % asset.animations.length) + asset.animations.length) % asset.animations.length;
+      const clip = asset.animations[clipIdx];
       if (!clip || clip.tracks.length === 0) continue;
 
-      const out = evaluateSkinnedVertices(asset, timeSec, entry.animVertices, entry.animClipIndex, entry.skinScratch);
+      const animTime = timeSec * entry.animSpeed;
+
+      if (entry.jointBuffer && entry.gpuJointMatrices && entry.skinScratch) {
+        sampleAnimationClip(clip, animTime, entry.skinScratch.trsPose);
+        const worlds = computeNodeWorldMatrices(asset, entry.skinScratch.trsPose, entry.skinScratch.worldMatrices);
+        const jointCount = computeGpuJointMatrices(asset, worlds, entry.gpuJointMatrices);
+        if (jointCount > 0) {
+          this.device.queue.writeBuffer(
+            entry.jointBuffer,
+            0,
+            entry.gpuJointMatrices.buffer,
+            entry.gpuJointMatrices.byteOffset,
+            jointCount * 64,
+          );
+        }
+        continue;
+      }
+
+      if (!entry.animVertices) continue;
+      const out = evaluateSkinnedVertices(asset, animTime, entry.animVertices, clipIdx, entry.skinScratch);
       this.device.queue.writeBuffer(entry.lods[0].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
       if (entry.lods[1].vertexBuffer !== entry.lods[0].vertexBuffer) {
         this.device.queue.writeBuffer(entry.lods[1].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
@@ -1938,13 +2284,24 @@ export class WebGpuRenderer {
       calls++;
     }
     if (this.unitBucketCount > 0) {
-      shadowPass.setPipeline(this.shadowUnitPipeline);
+      let activeSkinned: boolean | null = null;
       shadowPass.setVertexBuffer(1, this.unitInstanceBuffer);
       for (let i = 0; i < this.unitBucketCount; i++) {
         const bucket = this.unitBuckets[i]!;
         const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
         if (!entry) continue;
         const lodMesh = entry.lods[bucket.lodTier];
+        const useSkinned = Boolean(lodMesh.isSkinned && entry.skinBindGroup);
+        if (activeSkinned !== useSkinned) {
+          shadowPass.setPipeline(useSkinned ? this.shadowSkinnedUnitPipeline : this.shadowUnitPipeline);
+          if (useSkinned) {
+            shadowPass.setBindGroup(1, this.emptyBindGroup);
+          }
+          activeSkinned = useSkinned;
+        }
+        if (useSkinned) {
+          shadowPass.setBindGroup(2, entry.skinBindGroup!);
+        }
         shadowPass.setVertexBuffer(0, lodMesh.vertexBuffer);
         shadowPass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
         shadowPass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
@@ -2131,7 +2488,7 @@ export class WebGpuRenderer {
     }
 
     if (this.unitBucketCount > 0) {
-      scenePass.setPipeline(this.unitPipeline);
+      let activeSkinned: boolean | null = null;
       scenePass.setBindGroup(0, this.frameBindGroup);
       scenePass.setVertexBuffer(1, this.unitInstanceBuffer);
       for (let i = 0; i < this.unitBucketCount; i++) {
@@ -2139,7 +2496,15 @@ export class WebGpuRenderer {
         const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
         if (!entry) continue;
         const lodMesh = entry.lods[bucket.lodTier];
+        const useSkinned = Boolean(lodMesh.isSkinned && entry.skinBindGroup);
+        if (activeSkinned !== useSkinned) {
+          scenePass.setPipeline(useSkinned ? this.skinnedUnitPipeline : this.unitPipeline);
+          activeSkinned = useSkinned;
+        }
         scenePass.setBindGroup(1, entry.bindGroup);
+        if (useSkinned) {
+          scenePass.setBindGroup(2, entry.skinBindGroup!);
+        }
         scenePass.setVertexBuffer(0, lodMesh.vertexBuffer);
         scenePass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
         scenePass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
@@ -2152,6 +2517,14 @@ export class WebGpuRenderer {
       scenePass.setBindGroup(0, this.frameBindGroup);
       scenePass.setVertexBuffer(0, this.overlayVertexBuffer);
       scenePass.draw(this.overlayVertCount);
+      drawCalls++;
+    }
+
+    if (this.rigGizmoVertCount > 0) {
+      scenePass.setPipeline(this.rigGizmoPipeline);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      scenePass.setVertexBuffer(0, this.rigGizmoVertexBuffer);
+      scenePass.draw(this.rigGizmoVertCount);
       drawCalls++;
     }
 
@@ -2235,6 +2608,7 @@ export class WebGpuRenderer {
     this.vfxInstanceBuffer.destroy();
     this.decalInstanceBuffer.destroy();
     this.overlayVertexBuffer.destroy();
+    this.rigGizmoVertexBuffer.destroy();
     this.whiteTexture.destroy();
     this.defaultNormalTexture.destroy();
     this.defaultMrTexture.destroy();

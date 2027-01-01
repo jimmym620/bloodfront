@@ -233,3 +233,74 @@ pub fn bf_queue_train_for(handle: u64, faction: u32, structure: u32, recipe: u32
 
 @export("bf_start_research_for")
 pub fn bf_start_research_for(handle: u64, faction: u32, tech: u32) -> u32 { bfweb.start_research_for(handle, faction, tech) }
+
+@export("bf_order_move_units_for")
+pub fn bf_order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    bfweb.order_move_units_for(handle, faction, units, x, z, attack, has_facing, yaw)
+}
+
+@export("bf_order_stop_units_for")
+pub fn bf_order_stop_units_for(handle: u64, faction: u32, units: [u64]) -> u32 {
+    bfweb.order_stop_units_for(handle, faction, units)
+}
+
+@export("bf_set_stance_units_for")
+pub fn bf_set_stance_units_for(handle: u64, faction: u32, units: [u64], stance: u32) -> u32 {
+    bfweb.set_stance_units_for(handle, faction, units, stance)
+}
+
+@export("bf_sculpt_terrain")
+pub fn bf_sculpt_terrain(handle: u64, x: f32, z: f32, radius: f32, delta_h: f32, mode: u32) -> u32 {
+    bfweb.sculpt_terrain(handle, x, z, radius, delta_h, mode)
+}
+
+@export("bf_add_obstacle")
+pub fn bf_add_obstacle(handle: u64, cx: f32, cz: f32, sx: f32, sy: f32, sz: f32) -> u32 {
+    bfweb.add_obstacle(handle, cx, cz, sx, sy, sz)
+}
+
+@export("bf_spawn_unit")
+pub fn bf_spawn_unit(handle: u64, archetype: u32, faction: u32, x: f32, z: f32, yaw: f32) -> u64 {
+    bfweb.spawn_unit(handle, archetype, faction, x, z, yaw)
+}
+
+@export("bf_space_step")
+pub fn bf_space_step(handle: u64, steps: u32) -> u64 { bfweb.space_step(handle, steps) }
+
+@export("bf_space_json_len")
+pub fn bf_space_json_len(handle: u64) -> u32 { bfweb.space_json_len(handle) }
+
+@export("bf_write_space_json")
+pub fn bf_write_space_json(handle: u64, mut out: [u8]) -> u32 { bfweb.write_space_json(handle, mut out) }
+
+@export("bf_space_order_move")
+pub fn bf_space_order_move(handle: u64, ship_raw: u64, x: f32, z: f32) -> u32 { bfweb.space_order_move(handle, ship_raw, x, z) }
+
+@export("bf_space_order_attack")
+pub fn bf_space_order_attack(handle: u64, ship_raw: u64, target_raw: u64) -> u32 {
+    bfweb.space_order_attack(handle, ship_raw, target_raw)
+}
+
+@export("bf_galaxy_step")
+pub fn bf_galaxy_step(handle: u64, steps: u32) -> u64 { bfweb.galaxy_step(handle, steps) }
+
+@export("bf_galaxy_json_len")
+pub fn bf_galaxy_json_len(handle: u64) -> u32 { bfweb.galaxy_json_len(handle) }
+
+@export("bf_write_galaxy_json")
+pub fn bf_write_galaxy_json(handle: u64, mut out: [u8]) -> u32 { bfweb.write_galaxy_json(handle, mut out) }
+
+@export("bf_galaxy_move_fleet")
+pub fn bf_galaxy_move_fleet(handle: u64, faction: u32, fleet: u32, to_planet: u32) -> u32 {
+    bfweb.galaxy_move_fleet(handle, faction, fleet, to_planet)
+}
+
+@export("bf_galaxy_queue_build")
+pub fn bf_galaxy_queue_build(handle: u64, faction: u32, planet: u32, kind_tag: u32, def_id: u32) -> u32 {
+    bfweb.galaxy_queue_build(handle, faction, planet, kind_tag, def_id)
+}
+
+@export("bf_galaxy_launch_invasion")
+pub fn bf_galaxy_launch_invasion(handle: u64, faction: u32, fleet: u32, planet: u32) -> u32 {
+    bfweb.galaxy_launch_invasion(handle, faction, fleet, planet)
+}

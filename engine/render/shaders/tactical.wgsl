@@ -39,6 +39,8 @@ struct FrameUniforms {
 @group(1) @binding(3) var mrTexture: texture_2d<f32>;
 @group(1) @binding(4) var emissiveTexture: texture_2d<f32>;
 
+@group(2) @binding(0) var<storage, read> jointMatrices: array<mat4x4<f32>>;
+
 const PI: f32 = 3.14159265;
 const FOG_COLOR: vec3<f32> = vec3<f32>(0.022, 0.042, 0.068);
 const SUN_RADIANCE: vec3<f32> = vec3<f32>(2.45, 2.22, 1.88);
@@ -310,6 +312,41 @@ fn animate_unit_local(
   return mat2x3<f32>(p, n);
 }
 
+// 4-bone linear-blend GPU skeletal skinning in local mesh space
+fn skin_vertex_local(
+  localPos: vec3<f32>,
+  localNormal: vec3<f32>,
+  joints: vec4<f32>,
+  weights: vec4<f32>,
+) -> mat2x3<f32> {
+  let maxIdx = max(arrayLength(&jointMatrices), 1u) - 1u;
+  let j0 = min(u32(round(max(joints.x, 0.0))), maxIdx);
+  let j1 = min(u32(round(max(joints.y, 0.0))), maxIdx);
+  let j2 = min(u32(round(max(joints.z, 0.0))), maxIdx);
+  let j3 = min(u32(round(max(joints.w, 0.0))), maxIdx);
+
+  let wSum = weights.x + weights.y + weights.z + weights.w;
+  var w = weights;
+  if (wSum > 1e-5) {
+    w = weights / wSum;
+  } else {
+    w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+  }
+
+  let skinMat =
+    jointMatrices[j0] * w.x +
+    jointMatrices[j1] * w.y +
+    jointMatrices[j2] * w.z +
+    jointMatrices[j3] * w.w;
+
+  let skinnedPos = (skinMat * vec4<f32>(localPos, 1.0)).xyz;
+  let skinMat3 = mat3x3<f32>(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
+  let rawNorm = skinMat3 * localNormal;
+  let nLen = length(rawNorm);
+  let skinnedNormal = select(localNormal, rawNorm / nLen, nLen > 1e-5);
+  return mat2x3<f32>(skinnedPos, skinnedNormal);
+}
+
 // ============================================================================
 // 0. Shadow Map Depth-Only Vertex Entrypoints (uniform-only bind group 0!)
 // ============================================================================
@@ -352,6 +389,39 @@ fn shadow_unit_vs(
     instAccentFlags.w,
   );
   let scaled = anim[0] * scale;
+  let c = cos(yaw);
+  let s = sin(yaw);
+  let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
+  return frame.lightViewProj * vec4<f32>(pos + rotPos, 1.0);
+}
+
+@vertex
+fn shadow_skinned_unit_vs(
+  @location(0) localPos: vec3<f32>,
+  @location(3) partId: f32,
+  @location(4) instPosYaw: vec4<f32>,
+  @location(5) instScaleHp: vec4<f32>,
+  @location(7) instAccentFlags: vec4<f32>,
+  @location(8) instAnimState: vec4<f32>,
+  @location(9) joints: vec4<f32>,
+  @location(10) weights: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+  let pos = instPosYaw.xyz;
+  let yaw = instPosYaw.w;
+  let scale = instScaleHp.xyz;
+  let skinned = skin_vertex_local(localPos, vec3<f32>(0.0, 1.0, 0.0), joints, weights);
+  let anim = animate_unit_local(
+    skinned[0],
+    skinned[1],
+    partId,
+    yaw,
+    instAnimState.x,
+    instAnimState.y,
+    pos,
+    instAccentFlags.w,
+  );
+  let uScale = max(scale.x, max(scale.y, scale.z));
+  let scaled = anim[0] * uScale;
   let c = cos(yaw);
   let s = sin(yaw);
   let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
@@ -652,6 +722,73 @@ fn unit_vs(input: UnitVsIn) -> UnitVsOut {
   out.uv = input.uv;
   out.partId = input.partId;
   out.localHeight = clamp(input.localPos.y, 0.0, 1.0);
+  out.hpAndFlags = vec2<f32>(hpFrac, flags);
+  out.vetAndSupp = vec2<f32>(input.instAnimState.z, input.instAnimState.w);
+  return out;
+}
+
+struct SkinnedUnitVsIn {
+  @location(0) localPos: vec3<f32>,
+  @location(1) localNormal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) partId: f32,
+  // Per-instance 20-float stride (5 x vec4<f32> = 80 bytes):
+  @location(4) instPosYaw: vec4<f32>,      // x, y, z, hull_yaw
+  @location(5) instScaleHp: vec4<f32>,     // sx, sy, sz, hp_frac
+  @location(6) instPrimaryMesh: vec4<f32>, // r, g, b, mesh_kind
+  @location(7) instAccentFlags: vec4<f32>, // acc_r, acc_g, acc_b, flags
+  @location(8) instAnimState: vec4<f32>,   // turret_yaw, recoil, vet_level, suppression
+  // Per-vertex skeletal skinning attributes:
+  @location(9) joints: vec4<f32>,
+  @location(10) weights: vec4<f32>,
+}
+
+@vertex
+fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
+  let pos = input.instPosYaw.xyz;
+  let yaw = input.instPosYaw.w;
+  let scale = input.instScaleHp.xyz;
+  let hpFrac = input.instScaleHp.w;
+  let flags = input.instAccentFlags.w;
+
+  let skinned = skin_vertex_local(input.localPos, input.localNormal, input.joints, input.weights);
+  let anim = animate_unit_local(
+    skinned[0],
+    skinned[1],
+    input.partId,
+    yaw,
+    input.instAnimState.x,
+    input.instAnimState.y,
+    pos,
+    flags,
+  );
+  let animPos = anim[0];
+  let animNormal = anim[1];
+
+  let uScale = max(scale.x, max(scale.y, scale.z));
+  let scaled = animPos * uScale;
+  let c = cos(yaw);
+  let s = sin(yaw);
+  let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
+
+  let scaledNormal = normalize(animNormal);
+  let worldNormal = normalize(vec3<f32>(
+    scaledNormal.x * c + scaledNormal.z * s,
+    scaledNormal.y,
+    -scaledNormal.x * s + scaledNormal.z * c,
+  ));
+
+  let worldPos = pos + rotPos;
+
+  var out: UnitVsOut;
+  out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
+  out.worldPos = worldPos;
+  out.worldNormal = worldNormal;
+  out.primaryColor = input.instPrimaryMesh.rgb;
+  out.accentColor = input.instAccentFlags.rgb;
+  out.uv = input.uv;
+  out.partId = input.partId;
+  out.localHeight = clamp(skinned[0].y, 0.0, 1.0);
   out.hpAndFlags = vec2<f32>(hpFrac, flags);
   out.vetAndSupp = vec2<f32>(input.instAnimState.z, input.instAnimState.w);
   return out;

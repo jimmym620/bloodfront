@@ -426,3 +426,183 @@ test "the skirmish AI opens, contests ground, then assaults once a wave is ready
     // One straggler is no wave.
     assert ai.think(mut b) == 1 && ai.phase.current() == bfground.AI_CONTESTING
 }
+
+priv fn ground_at(handle: u64, p: bfcore.Vec2) -> f32 {
+    std.hot.try_with_box<HostSession, f32>(handle) { s => s.battle.terrain.height_at(p.x, p.y) } ?? 0.0
+}
+
+priv fn save(handle: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(save_snapshot_len(handle).to_u64(), 0u8)
+    let _ = write_snapshot(handle, mut bytes)
+    bytes
+}
+
+/// The galaxy's JSON, or the fleet battle's, through a buffer as the host reads it.
+priv fn json_of(handle: u64, galaxy: bool) -> str {
+    let len = if galaxy { galaxy_json_len(handle) } else { space_json_len(handle) }
+    let bytes: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+    let short = bytes.items.slice_mut(0, len.to_u64() - 1)
+    assert (if galaxy { write_galaxy_json(handle, mut short) } else { write_space_json(handle, mut short) }) == 0
+    assert (if galaxy { write_galaxy_json(handle, mut bytes) } else { write_space_json(handle, mut bytes) }) == len
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "not UTF-8" }
+}
+
+test "a faction's unit orders leave out units it does not own" {
+    let handle = duel_peer(0, 0)
+    let idle = duel_peer(0, 0)
+    let units: Vec<u64> = std.hot.try_with_box<HostSession, Vec<u64>>(handle) { s =>
+        [s.battle.world.id_at(3).raw(), s.battle.world.id_at(14).raw(), s.battle.world.id_at(15).raw()]
+    } ?? []
+    let enemy = [units[1], units[2]]
+    assert order_move_units_for(handle, 0, enemy, 0.0, 0.0, 0, 0, 0.0) == 0
+    assert order_stop_units_for(handle, 0, enemy) == 0 && set_stance_units_for(handle, 0, enemy, 2) == 0
+    assert order_move_units_for(handle, 9, units, 0.0, 0.0, 0, 0, 0.0) == 0
+    assert step(handle, 5) == step(idle, 5)
+
+    // A mixed list keeps only the sender's own.
+    assert set_stance_units_for(handle, 0, units, 2) == 1 && order_stop_units_for(handle, 1, units) == 2
+    assert order_move_units_for(handle, 0, units, -20.0, 0.0, 0, 0, 0.0) == 1
+    assert step(handle, 1) != step(idle, 1)
+    let stances = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        let w = s.battle.world
+        w.stance[3] == bfsim.Stance.HoldFire && w.stance[14] != bfsim.Stance.HoldFire
+            && w.order[3] != bfsim.Order.Idle && w.order[14] == bfsim.Order.Idle
+    }
+    assert stances == .Some(true)
+    assert order_stop_units_for(handle, bfui.SPECTATOR, units) == 3
+    assert destroy(handle) == 1 && destroy(idle) == 1 && order_stop_units_for(handle, 0, units) == 0
+}
+
+test "sculpting moves the ground, its units and only the chunks it touched" {
+    let handle = foggy_host(4)
+    for c in 0..chunk_count(handle) {
+        let _ = std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+            s.render.chunks.clear_dirty(c.to_u64())
+            0u32
+        }
+    }
+    let at = std.hot.try_with_box<HostSession, bfcore.Vec2>(handle) { s => s.battle.world.ground_position(1) } ?? v2(0.0, 0.0)
+    let before = ground_at(handle, at)
+    assert sculpt_terrain(handle, at.x, at.y, 6.0, -2.0, 2) == 0 && sculpt_terrain(handle, at.x, at.y, 0.0, 1.0, 0) == 0
+    assert sculpt_terrain(handle, 0.0 / 0.0, 0.0, 6.0, 1.0, 0) == 0 && terrain_version(handle) == 0
+    assert sculpt_terrain(handle, at.x, at.y, 6.0, -2.0, 0) > 0
+    assert terrain_version(handle) > 0 && ground_at(handle, at) < before - 1.0
+    let sound = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        let dirty = s.render.chunks.dirty_count()
+        let p = s.battle.world.position(1)
+        let scorched = false
+        for i in 0..s.battle.terrain.heights.len() {
+            if s.render.chunks.initial_heights[i] - s.battle.terrain.heights[i] > 0.001 { scorched = true }
+        }
+        dirty > 0 && dirty < s.render.chunks.chunks.len() && !scorched
+            && p.y == s.battle.terrain.height_at(p.x, p.z) && s.battle.terrain.nav_version > 0
+    }
+    assert sound == .Some(true)
+
+    // Levelling a slope beside the hollow brings it toward the height at the brush.
+    let rim = v2(at.x + 4.0, at.y)
+    let gap = (ground_at(handle, rim) - ground_at(handle, at)).abs()
+    assert sculpt_terrain(handle, at.x, at.y, 12.0, 0.0, 1) > 0
+    assert (ground_at(handle, rim) - ground_at(handle, at)).abs() < gap
+    assert destroy(handle) == 1 && sculpt_terrain(handle, 0.0, 0.0, 6.0, 1.0, 0) == 0
+}
+
+test "obstacles and units are placed on valid ground only" {
+    let handle = foggy_host(4)
+    let boxes = obstacle_count(handle)
+    let units = unit_count(handle)
+    assert add_obstacle(handle, 0.0, 0.0, 6.0, 3.0, 6.0) == 1 && obstacle_count(handle) == boxes + 1
+    assert add_obstacle(handle, 0.0, 0.0, 6.0, 0.0, 6.0) == 0 && add_obstacle(handle, 9999.0, 0.0, 6.0, 3.0, 6.0) == 0
+    let seated = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        let t = s.battle.terrain
+        let b = t.obstacles[0].bounds
+        b.min.y == t.height_at(0.0, 0.0) && b.max.y == b.min.y + 3.0 && t.cost[t.index_at(v2(0.0, 0.0))] == 0
+    }
+    assert seated == .Some(true)
+
+    assert spawn_unit(handle, 99, 0, 0.0, 8.0, 0.0) == 0 && spawn_unit(handle, 0, 99, 0.0, 8.0, 0.0) == 0
+    assert unit_count(handle) == units
+    // Asked for inside the box, it stands beside it.
+    let raw = spawn_unit(handle, 0, 1, 0.0, 0.0, 0.5)
+    assert raw != 0 && unit_count(handle) == units + 1
+    let placed = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        let .Some(i) = s.battle.world.index_of(bfcore.EntityId.from_raw(raw)) else { return false }
+        s.battle.world.faction[i] == 1 && s.battle.terrain.cost[s.battle.terrain.index_at(s.battle.world.ground_position(i))] != 0
+    }
+    assert placed == .Some(true)
+    assert destroy(handle) == 1 && spawn_unit(handle, 0, 0, 0.0, 0.0, 0.0) == 0 && add_obstacle(handle, 0.0, 0.0, 1.0, 1.0, 1.0) == 0
+}
+
+test "the fleet battle takes orders, fights and holds the ground battle's orbit" {
+    let handle = duel_peer(0, 0)
+    let ground = state_hash(handle)
+    let opening = json_of(handle, false)
+    assert opening.starts_with("{\"tick\":0,\"ships\":[{\"id\":\"0\",\"name\":\"Capital Ship\",\"class\":\"Capital\",\"faction\":0,")
+    assert opening.contains("\"shields\":[160") && opening.contains("\"class\":\"Station\"") && opening.contains("\"kind\":\"HangarBay\"")
+    assert state_hash(handle) == ground
+
+    // Ships 0 to 2 are faction 0's capital, escort and station; 3 to 5 are faction 1's.
+    assert space_order_move(handle, 1, 20.0, -60.0) == 1 && space_order_move(handle, 77, 0.0, 0.0) == 0
+    assert space_order_move(handle, 1, 1.0 / 0.0, 0.0) == 0
+    assert space_order_attack(handle, 0, 3) == 1 && space_order_attack(handle, 0, 1) == 0 && space_order_attack(handle, 0, 77) == 0
+    assert space_step(handle, 0) == 0 && state_hash(handle) == ground
+    assert space_step(handle, 600) == 600 && state_hash(handle) != ground
+    let fought = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        s.space.stats.shots > 0 && s.space.stats.squadrons_launched > 0 && s.battle.theater.assets.len() == 2 + 6
+            && s.space.ships[1].pos.sub(bfcore.Vec3 { x: 100.0, y: 0.0, z: 40.0 }).len() > 20.0
+            && s.battle.theater.assets[2].health == s.space.ships[0].hull
+    }
+    assert fought == .Some(true)
+    assert json_of(handle, false).starts_with("{\"tick\":600,")
+    assert destroy(handle) == 1 && space_step(handle, 1) == 0 && space_json_len(handle) == 0
+}
+
+test "saves load whichever side of the fleet's arrival they were made on" {
+    let handle = duel_peer(0, 0)
+    let early = save(handle)
+    let early_hash = state_hash(handle)
+    assert space_step(handle, 400) == 400
+    let late = save(handle)
+    let late_hash = state_hash(handle)
+
+    let fresh = duel_peer(0, 0)
+    assert load_snapshot(fresh, late) == 1 && state_hash(fresh) == late_hash
+    assert space_step(fresh, 1) == 1
+    let linked = std.hot.try_with_box<HostSession, u64>(fresh) { s => s.battle.theater.assets.len() }
+    assert linked == .Some(8)
+
+    assert load_snapshot(handle, late.view_of()[0..(late.len() - 1)]) == 0 && state_hash(handle) == late_hash
+    assert load_snapshot(handle, early) == 1 && state_hash(handle) == early_hash
+    assert space_step(handle, 400) == 400 && state_hash(handle) == late_hash
+    assert destroy(handle) == 1 && destroy(fresh) == 1
+}
+
+test "the galaxy moves fleets, builds from its catalog and reports invasions" {
+    let handle = duel_peer(0, 0)
+    let opening = json_of(handle, true)
+    assert opening.starts_with("{\"tick\":0,\"factions\":[{\"index\":0,\"name\":\"zero\",\"credits\":400")
+    assert opening.contains("\"lanes\":[{\"a\":0,\"b\":1,\"cost\":3}") && opening.contains("\"dest_planet\":null")
+    assert opening.contains("\"relations\":[{\"a\":0,\"b\":1,\"relation\":\"War\"}],\"triggers\":[]}")
+
+    assert galaxy_queue_build(handle, 0, 0, 0, 1) == 1 && galaxy_queue_build(handle, 0, 1, 1, 0) == 1
+    // Not its planet, no such kind, fighters are not for sale, no such unit, and too expensive.
+    assert galaxy_queue_build(handle, 0, 4, 0, 1) == 0 && galaxy_queue_build(handle, 0, 0, 3, 0) == 0
+    assert galaxy_queue_build(handle, 0, 0, 0, 2) == 0 && galaxy_queue_build(handle, 0, 0, 1, 99) == 0
+    assert galaxy_queue_build(handle, 0, 1, 2, 3) == 1 && galaxy_queue_build(handle, 0, 0, 0, 0) == 0
+
+    assert galaxy_move_fleet(handle, 0, 1, 2) == 0 && galaxy_move_fleet(handle, 0, 0, 9) == 0
+    assert galaxy_move_fleet(handle, 0, 0, 2) == 1 && galaxy_launch_invasion(handle, 0, 0, 2) == 0
+    assert galaxy_step(handle, 8) == 8
+    let arrived = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        s.galaxy.fleets[0].at_planet == 2 && s.galaxy.fleets.len() == 3 && s.galaxy.planets[1].garrison_units.len() == 2
+    }
+    assert arrived == .Some(true)
+    assert galaxy_launch_invasion(handle, 1, 0, 2) == 0
+    assert galaxy_launch_invasion(handle, 0, 0, 2) == 1 && galaxy_launch_invasion(handle, 0, 0, 2) == 0
+    assert json_of(handle, true).contains("\"triggers\":[{\"kind\":\"PlanetaryInvasion\",\"planet\":2,\"attacker_faction\":0,\"defender_faction\":1}]")
+
+    // The defended home world contests the next arrival.
+    assert galaxy_move_fleet(handle, 0, 0, 4) == 1 && galaxy_step(handle, 6) == 14
+    assert json_of(handle, true).contains("{\"kind\":\"SpaceBattle\",\"planet\":4,")
+    assert destroy(handle) == 1 && galaxy_step(handle, 1) == 0 && galaxy_json_len(handle) == 0
+}

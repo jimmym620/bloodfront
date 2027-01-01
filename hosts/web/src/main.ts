@@ -2,7 +2,8 @@ import { AssetManager } from './assets';
 import { WebAudioRuntime } from './audio';
 import { DevBridgeClient } from './bridge';
 import { TacticalCamera } from './camera';
-import { parseGlbPbrAsset } from './gltf_pbr';
+import { MapEditorController } from './editor';
+import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
 import { TacticalHud } from './hud';
 import { type InputAction, InputActionMap } from './input';
 import {
@@ -15,8 +16,17 @@ import {
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
 import {
+  type RigPreset,
+  autoRigAsset,
+  buildSkeletonGizmoLines,
+  exportRiggedGlb,
+  generateRiggedPresetGlb,
+} from './rigging';
+import { TheaterController, type TheaterMode } from './theaters';
+import {
   type AbilitySlotHud,
   type HudSnapshot,
+  RENDER_UNIT_STRIDE_FLOATS,
   SPECTATOR_FACTION,
   VFX_STRIDE_FLOATS,
   WasmSim,
@@ -91,6 +101,25 @@ async function boot(): Promise<void> {
   const btnAudioLabel = requireElement<HTMLElement>('btn-audio-label');
   const btnKeys = requireElement<HTMLButtonElement>('btn-keys');
 
+  const theaterCanvas = requireElement<HTMLCanvasElement>('theater-canvas');
+  const theaterHudEl = requireElement<HTMLElement>('theater-hud');
+  const btnTheaterGround = requireElement<HTMLButtonElement>('btn-theater-ground');
+  const btnTheaterSpace = requireElement<HTMLButtonElement>('btn-theater-space');
+  const btnTheaterGalaxy = requireElement<HTMLButtonElement>('btn-theater-galaxy');
+  const btnEditor = requireElement<HTMLButtonElement>('btn-editor');
+  const btnRig = requireElement<HTMLButtonElement>('btn-rig');
+  const editorPanelEl = requireElement<HTMLElement>('editor-panel');
+  const rigPanelEl = requireElement<HTMLElement>('rig-panel');
+  const rigPresetSelect = requireElement<HTMLSelectElement>('rig-preset');
+  const rigMeshSlotSelect = requireElement<HTMLSelectElement>('rig-mesh-slot');
+  const btnRigGenerate = requireElement<HTMLButtonElement>('btn-rig-generate');
+  const btnRigAutorig = requireElement<HTMLButtonElement>('btn-rig-autorig');
+  const btnRigBones = requireElement<HTMLButtonElement>('btn-rig-bones');
+  const btnRigExport = requireElement<HTMLButtonElement>('btn-rig-export');
+  const groundHudSections = Array.from(
+    document.querySelectorAll<HTMLElement>('#rts-panel, .panel-minimap, #selection-card, .panel-orbital'),
+  );
+
   let renderer: WebGpuRenderer;
   try {
     let gpuErrorShown = false;
@@ -137,6 +166,12 @@ async function boot(): Promise<void> {
   let ordersEnabled = true;
   let fowEnabled = false;
   let profilerVisible = false;
+  let rigDrawerOpen = false;
+  let showRigBones = false;
+  let rigMeshSlot = 0;
+  let activeRigClip = 'idle';
+  let lastDroppedGlbAsset: PbrMeshAsset | null = null;
+  const EMPTY_GIZMO_VERTS = new Float32Array(0);
   let currentFaction = 0;
   let attackMoveArmed = false;
   let armedAbility: AbilitySlotHud | null = null;
@@ -240,14 +275,26 @@ async function boot(): Promise<void> {
           : undefined;
 
     if (cmd.kind === 'Move' && cmd.x !== undefined && cmd.z !== undefined) {
-      if (ids !== null) sim.orderMoveUnits(ids, cmd.x, cmd.z, false, cmd.yaw);
-      else sim.orderMove(cmd.x, cmd.z, false, cmd.yaw);
+      if (ids !== null) {
+        if (cmdFaction !== undefined) sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, false, cmd.yaw);
+        else sim.orderMoveUnits(ids, cmd.x, cmd.z, false, cmd.yaw);
+      } else {
+        sim.orderMove(cmd.x, cmd.z, false, cmd.yaw);
+      }
     } else if (cmd.kind === 'AttackMove' && cmd.x !== undefined && cmd.z !== undefined) {
-      if (ids !== null) sim.orderMoveUnits(ids, cmd.x, cmd.z, true, cmd.yaw);
-      else sim.orderMove(cmd.x, cmd.z, true, cmd.yaw);
+      if (ids !== null) {
+        if (cmdFaction !== undefined) sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, true, cmd.yaw);
+        else sim.orderMoveUnits(ids, cmd.x, cmd.z, true, cmd.yaw);
+      } else {
+        sim.orderMove(cmd.x, cmd.z, true, cmd.yaw);
+      }
     } else if (cmd.kind === 'Stop') {
-      if (ids !== null) sim.orderStopUnits(ids);
-      else sim.orderStop();
+      if (ids !== null) {
+        if (cmdFaction !== undefined) sim.orderStopUnitsFor(cmdFaction, ids);
+        else sim.orderStopUnits(ids);
+      } else {
+        sim.orderStop();
+      }
     } else if (cmd.kind === 'SetFacing' && cmd.yaw !== undefined) {
       if (ids !== null) sim.orderFacingUnits(ids, cmd.yaw);
       else sim.orderFacing(cmd.yaw);
@@ -281,8 +328,12 @@ async function boot(): Promise<void> {
       else sim.startResearch(tech);
     } else if (cmd.kind === 'SetStance') {
       const stance = Number(cmd.stance ?? 0);
-      if (ids !== null) sim.setStanceUnits(ids, stance);
-      else sim.setStance(stance);
+      if (ids !== null) {
+        if (cmdFaction !== undefined) sim.setStanceUnitsFor(cmdFaction, ids, stance);
+        else sim.setStanceUnits(ids, stance);
+      } else {
+        sim.setStance(stance);
+      }
     }
   };
 
@@ -383,6 +434,221 @@ async function boot(): Promise<void> {
   });
 
   hud.bindKeybindEditor(inputMap);
+
+  // Live Map & Scenario Editor controller
+  const editor = new MapEditorController(sim, editorPanelEl, {
+    onWorldChanged: ({ terrainDirty, obstaclesDirty, unitsDirty }) => {
+      if (terrainDirty) {
+        terrainVersion = sim.terrainVersion();
+        renderer.syncDirtyTerrainChunks(sim);
+        cachedHeights = sim.readHeights();
+        hud.bakeMinimapTerrain(
+          cachedHeights,
+          sim.gridWidth,
+          sim.gridDepth,
+          sim.originX,
+          sim.originZ,
+          sim.worldWidth,
+          sim.worldDepth,
+          sim.readObstacles(),
+        );
+        losDirty = true;
+        fowDirty = true;
+      }
+      if (obstaclesDirty) {
+        refreshObstacles();
+        losDirty = true;
+      }
+      if (unitsDirty) {
+        hudDirty = true;
+      }
+      lastHash = sim.stateHash();
+      lastHashTick = Number(sim.tick());
+    },
+    onToast: (msg, ms) => hud.showToast(msg, ms),
+    onToolChanged: (tool, active) => {
+      if (active) {
+        hud.setModeBanner(`MAP EDITOR: ${tool.toUpperCase()} — LMB ON TERRAIN TO APPLY · ESC CLOSE`);
+      } else {
+        hud.setModeBanner(null);
+      }
+    },
+  });
+
+  // Multi-Theater Controller (Ground / Space / 4X Galaxy)
+  const setTheaterMode = (mode: TheaterMode): void => {
+    theater.setMode(mode);
+    const isGround = mode === 'ground';
+    btnTheaterGround.classList.toggle('active', mode === 'ground');
+    btnTheaterSpace.classList.toggle('active', mode === 'space');
+    btnTheaterGalaxy.classList.toggle('active', mode === 'galaxy');
+    for (const sec of groundHudSections) {
+      sec.classList.toggle('hidden', !isGround);
+    }
+    if (!isGround) {
+      if (editor.isActive()) {
+        editor.setActive(false);
+        btnEditor.classList.remove('active');
+      }
+      if (rigDrawerOpen) {
+        rigDrawerOpen = false;
+        rigPanelEl.classList.add('hidden');
+        btnRig.classList.remove('active');
+      }
+    }
+  };
+
+  const theater = new TheaterController(sim, theaterCanvas, theaterHudEl, {
+    getActiveFaction: () => currentFaction,
+    onToast: (msg, ms) => hud.showToast(msg, ms),
+    onEscalateGround: (reason) => {
+      setTheaterMode('ground');
+      hud.showToast(reason, 3600);
+    },
+  });
+
+  btnTheaterGround.addEventListener('click', () => setTheaterMode('ground'));
+  btnTheaterSpace.addEventListener('click', () => setTheaterMode('space'));
+  btnTheaterGalaxy.addEventListener('click', () => setTheaterMode('galaxy'));
+
+  const setEditorDrawerOpen = (open: boolean): void => {
+    if (open && theater.getMode() !== 'ground') setTheaterMode('ground');
+    editor.setActive(open);
+    btnEditor.classList.toggle('active', open);
+    if (open) {
+      rigDrawerOpen = false;
+      rigPanelEl.classList.add('hidden');
+      btnRig.classList.remove('active');
+      if (profilerVisible) {
+        profilerVisible = false;
+        hud.setProfilerVisible(false);
+        btnPerf.classList.remove('active');
+      }
+    }
+  };
+
+  const setRigDrawerOpen = (open: boolean): void => {
+    if (open && theater.getMode() !== 'ground') setTheaterMode('ground');
+    rigDrawerOpen = open;
+    rigPanelEl.classList.toggle('hidden', !open);
+    btnRig.classList.toggle('active', open);
+    if (open) {
+      if (editor.isActive()) {
+        editor.setActive(false);
+        btnEditor.classList.remove('active');
+      }
+      if (profilerVisible) {
+        profilerVisible = false;
+        hud.setProfilerVisible(false);
+        btnPerf.classList.remove('active');
+      }
+    }
+  };
+
+  btnEditor.addEventListener('click', () => setEditorDrawerOpen(!editor.isActive()));
+  btnRig.addEventListener('click', () => setRigDrawerOpen(!rigDrawerOpen));
+
+  // Browser Rigging Studio drawer wiring
+  rigMeshSlotSelect.addEventListener('change', () => {
+    rigMeshSlot = Math.max(0, Number(rigMeshSlotSelect.value) || 0);
+  });
+
+  const focusRigSlotUnit = (slot: number): void => {
+    const units = sim.readRenderUnits();
+    for (let i = 0; i < units.count; i++) {
+      const b = i * RENDER_UNIT_STRIDE_FLOATS;
+      const meshCode = Math.round(units.data[b + 11] ?? 0);
+      if (meshCode === slot) {
+        const ux = units.data[b] ?? 0;
+        const uy = units.data[b + 1] ?? 0;
+        const uz = units.data[b + 2] ?? 0;
+        camera.focusWorld(ux, uy + 1.5, uz, 22);
+        return;
+      }
+    }
+  };
+
+  btnRigGenerate.addEventListener('click', async () => {
+    const preset = (rigPresetSelect.value as RigPreset) || 'humanoid';
+    try {
+      const glbBytes = generateRiggedPresetGlb(preset);
+      const buffer = glbBytes.buffer.slice(
+        glbBytes.byteOffset,
+        glbBytes.byteOffset + glbBytes.byteLength,
+      ) as ArrayBuffer;
+      const asset = parseGlbPbrAsset(buffer);
+      lastDroppedGlbAsset = asset;
+      await renderer.registerPbrAsset(rigMeshSlot, asset);
+      renderer.setActiveClipForMesh(rigMeshSlot, activeRigClip, 1.0);
+      focusRigSlotUnit(rigMeshSlot);
+      hud.showToast(`RIGGED ${preset.toUpperCase()} GLB LIVE ON SLOT ${rigMeshSlot}`);
+    } catch (err) {
+      hud.showToast(`Rig generate error: ${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  });
+
+  btnRigAutorig.addEventListener('click', async () => {
+    const preset = (rigPresetSelect.value as RigPreset) || 'humanoid';
+    const current = renderer.getMeshAsset(rigMeshSlot) ?? lastDroppedGlbAsset;
+    if (!current) {
+      hud.showToast('LOAD OR DROP A .GLB FIRST (OR CLICK GENERATE RIGGED GLB)');
+      return;
+    }
+    try {
+      const rigged = autoRigAsset(current, preset);
+      lastDroppedGlbAsset = rigged;
+      await renderer.registerPbrAsset(rigMeshSlot, rigged);
+      renderer.setActiveClipForMesh(rigMeshSlot, activeRigClip, 1.0);
+      focusRigSlotUnit(rigMeshSlot);
+      hud.showToast(`AUTO-RIGGED SLOT ${rigMeshSlot} AS ${preset.toUpperCase()}`);
+    } catch (err) {
+      hud.showToast(`Auto-rig error: ${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  });
+
+  rigPanelEl.querySelectorAll<HTMLButtonElement>('[data-rig-clip]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const clip = btn.dataset.rigClip;
+      if (!clip) return;
+      activeRigClip = clip;
+      rigPanelEl.querySelectorAll<HTMLButtonElement>('[data-rig-clip]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.rigClip === clip);
+      });
+      renderer.setActiveClipForMesh(rigMeshSlot, clip, 1.0);
+      hud.showToast(`SLOT ${rigMeshSlot} CLIP → ${clip.toUpperCase()}`);
+    });
+  });
+
+  btnRigBones.addEventListener('click', () => {
+    showRigBones = !showRigBones;
+    btnRigBones.classList.toggle('active', showRigBones);
+    if (!showRigBones) {
+      renderer.uploadRigGizmos(EMPTY_GIZMO_VERTS, 0);
+    }
+  });
+
+  btnRigExport.addEventListener('click', () => {
+    const asset = renderer.getMeshAsset(rigMeshSlot) ?? lastDroppedGlbAsset;
+    if (!asset) {
+      hud.showToast('NO RIGGED ASSET ON SELECTED SLOT');
+      return;
+    }
+    try {
+      const bytes = exportRiggedGlb(asset);
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'model/gltf-binary' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `bloodfront_rigged_${rigPresetSelect.value || 'unit'}.glb`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      hud.showToast(`EXPORTED RIGGED .GLB (${Math.max(1, Math.round(bytes.byteLength / 1024))} KB)`);
+    } catch (err) {
+      hud.showToast(`Export GLB error: ${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  });
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
     cachedHeights = sim.readHeights();
@@ -488,6 +754,11 @@ async function boot(): Promise<void> {
   const stepOnce = (): void => {
     audio.unlock(sim);
     paused = true;
+    if (theater.getMode() !== 'ground') {
+      theater.stepOnce();
+      syncHudControls();
+      return;
+    }
     lastHash = sim.step(1);
     lastHashTick = Number(sim.tick());
     if (sim.terrainVersion() !== terrainVersion) {
@@ -566,6 +837,17 @@ async function boot(): Promise<void> {
   const toggleProfiler = (): void => {
     profilerVisible = !profilerVisible;
     hud.setProfilerVisible(profilerVisible);
+    if (profilerVisible) {
+      if (editor.isActive()) {
+        editor.setActive(false);
+        btnEditor.classList.remove('active');
+      }
+      if (rigDrawerOpen) {
+        rigDrawerOpen = false;
+        rigPanelEl.classList.add('hidden');
+        btnRig.classList.remove('active');
+      }
+    }
     syncHudControls();
   };
 
@@ -654,6 +936,7 @@ async function boot(): Promise<void> {
   // ============================================================================
 
   let lmbDown = false;
+  let editorDragging = false;
   let lmbStartX = 0;
   let lmbStartY = 0;
   let boxDragging = false;
@@ -674,6 +957,15 @@ async function boot(): Promise<void> {
     if (e.button === 0) {
       const ray = camera.screenToRay(e.clientX, e.clientY);
       const ground = camera.raycastGround(ray.origin, ray.dir);
+
+      if (editor.isActive()) {
+        if (ground) {
+          editor.applyAtWorld(ground[0], ground[2], false);
+          editorDragging = true;
+          canvas.setPointerCapture(e.pointerId);
+        }
+        return;
+      }
 
       if (armedBuildDefId !== null) {
         if (ground) {
@@ -762,6 +1054,11 @@ async function boot(): Promise<void> {
     const ray = camera.screenToRay(e.clientX, e.clientY);
     hoverWorld = camera.raycastGround(ray.origin, ray.dir);
 
+    if (editorDragging && editor.isActive() && hoverWorld) {
+      editor.applyAtWorld(hoverWorld[0], hoverWorld[2], true);
+      return;
+    }
+
     if (rmbDown) {
       rmbCurrWorld = hoverWorld;
       return;
@@ -775,6 +1072,11 @@ async function boot(): Promise<void> {
   });
 
   canvas.addEventListener('pointerup', (e) => {
+    if (e.button === 0 && editorDragging) {
+      editorDragging = false;
+      if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+      return;
+    }
     if (e.button === 0 && lmbDown) {
       lmbDown = false;
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
@@ -870,9 +1172,10 @@ async function boot(): Promise<void> {
     try {
       const buf = await file.arrayBuffer();
       const asset = parseGlbPbrAsset(buf);
-      await renderer.registerPbrAsset(0, asset);
+      lastDroppedGlbAsset = asset;
+      await renderer.registerPbrAsset(rigMeshSlot, asset);
       const texNote = asset.material.albedoImageBytes ? ' + PBR texture' : '';
-      hud.showToast(`Loaded glTF/GLB "${file.name}"${texNote} onto TrackedArmor`);
+      hud.showToast(`Loaded glTF/GLB "${file.name}"${texNote} onto slot ${rigMeshSlot}`);
     } catch (err) {
       hud.showToast(`GLB error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
@@ -902,6 +1205,10 @@ async function boot(): Promise<void> {
     const noMods = !e.metaKey && !e.ctrlKey && !e.altKey;
 
     if (e.code === 'Escape') {
+      if (editor.isActive()) {
+        setEditorDrawerOpen(false);
+        return;
+      }
       clearArmedModes();
       return;
     }
@@ -1052,6 +1359,20 @@ async function boot(): Promise<void> {
     const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.1);
     lastFrameMs = nowMs;
 
+    if (theater.getMode() !== 'ground') {
+      theater.update(dt, paused, SPEED_OPTIONS[speedIdx]!, nowMs * 0.001);
+      fpsFrames++;
+      const fpsElapsed = nowMs - fpsWindowStart;
+      if (fpsElapsed >= 250) {
+        lastFps = Math.round((fpsFrames * 1000) / fpsElapsed);
+        telFps.textContent = lastFps.toString();
+        fpsFrames = 0;
+        fpsWindowStart = nowMs;
+      }
+      requestAnimationFrame(tickLoop);
+      return;
+    }
+
     const simStartMs = performance.now();
     let stepped = false;
 
@@ -1182,7 +1503,16 @@ async function boot(): Promise<void> {
       dragOverlay.facingEnd = rmbCurrWorld;
       dragOverlay.facingAttack = false;
     }
-    if (armedBuildDefId !== null && hoverWorld) {
+    if (editor.isActive() && hoverWorld) {
+      dragOverlay.targetReticle = hoverWorld;
+      dragOverlay.targetRadius = editor.getBrushRadius();
+      dragOverlay.targetColor =
+        editor.getTool() === 'lower'
+          ? [0.95, 0.42, 0.34]
+          : editor.getTool() === 'spawn'
+            ? [0.32, 0.92, 0.62]
+            : [0.96, 0.72, 0.3];
+    } else if (armedBuildDefId !== null && hoverWorld) {
       dragOverlay.targetReticle = hoverWorld;
       dragOverlay.targetRadius = 4.5;
       dragOverlay.targetColor = [0.32, 0.92, 0.62];
@@ -1193,6 +1523,47 @@ async function boot(): Promise<void> {
         armedAbility.payload_kind === 'strike' ? [1.0, 0.56, 0.22] : [0.38, 0.92, 1.0];
     }
     renderer.uploadUnitsAndOverlays(units.data, units.count, orderLines.data, orderLines.count, dragOverlay);
+
+    // Live 3D Rig Studio skeleton gizmo overlay when SHOW BONES is toggled
+    if (showRigBones) {
+      const rigAsset = renderer.getMeshAsset(rigMeshSlot);
+      if (rigAsset) {
+        const chunks: Float32Array[] = [];
+        let totalFloats = 0;
+        const maxGizmoUnits = 16;
+        for (let i = 0; i < units.count && chunks.length < maxGizmoUnits; i++) {
+          const b = i * RENDER_UNIT_STRIDE_FLOATS;
+          const meshCode = Math.round(units.data[b + 11] ?? 0);
+          if (meshCode !== rigMeshSlot) continue;
+          const wx = units.data[b] ?? 0;
+          const wy = units.data[b + 1] ?? 0;
+          const wz = units.data[b + 2] ?? 0;
+          const yaw = units.data[b + 3] ?? 0;
+          const uScale = Math.max(units.data[b + 4] ?? 1, units.data[b + 5] ?? 1, units.data[b + 6] ?? 1);
+          const part = buildSkeletonGizmoLines(rigAsset, nowMs * 0.001, [wx, wy, wz], uScale, activeRigClip, yaw);
+          chunks.push(part);
+          totalFloats += part.length;
+        }
+        if (chunks.length === 0) {
+          const cx = sim.originX + sim.worldWidth * 0.5;
+          const cz = sim.originZ + sim.worldDepth * 0.5;
+          const part = buildSkeletonGizmoLines(rigAsset, nowMs * 0.001, [cx, sampleHeight(cx, cz), cz], 4.5, activeRigClip, 0);
+          renderer.uploadRigGizmos(part, Math.floor(part.length / 7));
+        } else if (chunks.length === 1) {
+          renderer.uploadRigGizmos(chunks[0]!, Math.floor(chunks[0]!.length / 7));
+        } else {
+          const merged = new Float32Array(totalFloats);
+          let off = 0;
+          for (const part of chunks) {
+            merged.set(part, off);
+            off += part.length;
+          }
+          renderer.uploadRigGizmos(merged, Math.floor(totalFloats / 7));
+        }
+      } else {
+        renderer.uploadRigGizmos(EMPTY_GIZMO_VERTS, 0);
+      }
+    }
 
     const simVfx = sim.readVfx();
     // Trigger camera trauma on heavy explosions (kind 2) & orbital sky beams (kind 6), and drive dynamic audio tension.

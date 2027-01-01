@@ -6,6 +6,7 @@ namespace bfweb
 //   - `bfrender.RenderState` (chunked terrain dirtiness, visual styles, VFX emitters)
 //   - `bfui.SelectionState` + `AbilityMeta` (RTS selection, control groups, HUD JSON)
 //   - `bfaudio.AudioMixer` + lazily synthesized `audio.Buffer` procedural SFX bank
+//   - `bfspace.SpaceBattle` and `bfgalaxy.Galaxy`, both empty until the host first asks for them
 //
 // Blood 0.0.28 exports only the `@export`s of the package being built, so the WebAssembly
 // symbols themselves (`bf_create`, `bf_step`, ...) are one-line wrappers in the game or
@@ -23,6 +24,15 @@ pub struct HostSession {
     pub selection: bfui.SelectionState
     pub ability_metas: Vec<bfui.AbilityMeta>
     pub audio: bfaudio.AudioMixer
+    /// The fleet battle overhead. No ships are registered until `ensure_space`.
+    pub space: bfspace.SpaceBattle
+    /// The strategic map and its treaties. No factions until `ensure_galaxy`.
+    pub galaxy: bfgalaxy.Galaxy
+    pub diplomacy: bfgalaxy.DiplomacyMatrix
+    /// Assets the ground battle brought itself, once `space` has added its ships after them.
+    priv ground_assets: Option<u64>
+    priv space_bytes: Vec<u8>
+    priv galaxy_bytes: Vec<u8>
     priv hud_bytes: Vec<u8>
     priv snapshot_bytes: Vec<u8>
     priv sfx_bank: Vec<Option<audio.Buffer>>
@@ -42,12 +52,21 @@ priv fn make_session(
     for _ in 0u32..bfaudio.SFX_COUNT {
         bank.push(.None)
     }
+    let space = bfspace.SpaceBattle.new(bfspace.SpaceRegistry.new(), SPACE_SEED, battle.world.dt)
+    let galaxy = bfgalaxy.Galaxy.new()
+    let diplomacy = bfgalaxy.DiplomacyMatrix.new(galaxy)
     HostSession {
         battle
         render
         selection: bfui.SelectionState.new(player_faction)
         ability_metas
         audio: bfaudio.AudioMixer.new(0xbf_a0d1_0001u64)
+        space
+        galaxy
+        diplomacy
+        ground_assets: .None
+        space_bytes: []
+        galaxy_bytes: []
         hud_bytes: []
         snapshot_bytes: []
         sfx_bank: bank
@@ -135,16 +154,16 @@ priv fn HostSession.order_all(mut s: HostSession, commands: [bfsim.Command], cue
     commands.len().to_u32()
 }
 
-/// The live units among raw handles `units`, each once and in the given order, as a selection
-/// that may command any faction. The same handles give the same orders on every lockstep peer,
-/// whoever plays there and whatever they have selected.
-priv fn HostSession.explicit_units(s: HostSession, units: [u64]) -> bfui.SelectionState {
-    let chosen = bfui.SelectionState.new(bfui.SPECTATOR)
+/// The live units among raw handles `units` that `faction` owns (any, for `bfui.SPECTATOR`),
+/// each once and in the given order, as a selection of that faction. The same handles give the
+/// same orders on every lockstep peer, whoever plays there and whatever they have selected.
+priv fn HostSession.explicit_units(s: HostSession, faction: u32, units: [u64]) -> bfui.SelectionState {
+    let chosen = bfui.SelectionState.new(faction)
     let taken: Vec<bool> = Vec.filled(s.battle.world.capacity(), false)
     for raw in units {
         let id = bfcore.EntityId.from_raw(raw)
         if s.battle.world.index_of(id) is .Some(slot) {
-            if !taken[slot] {
+            if !taken[slot] && (faction == bfui.SPECTATOR || s.battle.world.faction[slot] == faction) {
                 taken[slot] = true
                 chosen.selected.push(id)
             }
@@ -693,13 +712,20 @@ priv fn commander(handle: u64, order: u32 -> u32) -> u32 {
 // ============================================================================
 // Explicit orders for lockstep: units and factions are named by the caller, and nothing here
 // reads the local player or selection, so peers that make the same calls on the same tick stay
-// identical. They trust the caller: checking that a peer may give an order is the netcode's job.
+// identical. The `*_for` unit orders drop every unit the named faction does not own, so a peer
+// cannot command the enemy by sending its handles; the netcode must supply the sender's real
+// faction, never one the peer claims. Unit orders without `_for` trust the caller entirely.
 // ============================================================================
 
 /// `order_move` for the units with raw handles `units`. Dead handles and repeats are skipped.
 pub fn order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+    order_move_units_for(handle, bfui.SPECTATOR, units, x, z, attack, has_facing, yaw)
+}
+
+/// `order_move_units` for only those of `units` that `faction` owns. Returns orders filed.
+pub fn order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(units)
+        let chosen = s.explicit_units(faction, units)
         let cmds = chosen.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
         s.order_all(cmds, .UiOrder, 0.62, s.hears_any(chosen))
     } ?? 0
@@ -707,7 +733,7 @@ pub fn order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, 
 
 pub fn order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(units)
+        let chosen = s.explicit_units(bfui.SPECTATOR, units)
         let cmds = chosen.build_focus_commands(s.battle, bfcore.EntityId.from_raw(target_raw))
         s.order_all(cmds, .UiOrder, 0.65, s.hears_any(chosen))
     } ?? 0
@@ -715,24 +741,34 @@ pub fn order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
 
 pub fn order_facing_units(handle: u64, units: [u64], yaw: f32) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(units)
+        let chosen = s.explicit_units(bfui.SPECTATOR, units)
         let cmds = chosen.build_facing_commands(s.battle, yaw)
         s.order_all(cmds, .UiOrder, 0.58, s.hears_any(chosen))
     } ?? 0
 }
 
 pub fn order_stop_units(handle: u64, units: [u64]) -> u32 {
+    order_stop_units_for(handle, bfui.SPECTATOR, units)
+}
+
+/// `order_stop_units` for only those of `units` that `faction` owns.
+pub fn order_stop_units_for(handle: u64, faction: u32, units: [u64]) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(units)
+        let chosen = s.explicit_units(faction, units)
         let cmds = chosen.build_stop_commands(s.battle)
         s.order_all(cmds, .UiSelect, 0.52, s.hears_any(chosen))
     } ?? 0
 }
 
 pub fn set_stance_units(handle: u64, units: [u64], stance: u32) -> u32 {
+    set_stance_units_for(handle, bfui.SPECTATOR, units, stance)
+}
+
+/// `set_stance_units` for only those of `units` that `faction` owns.
+pub fn set_stance_units_for(handle: u64, faction: u32, units: [u64], stance: u32) -> u32 {
     let .Some(wanted) = stance_from(stance) else { return 0u32 }
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(units)
+        let chosen = s.explicit_units(faction, units)
         let cmds = stance_commands(chosen, s.battle, wanted)
         s.order_all(cmds, .UiOrder, 0.58, s.hears_any(chosen))
     } ?? 0
@@ -792,25 +828,45 @@ pub fn write_snapshot(handle: u64, mut out: [u8]) -> u32 {
     } ?? 0
 }
 
+/// Replaces the battle with the one saved in `bytes`. `theater` must carry the assets and slots
+/// the save was made with. Changes nothing and returns false when they do not fit.
+priv fn HostSession.restore(mut s: HostSession, bytes: [u8], move theater: bforbital.OrbitalTheater) -> bool {
+    let r = try bfground.Battle.load_snapshot_with_rts(bytes, s.battle.registry.clone(), move theater, s.battle.rts.clone())
+    if r is .Ok(restored) {
+        restored.record_events = true
+        s.battle = move restored
+        s.render.chunks = bfrender.ChunkGrid.new(s.battle.terrain)
+        s.render.emitters.clear()
+        s.selection.clear()
+        true
+    } else {
+        false
+    }
+}
+
 /// Restores a `BFS2` binary snapshot into the running session. Returns 1 on success, 0 on error.
+/// The save holds the ground battle and the health of the fleet in its theater, but not the
+/// fleet battle itself: a save from the other side of the first `space_step` resets that.
 pub fn load_snapshot(handle: u64, bytes: [u8]) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let r = try bfground.Battle.load_snapshot_with_rts(
-            bytes
-            s.battle.registry.clone()
-            s.battle.theater.clone()
-            s.battle.rts.clone()
-        )
-        if r is .Ok(restored) {
-            restored.record_events = true
-            s.battle = move restored
-            s.render.chunks = bfrender.ChunkGrid.new(s.battle.terrain)
-            s.render.emitters.clear()
-            s.selection.clear()
-            1u32
+        let theater = s.battle.theater.clone()
+        if s.restore(bytes, theater.clone()) { return 1u32 }
+        if s.ground_assets is .Some(own) {
+            // Saved before the fleet arrived.
+            theater.assets.truncate(own)
+            if !s.restore(bytes, move theater) { return 0u32 }
+            s.space = opening_space_battle(s.battle)
+            s.ground_assets = .None
         } else {
-            0u32
+            // Saved with the fleet overhead, into a session that has not met it yet.
+            let own = theater.assets.len()
+            let fleet = opening_space_battle(s.battle)
+            fleet.sync_with_theater(mut theater, 0)
+            if !s.restore(bytes, move theater) { return 0u32 }
+            s.space = move fleet
+            s.ground_assets = .Some(own)
         }
+        1u32
     } ?? 0
 }
 
@@ -914,5 +970,608 @@ pub fn set_param(handle: u64, kv_utf8: [u8]) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
         let r = try bfqa.apply_param(mut s.battle, ov)
         if r.is_ok() { 1u32 } else { 0u32 }
+    } ?? 0
+}
+
+// ============================================================================
+// Live map & scenario editor. Like `set_fog_of_war`, these edits are battle configuration and
+// not in the replay log: lockstep peers must all make the same call on the same tick.
+// ============================================================================
+
+/// Shapes the ground within `radius` of `(x, z)`, fading smoothly to nothing at the rim.
+/// `mode` 0 raises it by `delta_h` (lowers it when negative); `mode` 1 levels it toward the
+/// height at `(x, z)` and ignores `delta_h`. Units stay on the ground. Returns samples changed.
+pub fn sculpt_terrain(handle: u64, x: f32, z: f32, radius: f32, delta_h: f32, mode: u32) -> u32 {
+    if !(x.is_finite() && z.is_finite() && radius.is_finite() && radius > 0.0 && delta_h.is_finite()) || mode > 1 {
+        return 0
+    }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let centre = bfcore.Vec2 { x, y: z }
+        let level = s.battle.terrain.on_ground(s.battle.terrain.clamp(centre)).y
+        let lo = s.battle.terrain.cell_at(s.battle.terrain.clamp(bfcore.Vec2 { x: x - radius, y: z - radius }))
+        let hi = s.battle.terrain.cell_at(s.battle.terrain.clamp(bfcore.Vec2 { x: x + radius, y: z + radius }))
+        let changed: u32 = 0
+        for iz in lo.1..=hi.1 {
+            for ix in lo.0..=hi.0 {
+                let d = bfcore.Vec2 { x: s.battle.terrain.world_x(ix), y: s.battle.terrain.world_z(iz) }.dist(centre) / radius
+                if d < 1.0 {
+                    let fall = (1.0 - d * d) * (1.0 - d * d)
+                    let at = s.battle.terrain.index(ix, iz)
+                    let old = s.battle.terrain.heights[at]
+                    let new = old + (if mode == 0 { delta_h } else { level - old }) * fall
+                    if new != old && new.is_finite() {
+                        s.battle.terrain.set_height(ix, iz, new)
+                        // The renderer scorches ground below its baseline: a sculpted hollow is no crater.
+                        s.render.chunks.initial_heights[at] += new - old
+                        changed += 1
+                    }
+                }
+            }
+        }
+        if changed > 0 {
+            let _ = s.render.chunks.sync_terrain(mut s.battle.terrain)
+            for i in 0..s.battle.world.capacity() {
+                if s.battle.world.is_live_at(i) {
+                    s.battle.world.pos_y[i] = s.battle.terrain.height_at(s.battle.world.pos_x[i], s.battle.world.pos_z[i])
+                }
+            }
+        }
+        changed
+    } ?? 0
+}
+
+/// Stands a rigid `sx` x `sy` x `sz` box on the ground at `(cx, cz)`. Returns the number of
+/// terrain obstacles there are now, or 0 for a point off the field or a size that is not positive.
+pub fn add_obstacle(handle: u64, cx: f32, cz: f32, sx: f32, sy: f32, sz: f32) -> u32 {
+    if !(sx.is_finite() && sy.is_finite() && sz.is_finite() && sx > 0.0 && sy > 0.0 && sz > 0.0) { return 0 }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let at = bfcore.Vec2 { x: cx, y: cz }
+        if !s.battle.terrain.contains(at) { return 0u32 }
+        let ground = s.battle.terrain.on_ground(at).y
+        s.battle.terrain.add_obstacle(bfcore.Aabb {
+            min: bfcore.Vec3 { x: cx - sx * 0.5, y: ground, z: cz - sz * 0.5 }
+            max: bfcore.Vec3 { x: cx + sx * 0.5, y: ground + sy, z: cz + sz * 0.5 }
+        })
+        s.battle.terrain.obstacles.len().to_u32()
+    } ?? 0
+}
+
+/// Spawns a unit at the open ground nearest `(x, z)` and returns its raw handle, or 0 for an
+/// unknown archetype or faction or when there is no open ground near. (0 is also the handle of
+/// the very first unit of an empty battle.)
+pub fn spawn_unit(handle: u64, archetype: u32, faction: u32, x: f32, z: f32, yaw: f32) -> u64 {
+    if !(x.is_finite() && z.is_finite() && yaw.is_finite()) { return 0 }
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        let known = archetype.to_u64() < s.battle.registry.archetypes.len() && faction.to_u64() < s.battle.registry.factions.len()
+        if !known { return 0u64 }
+        let .Some(at) = s.battle.terrain.nearest_open(bfcore.Vec2 { x, y: z }) else { return 0u64 }
+        s.battle.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, at, yaw, bfsim.NO_SQUAD).raw()
+    } ?? 0
+}
+
+// ============================================================================
+// Space theater: a generic two-fleet battle above the ground battle, made on first use.
+// ============================================================================
+
+priv const SPACE_SEED: u64 = 0xbf5b_ace0_0001u64
+
+/// Ship definitions of the generic fleets, in registration order.
+priv const CAPITAL: bfspace.ShipDefId = bfspace.ShipDefId { index: 0 }
+priv const ESCORT: bfspace.ShipDefId = bfspace.ShipDefId { index: 1 }
+priv const FIGHTERS: bfspace.ShipDefId = bfspace.ShipDefId { index: 2 }
+priv const STATION: bfspace.ShipDefId = bfspace.ShipDefId { index: 3 }
+
+/// What to call side `index`: the ground battle's name for that faction, if it has one.
+priv fn side_name(battle: bfground.Battle, index: u64) -> str {
+    if index < battle.registry.faction_names.len() {
+        battle.registry.faction_names[index].clone()
+    } else {
+        "Faction ${index + 1}"
+    }
+}
+
+priv fn hardpoint(kind: bfspace.HardpointKind, max_health: f32) -> bfspace.HardpointDef {
+    bfspace.HardpointDef {
+        kind, max_health, damage: 0.0, range: 0.0, cooldown_ticks: 0
+        anti_fighter: false, support: .None, launches: .None
+    }
+}
+
+priv fn battery(max_health: f32, damage: f32, range: f32, cooldown_ticks: u32, anti_fighter: bool) -> bfspace.HardpointDef {
+    bfspace.HardpointDef { damage, range, cooldown_ticks, anti_fighter, ..hardpoint(.TurretBattery, max_health) }
+}
+
+priv fn even_shields(arc: f32, regen_per_sec: f32) -> bfspace.ShieldProfile {
+    bfspace.ShieldProfile { fore: arc, port: arc, starboard: arc, aft: arc, regen_per_sec }
+}
+
+/// Two mirrored fleets out of gun range of each other, each with a station behind it.
+priv fn opening_space_battle(battle: bfground.Battle) -> bfspace.SpaceBattle {
+    let r = bfspace.SpaceRegistry.new()
+    for side in 0u64..2 {
+        let _ = r.add_faction(side_name(battle, side), bfsim.FactionDef { alliance: side.to_u32() })
+    }
+    let _ = r.add_ship("Capital Ship", bfspace.ShipDef {
+        class: .Capital, max_hull: 500.0
+        shields: bfspace.ShieldProfile { fore: 160.0, port: 110.0, starboard: 110.0, aft: 70.0, regen_per_sec: 6.0 }
+        speed: 9.0, turn_rate: 0.6, radius: 16.0, orbital_strength: 3.0
+        hardpoints: [
+            battery(110.0, 45.0, 130.0, 24, false)
+            hardpoint(.ShieldGenerator, 100.0)
+            hardpoint(.EngineBank, 100.0)
+            bfspace.HardpointDef { cooldown_ticks: 90, launches: .Some(FIGHTERS), ..hardpoint(.HangarBay, 100.0) }
+        ]
+    })
+    let _ = r.add_ship("Escort", bfspace.ShipDef {
+        class: .Escort, max_hull: 220.0, shields: even_shields(60.0, 4.0)
+        speed: 15.0, turn_rate: 1.2, radius: 9.0, orbital_strength: 1.0
+        hardpoints: [battery(60.0, 14.0, 90.0, 12, true), hardpoint(.EngineBank, 50.0)]
+    })
+    // No orbital strength: squadrons come and go, and must not each become a theater asset.
+    let _ = r.add_ship("Fighter Squadron", bfspace.ShipDef {
+        class: .FighterSquadron, max_hull: 50.0, shields: even_shields(8.0, 1.0)
+        speed: 28.0, turn_rate: 3.5, radius: 4.0, orbital_strength: 0.0
+        hardpoints: [battery(20.0, 10.0, 60.0, 10, true)]
+    })
+    let _ = r.add_ship("Orbital Station", bfspace.ShipDef {
+        class: .Station, max_hull: 600.0, shields: even_shields(120.0, 5.0)
+        speed: 0.0, turn_rate: 0.0, radius: 22.0, orbital_strength: 2.0
+        hardpoints: [battery(120.0, 30.0, 120.0, 26, true), hardpoint(.ShieldGenerator, 100.0)]
+    })
+
+    let b = bfspace.SpaceBattle.new(move r, SPACE_SEED, battle.world.dt)
+    for side in 0u32..2 {
+        let out = if side == 0 { -1.0 } else { 1.0 }
+        let faction = bfsim.FactionId { index: side }
+        let yaw = 0.0 - out * std.f32.PI * 0.5
+        let _ = b.spawn(CAPITAL, faction, bfcore.Vec3 { x: out * 110.0, y: 0.0, z: 0.0 }, yaw)
+        let _ = b.spawn(ESCORT, faction, bfcore.Vec3 { x: out * 100.0, y: 0.0, z: out * 40.0 }, yaw)
+        let _ = b.spawn(STATION, faction, bfcore.Vec3 { x: out * 170.0, y: 0.0, z: 0.0 }, yaw)
+    }
+    b
+}
+
+priv fn HostSession.ensure_space(mut s: HostSession) {
+    if s.space.registry.ships.len() == 0 { s.space = opening_space_battle(s.battle) }
+}
+
+/// Plays `steps` ticks of the fleet battle, trading damage and dominance with the ground
+/// battle's orbital theater after each. The first call puts the fleets in that theater, which
+/// changes the ground battle: lockstep peers must all make the same calls on the same tick.
+/// Returns the fleet battle's tick.
+pub fn space_step(handle: u64, steps: u32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        s.ensure_space()
+        if steps > 0 && s.ground_assets.is_none() { s.ground_assets = .Some(s.battle.theater.assets.len()) }
+        let ground_tick = s.battle.world.tick
+        for _ in 0..steps {
+            s.space.step()
+            s.space.sync_with_theater(mut s.battle.theater, ground_tick)
+        }
+        s.space.tick
+    } ?? 0
+}
+
+/// Sends a ship to `(x, z)` at its present altitude. Returns 0 for a dead ship or a bad point.
+pub fn space_order_move(handle: u64, ship_raw: u64, x: f32, z: f32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_space()
+        let ship = bfcore.EntityId.from_raw(ship_raw)
+        let .Some(i) = s.space.index_of(ship) else { return 0u32 }
+        let to = bfcore.Vec3 { x, y: s.space.ships[i].pos.y, z }
+        if s.space.apply(.Move { ship, to }) { 1u32 } else { 0u32 }
+    } ?? 0
+}
+
+/// Sends a ship after a hostile one. Returns 0 when either is dead or they are not hostile.
+pub fn space_order_attack(handle: u64, ship_raw: u64, target_raw: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_space()
+        let ship = bfcore.EntityId.from_raw(ship_raw)
+        let target = bfcore.EntityId.from_raw(target_raw)
+        let .Some(i) = s.space.index_of(ship) else { return 0u32 }
+        let .Some(j) = s.space.index_of(target) else { return 0u32 }
+        if !s.space.registry.hostile(s.space.ships[i].faction, s.space.ships[j].faction) { return 0u32 }
+        if s.space.apply(.Attack { ship, target, focus_hardpoint: .None }) { 1u32 } else { 0u32 }
+    } ?? 0
+}
+
+@derive(std.Json)
+priv struct HardpointJson {
+    kind: str
+    hp: f64
+    max_hp: f64
+}
+
+@derive(std.Json)
+priv struct ShipJson {
+    /// Raw handle in decimal; a string because it can exceed what a JSON number holds exactly.
+    id: str
+    name: str
+    class: str
+    faction: u32
+    x: f64
+    y: f64
+    z: f64
+    yaw: f64
+    radius: f64
+    hull: f64
+    max_hull: f64
+    /// Fore, port, starboard, aft.
+    shields: Vec<f64>
+    max_shields: Vec<f64>
+    hardpoints: Vec<HardpointJson>
+}
+
+@derive(Copy, std.Json)
+priv struct SpaceStatsJson {
+    shots: u64
+    shield_absorbed: u64
+    ships_destroyed: u64
+    squadrons_launched: u64
+}
+
+@derive(std.Json)
+priv struct SpaceJson {
+    tick: u64
+    ships: Vec<ShipJson>
+    stats: SpaceStatsJson
+}
+
+priv fn class_label(c: bfspace.ShipClass) -> str {
+    match c {
+        .Capital => "Capital",
+        .Escort => "Escort",
+        .FighterSquadron => "FighterSquadron",
+        .Station => "Station",
+    }
+}
+
+priv fn hardpoint_label(k: bfspace.HardpointKind) -> str {
+    match k {
+        .TurretBattery => "TurretBattery",
+        .ShieldGenerator => "ShieldGenerator",
+        .EngineBank => "EngineBank",
+        .HangarBay => "HangarBay",
+        .OrbitalWeapon => "OrbitalWeapon",
+    }
+}
+
+priv fn space_json(b: bfspace.SpaceBattle) -> str {
+    let ships: Vec<ShipJson> = []
+    for i in 0..b.ships.len() {
+        if !b.is_live_at(i) { continue }
+        let ship = b.ships[i]
+        let def = b.registry.ships[ship.def.to_u64()]
+        let hardpoints: Vec<HardpointJson> = []
+        for k in 0..def.hardpoints.len() {
+            hardpoints.push(HardpointJson {
+                kind: hardpoint_label(def.hardpoints[k].kind)
+                hp: ship.hardpoints[k].health.to_f64()
+                max_hp: def.hardpoints[k].max_health.to_f64()
+            })
+        }
+        ships.push(ShipJson {
+            id: "${ship.id.raw()}"
+            name: b.registry.ship_names[ship.def.to_u64()].clone()
+            class: class_label(def.class)
+            faction: ship.faction
+            x: ship.pos.x.to_f64()
+            y: ship.pos.y.to_f64()
+            z: ship.pos.z.to_f64()
+            yaw: ship.yaw.to_f64()
+            radius: def.radius.to_f64()
+            hull: ship.hull.to_f64()
+            max_hull: def.max_hull.to_f64()
+            shields: [ship.shield_fore.to_f64(), ship.shield_port.to_f64(), ship.shield_starboard.to_f64(), ship.shield_aft.to_f64()]
+            max_shields: [def.shields.fore.to_f64(), def.shields.port.to_f64(), def.shields.starboard.to_f64(), def.shields.aft.to_f64()]
+            hardpoints
+        })
+    }
+    std.json.encode(SpaceJson {
+        tick: b.tick
+        ships
+        stats: SpaceStatsJson {
+            shots: b.stats.shots
+            shield_absorbed: b.stats.shield_absorbed
+            ships_destroyed: b.stats.ships_destroyed
+            squadrons_launched: b.stats.squadrons_launched
+        }
+    })
+}
+
+/// Refreshes the cached JSON of the fleet battle and returns its byte length.
+pub fn space_json_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_space()
+        s.space_bytes = std.bytes.of_str(space_json(s.space))
+        s.space_bytes.len().to_u32()
+    } ?? 0
+}
+
+/// Copies the JSON of the last `space_json_len` into `out`.
+pub fn write_space_json(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.space_bytes.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.space_bytes[i]
+        }
+        n.to_u32()
+    } ?? 0
+}
+
+// ============================================================================
+// Galaxy theater: a generic five-world, two-faction strategic map, made on first use.
+// ============================================================================
+
+/// Escalations kept for the host to show. The oldest go first.
+priv const MAX_TRIGGERS: u64 = 64
+
+/// Two home worlds with a station each, a colony beside each, and a weakly held world between
+/// them. Everything that can be built has a price in the catalog.
+priv fn opening_galaxy(battle: bfground.Battle) -> bfgalaxy.Galaxy {
+    let g = bfgalaxy.Galaxy.new()
+    for side in 0u64..2 {
+        let _ = g.add_faction(side_name(battle, side), side.to_u32(), 400.0, 200.0)
+    }
+    let station: Option<u32> = .Some(STATION.index)
+    let home_a = g.add_planet("Aster", bfcore.Vec2 { x: -100.0, y: 0.0 }, 0, 4.0, 2.0, [0, 0], station, "")
+    let colony_a = g.add_planet("Brannoc", bfcore.Vec2 { x: -45.0, y: 50.0 }, 0, 2.0, 1.0, [0], .None, "")
+    let middle = g.add_planet("Crossing", bfcore.Vec2 { x: 0.0, y: 0.0 }, 1, 1.0, 1.0, [0], .None, "")
+    let colony_b = g.add_planet("Dunmar", bfcore.Vec2 { x: 45.0, y: -50.0 }, 1, 2.0, 1.0, [0], .None, "")
+    let home_b = g.add_planet("Erebos", bfcore.Vec2 { x: 100.0, y: 0.0 }, 1, 4.0, 2.0, [0, 0], station, "")
+    g.add_lane(home_a, colony_a, 3)
+    g.add_lane(home_a, middle, 6)
+    g.add_lane(colony_a, middle, 4)
+    g.add_lane(middle, colony_b, 4)
+    g.add_lane(middle, home_b, 6)
+    g.add_lane(colony_b, home_b, 3)
+    let _ = g.spawn_fleet(0, home_a, [CAPITAL.index, ESCORT.index], [0, 0])
+    let _ = g.spawn_fleet(1, home_b, [CAPITAL.index, ESCORT.index], [0, 0])
+
+    g.register_build(bfgalaxy.BuildSpec { kind: .Ship { ship_def: CAPITAL.index }, cost_credits: 250.0, cost_alloys: 120.0, build_ticks: 20 })
+    g.register_build(bfgalaxy.BuildSpec { kind: .Ship { ship_def: ESCORT.index }, cost_credits: 100.0, cost_alloys: 40.0, build_ticks: 8 })
+    g.register_build(bfgalaxy.BuildSpec { kind: .OrbitalStation { ship_def: STATION.index }, cost_credits: 200.0, cost_alloys: 150.0, build_ticks: 25 })
+    for archetype in 0..battle.registry.archetypes.len() {
+        g.register_build(bfgalaxy.BuildSpec {
+            kind: .GroundUnit { archetype: archetype.to_u32() }, cost_credits: 50.0, cost_alloys: 10.0, build_ticks: 5
+        })
+    }
+    g
+}
+
+priv fn HostSession.ensure_galaxy(mut s: HostSession) {
+    if s.galaxy.factions.len() == 0 {
+        s.galaxy = opening_galaxy(s.battle)
+        s.diplomacy = bfgalaxy.DiplomacyMatrix.new(s.galaxy)
+    }
+}
+
+/// Plays `steps` strategic ticks and returns the galaxy's tick.
+pub fn galaxy_step(handle: u64, steps: u32) -> u64 {
+    std.hot.try_with_box_mut<HostSession, u64>(handle) { s =>
+        s.ensure_galaxy()
+        for _ in 0..steps {
+            s.galaxy.step()
+            s.diplomacy.step(s.galaxy.tick)
+        }
+        if s.galaxy.triggers.len() > MAX_TRIGGERS {
+            let all = s.galaxy.take_triggers()
+            for i in (all.len() - MAX_TRIGGERS)..all.len() { s.galaxy.triggers.push(all[i]) }
+        }
+        s.galaxy.tick
+    } ?? 0
+}
+
+/// Sends `faction`'s fleet along the star lanes to `to_planet`. Returns 0 when refused.
+pub fn galaxy_move_fleet(handle: u64, faction: u32, fleet: u32, to_planet: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_galaxy()
+        if s.galaxy.apply(.MoveFleet { faction, fleet, to_planet }) { 1u32 } else { 0u32 }
+    } ?? 0
+}
+
+/// Queues a build at `faction`'s planet for its catalog price. `kind_tag` is 0 for a ship, 1 for
+/// a ground unit (`def_id` is its archetype) and 2 for an orbital station. Returns 0 when it is
+/// not in the catalog, unaffordable, or the planet is someone else's.
+pub fn galaxy_queue_build(handle: u64, faction: u32, planet: u32, kind_tag: u32, def_id: u32) -> u32 {
+    let kind = if kind_tag == 0 {
+        bfgalaxy.BuildKind.Ship { ship_def: def_id }
+    } else if kind_tag == 1 {
+        bfgalaxy.BuildKind.GroundUnit { archetype: def_id }
+    } else if kind_tag == 2 {
+        bfgalaxy.BuildKind.OrbitalStation { ship_def: def_id }
+    } else {
+        return 0
+    }
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_galaxy()
+        for k in 0..s.galaxy.build_catalog.len() {
+            let spec = s.galaxy.build_catalog[k]
+            if spec.kind == kind {
+                let queued = s.galaxy.apply(.QueueBuild {
+                    faction, planet, kind
+                    cost_credits: spec.cost_credits, cost_alloys: spec.cost_alloys, build_ticks: spec.build_ticks
+                })
+                return if queued { 1u32 } else { 0u32 }
+            }
+        }
+        0u32
+    } ?? 0
+}
+
+/// Lands the troops of `faction`'s fleet on the hostile planet it orbits, as a
+/// `PlanetaryInvasion` trigger. Returns 0 when refused or when that invasion is already waiting.
+pub fn galaxy_launch_invasion(handle: u64, faction: u32, fleet: u32, planet: u32) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_galaxy()
+        for t in s.galaxy.triggers {
+            if t is .PlanetaryInvasion { planet: p, attacker_faction, .. } {
+                if p == planet && attacker_faction == faction { return 0u32 }
+            }
+        }
+        if s.galaxy.apply(.LaunchInvasion { faction, fleet, planet }) { 1u32 } else { 0u32 }
+    } ?? 0
+}
+
+@derive(std.Json)
+priv struct GalaxyFactionJson {
+    index: u64
+    name: str
+    credits: f64
+    alloys: f64
+}
+
+@derive(std.Json)
+priv struct PlanetJson {
+    index: u64
+    name: str
+    x: f64
+    z: f64
+    owner: u32
+    garrison: u64
+    station: bool
+    queue_len: u64
+}
+
+@derive(Copy, std.Json)
+priv struct LaneJson {
+    a: u32
+    b: u32
+    /// Ticks a fleet takes to cross.
+    cost: u32
+}
+
+@derive(Copy, std.Json)
+priv struct FleetJson {
+    index: u64
+    faction: u32
+    at_planet: u32
+    dest_planet: Option<u32>
+    travel_remaining: u32
+    ships: u64
+    ground_forces: u64
+}
+
+@derive(std.Json)
+priv struct RelationJson {
+    a: u32
+    b: u32
+    relation: str
+}
+
+@derive(std.Json)
+priv struct TriggerJson {
+    kind: str
+    planet: u32
+    attacker_faction: u32
+    defender_faction: u32
+}
+
+@derive(std.Json)
+priv struct GalaxyJson {
+    tick: u64
+    factions: Vec<GalaxyFactionJson>
+    planets: Vec<PlanetJson>
+    lanes: Vec<LaneJson>
+    fleets: Vec<FleetJson>
+    relations: Vec<RelationJson>
+    triggers: Vec<TriggerJson>
+}
+
+priv fn relation_label(r: bfgalaxy.Relation) -> str {
+    match r {
+        .War => "War",
+        .Neutral => "Neutral",
+        .Truce => "Truce",
+        .Allied => "Allied",
+    }
+}
+
+priv fn trigger_json(t: bfgalaxy.TheaterTrigger) -> TriggerJson {
+    match t {
+        .SpaceBattle { planet, attacker_faction, defender_faction } =>
+            TriggerJson { kind: "SpaceBattle", planet, attacker_faction, defender_faction },
+        .PlanetaryInvasion { planet, attacker_faction, defender_faction } =>
+            TriggerJson { kind: "PlanetaryInvasion", planet, attacker_faction, defender_faction },
+    }
+}
+
+/// Destroyed fleets are left out; `index` is still what the fleet orders call each one.
+priv fn galaxy_json(g: bfgalaxy.Galaxy, diplomacy: bfgalaxy.DiplomacyMatrix) -> str {
+    let factions: Vec<GalaxyFactionJson> = []
+    let relations: Vec<RelationJson> = []
+    for i in 0..g.factions.len() {
+        factions.push(GalaxyFactionJson {
+            index: i
+            name: g.faction_names[i].clone()
+            credits: g.treasuries[i].credits.to_f64()
+            alloys: g.treasuries[i].alloys.to_f64()
+        })
+        for j in (i + 1)..g.factions.len() {
+            let a = i.to_u32()
+            let b = j.to_u32()
+            relations.push(RelationJson { a, b, relation: relation_label(diplomacy.relation(a, b)) })
+        }
+    }
+    let planets: Vec<PlanetJson> = []
+    for i in 0..g.planets.len() {
+        let p = g.planets[i]
+        planets.push(PlanetJson {
+            index: i
+            name: p.name.clone()
+            x: p.pos.x.to_f64()
+            z: p.pos.y.to_f64()
+            owner: p.owner
+            garrison: p.garrison_units.len()
+            station: p.defense_station.is_some()
+            queue_len: p.build_queue.len()
+        })
+    }
+    let fleets: Vec<FleetJson> = []
+    for i in 0..g.fleets.len() {
+        let f = g.fleets[i]
+        if f.alive {
+            fleets.push(FleetJson {
+                index: i
+                faction: f.faction
+                at_planet: f.at_planet
+                dest_planet: f.dest_planet
+                travel_remaining: f.travel_remaining
+                ships: f.ships.len()
+                ground_forces: f.ground_forces.len()
+            })
+        }
+    }
+    std.json.encode(GalaxyJson {
+        tick: g.tick
+        factions
+        planets
+        lanes: [LaneJson { a: l.a, b: l.b, cost: l.travel_ticks } for l in g.lanes]
+        fleets
+        relations
+        triggers: [trigger_json(t) for t in g.triggers]
+    })
+}
+
+/// Refreshes the cached JSON of the galaxy and returns its byte length.
+pub fn galaxy_json_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        s.ensure_galaxy()
+        s.galaxy_bytes = std.bytes.of_str(galaxy_json(s.galaxy, s.diplomacy))
+        s.galaxy_bytes.len().to_u32()
+    } ?? 0
+}
+
+/// Copies the JSON of the last `galaxy_json_len` into `out`.
+pub fn write_galaxy_json(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.galaxy_bytes.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.galaxy_bytes[i]
+        }
+        n.to_u32()
     } ?? 0
 }

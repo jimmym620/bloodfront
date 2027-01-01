@@ -8,6 +8,7 @@
   </head>
   <body>
     <canvas id="viewport" aria-label="Bloodfront 3D Tactical Viewport"></canvas>
+    <canvas id="theater-canvas" class="theater-canvas hidden" aria-label="Bloodfront Space and 4X Galaxy Viewport"></canvas>
     <div id="select-marquee" class="select-marquee hidden"></div>
 
     <div id="hud" class="hud" aria-live="polite">
@@ -55,8 +56,25 @@
         <div id="toast-banner" class="toast-banner hidden"></div>
       </div>
 
-      <!-- Top-right: Sim, Overlay, FoW, Profiler, Snapshot & Audio Controls -->
+      <!-- Top-right: Theater Switcher, Drawers, Sim, Overlay, FoW, Profiler, Snapshot & Audio Controls -->
       <section class="panel panel-controls" aria-label="Simulation and Overlay Controls">
+        <div class="theater-seg" role="group" aria-label="Theater Mode">
+          <button id="btn-theater-ground" class="ctrl-btn active" type="button" title="Ground Tactical 3D Theater">
+            <span>GROUND</span>
+          </button>
+          <button id="btn-theater-space" class="ctrl-btn" type="button" title="Space Fleet Combat Theater">
+            <span>SPACE</span>
+          </button>
+          <button id="btn-theater-galaxy" class="ctrl-btn" type="button" title="4X Strategic Galaxy Map">
+            <span>4X MAP</span>
+          </button>
+        </div>
+        <button id="btn-editor" class="ctrl-btn" type="button" title="Toggle Live Map & Scenario Editor">
+          <span>EDIT</span>
+        </button>
+        <button id="btn-rig" class="ctrl-btn" type="button" title="Toggle Browser Rigging Studio">
+          <span>RIG</span>
+        </button>
         <button id="btn-play" class="ctrl-btn ctrl-btn-primary" type="button" title="Toggle Play/Pause (Space)">
           <span id="btn-play-label">PAUSE</span>
           <kbd>Space</kbd>
@@ -110,6 +128,104 @@
 
       <!-- Top-right (below controls): Toggleable Performance Profiler Overlay -->
       <section id="profiler-panel" class="panel panel-profiler hidden" aria-label="Performance Profiler"></section>
+
+      <!-- Collapsible Right Drawer: Live Map & Scenario Editor -->
+      <section id="editor-panel" class="panel panel-drawer panel-editor hidden" aria-label="Live Map Editor">
+        <header class="drawer-header">
+          <span>MAP EDITOR</span>
+          <span class="drawer-hint">LMB APPLY</span>
+        </header>
+        <div class="drawer-btn-grid">
+          <button class="ctrl-btn active" data-editor-tool="raise" type="button">RAISE</button>
+          <button class="ctrl-btn" data-editor-tool="lower" type="button">LOWER</button>
+          <button class="ctrl-btn" data-editor-tool="flatten" type="button">FLATTEN</button>
+          <button class="ctrl-btn" data-editor-tool="obstacle" type="button">OBSTACLE</button>
+          <button class="ctrl-btn" data-editor-tool="spawn" type="button">SPAWN</button>
+        </div>
+        <label class="drawer-field">
+          <div class="drawer-field-row">
+            <span>BRUSH RADIUS</span>
+            <span id="editor-radius-val">8m</span>
+          </div>
+          <input id="editor-radius" class="drawer-range" type="range" min="2" max="30" step="1" value="8" />
+        </label>
+        <div class="drawer-two-col">
+          <label class="drawer-field">
+            <span>ARCHETYPE</span>
+            <select id="editor-archetype" class="drawer-select">
+              <option value="0">0 · MBT</option>
+              <option value="1">1 · IFV</option>
+              <option value="2">2 · SPG</option>
+              <option value="3">3 · INFANTRY</option>
+              <option value="4">4 · HEAVY</option>
+            </select>
+          </label>
+          <label class="drawer-field">
+            <span>FACTION</span>
+            <select id="editor-faction" class="drawer-select">
+              <option value="0">F0 · BLUE</option>
+              <option value="1">F1 · RED</option>
+            </select>
+          </label>
+        </div>
+        <button id="btn-editor-export" class="ctrl-btn ctrl-btn-primary drawer-full-btn" type="button">
+          EXPORT JSON
+        </button>
+      </section>
+
+      <!-- Collapsible Right Drawer: Browser Rigging Studio -->
+      <section id="rig-panel" class="panel panel-drawer panel-rig hidden" aria-label="Browser Rigging Studio">
+        <header class="drawer-header">
+          <span>RIGGING STUDIO</span>
+          <span class="drawer-hint">GPU SKINNING</span>
+        </header>
+        <div class="drawer-two-col">
+          <label class="drawer-field">
+            <span>RIG PRESET</span>
+            <select id="rig-preset" class="drawer-select">
+              <option value="humanoid">HUMANOID</option>
+              <option value="mech">MECH</option>
+              <option value="tank">TANK</option>
+              <option value="turret">TURRET</option>
+              <option value="ship">SHIP</option>
+            </select>
+          </label>
+          <label class="drawer-field">
+            <span>MESH SLOT</span>
+            <select id="rig-mesh-slot" class="drawer-select">
+              <option value="0">0 · ARMOR</option>
+              <option value="1">1 · INFANTRY</option>
+              <option value="2">2 · ARTILLERY</option>
+              <option value="3">3 · EMPLACEMENT</option>
+              <option value="4">4 · SCOUT</option>
+            </select>
+          </label>
+        </div>
+        <div class="drawer-stack">
+          <button id="btn-rig-generate" class="ctrl-btn ctrl-btn-primary drawer-full-btn" type="button">
+            GENERATE RIGGED GLB
+          </button>
+          <button id="btn-rig-autorig" class="ctrl-btn drawer-full-btn" type="button">
+            AUTO-RIG LOADED GLB
+          </button>
+        </div>
+        <div class="drawer-field">
+          <span>ANIMATION CLIP</span>
+          <div class="drawer-clip-row">
+            <button class="ctrl-btn active" data-rig-clip="idle" type="button">IDLE</button>
+            <button class="ctrl-btn" data-rig-clip="walk" type="button">WALK</button>
+            <button class="ctrl-btn" data-rig-clip="fire" type="button">FIRE</button>
+            <button class="ctrl-btn" data-rig-clip="die" type="button">DIE</button>
+          </div>
+        </div>
+        <div class="drawer-two-col">
+          <button id="btn-rig-bones" class="ctrl-btn" type="button">SHOW BONES</button>
+          <button id="btn-rig-export" class="ctrl-btn ctrl-btn-primary" type="button">EXPORT .GLB</button>
+        </div>
+      </section>
+
+      <!-- Contextual Space / 4X Galaxy HUD bar (only visible in SPACE / 4X MAP mode) -->
+      <section id="theater-hud" class="panel panel-theater-hud hidden" aria-label="Space and Galaxy HUD"></section>
 
       <!-- Bottom-left: Interactive Tactical Minimap / Radar -->
       <section class="panel panel-minimap" aria-label="Tactical Radar Minimap">

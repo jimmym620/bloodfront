@@ -71,6 +71,67 @@ export interface BloodWasmExports {
   bf_place_structure_for?: (handle: bigint, faction: number, defId: number, x: number, z: number) => number;
   bf_queue_train_for?: (handle: bigint, faction: number, structure: number, recipe: number) => number;
   bf_start_research_for?: (handle: bigint, faction: number, tech: number) => number;
+  // Wave 4 ownership-enforced lockstep, live map editor, space & 4X galaxy theaters (optional for older WASMs)
+  bf_order_move_units_for?: (
+    handle: bigint,
+    faction: number,
+    ptr: number,
+    len: number,
+    x: number,
+    z: number,
+    attack: number,
+    hasFacing: number,
+    yaw: number,
+  ) => number;
+  bf_order_stop_units_for?: (handle: bigint, faction: number, ptr: number, len: number) => number;
+  bf_set_stance_units_for?: (
+    handle: bigint,
+    faction: number,
+    ptr: number,
+    len: number,
+    stance: number,
+  ) => number;
+  bf_sculpt_terrain?: (
+    handle: bigint,
+    x: number,
+    z: number,
+    radius: number,
+    deltaH: number,
+    mode: number,
+  ) => number;
+  bf_add_obstacle?: (
+    handle: bigint,
+    cx: number,
+    cz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+  ) => number;
+  bf_spawn_unit?: (
+    handle: bigint,
+    archetype: number,
+    faction: number,
+    x: number,
+    z: number,
+    yaw: number,
+  ) => bigint;
+  bf_space_step?: (handle: bigint, steps: number) => bigint;
+  bf_space_json_len?: (handle: bigint) => number;
+  bf_write_space_json?: (handle: bigint, ptr: number, len: number) => number;
+  bf_space_order_move?: (handle: bigint, shipRaw: bigint, x: number, z: number) => number;
+  bf_space_order_attack?: (handle: bigint, shipRaw: bigint, targetRaw: bigint) => number;
+  bf_galaxy_step?: (handle: bigint, steps: number) => bigint;
+  bf_galaxy_json_len?: (handle: bigint) => number;
+  bf_write_galaxy_json?: (handle: bigint, ptr: number, len: number) => number;
+  bf_galaxy_move_fleet?: (handle: bigint, faction: number, fleet: number, toPlanet: number) => number;
+  bf_galaxy_queue_build?: (
+    handle: bigint,
+    faction: number,
+    planet: number,
+    kindTag: number,
+    defId: number,
+  ) => number;
+  bf_galaxy_launch_invasion?: (handle: bigint, faction: number, fleet: number, planet: number) => number;
   // Phase 2 controls / selection / HUD
   bf_set_player_faction: (handle: bigint, faction: number) => number;
   bf_pick_unit: (
@@ -296,6 +357,135 @@ export interface HudSnapshot {
   blips: MinimapBlip[];
   control_groups: number[];
   rts?: RtsHud;
+}
+
+export interface SpaceHardpointHud {
+  kind?: string;
+  name?: string;
+  hp?: number;
+  max_hp?: number;
+  health?: number;
+  max_health?: number;
+  launches_left?: number;
+}
+
+export interface SpaceShipHud {
+  id?: number | string;
+  entity_raw?: number | string;
+  def?: number;
+  name?: string;
+  class?: string;
+  role?: string;
+  class_name?: string;
+  faction: number;
+  x: number;
+  y?: number;
+  z: number;
+  yaw: number;
+  radius?: number;
+  hull: number;
+  max_hull: number;
+  shields?: [number, number, number, number];
+  max_shields?: [number, number, number, number];
+  shield_fore?: number;
+  shield_port?: number;
+  shield_starboard?: number;
+  shield_aft?: number;
+  max_shield_fore?: number;
+  max_shield_port?: number;
+  max_shield_starboard?: number;
+  max_shield_aft?: number;
+  order?: string;
+  target_x?: number;
+  target_z?: number;
+  target_id?: number | string;
+  hardpoints?: SpaceHardpointHud[];
+  hardpoints_alive?: number;
+  hardpoints_total?: number;
+}
+
+export interface SpaceSnapshot {
+  tick: number;
+  ships: SpaceShipHud[];
+  stats?: {
+    shots?: number;
+    shield_absorbed?: number;
+    hardpoints_destroyed?: number;
+    ships_destroyed?: number;
+    squadrons_launched?: number;
+  };
+}
+
+export interface GalaxyPlanetHud {
+  index: number;
+  name: string;
+  x: number;
+  z?: number;
+  y?: number;
+  owner: number;
+  income_credits?: number;
+  income_alloys?: number;
+  garrison_count?: number;
+  garrison?: number;
+  station?: boolean;
+  has_station?: boolean;
+  defense_station?: number | null;
+  build_queue_len?: number;
+  queue_len?: number;
+}
+
+export interface GalaxyLaneHud {
+  a: number;
+  b: number;
+  cost?: number;
+  travel_ticks?: number;
+}
+
+export interface GalaxyFleetHud {
+  index: number;
+  faction: number;
+  at_planet: number;
+  dest_planet: number | null;
+  travel_remaining: number;
+  travel_total?: number;
+  ships?: number;
+  ship_count?: number;
+  ground_forces?: number;
+  ground_count?: number;
+  alive?: boolean;
+}
+
+export interface GalaxyFactionHud {
+  index: number;
+  name: string;
+  credits: number;
+  alloys: number;
+  diplomacy?: string;
+  relation?: string;
+}
+
+export interface GalaxyDiplomacyHud {
+  a: number;
+  b: number;
+  relation: string;
+}
+
+export interface GalaxyTriggerHud {
+  kind: string;
+  planet: number;
+  attacker_faction?: number;
+  defender_faction?: number;
+}
+
+export interface GalaxySnapshot {
+  tick: number;
+  factions: GalaxyFactionHud[];
+  planets: GalaxyPlanetHud[];
+  lanes: GalaxyLaneHud[];
+  fleets: GalaxyFleetHud[];
+  relations?: GalaxyDiplomacyHud[];
+  diplomacy?: GalaxyDiplomacyHud[];
+  triggers?: GalaxyTriggerHud[];
 }
 
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
@@ -786,6 +976,164 @@ export class WasmSim {
     if (ids.length === 0) return 0;
     const { ptr, len } = this.writeEntityIdsScratch(ids);
     return this.exports.bf_set_stance_units(this.handle, ptr, len, stance >>> 0);
+  }
+
+  public orderMoveUnitsFor(
+    faction: number,
+    ids: readonly bigint[],
+    x: number,
+    z: number,
+    attack: boolean,
+    facingYaw?: number,
+  ): number {
+    if (typeof this.exports.bf_order_move_units_for !== 'function') {
+      return this.orderMoveUnits(ids, x, z, attack, facingYaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    const hasFacing = typeof facingYaw === 'number' && Number.isFinite(facingYaw);
+    return this.exports.bf_order_move_units_for(
+      this.handle,
+      faction >>> 0,
+      ptr,
+      len,
+      x,
+      z,
+      attack ? 1 : 0,
+      hasFacing ? 1 : 0,
+      hasFacing ? facingYaw! : 0,
+    );
+  }
+
+  public orderStopUnitsFor(faction: number, ids: readonly bigint[]): number {
+    if (typeof this.exports.bf_order_stop_units_for !== 'function') {
+      return this.orderStopUnits(ids);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_stop_units_for(this.handle, faction >>> 0, ptr, len);
+  }
+
+  public setStanceUnitsFor(faction: number, ids: readonly bigint[], stance: number): number {
+    if (typeof this.exports.bf_set_stance_units_for !== 'function') {
+      return this.setStanceUnits(ids, stance);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_set_stance_units_for(this.handle, faction >>> 0, ptr, len, stance >>> 0);
+  }
+
+  /** Live terrain sculpt brush (`mode`: `0` raise/lower, `1` flatten). */
+  public sculptTerrain(x: number, z: number, radius: number, deltaH: number, mode: 0 | 1): number {
+    return this.exports.bf_sculpt_terrain?.(this.handle, x, z, radius, deltaH, mode) ?? 0;
+  }
+
+  /** Live obstacle box placement (`cx, cz` center, `sx, sy, sz` extents). */
+  public addObstacle(cx: number, cz: number, sx: number, sy: number, sz: number): number {
+    return this.exports.bf_add_obstacle?.(this.handle, cx, cz, sx, sy, sz) ?? 0;
+  }
+
+  /** Live unit spawning in the running battle. Returns raw EntityId or `0n` if unavailable. */
+  public spawnUnit(archetype: number, faction: number, x: number, z: number, yaw: number): bigint {
+    if (typeof this.exports.bf_spawn_unit !== 'function') return 0n;
+    return BigInt.asUintN(
+      64,
+      this.exports.bf_spawn_unit(this.handle, archetype >>> 0, faction >>> 0, x, z, yaw),
+    );
+  }
+
+  /** Advances the Space Fleet Combat theater by `steps` ticks. */
+  public spaceStep(steps = 1): bigint {
+    if (typeof this.exports.bf_space_step !== 'function') return 0n;
+    return BigInt.asUintN(64, this.exports.bf_space_step(this.handle, steps));
+  }
+
+  /** Reads the live Space Fleet Combat JSON snapshot, or `null` if unavailable. */
+  public readSpaceSnapshot(): SpaceSnapshot | null {
+    if (
+      typeof this.exports.bf_space_json_len !== 'function' ||
+      typeof this.exports.bf_write_space_json !== 'function'
+    ) {
+      return null;
+    }
+    const len = this.exports.bf_space_json_len(this.handle);
+    if (len <= 0) return null;
+    const ptr = this.ensureScratch(this.scratchU8, len);
+    const written = this.exports.bf_write_space_json(this.handle, ptr, len);
+    if (written <= 0) return null;
+    const text = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, written));
+    return JSON.parse(text) as SpaceSnapshot;
+  }
+
+  public spaceOrderMove(shipRaw: bigint, x: number, z: number): number {
+    return this.exports.bf_space_order_move?.(this.handle, BigInt.asUintN(64, shipRaw), x, z) ?? 0;
+  }
+
+  public spaceOrderAttack(shipRaw: bigint, targetRaw: bigint): number {
+    return (
+      this.exports.bf_space_order_attack?.(
+        this.handle,
+        BigInt.asUintN(64, shipRaw),
+        BigInt.asUintN(64, targetRaw),
+      ) ?? 0
+    );
+  }
+
+  /** Advances the 4X Strategic Galaxy theater by `steps` ticks. */
+  public galaxyStep(steps = 1): bigint {
+    if (typeof this.exports.bf_galaxy_step !== 'function') return 0n;
+    return BigInt.asUintN(64, this.exports.bf_galaxy_step(this.handle, steps));
+  }
+
+  /** Reads the live 4X Strategic Galaxy JSON snapshot, or `null` if unavailable. */
+  public readGalaxySnapshot(): GalaxySnapshot | null {
+    if (
+      typeof this.exports.bf_galaxy_json_len !== 'function' ||
+      typeof this.exports.bf_write_galaxy_json !== 'function'
+    ) {
+      return null;
+    }
+    const len = this.exports.bf_galaxy_json_len(this.handle);
+    if (len <= 0) return null;
+    const ptr = this.ensureScratch(this.scratchU8, len);
+    const written = this.exports.bf_write_galaxy_json(this.handle, ptr, len);
+    if (written <= 0) return null;
+    const text = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, written));
+    return JSON.parse(text) as GalaxySnapshot;
+  }
+
+  public galaxyMoveFleet(faction: number, fleet: number, toPlanet: number): number {
+    return (
+      this.exports.bf_galaxy_move_fleet?.(
+        this.handle,
+        faction >>> 0,
+        fleet >>> 0,
+        toPlanet >>> 0,
+      ) ?? 0
+    );
+  }
+
+  public galaxyQueueBuild(faction: number, planet: number, kindTag: number, defId: number): number {
+    return (
+      this.exports.bf_galaxy_queue_build?.(
+        this.handle,
+        faction >>> 0,
+        planet >>> 0,
+        kindTag >>> 0,
+        defId >>> 0,
+      ) ?? 0
+    );
+  }
+
+  public galaxyLaunchInvasion(faction: number, fleet: number, planet: number): number {
+    return (
+      this.exports.bf_galaxy_launch_invasion?.(
+        this.handle,
+        faction >>> 0,
+        fleet >>> 0,
+        planet >>> 0,
+      ) ?? 0
+    );
   }
 
   public callSupportFor(faction: number, asset: number, slot: number, x: number, z: number): number {

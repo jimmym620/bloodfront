@@ -7,6 +7,8 @@ Package {
         Dep { name: "bfsim", caps: [] }
         Dep { name: "bforbital", caps: [] }
         Dep { name: "bfground", caps: [] }
+        Dep { name: "bfspace", caps: [] }
+        Dep { name: "bfgalaxy", caps: [] }
         Dep { name: "bfrender", caps: [] }
         Dep { name: "bfui", caps: [] }
         Dep { name: "bfaudio", caps: [] }

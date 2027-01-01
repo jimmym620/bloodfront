@@ -1203,3 +1203,235 @@ kbd {
   background: rgba(120, 62, 20, 0.78);
   color: #ffe2b3;
 }
+
+/* Multi-Theater Space & 4X Galaxy Overlay */
+.theater-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 8;
+  cursor: crosshair;
+  display: block;
+}
+
+.theater-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 5px;
+  margin-right: 2px;
+  border-right: 1px solid rgba(118, 154, 184, 0.24);
+}
+
+.ctrl-btn-warn {
+  border-color: rgba(240, 177, 76, 0.58);
+  background: rgba(105, 58, 18, 0.72);
+  color: #ffe0a8;
+}
+
+.ctrl-btn-warn:hover:not(:disabled) {
+  border-color: rgba(255, 198, 92, 0.9);
+  background: rgba(135, 74, 22, 0.85);
+}
+
+.ctrl-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.panel-theater-hud {
+  position: absolute;
+  bottom: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(820px, calc(100vw - 24px));
+  padding: 8px 12px;
+  border-top: 2px solid var(--accent-cyan);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  z-index: 12;
+}
+
+.theater-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+}
+
+.theater-tag {
+  padding: 2px 6px;
+  border-radius: 2px;
+  background: rgba(76, 201, 240, 0.16);
+  border: 1px solid rgba(76, 201, 240, 0.45);
+  color: #9de5ff;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.theater-meta {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.theater-sel {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.theater-treasury {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-muted);
+}
+
+.theater-treasury b {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.theater-diplo b {
+  color: var(--accent-paused);
+}
+
+.theater-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.theater-hint-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  color: var(--text-muted);
+  border-top: 1px solid rgba(118, 154, 184, 0.14);
+  padding-top: 4px;
+}
+
+/* Collapsible Map Editor & Rigging Studio Drawers */
+.panel-drawer {
+  position: absolute;
+  top: 56px;
+  right: 12px;
+  width: 264px;
+  padding: 9px 11px;
+  border-right: 2px solid var(--accent-cyan);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 14;
+}
+
+.panel-editor {
+  border-right-color: var(--accent-paused);
+}
+
+.panel-rig {
+  border-right-color: var(--accent-live);
+}
+
+.drawer-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  color: #b7d2e8;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(118, 154, 184, 0.18);
+}
+
+.drawer-hint {
+  font-size: 8.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.drawer-btn-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.drawer-btn-grid .ctrl-btn,
+.drawer-clip-row .ctrl-btn,
+.drawer-two-col .ctrl-btn {
+  justify-content: center;
+  padding: 5px 4px;
+}
+
+.drawer-clip-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.drawer-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.drawer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.drawer-full-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.drawer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.drawer-field-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.drawer-range {
+  width: 100%;
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.drawer-select {
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(118, 154, 184, 0.28);
+  background: rgba(14, 23, 34, 0.92);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.drawer-select:focus {
+  outline: none;
+  border-color: var(--panel-border-hi);
+}
