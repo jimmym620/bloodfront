@@ -11,6 +11,10 @@ namespace bfground
 /// lack the economy, theater, handle generations and statistics.
 pub const SNAPSHOT_MAGIC: u32 = 0x42465332u32 // "BFS2"
 
+/// A `BFS2` snapshot followed by the wide-front marches in progress. Only written while there
+/// are any, so other battles save the same bytes as before.
+pub const SNAPSHOT_MAGIC_FRONTS: u32 = 0x42465333u32 // "BFS3"
+
 @derive(Copy, Eq, Show)
 pub struct BadSnapshot { pub at: u64 }
 
@@ -130,7 +134,11 @@ priv fn Battle.commands_played(b: Battle) -> u64 {
 /// the same registry, orbital assets and RTS definitions.
 pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_u32_le(SNAPSHOT_MAGIC)
+    let marching: Vec<u64> = []
+    for i in 0..b.anchors.len() {
+        if b.world.is_live_at(i) && b.anchor(i).is_some() { marching.push(i) }
+    }
+    out.push_u32_le(if marching.len() > 0 { SNAPSHOT_MAGIC_FRONTS } else { SNAPSHOT_MAGIC })
     out.push_u64_le(b.world.tick)
     push_f32(mut out, b.world.dt)
     out.push_u64_le(b.world.rng.raw_state())
@@ -244,6 +252,17 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     push_section(mut out, b.log.encode())
     out.push_u64_le(b.commands_played())
 
+    if marching.len() > 0 {
+        out.push_u64_le(marching.len())
+        for i in marching {
+            if b.anchor(i) is .Some(a) {
+                out.push_u32_le(i.to_u32())
+                push_v2(mut out, a.spot)
+                push_v2(mut out, a.toward)
+            }
+        }
+    }
+
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -269,7 +288,8 @@ pub fn Battle.load_snapshot_with_rts(
     move rts_template: bfsim.RtsState,
 ) -> Battle fails { BadSnapshot } {
     let r = SnapReader { at: 0 }
-    if r.u32(bytes)? != SNAPSHOT_MAGIC { fail BadSnapshot { at: 0 } }
+    let magic = r.u32(bytes)?
+    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_FRONTS { fail BadSnapshot { at: 0 } }
     let tick = r.u64(bytes)?
     let dt = r.f32(bytes)?
     let rng_state = r.u64(bytes)?
@@ -409,7 +429,16 @@ pub fn Battle.load_snapshot_with_rts(
         fail BadSnapshot { at: r.at }
     }
     let played = r.u64(bytes)?
-    if played > b.log.entries.len() || r.at != bytes.len() { fail BadSnapshot { at: r.at } }
+    if played > b.log.entries.len() { fail BadSnapshot { at: r.at } }
+    if magic == SNAPSHOT_MAGIC_FRONTS {
+        for _ in 0..cap { b.anchors.push(.None) }
+        for _ in 0..r.count(bytes, 20)? {
+            let i = r.below(bytes, cap)?.to_u64()
+            let spot = r.v2(bytes)?
+            b.anchors[i] = .Some(Anchor { spot, toward: r.v2(bytes)? })
+        }
+    }
+    if r.at != bytes.len() { fail BadSnapshot { at: r.at } }
     for _ in 0..played { let _ = b.log.next_due(std.u64.MAX) }
 
     b

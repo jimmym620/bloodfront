@@ -150,3 +150,24 @@ test "selection pruning never leaves stale handles for any tape-chosen sequence"
         }
     }
 }
+
+test "a large attack-move sends every order to the point itself; a plain move spreads them" {
+    let b = ui_battle()
+    let sel = SelectionState.new(0)
+    for k in 0u32..30u32 {
+        sel.selected.push(b.spawn(bfsim.ArchetypeId { index: 1 }, bfsim.FactionId { index: 0 }, v2(-12.0, -12.0 + k.to_f32() * 0.5), 0.0, bfsim.NO_SQUAD))
+    }
+    let to = v2(8.0, 8.0)
+    let attack = sel.build_move_commands(b, to, true, .None)
+    assert attack.len() == 30
+    for c in attack {
+        assert c == bfsim.Command.AttackMove { unit: if c is .AttackMove { unit, .. } { unit } else { sel.selected[0] }, to }
+    }
+    let spread: u64 = 0
+    for c in sel.build_move_commands(b, to, false, .None) {
+        if c is .Move { to: spot, .. } {
+            if spot != to { spread += 1 }
+        }
+    }
+    assert spread > 20
+}

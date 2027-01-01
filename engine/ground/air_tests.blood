@@ -128,3 +128,49 @@ test "a flyer captures nothing" (seed: u64) {
     b.run(60)
     assert b.rts.capture_points[0].owner == Option.Some(0u32)
 }
+
+/// Both sides with infantry, guns and flyers, each ordered through the other in one group order.
+priv fn air_armies(seed: u64, per_side: u32) -> Battle {
+    let b = Battle.new(air_registry(), air_field(), bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, Config.default())
+    for side in 0u32..2u32 {
+        let x: f32 = if side == 0 { -40.0 } else { 30.0 }
+        for k in 0..per_side {
+            let kind: u32 = if k % 5 == 0 { 0 } else if k % 17 == 1 { 2 } else { 1 }
+            let id = air_put(mut b, kind, side, x + (k % 8).to_f32() * 1.5, -40.0 + (k / 8).to_f32() * 2.0)
+            b.command(0, .AttackMove { unit: id, to: air_v2(0.0 - x, 0.0) })
+        }
+    }
+    b
+}
+
+priv fn air_parity(seed: u64) needs { std.tasks.Tasks } {
+    let serial = air_armies(seed, 160)
+    let threaded = air_armies(seed, 160)
+    for _ in 0..120 {
+        serial.step()
+        threaded.step_parallel()
+        assert serial.state_hash() == threaded.state_hash()
+    }
+}
+
+test "flyers and a wide front match tick for tick on every core" {
+    provide { std.tasks.PoolTasks } { air_parity(23) }
+}
+
+test "a snapshot keeps flyers and a wide front in progress, and only then needs BFS3" (seed: u64) {
+    let b = air_armies(seed, 40)
+    let before = b.save_snapshot()
+    assert std.bytes.load_u32_le(before, 0) == SNAPSHOT_MAGIC
+    b.run(45)
+    let saved = b.save_snapshot()
+    assert std.bytes.load_u32_le(saved, 0) == SNAPSHOT_MAGIC_FRONTS
+    let restored = Battle.load_snapshot(saved, air_registry(), bforbital.OrbitalTheater.new())?
+    assert restored.state_hash() == b.state_hash()
+    b.run(90)
+    restored.run(90)
+    assert restored.state_hash() == b.state_hash()
+    // A `BFS2` snapshot, here the one taken before the order ran, still loads.
+    let old = Battle.load_snapshot(before, air_registry(), bforbital.OrbitalTheater.new())?
+    old.run(135)
+    assert old.state_hash() == b.state_hash()
+}

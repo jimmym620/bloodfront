@@ -286,6 +286,57 @@ priv struct Scar {
     hi: bfcore.Vec2
 }
 
+/// Where a unit of a wide front is headed with the rest of its group: `toward` is the point the
+/// group was sent to, whose flow field all of them share, and `spot` the unit's own place. Holds
+/// while the unit's order is still the attack-move to `spot`.
+@derive(Copy)
+struct Anchor {
+    spot: bfcore.Vec2
+    toward: bfcore.Vec2
+}
+
+/// Attack-moves that count as one group order.
+@derive(Copy, Eq, Hash)
+priv struct GroupKey {
+    faction: u32
+    x: u32
+    z: u32
+    facing: u32
+}
+
+@derive(Copy)
+priv struct Group {
+    to: bfcore.Vec2
+    facing: Option<f32>
+}
+
+/// The group orders among the commands of one tick.
+priv struct Rally {
+    keys: std.Map<GroupKey, u32>
+    groups: Vec<Group>
+    /// Per slot: the group whose order the unit ends up with, or `NO_GROUP`.
+    of: Vec<u32>
+}
+
+priv const NO_GROUP: u32 = std.u32.MAX
+
+priv fn Rally.new(units: u64) -> Rally {
+    Rally { keys: std.Map.new(), groups: [], of: Vec.filled(units, NO_GROUP) }
+}
+
+priv fn Rally.leave(mut r: Rally, slot: u64) { r.of[slot] = NO_GROUP }
+
+priv fn Rally.group(mut r: Rally, faction: u32, to: bfcore.Vec2, facing: Option<f32>) -> u32 {
+    // No wrapped angle has these bits, so no facing keeps apart from every facing.
+    let bits = if facing is .Some(y) { y.to_bits() } else { std.u32.MAX }
+    let key = GroupKey { faction, x: to.x.to_bits(), z: to.y.to_bits(), facing: bits }
+    if r.keys.lookup(key) is .Some(g) { return g }
+    let g = r.groups.len().to_u32()
+    r.groups.push(Group { to, facing })
+    r.keys.insert(key, g)
+    g
+}
+
 /// A ground battle: caller-supplied definitions, the entity world, the terrain it is fought
 /// on and the orbital theater above it. `step` is the only thing that advances it.
 pub struct Battle {
@@ -307,6 +358,8 @@ pub struct Battle {
     pub events: Vec<Event>
     /// Per slot: the unit is busy shooting until this tick.
     priv engaged_until: Vec<u64>
+    /// Per slot, up to the highest one a wide front reached; read through `anchor`.
+    priv anchors: Vec<Option<Anchor>>
     priv flows: Vec<FlowField>
     priv flow_next: u64
     /// Per terrain cell: where in `flows` the field leading there was last put.
@@ -365,6 +418,7 @@ pub fn Battle.new(
         record_events: false
         events: []
         engaged_until: []
+        anchors: []
         flows: []
         flow_next: 0
         flow_at: []
@@ -417,6 +471,8 @@ pub fn Battle.spawn(
         b.engaged_until.push(0)
     }
     b.engaged_until[id.index.to_u64()] = 0
+    // The slot may have been a marcher's.
+    if id.index.to_u64() < b.anchors.len() { b.anchors[id.index.to_u64()] = .None }
     id
 }
 
@@ -556,13 +612,15 @@ priv fn Battle.reachable_spot(b: Battle, def: u32, to: bfcore.Vec2) -> Option<bf
 /// Orders a unit to a point. A unit in a squad takes its whole squad along: each member
 /// gets its own formation slot around the point, with the formation facing the way the
 /// squad travels (or `facing_override` when dragged). Blocked destinations snap to the
-/// nearest open cell so units never freeze trying to enter a solid obstacle.
+/// nearest open cell so units never freeze trying to enter a solid obstacle. Attack-moves
+/// are also noted in `rally`, which `spread_fronts` reads once all of the tick's are in.
 priv fn Battle.order_group(
     mut b: Battle,
     unit: bfcore.EntityId,
     to: bfcore.Vec2,
     attack: bool,
     facing_override: Option<f32>,
+    mut rally: Rally,
 ) -> bool {
     if !(to.x.is_finite() && to.y.is_finite()) { return false }
     if facing_override is .Some(y) {
@@ -574,10 +632,12 @@ priv fn Battle.order_group(
         .Some(y) => .Some(bfcore.wrap_angle(y)),
         .None => .None,
     }
+    let group = if attack { rally.group(b.world.faction[i], b.terrain.clamp(to), wrapped_facing) } else { NO_GROUP }
     let squad = b.world.squad[i]
     if squad == bfsim.NO_SQUAD {
         b.world.order[i] = march(goal, attack)
         b.world.arrive_facing[i] = wrapped_facing
+        rally.of[i] = group
         return true
     }
     let members = b.world.squad_members(squad)
@@ -594,8 +654,75 @@ priv fn Battle.order_group(
         let spot = b.reachable_spot(b.world.archetype[m], raw_spot) ?? goal
         b.world.order[m] = march(spot, attack)
         b.world.arrive_facing[m] = wrapped_facing
+        rally.of[m] = group
     }
     true
+}
+
+/// Lays out every group big enough for a wide front (see `front.blood`).
+priv fn Battle.spread_fronts(mut b: Battle, rally: Rally) {
+    if rally.groups.len() == 0 { return }
+    let members: Vec<Vec<Marcher>> = []
+    for _ in 0..rally.groups.len() {
+        members.push([])
+    }
+    for i in 0..rally.of.len() {
+        let g = rally.of[i]
+        if g != NO_GROUP && b.world.is_live_at(i) {
+            members[g.to_u64()].push(Marcher { slot: i, squad: b.world.squad[i], pos: b.world.ground_position(i) })
+        }
+    }
+    let taken: std.Set<u64> = std.Set.new()
+    for g in 0..rally.groups.len() {
+        if members[g].len() >= WIDE_FRONT_MIN { b.spread_front(rally.groups[g], members[g], mut taken) }
+    }
+}
+
+priv fn Battle.spread_front(mut b: Battle, group: Group, marchers: Vec<Marcher>, mut taken: std.Set<u64>) {
+    let centre = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    for m in marchers {
+        centre = centre.add(m.pos)
+    }
+    let goal = b.terrain.nearest_open(group.to) ?? group.to
+    let heading = group.facing ?? bfcore.yaw_of(goal.sub(centre.scale(1.0 / marchers.len().to_f32())))
+    let low = b.terrain.origin
+    let high = b.terrain.far_corner()
+    let width = std.f32.min(WIDE_FRONT_WIDTH, 0.8 * std.f32.min(high.x - low.x, high.y - low.y))
+    let offsets = front_offsets(marchers, heading, b.config.formation_spacing, width)
+    // A front that would hang over the edge of the map slides back onto it whole.
+    let min = goal
+    let max = goal
+    for o in offsets {
+        let p = goal.add(o)
+        min = bfcore.Vec2 { x: std.f32.min(min.x, p.x), y: std.f32.min(min.y, p.y) }
+        max = bfcore.Vec2 { x: std.f32.max(max.x, p.x), y: std.f32.max(max.y, p.y) }
+    }
+    let slide = bfcore.Vec2 {
+        x: std.f32.max(0.0, low.x - min.x) - std.f32.max(0.0, max.x - high.x)
+        y: std.f32.max(0.0, low.y - min.y) - std.f32.max(0.0, max.y - high.y)
+    }
+    while b.anchors.len() < b.world.capacity() {
+        b.anchors.push(.None)
+    }
+    for k in 0..marchers.len() {
+        let i = marchers[k].slot
+        let def = b.registry.archetype(b.world.archetype[i])
+        let place = b.terrain.clamp(goal.add(offsets[k]).add(slide))
+        let spot = b.reachable_spot(b.world.archetype[i], place) ?? goal
+        if def.locomotion == bfsim.Locomotion.Foot { spot = cover_spot(b.terrain, spot, mut taken) }
+        b.world.order[i] = march(spot, true)
+        b.anchors[i] = .Some(Anchor { spot, toward: goal })
+    }
+}
+
+/// The wide-front march unit `i` is on, if it still is.
+fn Battle.anchor(b: Battle, i: u64) -> Option<Anchor> {
+    if i >= b.anchors.len() { return .None }
+    let a = b.anchors[i]?
+    match b.world.order[i] {
+        .AttackMove { to } => if to == a.spot { .Some(a) } else { .None },
+        .Idle | .Move { .. } | .Focus { .. } | .Face { .. } => .None,
+    }
 }
 
 /// Makes the unit's current position the one its `Defensive` leash is measured from.
@@ -605,17 +732,32 @@ priv fn Battle.anchor_here(mut b: Battle, i: u64) {
 
 priv fn Battle.apply_commands(mut b: Battle) {
     let tick = b.world.tick
+    let rally = Rally.new(0)
     while b.log.next_due(tick) is .Some(command) {
+        // Nothing spawns or dies while commands apply, so the slots stay put.
+        if rally.of.len() < b.world.capacity() { rally = Rally.new(b.world.capacity()) }
         let ok = match command {
             .CallSupport { faction, asset, slot, at } => {
                 at.x.is_finite() && at.y.is_finite() && b.theater.request(faction, asset, slot, b.terrain.clamp(at), tick).is_none()
             },
-            .Move { unit, to } => b.order_group(unit, to, false, .None),
-            .AttackMove { unit, to } => b.order_group(unit, to, true, .None),
-            .MoveFacing { unit, to, yaw, attack } => b.order_group(unit, to, attack, .Some(yaw)),
-            .FocusTarget { .. } => b.world.apply(command),
+            .Move { unit, to } => b.order_group(unit, to, false, .None, mut rally),
+            .AttackMove { unit, to } => b.order_group(unit, to, true, .None, mut rally),
+            .MoveFacing { unit, to, yaw, attack } => b.order_group(unit, to, attack, .Some(yaw), mut rally),
+            .FocusTarget { unit, .. } => {
+                let applied = b.world.apply(command)
+                if applied { rally.leave(unit.index.to_u64()) }
+                applied
+            },
             // Told to hold here: this is the spot a defensive unit now keeps to.
-            .SetFacing { unit, .. } | .Stop { unit } | .SetStance { unit, .. } => {
+            .SetFacing { unit, .. } | .Stop { unit } => {
+                let applied = b.world.apply(command)
+                if applied {
+                    b.anchor_here(unit.index.to_u64())
+                    rally.leave(unit.index.to_u64())
+                }
+                applied
+            },
+            .SetStance { unit, .. } => {
                 let applied = b.world.apply(command)
                 if applied { b.anchor_here(unit.index.to_u64()) }
                 applied
@@ -632,6 +774,7 @@ priv fn Battle.apply_commands(mut b: Battle) {
         }
         if ok { b.stats.commands += 1 } else { b.stats.rejected += 1 }
     }
+    b.spread_fronts(rally)
 }
 
 /// Turns payloads the theater releases this tick into things falling on the battlefield.
@@ -1080,6 +1223,26 @@ priv enum Advance {
     NoField { cell: u64 }
 }
 
+/// Metres ahead a lane has to stay clear and lead closer before a unit takes it.
+const LANE_LOOK: f32 = 8.0
+
+/// The heading for a unit of a wide front. It walks the shared field's route as if from where
+/// it would stand were its place at the group's destination, which keeps lanes side by side,
+/// as long as that also takes it closer there. Where it does not, it makes straight for its
+/// place if the way is clear, and else (a wall, a gap to file through) follows the field from
+/// where it is.
+priv fn Battle.lane_direction(b: Battle, field: u64, pos: bfcore.Vec2, goal: bfcore.Vec2, toward: bfcore.Vec2) -> Option<bfcore.Vec2> {
+    let shifted = b.terrain.clamp(pos.sub(goal.sub(toward)))
+    if b.flows[field].direction(b.terrain, shifted) is .Some(d) {
+        let ahead = b.terrain.clamp(pos.add(d.scale(std.f32.min(LANE_LOOK, pos.dist(goal)))))
+        let cost = b.flows[field].cost[b.terrain.index_at(ahead)]
+        if cost < b.flows[field].cost[b.terrain.index_at(pos)] && b.terrain.walkable_line(pos, ahead) { return .Some(d) }
+    }
+    // The far end of an outer lane leads away from the destination again.
+    if b.terrain.walkable_line(pos, goal) { return .Some(goal.sub(pos).normalized()) }
+    b.flows[field].direction(b.terrain, pos)
+}
+
 /// Works out one tick of unit `i`'s march toward `goal` along the shared flow field. Reads
 /// nothing another unit's march changes, so marches can be worked out in any order.
 priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32) -> Stride {
@@ -1104,7 +1267,22 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
     }
     let eff_dist = pos.dist(eff_goal)
     if eff_dist <= arrive { return Stride { pos, yaw, state: .Arrived } }
+    let anchor = b.anchor(i)
     let dir = if here == b.terrain.index_at(eff_goal) || (eff_dist <= b.config.direct_range && b.terrain.walkable_line(pos, eff_goal)) {
+        eff_goal.sub(pos).normalized()
+    } else if anchor is .Some(a) && here != b.terrain.index_at(b.shared_flow_goal(a.toward)) {
+        let cell = b.terrain.index_at(b.shared_flow_goal(a.toward))
+        let .Some(field) = b.find_flow(cell) else {
+            return Stride { pos, yaw, state: .NoField { cell } }
+        }
+        if b.lane_direction(field, pos, eff_goal, a.toward) is .Some(d) {
+            d
+        } else if b.flows[field].nav_version != b.terrain.nav_version {
+            return Stride { pos, yaw, state: .NoField { cell } }
+        } else {
+            return Stride { pos, yaw, state: .Blocked }
+        }
+    } else if anchor.is_some() && b.terrain.walkable_line(pos, eff_goal) {
         eff_goal.sub(pos).normalized()
     } else {
         let bucket = b.shared_flow_goal(eff_goal)
@@ -1953,6 +2131,12 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
     }
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { h = bfcore.mix_u64(h, b.engaged_until[i]) }
+    }
+    // Only wide fronts in progress: a battle without one hashes as it did before them.
+    for i in 0..b.anchors.len() {
+        if b.world.is_live_at(i) && b.anchor(i) is .Some(a) {
+            h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, i), a.toward.x), a.toward.y)
+        }
     }
     h
 }

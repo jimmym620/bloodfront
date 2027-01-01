@@ -1,0 +1,169 @@
+namespace bfground
+
+// The one rule for where a large attack-move ends up. Orders given on the same tick by one
+// faction to one point form a group; from `WIDE_FRONT_MIN` units on, the group arrives on a
+// front across its direction of travel instead of packing around the point. Each squad gets a
+// lane, lanes keep the left-to-right order the squads start in, and the front rank stands on
+// the point with everyone else behind it.
+
+/// Units from which a group attack-move spreads into a wide front.
+pub const WIDE_FRONT_MIN: u64 = 24
+
+/// Widest front in metres; a group too big for it forms further waves behind.
+pub const WIDE_FRONT_WIDTH: f32 = 160.0
+
+/// Ranks a squad's lane is deep before it grows wider.
+const LANE_RANKS: u64 = 3
+
+/// Infantry end in cover when a cell this close to their place (in metres) offers some.
+const COVER_REACH: f32 = 3.0
+const COVER_WORTH: f32 = 0.2
+
+/// One unit of a group: its slot, its squad (`bfsim.NO_SQUAD` for none) and where it stands.
+@derive(Copy)
+pub struct Marcher {
+    pub slot: u64
+    pub squad: u32
+    pub pos: bfcore.Vec2
+}
+
+/// A squad's lane, or a lone unit's place.
+priv struct Block {
+    members: Vec<u64>
+    lat: f32
+    depth: f32
+}
+
+priv fn order_f32(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn order_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Ranks indices into `marchers`: by `key` first, then `tie`, then slot.
+priv fn sort_by_keys(mut ids: Vec<u64>, key: Vec<f32>, tie: Vec<f32>, marchers: Vec<Marcher>) {
+    ids.sort_by() { a, b =>
+        match order_f32(key[a], key[b]) {
+            .Equal => match order_f32(tie[a], tie[b]) {
+                .Equal => order_u64(marchers[a].slot, marchers[b].slot),
+                other => other,
+            },
+            other => other,
+        }
+    }
+}
+
+/// The place of every marcher relative to the group's destination, in world axes, for a group
+/// travelling along `heading`. `spacing` separates neighbours and no front is wider than `width`.
+pub fn front_offsets(marchers: Vec<Marcher>, heading: f32, spacing: f32, width: f32) -> Vec<bfcore.Vec2> {
+    let ahead = bfcore.forward(heading)
+    let right = bfcore.Vec2 { x: ahead.y, y: 0.0 - ahead.x }
+    let step = std.f32.max(spacing, 0.5)
+    let columns = std.num.max(1u64, (width / step).floor().to_u64())
+    let lat: Vec<f32> = []
+    let back: Vec<f32> = []
+    let blocks: Vec<Block> = []
+    let of_squad: std.Map<u32, u64> = std.Map.new()
+    for k in 0..marchers.len() {
+        let m = marchers[k]
+        lat.push(m.pos.dot(right))
+        // Negated, so that ascending order puts the foremost first.
+        back.push(0.0 - m.pos.dot(ahead))
+        let found: Option<u64> = if m.squad == bfsim.NO_SQUAD { .None } else { of_squad.lookup(m.squad) }
+        if found is .Some(at) {
+            blocks[at].members.push(k)
+        } else {
+            if m.squad != bfsim.NO_SQUAD { of_squad.insert(m.squad, blocks.len()) }
+            blocks.push(Block { members: [k], lat: 0.0, depth: 0.0 })
+        }
+    }
+    let block_lat: Vec<f32> = []
+    let block_back: Vec<f32> = []
+    let first: Vec<Marcher> = []
+    for q in 0..blocks.len() {
+        let sum_lat: f32 = 0.0
+        let sum_back: f32 = 0.0
+        for k in blocks[q].members {
+            sum_lat += lat[k]
+            sum_back += back[k]
+        }
+        let n = blocks[q].members.len().to_f32()
+        block_lat.push(sum_lat / n)
+        block_back.push(sum_back / n)
+        first.push(marchers[blocks[q].members[0]])
+    }
+    // Foremost lanes fill the front wave.
+    let queue: Vec<u64> = [q for q in 0..blocks.len()]
+    sort_by_keys(mut queue, block_back, block_lat, first)
+    let out: Vec<bfcore.Vec2> = Vec.filled(marchers.len(), bfcore.Vec2 { x: 0.0, y: 0.0 })
+    let behind: u64 = 0
+    let next: u64 = 0
+    while next < queue.len() {
+        let wave: Vec<u64> = []
+        let used: u64 = 0
+        let deepest: u64 = 0
+        while next < queue.len() {
+            let n = blocks[queue[next]].members.len()
+            let wide = std.num.min(columns, (n + LANE_RANKS - 1) / LANE_RANKS)
+            if used + wide > columns { break }
+            used += wide
+            deepest = std.num.max(deepest, (n + wide - 1) / wide)
+            wave.push(queue[next])
+            next += 1
+        }
+        sort_by_keys(mut wave, block_lat, block_back, first)
+        let left = used.to_f32() * -0.5
+        for q in wave {
+            let n = blocks[q].members.len()
+            let wide = std.num.min(columns, (n + LANE_RANKS - 1) / LANE_RANKS)
+            let members = blocks[q].members.clone()
+            sort_by_keys(mut members, back, lat, marchers)
+            let rank: u64 = 0
+            while rank * wide < n {
+                let row = members.slice(rank * wide, std.num.min(n, (rank + 1) * wide))
+                sort_by_keys(mut row, lat, back, marchers)
+                let inset = (wide - row.len()).to_f32() * 0.5
+                for c in 0..row.len() {
+                    let x = (left + inset + c.to_f32() + 0.5) * step
+                    let y = 0.0 - (behind + rank).to_f32() * step
+                    out[row[c]] = right.scale(x).add(ahead.scale(y))
+                }
+                rank += 1
+            }
+            left += wide.to_f32()
+        }
+        behind += deepest
+    }
+    out
+}
+
+/// The best covered open cell within `COVER_REACH` of `spot` that `taken` does not list: the
+/// most cover, then the nearest. `spot` itself when nothing worth it is near.
+pub fn cover_spot(t: Terrain, spot: bfcore.Vec2, mut taken: std.Set<u64>) -> bfcore.Vec2 {
+    let home = t.cell_at(spot)
+    let reach = std.num.min(2u64, (COVER_REACH / t.cell).ceil().to_u64())
+    let best: Option<u64> = .None
+    let best_cover: f32 = 0.0
+    let best_distance: f32 = 0.0
+    let first_z = if home.1 > reach { home.1 - reach } else { 0u64 }
+    let first_x = if home.0 > reach { home.0 - reach } else { 0u64 }
+    for iz in first_z..std.num.min(t.depth, home.1 + reach + 1) {
+        for ix in first_x..std.num.min(t.width, home.0 + reach + 1) {
+            let cell = t.index(ix, iz)
+            let cover = t.cover[cell].to_f32() / 100.0
+            if cover < COVER_WORTH || t.cost[cell] == 0 || taken.contains(cell) { continue }
+            let distance = t.cell_center(cell).dist(spot)
+            if distance > COVER_REACH { continue }
+            if cover > best_cover || (cover == best_cover && distance < best_distance) {
+                best = .Some(cell)
+                best_cover = cover
+                best_distance = distance
+            }
+        }
+    }
+    let .Some(cell) = best else { return spot }
+    let _ = taken.insert(cell)
+    t.cell_center(cell)
+}

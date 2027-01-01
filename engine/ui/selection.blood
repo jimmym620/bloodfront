@@ -271,7 +271,9 @@ priv fn contains_u32(list: [u32], val: u32) -> bool {
 
 /// Builds `Move` or `AttackMove` commands for all commandable units in the current selection.
 /// Squads emit a single order (the engine places members in squad formation); multiple solo
-/// units spread into a line/box formation facing `facing_override` (or travel direction).
+/// units spread into a line/box formation facing `facing_override` (or travel direction). An
+/// attack-move of `bfground.WIDE_FRONT_MIN` units or more sends every order to the point itself,
+/// which the battle answers with a wide front (`front.blood`).
 pub fn SelectionState.build_move_commands(
     s: SelectionState,
     battle: bfground.Battle,
@@ -307,8 +309,18 @@ pub fn SelectionState.build_move_commands(
     let heading = facing_override ?? bfcore.yaw_of(goal.sub(mean))
     let spacing = std.f32.max(5.0, battle.config.formation_spacing * 2.2)
     let total = leaders.len().to_u32()
+    let units: u64 = 0
+    if attack {
+        for id in leaders {
+            if battle.world.index_of(id) is .Some(slot) {
+                let sq = battle.world.squad[slot]
+                units += if sq == bfsim.NO_SQUAD { 1u64 } else { battle.world.squad_members(sq).len() }
+            }
+        }
+    }
+    let wide = units >= bfground.WIDE_FRONT_MIN
     for k in 0..leaders.len() {
-        let spot = if total > 1 {
+        let spot = if total > 1 && !wide {
             let offset = bfground.formation_offset(k.to_u32(), total, spacing).rotated(heading)
             battle.terrain.clamp(goal.add(offset))
         } else {

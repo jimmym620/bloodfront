@@ -1,0 +1,186 @@
+namespace bfground
+
+// The wide front a large attack-move arrives on.
+
+priv fn fr_v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+
+priv fn fr_registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let plate = r.add_armor("plate", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let _ = r.add_archetype("rifle", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 30.0, speed: 4.0, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.5
+        hull_height: 0.9, eye_height: 1.7, size: bfcore.Vec3 { x: 0.8, y: 1.8, z: 0.8 }, sight_range: 40.0
+        armor: plate, weapon: .None
+    })
+    let _ = r.add_faction("a", bfsim.FactionDef { alliance: 0 })
+    r
+}
+
+priv fn fr_battle() -> Battle {
+    let t = Terrain.flat(101, 101, 2.0, fr_v2(-100.0, -100.0), 0.0)
+    Battle.new(fr_registry(), t, bforbital.OrbitalTheater.new(), 3, 1.0 / 30.0, Config.default())
+}
+
+/// `count` riflemen in squads of ten, each squad a 4-wide block, squads side by side.
+priv fn fr_squads(mut b: Battle, count: u32) -> Vec<bfcore.EntityId> {
+    let out: Vec<bfcore.EntityId> = []
+    let squad = bfsim.NO_SQUAD
+    for k in 0..count {
+        if k % 10 == 0 { squad = b.world.new_squad() }
+        let q = k / 10
+        let m = k % 10
+        let at = fr_v2(-40.0 + (q % 6).to_f32() * 8.0 + (m % 4).to_f32() * 1.5, -60.0 - (q / 6).to_f32() * 8.0 - (m / 4).to_f32() * 1.5)
+        out.push(b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, at, 0.0, squad))
+    }
+    out
+}
+
+priv fn fr_order(mut b: Battle, units: Vec<bfcore.EntityId>, to: bfcore.Vec2) {
+    for id in units {
+        b.command(b.world.tick, .AttackMove { unit: id, to })
+    }
+}
+
+test "lanes keep their left-to-right order and the front fits its width" (seed: u64, mut tape: std.Tape) {
+    let marchers: Vec<Marcher> = []
+    let squads = 3 + tape.pick(4)
+    for q in 0..squads {
+        // Squads start well apart across the direction of travel, in a shuffled depth.
+        let depth = tape.pick(20).to_f32()
+        let size = 2 + tape.pick(9)
+        for m in 0..size {
+            marchers.push(Marcher { slot: marchers.len(), squad: q.to_u32(), pos: fr_v2(q.to_f32() * 12.0 + m.to_f32(), depth) })
+        }
+    }
+    let width: f32 = 200.0
+    let spots = front_offsets(marchers, 0.0, 2.5, width)
+    assert spots.len() == marchers.len()
+    let right_of_previous: f32 = -1000.0
+    let q: u64 = 0
+    while q < squads {
+        let lo: f32 = 1000.0
+        let hi: f32 = -1000.0
+        for k in 0..marchers.len() {
+            if marchers[k].squad.to_u64() != q { continue }
+            lo = std.f32.min(lo, spots[k].x)
+            hi = std.f32.max(hi, spots[k].x)
+            // At most three ranks deep, front rank on the destination.
+            assert spots[k].y <= 0.0 && spots[k].y >= -5.0
+        }
+        assert lo > right_of_previous
+        assert lo >= width * -0.5 && hi <= width * 0.5
+        right_of_previous = hi
+        q += 1
+    }
+    for a in 0..spots.len() {
+        for c in (a + 1)..spots.len() {
+            assert spots[a].dist(spots[c]) > 2.0
+        }
+    }
+}
+
+test "a group too wide for the front forms further waves behind it" (seed: u64) {
+    let marchers: Vec<Marcher> = [Marcher { slot: k, squad: bfsim.NO_SQUAD, pos: fr_v2(k.to_f32(), 0.0) } for k in 0u64..100u64]
+    let spots = front_offsets(marchers, 0.0, 2.5, 50.0)
+    let deepest: f32 = 0.0
+    for p in spots {
+        assert p.x.abs() <= 25.0
+        deepest = std.f32.min(deepest, p.y)
+    }
+    assert deepest == -10.0
+}
+
+test "a large attack-move arrives on a broad front across its path on one flow field" (seed: u64) {
+    let b = fr_battle()
+    let units = fr_squads(mut b, 300)
+    fr_order(mut b, units, fr_v2(0.0, 40.0))
+    let builds: u64 = 0
+    for _ in 0..1500 {
+        b.step()
+        builds += b.last_profile.flow_rebuilds.to_u64()
+    }
+    assert builds == 1
+    let lo = fr_v2(1000.0, 1000.0)
+    let hi = fr_v2(-1000.0, -1000.0)
+    for i in 0..b.world.capacity() {
+        assert b.world.order[i] == bfsim.Order.Idle
+        let p = b.world.ground_position(i)
+        lo = fr_v2(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y))
+        hi = fr_v2(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y))
+    }
+    // Travelling north-north-east: far wider than deep, around the destination.
+    assert hi.x - lo.x > 100.0
+    assert hi.x - lo.x > 2.0 * (hi.y - lo.y)
+    assert lo.x < -40.0 && hi.x > 40.0
+}
+
+test "squads file through a gap and still form up on the other side" (seed: u64) {
+    let b = fr_battle()
+    let wall = bfcore.Vec3 { x: -100.0, y: 0.0, z: -11.0 }
+    b.terrain.add_obstacle(bfcore.Aabb { min: wall, max: bfcore.Vec3 { x: 30.0, y: 6.0, z: -9.0 } })
+    b.terrain.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: 44.0, y: 0.0, z: -11.0 }, max: bfcore.Vec3 { x: 100.0, y: 6.0, z: -9.0 } })
+    let units = fr_squads(mut b, 120)
+    fr_order(mut b, units, fr_v2(0.0, 40.0))
+    b.run(2400)
+    let arrived: u64 = 0
+    let lo: f32 = 1000.0
+    let hi: f32 = -1000.0
+    for i in 0..b.world.capacity() {
+        let p = b.world.ground_position(i)
+        if b.world.order[i] == bfsim.Order.Idle && p.y > 0.0 { arrived += 1 }
+        lo = std.f32.min(lo, p.x)
+        hi = std.f32.max(hi, p.x)
+    }
+    assert arrived == 120
+    assert hi - lo > 60.0
+}
+
+test "a small attack-move keeps the squad formation, and so does a plain move" (seed: u64) {
+    for attack in [true, false] {
+        let b = fr_battle()
+        let units = fr_squads(mut b, if attack { 20 } else { 60 })
+        let to = fr_v2(0.0, 40.0)
+        for id in units {
+            b.command(0, if attack { bfsim.Command.AttackMove { unit: id, to } } else { bfsim.Command.Move { unit: id, to } })
+        }
+        b.step()
+        for i in 0..b.world.capacity() {
+            let spot = match b.world.order[i] {
+                .Move { to } | .AttackMove { to } => to,
+                .Idle | .Focus { .. } | .Face { .. } => fr_v2(999.0, 999.0),
+            }
+            assert spot.dist(to) < 8.0
+        }
+    }
+}
+
+test "a later order on the same tick takes a unit out of the front" (seed: u64) {
+    let b = fr_battle()
+    let units = fr_squads(mut b, 30)
+    for k in 0..units.len() { b.world.squad[units[k].index.to_u64()] = bfsim.NO_SQUAD }
+    fr_order(mut b, units, fr_v2(0.0, 40.0))
+    b.command(0, .Stop { unit: units[3] })
+    b.command(0, .Move { unit: units[4], to: fr_v2(-50.0, -50.0) })
+    b.step()
+    assert b.world.order[units[3].index.to_u64()] == bfsim.Order.Idle
+    assert b.world.order[units[4].index.to_u64()] == bfsim.Order.Move { to: fr_v2(-50.0, -50.0) }
+}
+
+test "infantry of a front end in cover that is close by" (seed: u64) {
+    let b = fr_battle()
+    // A hedge 2 m behind the front rank.
+    for ix in 0..b.terrain.width {
+        let c = b.terrain.cell_at(fr_v2(0.0, 38.0))
+        b.terrain.set_cover(ix, c.1, 60)
+    }
+    let units = fr_squads(mut b, 60)
+    fr_order(mut b, units, fr_v2(-8.0, 40.0))
+    b.step()
+    let covered: u64 = 0
+    for i in 0..b.world.capacity() {
+        if b.world.order[i] is .AttackMove { to } {
+            if b.terrain.cover_at(to) > 0.5 { covered += 1 }
+        }
+    }
+    assert covered >= 10
+}
