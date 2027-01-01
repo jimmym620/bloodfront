@@ -239,6 +239,8 @@ priv struct Roster {
     /// First mark of every cell, one alliance's cells after another's; one extra at the end.
     starts: Vec<u64>
     marks: Vec<Mark>
+    /// Where in `starts` each entry of `spatial` belongs, noted while counting.
+    homes: Vec<u64>
 }
 
 /// What a unit does about its march this tick, worked out without touching the battle.
@@ -385,7 +387,7 @@ pub fn Battle.new(
         releases: []
         query_scratch: []
         lanes: []
-        hostiles: Roster { alliances: [], side_of: [], starts: [], marks: [] }
+        hostiles: Roster { alliances: [], side_of: [], starts: [], marks: [], homes: [] }
         spots: Marks.default()
         spot_reach: 0.0
         has_air: false
@@ -833,8 +835,14 @@ priv fn Battle.rebuild_hostiles(mut b: Battle) {
     let starts = std.mem.take(mut b.hostiles.starts)
     let marks = std.mem.take(mut b.hostiles.marks)
     refill(mut starts, total + 2, 0u64)
+    // Found once: where each entry goes is asked for twice.
+    let homes = std.mem.take(mut b.hostiles.homes)
+    homes.clear()
+    homes.reserve(b.spatial.entries.len())
     for slot in b.spatial.entries {
-        starts[b.hostile_cell(slot) + 2] += 1
+        let home = b.hostile_cell(slot)
+        homes.push(home)
+        starts[home + 2] += 1
     }
     let sum: u64 = 0
     for c in 0..starts.len() {
@@ -842,11 +850,12 @@ priv fn Battle.rebuild_hostiles(mut b: Battle) {
         starts[c] = sum
     }
     refill(mut marks, b.spatial.entries.len(), Mark { x: 0.0, z: 0.0, radius: 0.0, slot: 0 })
-    for slot in b.spatial.entries {
-        let at = b.hostile_cell(slot) + 1
-        marks[starts[at]] = b.mark(slot)
+    for k in 0..b.spatial.entries.len() {
+        let at = homes[k] + 1
+        marks[starts[at]] = b.mark(b.spatial.entries[k])
         starts[at] += 1
     }
+    b.hostiles.homes = move homes
     b.hostiles.starts = move starts
     b.hostiles.marks = move marks
 }

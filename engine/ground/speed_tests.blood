@@ -166,3 +166,41 @@ test "obstacles ruled out by their box are never ones a segment hits" (seed: u64
         assert t.sight_clear(a, b) == (plain > 1.0)
     }
 }
+
+test "the grid lists every live unit by cell, then by slot" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = rough(mut rng)
+    let world = bfsim.World.new(seed, 0.1)
+    let r = bfsim.Registry.new()
+    let skin = r.add_armor("skin", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let walker = r.add_archetype("walker", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 10.0, speed: 2.0, reverse_speed: 0.0, turn_rate: 3.0, radius: 0.5
+        hull_height: 1.0, eye_height: 1.8, size: bfcore.Vec3 { x: 1.0, y: 1.8, z: 1.0 }, sight_range: 20.0
+        armor: skin, weapon: .None
+    })
+    let side = r.add_faction("side", bfsim.FactionDef { alliance: 0 })
+    let ids: Vec<bfcore.EntityId> = []
+    for _ in 0..300 {
+        ids.push(world.spawn(r, bfsim.Spawn { archetype: walker, faction: side, pos: anywhere(t, mut rng), yaw: 0.0, squad: bfsim.NO_SQUAD }))
+    }
+    // Gaps among the slots.
+    for i in 0..ids.len() {
+        if i % 5 == 0 { let _ = world.despawn(ids[i]) }
+    }
+    let g = SpatialGrid.new(t, 8.0)
+    g.rebuild(world)
+    let at: u64 = 0
+    for cell in 0..(g.cols * g.rows) {
+        assert g.offsets[cell] == at
+        for i in 0..world.capacity() {
+            if !world.is_live_at(i) { continue }
+            let col = std.num.min(std.f32.max(0.0, ((world.pos_x[i] - g.origin.x) / g.cell_size).floor()).to_u64(), g.cols - 1)
+            let row = std.num.min(std.f32.max(0.0, ((world.pos_z[i] - g.origin.y) / g.cell_size).floor()).to_u64(), g.rows - 1)
+            if row * g.cols + col == cell {
+                assert g.entries[at] == i
+                at += 1
+            }
+        }
+    }
+    assert at == world.live_count() && g.entries.len() == at
+}
