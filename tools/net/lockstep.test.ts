@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { startLockstepServer } from './lockstep-relay';
+import { type RelayOptions, startLockstepServer } from './lockstep-relay';
 
 type Msg = Record<string, unknown> & { type: string };
 
@@ -9,6 +9,8 @@ const open: Peer[] = [];
 /** A raw protocol client. `next(type)` takes the oldest unread message of that type. */
 class Peer {
   player = -1;
+  token = '';
+  closeCode: number | null = null;
   readonly unread: Msg[] = [];
   private wake: (() => void) | null = null;
 
@@ -17,19 +19,37 @@ class Peer {
       this.unread.push(JSON.parse(String(ev.data)) as Msg);
       this.wake?.();
     });
+    ws.addEventListener('close', (ev) => {
+      this.closeCode = ev.code;
+    });
   }
 
-  static async join(room: string, seed = 7): Promise<Peer> {
-    const ws = new WebSocket(`ws://127.0.0.1:${server.port}`);
+  static async connect(port = server.port): Promise<Peer> {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
     const peer = new Peer(ws);
     open.push(peer);
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener('open', () => resolve());
       ws.addEventListener('error', () => reject(new Error('connect failed')));
     });
-    peer.send({ type: 'join', room, seed });
-    peer.player = (await peer.next('joined')).player as number;
     return peer;
+  }
+
+  static async join(room: string, seed = 7, token?: string, port = server.port): Promise<Peer> {
+    const peer = await Peer.connect(port);
+    peer.send({ type: 'join', room, seed, token });
+    const joined = await peer.next('joined');
+    peer.player = joined.player as number;
+    peer.token = joined.token as string;
+    return peer;
+  }
+
+  /** Waits for the relay to have closed this peer. */
+  async closed(): Promise<number> {
+    const deadline = Date.now() + 2000;
+    while (this.closeCode === null && Date.now() < deadline) await Bun.sleep(5);
+    if (this.closeCode === null) throw new Error(`P${this.player} was never closed`);
+    return this.closeCode;
   }
 
   send(msg: object): void {
@@ -58,10 +78,10 @@ class Peer {
     }
   }
 
-  /** Waits until the relay has handled all this peer sent: a bad command always gets a reply. */
+  /** Waits until the relay has handled all this peer sent: a far-off turn always gets a reply. */
   async flush(): Promise<void> {
-    this.submit(1_000_000, [{ kind: 'Stop', faction: -1 }]);
-    await this.next('command_rejected');
+    this.submit(1_000_000);
+    await this.next('turn_rejected');
   }
 
   has(type: string): boolean {
@@ -69,13 +89,22 @@ class Peer {
   }
 }
 
+const servers: ReturnType<typeof startLockstepServer>[] = [];
+/** A relay of its own for a test that needs other limits than the shared one. */
+function relay(options: RelayOptions) {
+  const own = startLockstepServer('127.0.0.1', 0, options);
+  servers.push(own);
+  return own;
+}
+
 beforeAll(() => {
-  server = startLockstepServer('127.0.0.1', 0);
+  server = startLockstepServer('127.0.0.1', 0, { maxPlayers: 3 });
 });
 afterEach(() => {
   for (const peer of open.splice(0)) peer.ws.close();
 });
 afterAll(() => {
+  for (const own of servers) own.stop(true);
   server.stop(true);
 });
 
@@ -177,5 +206,76 @@ describe('lockstep relay', () => {
     a.ws.close();
     expect(await b.next('snapshot_requested')).toEqual({ type: 'snapshot_requested', requester: 2, targetPlayer: 2 });
     expect((await c.next('turn_commit')).turn).toBe(0);
+  });
+
+  test('a second join on a socket is refused and leaves no ghost player', async () => {
+    const a = await Peer.join('twice');
+    a.send({ type: 'join', room: 'twice' });
+    expect(await a.next('join_rejected')).toEqual({ type: 'join_rejected', reason: 'already_joined' });
+    a.submit(0);
+    expect((await a.next('turn_commit')).turn).toBe(0);
+  });
+
+  test('a room holds two players by default', async () => {
+    const { port } = relay({});
+    await Peer.join('full', 7, undefined, port);
+    await Peer.join('full', 7, undefined, port);
+    const c = await Peer.connect(port);
+    c.send({ type: 'join', room: 'full' });
+    expect(await c.next('join_rejected')).toEqual({ type: 'join_rejected', reason: 'room_full' });
+  });
+
+  test('a turn far ahead of the room is refused', async () => {
+    const a = await Peer.join('ahead');
+    a.submit(500);
+    expect(await a.next('turn_rejected')).toEqual({ type: 'turn_rejected', reason: 'too_far_ahead', turn: 500 });
+  });
+
+  test('only snapshots may be large', async () => {
+    const a = await Peer.join('big');
+    a.send({ type: 'request_snapshot', padding: 'x'.repeat(8 * 1024) });
+    expect(await a.closed()).toBe(1009);
+    const b = await Peer.join('big');
+    b.send({ type: 'turn_cmds', turn: 0, commands: [], padding: 'x'.repeat(2 * 1024 * 1024) });
+    expect(await b.closed()).toBe(1009);
+  });
+
+  test('a returning player gets the same slot back, even past a newcomer', async () => {
+    const a = await Peer.join('back');
+    const b = await Peer.join('back');
+    const c = await Peer.join('back');
+    b.ws.close();
+    await a.next('peer_left');
+    // Slot 1 is reserved: a free one goes first, so P1 can return to it.
+    c.ws.close();
+    await a.next('peer_left');
+    const returned = await Peer.join('back', 7, b.token);
+    expect(returned.player).toBe(1);
+    expect(returned.token).not.toBe(b.token);
+    // A reconnect that beats the old socket's close replaces it.
+    const again = await Peer.join('back', 7, returned.token);
+    expect(again.player).toBe(1);
+    expect(await returned.closed()).toBe(4000);
+    a.submit(0);
+    again.submit(0);
+    expect((await a.next('turn_commit')).turn).toBe(0);
+  });
+
+  test('a peer that stops submitting is dropped and the rest go on', async () => {
+    const { port } = relay({ stallTimeoutMs: 100 });
+    const a = await Peer.join('stall', 7, undefined, port);
+    const b = await Peer.join('stall', 7, undefined, port);
+    a.submit(0);
+    expect((await a.next('turn_commit')).turn).toBe(0);
+    expect(await b.closed()).toBe(4001);
+    a.submit(1);
+    expect((await a.next('turn_commit')).turn).toBe(1);
+  });
+
+  test('an origin allowlist turns other pages away', async () => {
+    const { port } = relay({ allowedOrigins: ['http://localhost:5173'] });
+    const get = (origin: string) => fetch(`http://127.0.0.1:${port}/`, { headers: { origin } });
+    expect((await get('http://evil.example')).status).toBe(403);
+    expect((await get('http://localhost:5173')).status).toBe(200);
   });
 });

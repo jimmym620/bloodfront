@@ -10,17 +10,18 @@ import {
   parseBenchmarkReportJson,
 } from './benchmark';
 import { DevBridgeClient } from './bridge';
+import { pumpWhileHidden } from './hidden_pump';
+import { LockstepMatch } from './lockstep_match';
+import { MatchGuard } from './match_guard';
+import { applyNetCommand } from './net_commands';
 import { TacticalCamera } from './camera';
 import { MapEditorController } from './editor';
 import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
 import { BenchmarkModal, TacticalHud } from './hud';
 import { type InputAction, InputActionMap } from './input';
 import {
-  type CommittedNetCommand,
   LockstepClient,
   type NetCommand,
-  base64ToBytes,
-  bytesToBase64,
 } from './net';
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
 import { RuntimeProfiler } from './profiler';
@@ -53,7 +54,6 @@ import {
   type AbilitySlotHud,
   type HudSnapshot,
   RENDER_UNIT_STRIDE_FLOATS,
-  SPECTATOR_FACTION,
   VFX_STRIDE_FLOATS,
   formatStateHash,
 } from './wasm';
@@ -332,11 +332,6 @@ async function boot(): Promise<void> {
   // `hudDirty` redraws the HUD at once and, via `hudStale`, again with a fresh sim snapshot.
   let hudDirty = true;
   let hudStale = true;
-  let lockstepNeedsInitialSubmit = false;
-  // The committed turn whose tick is in flight; its result hash is submitted with the next turn.
-  let lockstepTurnInFlight: number | null = null;
-  // Non-zero while a join or snapshot sync is replacing the world: no turns run meanwhile.
-  let lockstepSyncs = 0;
   let cuesSinceFrame = 0;
   let hudFresh = false;
   let combatIntensitySmooth = 0;
@@ -420,107 +415,26 @@ async function boot(): Promise<void> {
     );
   };
 
-  const parseEntityIds = (ids?: string[]): bigint[] | null => {
-    if (ids === undefined) return null;
-    const out: bigint[] = [];
-    for (const raw of ids) {
-      try {
-        out.push(BigInt(raw));
-      } catch {
-        // ignore invalid entity id string
-      }
-    }
-    return out;
-  };
-
-  // Fire-and-forget: the sim runs these in order, before any tick requested afterwards.
-  const applySimCommand = (cmd: NetCommand | CommittedNetCommand): void => {
-    const ids = parseEntityIds(cmd.entityIds);
-    const cmdFaction =
-      cmd.faction !== undefined
-        ? cmd.faction
-        : 'player' in cmd && typeof cmd.player === 'number' && cmd.player >= 0
-          ? cmd.player
-          : undefined;
-
-    if (cmd.kind === 'Move' && cmd.x !== undefined && cmd.z !== undefined) {
-      if (ids !== null) {
-        if (cmdFaction !== undefined) void sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, false, cmd.yaw);
-        else void sim.orderMoveUnits(ids, cmd.x, cmd.z, false, cmd.yaw);
-      } else {
-        void sim.orderMove(cmd.x, cmd.z, false, cmd.yaw);
-      }
-    } else if (cmd.kind === 'AttackMove' && cmd.x !== undefined && cmd.z !== undefined) {
-      if (ids !== null) {
-        if (cmdFaction !== undefined) void sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, true, cmd.yaw);
-        else void sim.orderMoveUnits(ids, cmd.x, cmd.z, true, cmd.yaw);
-      } else {
-        void sim.orderMove(cmd.x, cmd.z, true, cmd.yaw);
-      }
-    } else if (cmd.kind === 'Stop') {
-      if (ids !== null) {
-        if (cmdFaction !== undefined) void sim.orderStopUnitsFor(cmdFaction, ids);
-        else void sim.orderStopUnits(ids);
-      } else {
-        void sim.orderStop();
-      }
-    } else if (cmd.kind === 'SetFacing' && cmd.yaw !== undefined) {
-      if (ids !== null) void sim.orderFacingUnits(ids, cmd.yaw);
-      else void sim.orderFacing(cmd.yaw);
-    } else if (cmd.kind === 'FocusTarget' && cmd.target !== undefined) {
-      try {
-        const targetId = BigInt(cmd.target);
-        if (ids !== null) void sim.orderFocusUnits(ids, targetId);
-        else void sim.orderFocus(targetId);
-      } catch {
-        // ignore invalid entity id string
-      }
-    } else if (cmd.kind === 'CallSupport' && cmd.x !== undefined && cmd.z !== undefined) {
-      if (cmdFaction !== undefined) {
-        void sim.callSupportFor(cmdFaction, cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
-      } else {
-        void sim.callSupport(cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
-      }
-    } else if (cmd.kind === 'PlaceStructure' && cmd.x !== undefined && cmd.z !== undefined) {
-      const defId = Number(cmd.structureKind ?? 0);
-      if (cmdFaction !== undefined) void sim.placeStructureFor(cmdFaction, defId, cmd.x, cmd.z);
-      else void sim.placeStructure(defId, cmd.x, cmd.z);
-    } else if (cmd.kind === 'QueueTrain') {
-      const structure = Number(cmd.structureKind ?? 0);
-      const recipe = Number(cmd.unitKind ?? 0);
-      if (cmdFaction !== undefined) void sim.queueTrainFor(cmdFaction, structure, recipe);
-      else void sim.queueTrain(structure, recipe);
-    } else if (cmd.kind === 'StartResearch') {
-      const tech = Number(cmd.techId ?? 0);
-      if (cmdFaction !== undefined) void sim.startResearchFor(cmdFaction, tech);
-      else void sim.startResearch(tech);
-    } else if (cmd.kind === 'SetStance') {
-      const stance = Number(cmd.stance ?? 0);
-      if (ids !== null) {
-        if (cmdFaction !== undefined) void sim.setStanceUnitsFor(cmdFaction, ids, stance);
-        else void sim.setStanceUnits(ids, stance);
-      } else {
-        void sim.setStance(stance);
-      }
-    }
-  };
-
-  let lockstep: LockstepClient | null = null;
+  // Nothing but a committed turn may change the battle of a lockstep match.
+  const guard = new MatchGuard((what) => hud.showToast(`${what} IS OFF IN A LOCKSTEP MATCH`));
+  sim.guard = guard;
+  let match: LockstepMatch | null = null;
 
   /** Queues `cmd` for the next lockstep turn, for `ids` (read before later clicks change them). */
   const queueLockstepCommand = async (cmd: NetCommand, ids: Promise<bigint[]>): Promise<void> => {
-    const faction =
-      cmd.faction ??
-      (currentFaction === SPECTATOR_FACTION ? Math.max(0, lockstep?.player ?? 0) : currentFaction);
     const entityIds = cmd.entityIds ?? (await ids).map((id) => id.toString());
-    lockstep?.queueCommand({ ...cmd, entityIds, faction });
+    const client = match?.client;
+    // The relay gives orders only for the player's own faction, whatever side is being viewed.
+    client?.queueCommand({ ...cmd, entityIds, faction: client.player });
   };
 
   const dispatchCommand = (cmd: NetCommand): void => {
-    if (lockstep && lockstep.connected) {
+    if (!match) {
+      applyNetCommand(sim, cmd);
+    } else if (match.state === 'running') {
       void queueLockstepCommand(cmd, sim.selectedIds());
     } else {
-      applySimCommand(cmd);
+      hud.showToast('LOCKSTEP NOT READY — ORDER DROPPED');
     }
     hudDirty = true;
   };
@@ -603,10 +517,7 @@ async function boot(): Promise<void> {
     },
     onSpawnStressUnits: (countPerSide) => {
       audio.unlock(sim);
-      if (lockstep && lockstep.connected) {
-        hud.showToast('STRESS TEST IS OFFLINE ONLY — IT WOULD DESYNC LOCKSTEP');
-        return;
-      }
+      if (!guard.allow('THE STRESS TEST')) return;
       void sim.spawnStressWave(countPerSide).then((count) => {
         hud.showToast(count > 0 ? `STRESS WAVE: +${count} UNITS` : 'STRESS WAVE: NO UNITS COULD BE PLACED');
         hashDirty = true;
@@ -615,7 +526,7 @@ async function boot(): Promise<void> {
     },
     onRunBenchmark: () => void openBenchmark(),
     onCopyTrace: () => {
-      const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
+      const speed = match ? 1 : SPEED_OPTIONS[speedIdx]!;
       const targetSimHz = paused ? 0 : SIM_HZ * speed;
       const trace = profiler.exportTrace(performance.now(), targetSimHz, {
         simThread: sim.mode,
@@ -689,6 +600,8 @@ async function boot(): Promise<void> {
     btnTheaterGround.classList.toggle('active', mode === 'ground');
     btnTheaterSpace.classList.toggle('active', mode === 'space');
     btnTheaterGalaxy.classList.toggle('active', mode === 'galaxy');
+    // Stepping the fleets trades fire with the ground battle, so they stay frozen in a match.
+    if (mode === 'space') guard.allow('THE SPACE THEATER');
     for (const sec of groundHudSections) {
       sec.classList.toggle('hidden', !isGround);
     }
@@ -719,6 +632,7 @@ async function boot(): Promise<void> {
   btnTheaterGalaxy.addEventListener('click', () => setTheaterMode('galaxy'));
 
   const setEditorDrawerOpen = (open: boolean): void => {
+    if (open && !guard.allow('THE MAP EDITOR')) return;
     if (open && theater.getMode() !== 'ground') setTheaterMode('ground');
     editor.setActive(open);
     btnEditor.classList.toggle('active', open);
@@ -942,11 +856,7 @@ async function boot(): Promise<void> {
       renderer.uploadVisionOverlay(frame.visionBytes, sim.gridWidth, sim.gridDepth);
     }
 
-    if (lockstepTurnInFlight !== null) {
-      const turn = lockstepTurnInFlight;
-      lockstepTurnInFlight = null;
-      lockstep?.submitTurn(turn + 1, formatStateHash(sim.stateHash));
-    }
+    match?.onFrame();
   };
 
   sim.onWorld = (world) => {
@@ -970,74 +880,38 @@ async function boot(): Promise<void> {
     showError('Simulation Stopped', 'The battle simulation crashed. Reload to restart it.', message);
   };
 
-  const joinLockstep = async (player: number, seed: number): Promise<void> => {
-    lockstepTurnInFlight = null;
-    lockstepNeedsInitialSubmit = false;
-    currentFaction = player;
-    lockstepSyncs++;
-    try {
-      await sim.reset(BigInt(seed), player);
-      lockstepNeedsInitialSubmit = true;
-    } finally {
-      lockstepSyncs--;
-    }
-  };
-
-  const syncLockstepSnapshot = async (turn: number, bytes: Uint8Array): Promise<void> => {
-    lockstepTurnInFlight = null;
-    lockstepSyncs++;
-    try {
-      if (await restoreSnapshotBytes(bytes, 'LOCKSTEP SYNCED')) {
-        lockstepNeedsInitialSubmit = false; // this turn stands in for the initial one
-        lockstep?.submitTurn(turn, formatStateHash(sim.stateHash));
-      }
-    } finally {
-      lockstepSyncs--;
-    }
-  };
-
-  const sendLockstepSnapshot = async (targetPlayer: number): Promise<void> => {
-    if (!lockstep) return;
-    // Name the turn now: the snapshot is taken after every turn already handed to the sim.
-    const turn = lockstep.pendingCommittedTurn()?.turn ?? lockstep.currentTurn;
-    const snap = await sim.saveSnapshot();
-    if (!snap) return;
-    lockstep.sendSnapshot(targetPlayer, turn, formatStateHash(snap.stateHash), bytesToBase64(snap.bytes));
-    hud.showToast(`SENT SNAPSHOT TO P${targetPlayer}`);
-  };
-
-  const reportLockstepError = (err: unknown): void => {
-    hud.showToast(`LOCKSTEP SYNC ERROR: ${err instanceof Error ? err.message : String(err)}`, 4000);
-  };
-
-  lockstep = LockstepClient.maybeConnect(1, {
-    onJoined: (player, seed) => {
-      joinLockstep(player, seed).catch(reportLockstepError);
-    },
-    onTurnCommit: () => {
-      // Buffered inside `lockstep` and consumed deterministically in `tickLoop` via `consumeTurn()`.
-    },
-    onDesync: (turn, hashes) => {
-      console.error('[Bloodfront Lockstep Desync]', turn, hashes);
-    },
-    onToast: (msg) => hud.showToast(msg),
-    onSnapshotRequested: (targetPlayer) => {
-      sendLockstepSnapshot(targetPlayer).catch(reportLockstepError);
-    },
-    onSnapshotSync: (turn, _stateHash, snapshotBase64) => {
-      if (!snapshotBase64) return;
-      try {
-        syncLockstepSnapshot(turn, base64ToBytes(snapshotBase64)).catch(reportLockstepError);
-      } catch (err) {
-        reportLockstepError(err);
-      }
-    },
-  });
+  const lockstepUrl = bootParams.get('net');
+  if (lockstepUrl) {
+    match = new LockstepMatch(
+      sim,
+      guard,
+      {
+        stepTurn: () => {
+          hudDirty = true;
+          requestFrame(performance.now(), LOCKSTEP_TURN_TICKS, 0, false);
+        },
+        onToast: (msg, ms) => hud.showToast(msg, ms),
+        onStateChange: () => syncHudControls(),
+        onStopped: (title, message) => showError(title, message),
+        onJoined: (player) => {
+          currentFaction = player;
+          hudDirty = true;
+        },
+        onResynced: () => {
+          clearArmedModes();
+          syncTelemetry();
+        },
+      },
+      SIM_DT * LOCKSTEP_TURN_TICKS,
+      (handlers) => new LockstepClient(lockstepUrl, bootParams.get('room') ?? 'default', 1, handlers),
+    );
+  }
 
   const syncHudControls = (): void => {
     statusPill.classList.toggle('status-live', !paused);
     statusPill.classList.toggle('status-paused', paused);
-    statusLabel.textContent = paused ? 'PAUSED' : 'LIVE';
+    statusLabel.textContent =
+      match && match.state !== 'running' ? match.state.toUpperCase() : paused ? 'PAUSED' : 'LIVE';
     btnPlayLabel.textContent = paused ? 'PLAY' : 'PAUSE';
     btnSpeedLabel.textContent = `${SPEED_OPTIONS[speedIdx]}x`;
     btnGridLabel.textContent = GRID_MODE_LABELS[gridMode];
@@ -1056,6 +930,7 @@ async function boot(): Promise<void> {
   };
 
   const togglePause = (): void => {
+    if (!guard.allow('PAUSE')) return;
     paused = !paused;
     if (paused) hashDirty = true;
     syncHudControls();
@@ -1063,6 +938,7 @@ async function boot(): Promise<void> {
 
   const stepOnce = (): void => {
     audio.unlock(sim);
+    if (!guard.allow('SINGLE STEP')) return;
     paused = true;
     if (theater.getMode() !== 'ground') {
       theater.stepOnce();
@@ -1078,6 +954,7 @@ async function boot(): Promise<void> {
 
   const resetSim = async (): Promise<void> => {
     audio.unlock(sim);
+    if (!guard.allow('RESET')) return;
     manualSteps = 0;
     clearArmedModes();
     await sim.reset(undefined, undefined, fowEnabled);
@@ -1109,6 +986,7 @@ async function boot(): Promise<void> {
   };
 
   const toggleFogOfWar = (): void => {
+    if (!guard.allow('THE FOG TOGGLE')) return;
     fowEnabled = !fowEnabled;
     void sim.setFogOfWar(fowEnabled);
     renderer.setFogOfWarEnabled(fowEnabled);
@@ -1151,6 +1029,7 @@ async function boot(): Promise<void> {
   };
 
   const restoreSnapshotBytes = async (bytes: Uint8Array, toastMsg = 'SNAPSHOT RESTORED'): Promise<boolean> => {
+    if (!guard.allow('LOADING A SNAPSHOT')) return false;
     if (!(await sim.loadSnapshot(bytes))) {
       hud.showToast('INVALID OR INCOMPATIBLE SNAPSHOT');
       return false;
@@ -1180,7 +1059,7 @@ async function boot(): Promise<void> {
   btnSave.addEventListener('click', () => void saveBinarySnapshot());
   btnLoadSnap.addEventListener('click', () => {
     audio.unlock(sim);
-    inputLoadSnap.click();
+    if (guard.allow('LOADING A SNAPSHOT')) inputLoadSnap.click();
   });
   inputLoadSnap.addEventListener('change', async () => {
     const file = inputLoadSnap.files?.[0];
@@ -1366,10 +1245,7 @@ async function boot(): Promise<void> {
   /** Opens the modal, and starts right away unless there are results to show. */
   const openBenchmark = async (): Promise<void> => {
     audio.unlock(sim);
-    if (lockstep) {
-      hud.showToast('BENCHMARK IS OFFLINE ONLY — IT WOULD DESYNC LOCKSTEP');
-      return;
-    }
+    if (!guard.allow('THE BENCHMARK')) return;
     benchModal.setOpen(true);
     benchModal.setStatus('');
     syncBenchModal();
@@ -1405,6 +1281,7 @@ async function boot(): Promise<void> {
     const hovered = sim.hoverUnit(origin, dir);
     const ids = sim.selectedIds();
     const target = await hovered;
+    if (match?.state !== 'running') return;
     await queueLockstepCommand(
       target !== 0n
         ? { kind: 'FocusTarget', target: target.toString() }
@@ -1586,7 +1463,7 @@ async function boot(): Promise<void> {
         } else {
           // Right-click tap: FocusTarget if enemy clicked, else Move.
           const ray = camera.screenToRay(e.clientX, e.clientY);
-          if (lockstep && lockstep.connected) {
+          if (match) {
             void orderContextLockstep(ray.origin, ray.dir, start[0], start[2], e.shiftKey);
           } else {
             void sim.orderContext(ray.origin, ray.dir, start[0], start[2], e.shiftKey);
@@ -1794,6 +1671,7 @@ async function boot(): Promise<void> {
   if (bridgeSim) {
     DevBridgeClient.maybeConnect({
       sim: () => bridgeSim,
+      guard,
       onToast: (msg) => hud.showToast(msg),
       onReloadRequested: () => {
         void assets.reloadAll().then(() => loadCustomMeshes());
@@ -1853,13 +1731,9 @@ async function boot(): Promise<void> {
 
   /** Advances battle time by `dt` seconds and keeps one request in flight when there is work. */
   const pumpSim = (nowMs: number, dt: number): void => {
-    const inLockstep = lockstep !== null && lockstep.connected;
-    if (lockstep && inLockstep && lockstepNeedsInitialSubmit && lockstepSyncs === 0) {
-      lockstepNeedsInitialSubmit = false;
-      lockstep.submitTurn(0, formatStateHash(sim.stateHash));
-    }
-
-    if (paused) {
+    if (match) {
+      match.pump(dt);
+    } else if (paused) {
       accumulator = 0;
       if (manualSteps > 0) {
         if (requestFrame(nowMs, manualSteps, 0, false)) manualSteps = 0;
@@ -1867,26 +1741,8 @@ async function boot(): Promise<void> {
         requestFrame(nowMs, 0, dt);
       }
       return;
-    }
-
-    manualSteps = 0;
-    if (lockstep && inLockstep) {
-      const turnDt = SIM_DT * LOCKSTEP_TURN_TICKS;
-      accumulator += dt;
-      if (accumulator >= turnDt && !sim.inFlight && lockstepSyncs === 0) {
-        const turn = lockstep.consumeTurn();
-        if (turn) {
-          accumulator -= turnDt;
-          for (const cmd of turn.commands) applySimCommand(cmd);
-          lockstepTurnInFlight = turn.turn;
-          hudDirty = true;
-          requestFrame(nowMs, LOCKSTEP_TURN_TICKS, 0, false);
-          return;
-        }
-        accumulator = turnDt; // waiting for peer turn commit
-      }
-      accumulator = Math.min(accumulator, turnDt * 2);
     } else {
+      manualSteps = 0;
       // Never owe more than one packet's worth of ticks, however slow the sim is.
       accumulator = Math.min(accumulator + dt * SPEED_OPTIONS[speedIdx]!, MAX_SUBSTEPS_PER_FRAME * SIM_DT);
       const steps = planSteps(accumulator, SIM_DT, MAX_SUBSTEPS_PER_FRAME, smoothSimMs);
@@ -1902,14 +1758,31 @@ async function boot(): Promise<void> {
     }
   };
 
+  /** Seconds since the last frame or hidden-page pump, capped. */
+  const advanceClock = (nowMs: number): number => {
+    const dt = Math.min(Math.max(0, nowMs - lastFrameMs) / 1000, 0.1);
+    lastFrameMs = nowMs;
+    return dt;
+  };
+
+  // A hidden page draws no frames, but the peers still wait for its turns.
+  if (match) {
+    pumpWhileHidden(document, () => {
+      const nowMs = performance.now();
+      pumpSim(nowMs, advanceClock(nowMs));
+    });
+  }
+
   const tickLoop = (nowMs: number): void => {
     if (deviceLost) return;
     const frameDeltaMs = nowMs - lastFrameMs;
-    const dt = Math.min(frameDeltaMs / 1000, 0.1);
-    lastFrameMs = nowMs;
+    const dt = advanceClock(nowMs);
 
     if (theater.getMode() !== 'ground') {
-      theater.update(dt, paused, SPEED_OPTIONS[speedIdx]!, nowMs * 0.001);
+      // A match goes on whichever view is open.
+      if (match) pumpSim(nowMs, dt);
+      const frozen = paused || (match !== null && theater.getMode() === 'space');
+      theater.update(dt, frozen, SPEED_OPTIONS[speedIdx]!, nowMs * 0.001);
       fpsFrames++;
       const fpsElapsed = nowMs - fpsWindowStart;
       if (fpsElapsed >= 250) {
@@ -1950,7 +1823,7 @@ async function boot(): Promise<void> {
       interpolator.reset();
     } else {
       // Lockstep turns ignore the speed setting.
-      const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
+      const speed = match ? 1 : SPEED_OPTIONS[speedIdx]!;
       interpolator.ingest(units, unitCount, RENDER_UNIT_STRIDE_FLOATS, sim.tick, nowMs, (SIM_DT * 1000) / speed);
     }
     const unitAlpha = interpolator.alpha(nowMs, paused);
@@ -2140,7 +2013,7 @@ async function boot(): Promise<void> {
       }
       if (profilerVisible) {
         const frameCostMs = Math.max(0.1, Math.max(smoothRenderMs, smoothGpuMs));
-        const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
+        const speed = match ? 1 : SPEED_OPTIONS[speedIdx]!;
         const targetSimHz = paused ? 0 : SIM_HZ * speed;
         hud.renderProfiler({
           fps: lastFps,
@@ -2153,7 +2026,7 @@ async function boot(): Promise<void> {
           renderStats: renderer.getFrameStats(),
           renderScale: { mode: renderScale.getMode(), ...renderer.getRenderResolution() },
           telemetry: profiler.snapshot(nowMs, targetSimHz),
-          lockstep: lockstep ? lockstep.getStats() : null,
+          lockstep: match ? match.client.getStats() : null,
         });
       }
     }

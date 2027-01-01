@@ -243,6 +243,16 @@ pub fn bf_order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, 
     bfweb.order_move_units_for(handle, faction, units, x, z, attack, has_facing, yaw)
 }
 
+@export("bf_order_focus_units_for")
+pub fn bf_order_focus_units_for(handle: u64, faction: u32, units: [u64], target_raw: u64) -> u32 {
+    bfweb.order_focus_units_for(handle, faction, units, target_raw)
+}
+
+@export("bf_order_facing_units_for")
+pub fn bf_order_facing_units_for(handle: u64, faction: u32, units: [u64], yaw: f32) -> u32 {
+    bfweb.order_facing_units_for(handle, faction, units, yaw)
+}
+
 @export("bf_order_stop_units_for")
 pub fn bf_order_stop_units_for(handle: u64, faction: u32, units: [u64]) -> u32 {
     bfweb.order_stop_units_for(handle, faction, units)

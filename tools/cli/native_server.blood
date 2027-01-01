@@ -334,8 +334,8 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
         14 => bfweb.order_move_units_for(
             h, get_u32(mut r)?, get_ids(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?
         ).to_u64(),
-        15 => bfweb.order_focus_units(h, get_ids(mut r)?, get_u64(mut r)?).to_u64(),
-        16 => bfweb.order_facing_units(h, get_ids(mut r)?, get_f32(mut r)?).to_u64(),
+        15 => bfweb.order_focus_units_for(h, get_u32(mut r)?, get_ids(mut r)?, get_u64(mut r)?).to_u64(),
+        16 => bfweb.order_facing_units_for(h, get_u32(mut r)?, get_ids(mut r)?, get_f32(mut r)?).to_u64(),
         17 => bfweb.order_stop_units_for(h, get_u32(mut r)?, get_ids(mut r)?).to_u64(),
         18 => bfweb.set_stance_units_for(h, get_u32(mut r)?, get_ids(mut r)?, get_u32(mut r)?).to_u64(),
         19 => bfweb.call_support_for(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_f32(mut r)?, get_f32(mut r)?).to_u64(),
