@@ -85,7 +85,9 @@ fi
 
 if [ "$command" = "verify" ]; then
   "$bin" verify "$@"
-  blood test "$target" >&2
+  if [ "${BLOODFRONT_SKIP_TESTS:-0}" != "1" ]; then
+    blood test "$target" >&2
+  fi
 else
   exec "$bin" "$command" "$@"
 fi
