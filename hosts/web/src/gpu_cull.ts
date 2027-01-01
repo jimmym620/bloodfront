@@ -1,6 +1,8 @@
 // CPU side of GPU-driven unit drawing: packs units for the GPU and lays out the indirect draws that
 // `engine/render/shaders/cull_compute.wgsl` fills in. No DOM or GPU access.
 
+import { type UnitInterpView, interpolatePose, unitSlotTag } from './unit_interp';
+
 /** Meshes are registered under codes `0..MAX_MESH_SLOTS - 1`. */
 export const MAX_MESH_SLOTS = 64;
 
@@ -49,9 +51,15 @@ export class UnitPacker {
   /**
    * Packs `count` units of `stride` floats, `[x, y, z, yaw, sx, sy, sz, hp, r, g, b, mesh, ar, ag, ab,
    * flags, turretYaw, recoil, vet, suppression]` each; a stride of 16 lacks the last four. Codes for
-   * which `hasMesh` is 0 draw as mesh 0.
+   * which `hasMesh` is 0 draw as mesh 0. With `interp`, units are placed between their last two ticks.
    */
-  public pack(src: Float32Array, count: number, stride: number, hasMesh: Uint8Array): void {
+  public pack(
+    src: Float32Array,
+    count: number,
+    stride: number,
+    hasMesh: Uint8Array,
+    interp: UnitInterpView | null = null,
+  ): void {
     if (this.f32.length < count * PACKED_UNIT_WORDS) {
       const buffer = new ArrayBuffer(Math.max(count * 2, 256) * PACKED_UNIT_BYTES);
       this.f32 = new Float32Array(buffer);
@@ -75,6 +83,7 @@ export class UnitPacker {
       f32[d + 5] = src[s + 5]!;
       f32[d + 6] = src[s + 6]!;
       f32[d + 7] = hasAnim ? src[s + 16]! : src[s + 3]!; // without a turret yaw it follows the hull
+      if (interp) interpolatePose(interp, unitSlotTag(src[s + 15]!), rawCode, f32, d);
       u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
       u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
       const flags = Math.round(src[s + 15]!) & 0xff;

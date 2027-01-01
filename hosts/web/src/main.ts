@@ -44,6 +44,7 @@ import {
 import { SimClient, planSteps, tauriInvoke } from './sim_client';
 import { type FramePacket } from './sim_worker';
 import { TheaterController, type TheaterMode } from './theaters';
+import { UnitInterpolator } from './unit_interp';
 import { startUpdater } from './updater';
 import {
   type AbilitySlotHud,
@@ -270,6 +271,10 @@ async function boot(): Promise<void> {
     gpuDevice: renderer.getDevice?.() ?? null,
     audioContext: () => audio.getAudioContext(),
   });
+
+  // Draws units between ticks, at the display's refresh rate. `?interp=0` shows the raw ticks.
+  const interpolator = new UnitInterpolator();
+  const interpEnabled = new URLSearchParams(window.location.search).get('interp') !== '0';
 
   let paused = false;
   let speedIdx = 1;
@@ -629,6 +634,7 @@ async function boot(): Promise<void> {
 
   // Multi-Theater Controller (Ground / Space / 4X Galaxy)
   const setTheaterMode = (mode: TheaterMode): void => {
+    interpolator.reset();
     theater.setMode(mode);
     const isGround = mode === 'ground';
     btnTheaterGround.classList.toggle('active', mode === 'ground');
@@ -863,6 +869,7 @@ async function boot(): Promise<void> {
   };
 
   sim.onWorld = (world) => {
+    interpolator.reset();
     applyFrameUpdates(world);
     lastLosTick = world.tick;
     lastVisionTick = world.tick;
@@ -1835,6 +1842,15 @@ async function boot(): Promise<void> {
 
     // Upload units, VFX, and tactical overlay lines.
     const { units, unitCount, vfx, vfxCount, orderLines, orderLineCount } = sim.latestFrame;
+    if (!interpEnabled || paused || benchRunner) {
+      // Show the exact tick, and start afresh later so the wait does not count as a slow tick.
+      interpolator.reset();
+    } else {
+      // Lockstep turns ignore the speed setting.
+      const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
+      interpolator.ingest(units, unitCount, RENDER_UNIT_STRIDE_FLOATS, sim.tick, nowMs, (SIM_DT * 1000) / speed);
+    }
+    const unitInterp = interpolator.packView(interpolator.alpha(nowMs, paused));
     const dragOverlay: DragOverlayState = {};
     if (rmbDown && rmbStartWorld && rmbCurrWorld) {
       dragOverlay.facingStart = rmbStartWorld;
@@ -1866,6 +1882,8 @@ async function boot(): Promise<void> {
       orderLines,
       ordersEnabled ? orderLineCount : 0,
       dragOverlay,
+      undefined,
+      unitInterp,
     );
 
     // Live 3D Rig Studio skeleton gizmo overlay when SHOW BONES is toggled
@@ -1879,10 +1897,7 @@ async function boot(): Promise<void> {
           const b = i * RENDER_UNIT_STRIDE_FLOATS;
           const meshCode = Math.round(units[b + 11] ?? 0);
           if (meshCode !== rigMeshSlot) continue;
-          const wx = units[b] ?? 0;
-          const wy = units[b + 1] ?? 0;
-          const wz = units[b + 2] ?? 0;
-          const yaw = units[b + 3] ?? 0;
+          const [wx, wy, wz, yaw] = interpolator.sampleUnit(units, b, unitInterp);
           const uScale = Math.max(units[b + 4] ?? 1, units[b + 5] ?? 1, units[b + 6] ?? 1);
           // Meshes without a skin share one pose, which `auto` leaves on the first clip.
           const auto = activeRigClip === 'auto' && rigAsset.skins.length > 0

@@ -112,6 +112,7 @@ import {
   VFX_STRIDE_FLOATS,
   type WasmSim,
 } from './wasm';
+import { UnitInterpolator, lerpAngle, unitSlotTag } from './unit_interp';
 
 function pad4(n: number): number {
   return (n + 3) & ~3;
@@ -2468,5 +2469,178 @@ describe('GPU unit packing and draw planning', () => {
     plan.build(counts, new Map([[1, { lods: [{ indexCount: 300, submeshes }, { indexCount: 3 }, { indexCount: 3 }] }]]));
     expect(plan.drawCount).toBeGreaterThan(100);
     expect(plan.args[99 * INDIRECT_ARGS_WORDS + 2]).toBe(297);
+  });
+});
+
+describe('sub-tick unit interpolation', () => {
+  const TICK_MS = 1000 / 30;
+  const meshes = new Uint8Array(64).fill(1);
+  interface TestUnit { tag: number; x?: number; y?: number; z?: number; yaw?: number; turret?: number; mesh?: number }
+  const pack20 = (...list: TestUnit[]): Float32Array => {
+    const out = new Float32Array(list.length * 20);
+    list.forEach((u, i) => {
+      const s = i * 20;
+      out.set([u.x ?? 0, u.y ?? 0, u.z ?? 0, u.yaw ?? 0, 1, 1, 1, 1], s);
+      out[s + 11] = u.mesh ?? 2;
+      out[s + 15] = ((u.tag << 8) | 0xe3) >>> 0;
+      out[s + 16] = u.turret ?? 0;
+    });
+    return out;
+  };
+  /** `[x, y, z, yaw, turretYaw]` of every unit as drawn `ms` after the latest tick. */
+  const drawn = (interp: UnitInterpolator, units: Float32Array, nowMs: number): number[][] => {
+    const packer = new UnitPacker();
+    const count = units.length / 20;
+    packer.pack(units, count, 20, meshes, interp.packView(interp.alpha(nowMs, false)));
+    return Array.from({ length: count }, (_, i) => [0, 1, 2, 3, 7].map((k) => packer.f32[i * PACKED_UNIT_WORDS + k]!));
+  };
+  /** An interpolator that has seen `a` at 0 ms and `b` one tick later, and the units of `b`. */
+  const twoTicks = (a: Float32Array, b: Float32Array): UnitInterpolator => {
+    const interp = new UnitInterpolator();
+    interp.ingest(a, a.length / 20, 20, 10, 0, TICK_MS);
+    interp.ingest(b, b.length / 20, 20, 11, TICK_MS, TICK_MS);
+    return interp;
+  };
+  const expectClose = (got: number[], want: number[]): void => {
+    got.forEach((v, i) => expect(v).toBeCloseTo(want[i]!, 4));
+  };
+
+  test('units glide in a straight line from one tick to the next, flags untouched', () => {
+    const a = pack20({ tag: 65535, x: 10, y: 1, z: -4, yaw: 0.2, turret: 1 });
+    const b = pack20({ tag: 65535, x: 12, y: 2, z: -8, yaw: 0.6, turret: 0.5 });
+    const interp = twoTicks(a, b);
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const now = TICK_MS * (1 + t);
+      expect(interp.alpha(now, false)).toBeCloseTo(t, 6);
+      expectClose(drawn(interp, b, now)[0]!, [10 + 2 * t, 1 + t, -4 - 4 * t, 0.2 + 0.4 * t, 1 - 0.5 * t]);
+      const pose = interp.sampleUnit(b, 0, interp.packView(interp.alpha(now, false)));
+      expectClose([pose[0]!, pose[3]!, pose[7]!], [10 + 2 * t, 0.2 + 0.4 * t, 1 - 0.5 * t]);
+    }
+    expect(interp.packView(1)).toBeNull();
+    expect(interp.alpha(TICK_MS * 9, false)).toBe(1);
+    expect(interp.alpha(TICK_MS * 1.5, true)).toBe(1);
+
+    const packer = new UnitPacker();
+    packer.pack(b, 1, 20, meshes, interp.packView(0.5));
+    expect((packer.u32[10]! >>> 16) & 0xff).toBe(0xe3);
+    expect(unitSlotTag(b[15]!)).toBe(65535);
+  });
+
+  test('hulls and turrets take the short way across +-pi, in both directions', () => {
+    const a = pack20({ tag: 1, yaw: 3.1, turret: -3.1 });
+    const b = pack20({ tag: 1, yaw: -3.1, turret: 3.1 });
+    const interp = twoTicks(a, b);
+    const gap = 2 * Math.PI - 6.2;
+    for (const t of [0, 0.25, 0.5, 0.75]) {
+      const [, , , yaw, turret] = drawn(interp, b, TICK_MS * (1 + t))[0]!;
+      expect(yaw).toBeCloseTo(3.1 + gap * t, 4);
+      expect(turret).toBeCloseTo(-3.1 - gap * t, 4);
+    }
+    // Several turns apart is still the same small step.
+    expect(lerpAngle(0.1, 0.3 + 6 * Math.PI, 0.5)).toBeCloseTo(0.2, 6);
+  });
+
+  test('survivors keep gliding when a unit before them dies and the rows move up', () => {
+    const a = pack20({ tag: 1, x: 0 }, { tag: 2, x: 5 }, { tag: 3, x: 9 });
+    const b = pack20({ tag: 2, x: 6 }, { tag: 3, x: 8 });
+    const at = drawn(twoTicks(a, b), b, TICK_MS * 1.5);
+    expect(at.map((u) => u[0])).toEqual([5.5, 8.5]);
+  });
+
+  test('new units, teleports and reused slots appear in place', () => {
+    const a = pack20({ tag: 1, x: 0 }, { tag: 2, x: 0, mesh: 2 }, { tag: 4, x: 0 }, { tag: 5, x: 3 });
+    const b = pack20({ tag: 1, x: 18.5, yaw: 1 }, { tag: 2, x: 1, mesh: 3 }, { tag: 3, x: 7 }, { tag: 4, x: 17 });
+    const interp = twoTicks(a, b);
+    expect(drawn(interp, b, TICK_MS * 1.5).map((u) => u[0])).toEqual([18.5, 1, 7, 8.5]);
+    // A unit missing for one tick (fog of war) does not glide in from where it was last seen.
+    const c = pack20({ tag: 5, x: 4 });
+    interp.ingest(c, 1, 20, 12, TICK_MS * 2, TICK_MS);
+    expect(drawn(interp, c, TICK_MS * 2)[0]![0]).toBe(4);
+  });
+
+  test('a frame of the same tick changes nothing', () => {
+    const a = pack20({ tag: 1, x: 0 });
+    const b = pack20({ tag: 1, x: 2 });
+    const interp = twoTicks(a, b);
+    interp.ingest(b, 1, 20, 11, TICK_MS * 1.5, TICK_MS);
+    expect(drawn(interp, b, TICK_MS * 1.5)[0]![0]).toBeCloseTo(1, 5);
+  });
+
+  test('going back in time, jumping far ahead and reset() show the new tick at once', () => {
+    const a = pack20({ tag: 1, x: 0 });
+    const b = pack20({ tag: 1, x: 2 });
+    const c = pack20({ tag: 1, x: 4 });
+    const jump = (tick: number, reset = false): UnitInterpolator => {
+      const interp = twoTicks(a, b);
+      if (reset) interp.reset();
+      interp.ingest(c, 1, 20, tick, TICK_MS * 2, TICK_MS);
+      return interp;
+    };
+    for (const interp of [jump(3), jump(18), jump(12, true)]) {
+      expect(interp.alpha(TICK_MS * 2, false)).toBe(1);
+      expect(drawn(interp, c, TICK_MS * 2)[0]![0]).toBe(4);
+      // and the tick after that glides again
+      interp.ingest(b, 1, 20, 1000, TICK_MS * 3, TICK_MS);
+      interp.ingest(c, 1, 20, 1001, TICK_MS * 4, TICK_MS);
+      expect(drawn(interp, c, TICK_MS * 4.5)[0]![0]).toBeCloseTo(3, 4);
+    }
+    expect(drawn(jump(17), c, TICK_MS * 2)[0]![0]).toBe(2);
+  });
+
+  test('units without a slot tag, from older builds, pass through untouched', () => {
+    const a = pack20({ tag: 0, x: 0 }, { tag: 0, x: 1 });
+    const b = pack20({ tag: 0, x: 2, yaw: 1, turret: 2 }, { tag: 0, x: 3 });
+    const at = drawn(twoTicks(a, b), b, TICK_MS * 1.5);
+    expect(at).toEqual([[2, 0, 0, 1, 2], [3, 0, 0, 0, 0]]);
+  });
+
+  test('the glide adapts to slow ticks and follows the game speed', () => {
+    const units = pack20({ tag: 1 });
+    const run = (arrivalMs: number, expectedMs: number, ticksPerPacket = 1): number => {
+      const interp = new UnitInterpolator();
+      for (let i = 0; i < 40; i++) interp.ingest(units, 1, 20, i * ticksPerPacket, i * arrivalMs, expectedMs);
+      return interp.intervalMs;
+    };
+    expect(run(TICK_MS, TICK_MS)).toBeCloseTo(TICK_MS, 6);
+    expect(run(60, TICK_MS)).toBeCloseTo(60, 1);
+    expect(run(TICK_MS * 2, TICK_MS * 2)).toBeCloseTo(TICK_MS * 2, 6);
+    expect(run(TICK_MS / 2, TICK_MS / 2)).toBeCloseTo(TICK_MS / 2, 6);
+    expect(run(TICK_MS * 3, TICK_MS, 3)).toBeCloseTo(TICK_MS * 3, 6);
+    expect(run(5000, TICK_MS)).toBeCloseTo(250, 1);
+    expect(run(1, TICK_MS)).toBeCloseTo(TICK_MS * 0.85, 1);
+
+    // One slow tick only nudges the pace.
+    const interp = new UnitInterpolator();
+    interp.ingest(units, 1, 20, 0, 0, TICK_MS);
+    interp.ingest(units, 1, 20, 1, 60, TICK_MS);
+    expect(interp.intervalMs).toBeCloseTo(TICK_MS * 0.75 + 60 * 0.25, 4);
+  });
+
+  test('10,000 units ingest and pack without new buffers, and quickly', () => {
+    const count = 10_000;
+    const ticks = [0, 1].map((t) =>
+      pack20(...Array.from({ length: count }, (_, i) => ({ tag: i + 1, x: i + t, yaw: 3.1 - t * 6.2, turret: t }))));
+    const interp = new UnitInterpolator();
+    const packer = new UnitPacker();
+    const banks = new Set<unknown>();
+    const views = new Set<unknown>();
+    const buffers = new Set<unknown>();
+    const packMs: number[] = [];
+    for (let tick = 0; tick < 200; tick++) {
+      const units = ticks[tick % 2]!;
+      interp.ingest(units, count, 20, tick, tick * TICK_MS, TICK_MS);
+      const view = interp.packView(0.5);
+      const start = performance.now();
+      packer.pack(units, count, 20, meshes, view);
+      packMs.push(performance.now() - start);
+      buffers.add(packer.f32.buffer);
+      if (!view) continue;
+      views.add(view);
+      for (const array of Object.values(view.prev)) banks.add(array.buffer);
+    }
+    expect(packer.f32[PACKED_UNIT_WORDS * 7]).toBe(7.5);
+    expect([views.size, buffers.size, banks.size]).toEqual([1, 1, 14]);
+    packMs.sort((a, b) => a - b);
+    expect(packMs[100]!).toBeLessThan(5); // well under 1 ms on a desktop; slack for shared CI
   });
 });
