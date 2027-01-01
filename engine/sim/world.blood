@@ -198,7 +198,7 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
 pub fn World.despawn(mut w: World, id: bfcore.EntityId) -> bool { w.slots.release(id) }
 
 /// Applies a single-unit command to that unit. Returns false when the unit is gone, the values
-/// are not finite, or the command is not for a unit (support calls and economy commands).
+/// are not finite, or the command is not one the world can carry out (support calls, economy and game commands).
 pub fn World.apply(mut w: World, command: Command) -> bool {
     match command {
         .Move { unit, to } => w.set_order(unit, .Move { to }, to.x.is_finite() && to.y.is_finite()),
@@ -206,7 +206,7 @@ pub fn World.apply(mut w: World, command: Command) -> bool {
         .FocusTarget { unit, target } => w.set_order(unit, .Focus { target }, w.slots.is_live(target) && unit != target),
         .SetFacing { unit, yaw } => w.set_order(unit, .Face { yaw: bfcore.wrap_angle(yaw) }, yaw.is_finite()),
         .Stop { unit } => w.set_order(unit, .Idle, true),
-        .CallSupport { .. } | .PlaceStructure { .. } | .QueueTrain { .. } | .StartResearch { .. } | .SetRally { .. } => false,
+        .CallSupport { .. } | .PlaceStructure { .. } | .QueueTrain { .. } | .StartResearch { .. } | .SetRally { .. } | .Game { .. } => false,
         .SetStance { unit, stance } => {
             if w.index_of(unit) is .Some(i) {
                 w.stance[i] = stance

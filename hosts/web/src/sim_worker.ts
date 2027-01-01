@@ -426,6 +426,8 @@ export const SIM_API = {
     h.sim.queueTrainFor(faction, structure, recipe),
   startResearch: (h: SimHost, tech: number) => h.sim.startResearch(tech),
   startResearchFor: (h: SimHost, faction: number, tech: number) => h.sim.startResearchFor(faction, tech),
+  gameCommandFor: (h: SimHost, faction: number, ids: bigint[], kind: number, arg: bigint, x: number, z: number) =>
+    h.sim.gameCommandFor(faction, ids, kind, arg, x, z),
 
   // Session configuration & map editor
   setFogOfWar: (h: SimHost, enabled: boolean) => h.sim.setFogOfWar(enabled),

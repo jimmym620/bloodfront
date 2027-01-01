@@ -252,6 +252,9 @@ pub fn build(seed: u64) -> bfground.Battle {
     b.command(60, .CallSupport { faction: ALPHA.index, asset: 0, slot: 1, at: v2(-10.0, 0.0) })
     b
 }
+
+/// This game's own commands and per-tick rules (see \`bfground.GameRules\`). None yet.
+pub fn rules() -> bfground.GameRules { bfground.GameRules.none() }
 `,
 );
 
@@ -261,7 +264,7 @@ writeFileSync(
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     provide { std.tasks.PoolTasks } {
-        bfcli.run(std.os.args(), NAME) { seed => build(seed) }
+        bfcli.run(std.os.args(), NAME, { seed => build(seed) }, rules())
     }
 }
 `,
@@ -277,7 +280,7 @@ pub fn bf_create(seed: u64) -> u64 { bfweb.adopt_styled(build(seed), visuals(), 
 @export("bf_destroy")
 pub fn bf_destroy(handle: u64) -> u32 { bfweb.destroy(handle) }
 @export("bf_step")
-pub fn bf_step(handle: u64, steps: u32) -> u64 { bfweb.step(handle, steps) }
+pub fn bf_step(handle: u64, steps: u32) -> u64 { bfweb.step(handle, steps, rules()) }
 @export("bf_step_vfx")
 pub fn bf_step_vfx(handle: u64, dt_sec: f32) -> u32 { bfweb.step_vfx(handle, dt_sec) }
 @export("bf_tick")
@@ -383,7 +386,7 @@ pub fn bf_drain_audio_cues(handle: u64, mut out: [f32]) -> u32 { bfweb.drain_aud
 @export("bf_set_param")
 pub fn bf_set_param(handle: u64, kv_utf8: [u8]) -> u32 { bfweb.set_param(handle, kv_utf8) }
 @export("bf_step_fast")
-pub fn bf_step_fast(handle: u64, steps: u32) -> u64 { bfweb.step_fast(handle, steps) }
+pub fn bf_step_fast(handle: u64, steps: u32) -> u64 { bfweb.step_fast(handle, steps, rules()) }
 @export("bf_write_vision_overlay")
 pub fn bf_write_vision_overlay(handle: u64, mut out: [u8]) -> u32 { bfweb.write_vision_overlay(handle, mut out) }
 @export("bf_set_fog_of_war")
@@ -438,6 +441,10 @@ pub fn bf_queue_train_for(handle: u64, faction: u32, structure: u32, recipe: u32
 }
 @export("bf_start_research_for")
 pub fn bf_start_research_for(handle: u64, faction: u32, tech: u32) -> u32 { bfweb.start_research_for(handle, faction, tech) }
+@export("bf_game_command_for")
+pub fn bf_game_command_for(handle: u64, faction: u32, units: [u64], kind: u32, arg: u64, x: f32, z: f32) -> u32 {
+    bfweb.game_command_for(handle, faction, units, kind, arg, x, z)
+}
 @export("bf_order_move_units_for")
 pub fn bf_order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
     bfweb.order_move_units_for(handle, faction, units, x, z, attack, has_facing, yaw)
@@ -510,10 +517,10 @@ writeFileSync(
   `namespace ${pkgName}
 
 test "starter scenario is deterministic with zero invariant problems" {
-    let v = bfqa.verify(NAME, 1, 400, 50, build)
+    let v = bfqa.verify(NAME, 1, 400, 50, build, rules())
     assert v.ok && v.failures.len() == 0
     let b = build(1)
-    b.run(400)
+    b.run(400, rules())
     let m = bfqa.metrics(NAME, 1, b)
     assert m.problems.len() == 0 && m.shots > 0 && m.drop_pods >= 1
 }
@@ -564,7 +571,7 @@ writeFileSync(
   `# AGENTS.md — ${pkgName}
 
 This standalone RTS/4X game runs on the **Bloodfront** engine (vendored in \`vendor/bloodfront/\`).
-Do not edit \`vendor/bloodfront/\` to add game content—register all units, factions, maps, visuals, and orbital abilities in \`scenario.blood\`.
+Do not edit \`vendor/bloodfront/\` to add game content—register all units, factions, maps, visuals, and orbital abilities in \`scenario.blood\`, and the game's own commands in its \`rules()\`.
 
 ## Verification Commands
 - \`blood check && blood test .\`

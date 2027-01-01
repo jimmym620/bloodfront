@@ -35,7 +35,8 @@ export interface TurnCommand {
     | 'PlaceStructure'
     | 'QueueTrain'
     | 'StartResearch'
-    | 'SetStance';
+    | 'SetStance'
+    | 'Game';
   entityIds?: string[];
   x?: number;
   z?: number;
@@ -47,6 +48,8 @@ export interface TurnCommand {
   unitKind?: number | string;
   techId?: number | string;
   stance?: number | string;
+  code?: number;
+  arg?: string;
 }
 
 interface TurnCommit {

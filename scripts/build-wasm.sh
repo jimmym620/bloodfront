@@ -112,7 +112,7 @@ const assert = require("node:assert/strict");
     "bf_selected_count", "bf_write_selected_ids",
     "bf_order_move_units", "bf_order_focus_units", "bf_order_facing_units", "bf_order_stop_units", "bf_order_focus_units_for", "bf_order_facing_units_for",
     "bf_set_stance_units", "bf_call_support_for", "bf_place_structure_for", "bf_queue_train_for",
-    "bf_start_research_for",
+    "bf_start_research_for", "bf_game_command_for",
   ];
   const missing = wave3.filter((name) => typeof w[name] !== "function");
   if (target === "skirmish_demo") assert.deepEqual(missing, [], "missing Wave 3 exports");
@@ -123,6 +123,12 @@ const assert = require("node:assert/strict");
     assert.equal(w.bf_step_fast(a, 30), BigInt(ticks + 30), "bf_step_fast returns the new tick");
     assert.equal(w.bf_state_hash(a), w.bf_step(b, 30), "bf_step_fast must simulate like bf_step");
     tested.push("step_fast");
+  }
+
+  if (has("bf_game_command_for")) {
+    assert.equal(w.bf_game_command_for(a, 0, 0, 0, 1, 0n, 0, 0), 1, "a game command for no unit is filed once");
+    assert.equal(w.bf_game_command_for(a, 0, 0, 0, 1, 0n, NaN, 0), 0, "a game command needs a real point");
+    tested.push("game_command");
   }
 
   if (has("bf_set_fog_of_war", "bf_write_vision_overlay")) {

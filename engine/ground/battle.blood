@@ -291,6 +291,25 @@ priv struct Scar {
     hi: bfcore.Vec2
 }
 
+/// A game's own commands and rules, run inside the tick so they replay, save and stay in lockstep
+/// like the engine's. They may change anything in the battle, but must draw randomness only from
+/// `world.rng`, keep what they remember in `Battle.game`, and give orders with `Battle.apply`.
+/// Whatever steps a battle takes them as an argument; pass the same ones everywhere.
+@derive(Copy)
+pub struct GameRules {
+    /// Carries out one `bfsim.Command.Game`. Its unit is live or `EntityId.none()` and its point
+    /// is finite and on the map; the rest is as the sender gave it. Returns false to refuse it.
+    pub on_command: fn(mut Battle, bfsim.GameCommand) -> bool
+    /// Runs at the start of every tick, before that tick's commands.
+    pub on_tick: fn(mut Battle)
+}
+
+priv fn refuse_command(mut b: Battle, call: bfsim.GameCommand) -> bool { false }
+priv fn no_tick(mut b: Battle) {}
+
+/// For a game with no rules of its own: refuses every `bfsim.Command.Game`.
+pub fn GameRules.none() -> GameRules { GameRules { on_command: refuse_command, on_tick: no_tick } }
+
 /// A ground battle: caller-supplied definitions, the entity world, the terrain it is fought
 /// on and the orbital theater above it. `step` is the only thing that advances it.
 pub struct Battle {
@@ -310,6 +329,9 @@ pub struct Battle {
     /// When true, `step` appends observational `Event` records to `events` for VFX/audio hosts.
     pub record_events: bool
     pub events: Vec<Event>
+    /// Whatever the game's `GameRules` need to remember, in a layout of the game's choosing. Saved
+    /// and hashed. Empty in a new battle, and in one loaded from a save older than this field.
+    pub game: Vec<u64>
     /// Per slot: the unit is busy shooting until this tick.
     priv engaged_until: Vec<u64>
     flows: Vec<FlowField>
@@ -372,6 +394,7 @@ pub fn Battle.new(
         last_profile: TickProfile.zero()
         record_events: false
         events: []
+        game: []
         engaged_until: []
         flows: []
         flow_next: 0
@@ -664,35 +687,52 @@ priv fn Battle.anchor_here(mut b: Battle, i: u64) {
     b.world.leash_anchor[i] = b.world.ground_position(i)
 }
 
-priv fn Battle.apply_commands(mut b: Battle) {
+priv fn Battle.apply_commands(mut b: Battle, rules: GameRules) {
     let tick = b.world.tick
     while b.log.next_due(tick) is .Some(command) {
-        let ok = match command {
-            .CallSupport { faction, asset, slot, at } => {
-                at.x.is_finite() && at.y.is_finite() && b.theater.request(faction, asset, slot, b.terrain.clamp(at), tick).is_none()
-            },
-            .Move { unit, to } => b.order_group(unit, to, false, .None),
-            .AttackMove { unit, to } => b.order_group(unit, to, true, .None),
-            .MoveFacing { unit, to, yaw, attack } => b.order_group(unit, to, attack, .Some(yaw)),
-            .FocusTarget { .. } => b.world.apply(command),
-            // Told to hold here: this is the spot a defensive unit now keeps to.
-            .SetFacing { unit, .. } | .Stop { unit } | .SetStance { unit, .. } => {
-                let applied = b.world.apply(command)
-                if applied { b.anchor_here(unit.index.to_u64()) }
-                applied
-            },
-            .PlaceStructure { faction, def_id, at } => {
-                b.can_place_structure(faction, def_id, at)
-                    && b.rts.place_structure(faction, bfsim.StructureDefId { index: def_id }, b.terrain.clamp(at), false).is_some()
-            },
-            .QueueTrain { faction, structure, recipe } => b.rts.queue_train(faction, structure, recipe),
-            .StartResearch { faction, tech } => b.rts.start_research(faction, bfsim.TechId { index: tech }),
-            .SetRally { faction, structure, to } => {
-                to.x.is_finite() && to.y.is_finite() && b.rts.set_rally(faction, structure, b.terrain.clamp(to))
-            },
-        }
+        let ok = if command is .Game { call } { b.apply_game(call, rules) } else { b.apply(command) }
         if ok { b.stats.commands += 1 } else { b.stats.rejected += 1 }
     }
+}
+
+/// Carries `command` out now, without logging it. Only for `GameRules`, whose orders a replay
+/// gives again by itself; everyone else uses `Battle.command`. Returns false when refused, as
+/// `Command.Game` always is: call the game's own function instead.
+pub fn Battle.apply(mut b: Battle, command: bfsim.Command) -> bool {
+    match command {
+        .CallSupport { faction, asset, slot, at } => {
+            at.x.is_finite() && at.y.is_finite()
+                && b.theater.request(faction, asset, slot, b.terrain.clamp(at), b.world.tick).is_none()
+        },
+        .Move { unit, to } => b.order_group(unit, to, false, .None),
+        .AttackMove { unit, to } => b.order_group(unit, to, true, .None),
+        .MoveFacing { unit, to, yaw, attack } => b.order_group(unit, to, attack, .Some(yaw)),
+        .FocusTarget { .. } => b.world.apply(command),
+        // Told to hold here: this is the spot a defensive unit now keeps to.
+        .SetFacing { unit, .. } | .Stop { unit } | .SetStance { unit, .. } => {
+            let applied = b.world.apply(command)
+            if applied { b.anchor_here(unit.index.to_u64()) }
+            applied
+        },
+        .PlaceStructure { faction, def_id, at } => {
+            b.can_place_structure(faction, def_id, at)
+                && b.rts.place_structure(faction, bfsim.StructureDefId { index: def_id }, b.terrain.clamp(at), false).is_some()
+        },
+        .QueueTrain { faction, structure, recipe } => b.rts.queue_train(faction, structure, recipe),
+        .StartResearch { faction, tech } => b.rts.start_research(faction, bfsim.TechId { index: tech }),
+        .SetRally { faction, structure, to } => {
+            to.x.is_finite() && to.y.is_finite() && b.rts.set_rally(faction, structure, b.terrain.clamp(to))
+        },
+        .Game { .. } => false,
+    }
+}
+
+priv fn Battle.apply_game(mut b: Battle, call: bfsim.GameCommand, rules: GameRules) -> bool {
+    if !call.at.x.is_finite() || !call.at.y.is_finite() { return false }
+    if !call.unit.is_none() && b.world.index_of(call.unit).is_none() { return false }
+    let on_map = bfsim.GameCommand { at: b.terrain.clamp(call.at), ..call }
+    let on_command = rules.on_command
+    on_command(mut b, on_map)
 }
 
 /// Turns payloads the theater releases this tick into things falling on the battlefield.
@@ -1785,8 +1825,8 @@ priv fn step_territory(mut rts: bfsim.RtsState, registry: bfsim.Registry, world:
 /// Advances the battle by one fixed tick: due commands, RTS production/economy, vision,
 /// orbital releases, fire control, movement, spatial separation, then everything in flight.
 /// Units end every tick standing on the ground.
-pub fn Battle.step(mut b: Battle) {
-    if b.begin_step() { b.refresh_vision() }
+pub fn Battle.step(mut b: Battle, rules: GameRules = GameRules.none()) {
+    if b.begin_step(rules) { b.refresh_vision() }
     b.begin_fire()
     let lanes = std.mem.take(mut b.lanes)
     b.add_lanes(mut lanes)
@@ -1816,12 +1856,12 @@ pub fn Battle.step(mut b: Battle) {
 /// `step` with its read-only phases (fog of war, target acquisition, marches, separation, shots in flight) spread over
 /// the threads of `std.tasks.Tasks`. Leaves exactly the state `step` would, for any number of
 /// threads. Small battles and single-threaded hosts take the serial path.
-pub fn Battle.step_parallel(mut b: Battle) needs { std.tasks.Tasks } {
+pub fn Battle.step_parallel(mut b: Battle, rules: GameRules = GameRules.none()) needs { std.tasks.Tasks } {
     if b.world.live_count() < PARALLEL_THRESHOLD || std.tasks.Tasks.width() <= 1 {
-        b.step()
+        b.step(rules)
         return
     }
-    if b.begin_step() { b.vision.refresh_parallel(b.terrain, b.registry, b.world, b.rts) }
+    if b.begin_step(rules) { b.vision.refresh_parallel(b.terrain, b.registry, b.world, b.rts) }
     b.begin_fire()
     let lanes = std.mem.take(mut b.lanes)
     b.add_lanes(mut lanes)
@@ -1859,13 +1899,15 @@ priv fn Battle.trace_shots(b: Battle, mut flights: Vec<Flight>) needs { std.task
 }
 
 /// Everything before Fog of War. Returns whether fog is due for a refresh this tick.
-priv fn Battle.begin_step(mut b: Battle) -> bool {
+priv fn Battle.begin_step(mut b: Battle, rules: GameRules) -> bool {
     b.step_start_craters = b.stats.craters
     b.step_start_kills = b.stats.kills
     b.step_start_nav = b.terrain.nav_version
     b.step_flow_rebuilds = 0u32
     b.step_move_flows = 0u32
-    b.apply_commands()
+    let on_tick = rules.on_tick
+    on_tick(mut b)
+    b.apply_commands(rules)
     // Advance generic RTS production queues, research, capture points & resource harvesting.
     let supply = b.finishing_supply()
     let trained = b.rts.step_production()
@@ -1952,16 +1994,16 @@ priv fn Battle.end_step(mut b: Battle, lanes: Vec<Lane>) {
     }
 }
 
-pub fn Battle.run(mut b: Battle, ticks: u64) {
+pub fn Battle.run(mut b: Battle, ticks: u64, rules: GameRules = GameRules.none()) {
     for _ in 0..ticks {
-        b.step()
+        b.step(rules)
     }
 }
 
 /// `step_parallel` repeated `steps` times.
-pub fn Battle.step_n_parallel(mut b: Battle, steps: u64) needs { std.tasks.Tasks } {
+pub fn Battle.step_n_parallel(mut b: Battle, steps: u64, rules: GameRules = GameRules.none()) needs { std.tasks.Tasks } {
     for _ in 0..steps {
-        b.step_parallel()
+        b.step_parallel(rules)
     }
 }
 
@@ -2004,6 +2046,10 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
     }
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { h = bfcore.mix_u64(h, b.engaged_until[i]) }
+    }
+    if b.game.len() > 0 {
+        h = bfcore.mix_u64(h, b.game.len())
+        for word in b.game { h = bfcore.mix_u64(h, word) }
     }
     h
 }

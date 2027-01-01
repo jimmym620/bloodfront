@@ -422,7 +422,8 @@ async function boot(): Promise<void> {
 
   /** Queues `cmd` for the next lockstep turn, for `ids` (read before later clicks change them). */
   const queueLockstepCommand = async (cmd: NetCommand, ids: Promise<bigint[]>): Promise<void> => {
-    const entityIds = cmd.entityIds ?? (await ids).map((id) => id.toString());
+    const entityIds =
+      cmd.entityIds ?? (cmd.kind === 'Game' ? [] : (await ids).map((id) => id.toString()));
     const client = match?.client;
     // The relay gives orders only for the player's own faction, whatever side is being viewed.
     client?.queueCommand({ ...cmd, entityIds, faction: client.player });

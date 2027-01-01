@@ -142,7 +142,7 @@ pub struct Verdict {
 /// Builds the scenario twice from the same seed, plays the second copy from the first
 /// copy's encoded command log, and compares state hashes every `every` ticks while
 /// checking invariants. Any drift, undecodable replay or broken invariant fails it.
-pub fn verify(scenario: str, seed: u64, ticks: u64, every: u64, build: u64 -> bfground.Battle) -> Verdict
+pub fn verify(scenario: str, seed: u64, ticks: u64, every: u64, build: u64 -> bfground.Battle, rules: bfground.GameRules = bfground.GameRules.none()) -> Verdict
     requires every >= 1
 {
     let a = build(seed)
@@ -163,8 +163,8 @@ pub fn verify(scenario: str, seed: u64, ticks: u64, every: u64, build: u64 -> bf
     let done: u64 = 0
     while done < ticks && failures.len() == 0 {
         let chunk = std.num.min(every, ticks - done)
-        a.run(chunk)
-        b.run(chunk)
+        a.run(chunk, rules)
+        b.run(chunk, rules)
         done += chunk
         checkpoints += 1
         if a.state_hash() != b.state_hash() {

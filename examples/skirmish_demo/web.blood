@@ -246,6 +246,11 @@ pub fn bf_queue_train_for(handle: u64, faction: u32, structure: u32, recipe: u32
 @export("bf_start_research_for")
 pub fn bf_start_research_for(handle: u64, faction: u32, tech: u32) -> u32 { bfweb.start_research_for(handle, faction, tech) }
 
+@export("bf_game_command_for")
+pub fn bf_game_command_for(handle: u64, faction: u32, units: [u64], kind: u32, arg: u64, x: f32, z: f32) -> u32 {
+    bfweb.game_command_for(handle, faction, units, kind, arg, x, z)
+}
+
 @export("bf_order_move_units_for")
 pub fn bf_order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
     bfweb.order_move_units_for(handle, faction, units, x, z, attack, has_facing, yaw)
