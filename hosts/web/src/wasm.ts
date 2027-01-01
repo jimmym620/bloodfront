@@ -1,3 +1,5 @@
+import { EMPTY_TICK_PROFILE, TICK_PROFILE_U32S, type TickProfileCounters, decodeTickProfile } from './profiler';
+
 export interface BloodWasmExports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
@@ -31,6 +33,8 @@ export interface BloodWasmExports {
   bf_order_line_count: (handle: bigint) => number;
   bf_write_order_lines: (handle: bigint, ptr: number, len: number) => number;
   bf_write_los_overlay: (handle: bigint, ptr: number, len: number) => number;
+  // Optional per-tick work counters (`flow_rebuilds`, `flow_stale`, `craters`, `nav_bumps`, ...)
+  bf_write_tick_profile?: (handle: bigint, ptr: number, len: number) => number;
   // Wave 2 FoW, custom meshes, RTS commands & binary snapshots (optional for older WASMs)
   bf_write_vision_overlay?: (handle: bigint, ptr: number, len: number) => number;
   bf_set_fog_of_war?: (handle: bigint, enabled: number) => number;
@@ -800,6 +804,16 @@ export class WasmSim {
     this.unitResult.data = this.unitScratch.subarray(0, outFloats);
     this.unitResult.count = written;
     return this.unitResult;
+  }
+
+  public readTickProfile(): TickProfileCounters {
+    if (typeof this.exports.bf_write_tick_profile !== 'function') {
+      return { ...EMPTY_TICK_PROFILE };
+    }
+    const ptr = this.ensureScratch(this.scratchF32, TICK_PROFILE_U32S * 4);
+    const written = this.exports.bf_write_tick_profile(this.handle, ptr, TICK_PROFILE_U32S);
+    if (written < TICK_PROFILE_U32S) return { ...EMPTY_TICK_PROFILE };
+    return decodeTickProfile(new Uint32Array(this.exports.memory.buffer, ptr, TICK_PROFILE_U32S));
   }
 
   public readVfx(): { data: Float32Array; count: number } {

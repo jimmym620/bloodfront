@@ -59,6 +59,12 @@ import {
   VisualParticleSystem,
 } from './particles';
 import {
+  EMPTY_TICK_PROFILE,
+  RuntimeProfiler,
+  attributeLagCause,
+  decodeTickProfile,
+} from './profiler';
+import {
   PROP_INSTANCE_FLOATS,
   type PropField,
   SCATTER_BOULDERS,
@@ -1107,6 +1113,7 @@ function makeFakeSim(log: string[] = []): WasmSim {
     readLosOverlay: () => los,
     readVisionOverlay: () => los,
     readHudSnapshot: () => ({ tick, blips: [] }),
+    readTickProfile: () => ({ ...EMPTY_TICK_PROFILE }),
     readCustomMeshUris: () => ['a.glb'],
     audioSampleRate: () => 22050,
     audioSfxCount: () => 3,
@@ -2642,5 +2649,126 @@ describe('sub-tick unit interpolation', () => {
     expect([views.size, buffers.size, banks.size]).toEqual([1, 1, 14]);
     packMs.sort((a, b) => a - b);
     expect(packMs[100]!).toBeLessThan(5); // well under 1 ms on a desktop; slack for shared CI
+  });
+});
+
+describe('live lag-spike telemetry and RuntimeProfiler', () => {
+  test('decodes Blood tick-profile counters and defaults cleanly on short buffers', () => {
+    expect(decodeTickProfile(new Uint32Array([2, 8, 3, 1, 140, 12, 950, 1200]))).toEqual({
+      flowRebuilds: 2,
+      flowStale: 8,
+      craters: 3,
+      navBumps: 1,
+      shotsInFlight: 140,
+      kills: 12,
+      liveUnits: 950,
+      unitCapacity: 1200,
+    });
+    expect(decodeTickProfile(new Uint32Array(3))).toEqual(EMPTY_TICK_PROFILE);
+  });
+
+  test('attributes lag spikes to flow rebuilds, crater terrain sync, readback, combat, and GPU', () => {
+    expect(
+      attributeLagCause({
+        kind: 'sim',
+        totalMs: 24,
+        stepMs: 22,
+        readbackMs: 1,
+        terrainMs: 1,
+        renderMs: 1,
+        gpuMs: 3,
+        units: 1500,
+        flowRebuilds: 2,
+        flowStale: 10,
+        craters: 1,
+        navBumps: 1,
+        shots: 40,
+      }),
+    ).toBe('2 flow rebuilds (nav, 10 stale)');
+
+    expect(
+      attributeLagCause({
+        kind: 'sim',
+        totalMs: 20,
+        stepMs: 4,
+        readbackMs: 2,
+        terrainMs: 14,
+        renderMs: 1,
+        gpuMs: 3,
+        units: 1000,
+        flowRebuilds: 0,
+        flowStale: 0,
+        craters: 2,
+        navBumps: 0,
+        shots: 40,
+      }),
+    ).toBe('crater terrain (2)');
+
+    expect(
+      attributeLagCause({
+        kind: 'gpu',
+        totalMs: 28,
+        stepMs: 1,
+        readbackMs: 0.2,
+        terrainMs: 0,
+        renderMs: 2,
+        gpuMs: 28,
+        units: 4000,
+        flowRebuilds: 0,
+        flowStale: 0,
+        craters: 0,
+        navBumps: 0,
+        shots: 0,
+      }),
+    ).toBe('GPU frame (28.0ms)');
+  });
+
+  test('tracks delivered Sim Hz, P95/max, recent spikes, and JSON trace export', () => {
+    const prof = new RuntimeProfiler();
+    for (let i = 0; i < 30; i++) {
+      const isSpike = i === 25;
+      prof.recordSimPacket({
+        nowMs: i * 33.333,
+        tick: i + 1,
+        steps: 1,
+        stepMs: isSpike ? 22.5 : 1.5,
+        readbackMs: 0.2,
+        terrainMs: isSpike ? 0.8 : 0,
+        terrainApplyMs: 0,
+        units: 1200,
+        chunksUpdated: isSpike ? 2 : 0,
+        profile: {
+          ...EMPTY_TICK_PROFILE,
+          flowRebuilds: isSpike ? 2 : 0,
+          flowStale: isSpike ? 6 : 0,
+          craters: isSpike ? 1 : 0,
+          navBumps: isSpike ? 1 : 0,
+          liveUnits: 1200,
+        },
+      });
+    }
+    prof.recordRenderFrame({ nowMs: 966, tick: 30, packMs: 0.18, renderMs: 0.9, gpuMs: 2.8, units: 1200 });
+
+    const snap = prof.snapshot(1000, 30);
+    expect(snap.actualSimHz).toBeGreaterThan(28);
+    expect(snap.actualSimHz).toBeLessThan(33);
+    expect(snap.simMaxMs).toBeCloseTo(22.5, 2);
+    expect(snap.spikesLast5s).toBe(1);
+    expect(snap.recentSpikes[0]?.tick).toBe(26);
+    expect(snap.recentSpikes[0]?.cause).toBe('2 flow rebuilds (nav, 6 stale)');
+
+    const trace = JSON.parse(prof.exportTrace(1000, 30, { simThread: 'worker' })) as {
+      schema: string;
+      summary: { spikesLast5s: number; actualSimHz: number };
+      recentSpikes: Array<{ tick: number; cause: string }>;
+      timeline: unknown[];
+    };
+    expect(trace.schema).toBe('bloodfront.trace.v1');
+    expect(trace.summary.spikesLast5s).toBe(1);
+    expect(trace.recentSpikes.length).toBe(1);
+    expect(trace.timeline.length).toBe(30);
+
+    prof.reset();
+    expect(prof.snapshot(1000, 30).spikesLast5s).toBe(0);
   });
 });

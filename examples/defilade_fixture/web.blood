@@ -302,3 +302,6 @@ pub fn bf_galaxy_queue_build(handle: u64, faction: u32, planet: u32, kind_tag: u
 pub fn bf_galaxy_launch_invasion(handle: u64, faction: u32, fleet: u32, planet: u32) -> u32 {
     bfweb.galaxy_launch_invasion(handle, faction, fleet, planet)
 }
+
+@export("bf_write_tick_profile")
+pub fn bf_write_tick_profile(handle: u64, mut out: [u32]) -> u32 { bfweb.write_tick_profile(handle, mut out) }

@@ -7,6 +7,7 @@
 // Every message goes through one FIFO channel: a command posted before a tick is always applied
 // before that tick, and replies come back in the order the requests were made.
 
+import { type TickProfileCounters } from './profiler';
 import { type ChunkInfo, type HudSnapshot, WasmSim } from './wasm';
 
 /** One unit of work for the render loop's pipelined tick. `steps: 0` only refreshes the frame. */
@@ -41,6 +42,9 @@ export interface FramePacket {
   stateHash: bigint | null;
   steps: number;
   workerSimMs: number;
+  workerReadbackMs: number;
+  workerTerrainMs: number;
+  tickProfile: TickProfileCounters;
   units: Float32Array;
   unitCount: number;
   vfx: Float32Array;
@@ -212,6 +216,7 @@ export class SimHost {
     }
     const workerSimMs = performance.now() - startMs;
 
+    const readStartMs = performance.now();
     const terrainVersion = sim.terrainVersion();
     const terrainChanged = terrainVersion !== req.terrainVersionKnown;
     const obstacleCount = sim.obstacleCount();
@@ -219,6 +224,22 @@ export class SimHost {
     const vfx = sim.readVfx();
     const orders = req.wantOrders ? sim.readOrderLines() : { data: EMPTY_F32, count: 0 };
     const cues = sim.drainAudioCues();
+    const tickProfile = sim.readTickProfile();
+
+    const terrainStartMs = performance.now();
+    const chunks = terrainChanged ? this.takeDirtyChunks() : null;
+    const heights = terrainChanged ? sim.readHeights() : null;
+    const workerTerrainMs = terrainChanged ? performance.now() - terrainStartMs : 0;
+
+    const obstacles = obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null;
+    const losBytes = req.wantLos ? buffers.copyU8('losBytes', sim.readLosOverlay()) : null;
+    const visionBytes = req.wantVision ? buffers.copyU8('visionBytes', sim.readVisionOverlay()) : null;
+    const hudSnapshot = req.wantHud ? sim.readHudSnapshot() : null;
+    const copiedUnits = buffers.copyF32('units', units.data);
+    const copiedVfx = buffers.copyF32('vfx', vfx.data);
+    const copiedOrders = buffers.copyF32('orderLines', orders.data);
+    const copiedCues = buffers.copyF32('audioCues', cues.data);
+    const workerReadbackMs = Math.max(0, performance.now() - readStartMs - workerTerrainMs);
 
     // `WasmSim` returns views of reused scratch arenas: copy once into buffers we can give away.
     return {
@@ -226,22 +247,25 @@ export class SimHost {
       stateHash: stateHash ?? (req.wantHash ? sim.stateHash() : null),
       steps: req.steps,
       workerSimMs,
-      units: buffers.copyF32('units', units.data),
+      workerReadbackMs,
+      workerTerrainMs,
+      tickProfile,
+      units: copiedUnits,
       unitCount: units.count,
-      vfx: buffers.copyF32('vfx', vfx.data),
+      vfx: copiedVfx,
       vfxCount: vfx.count,
-      orderLines: buffers.copyF32('orderLines', orders.data),
+      orderLines: copiedOrders,
       orderLineCount: orders.count,
-      audioCues: buffers.copyF32('audioCues', cues.data),
+      audioCues: copiedCues,
       audioCueCount: cues.count,
       terrainVersion,
-      chunks: terrainChanged ? this.takeDirtyChunks() : null,
-      heights: terrainChanged ? sim.readHeights() : null,
+      chunks,
+      heights,
       obstacleCount,
-      obstacles: obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null,
-      losBytes: req.wantLos ? buffers.copyU8('losBytes', sim.readLosOverlay()) : null,
-      visionBytes: req.wantVision ? buffers.copyU8('visionBytes', sim.readVisionOverlay()) : null,
-      hudSnapshot: req.wantHud ? sim.readHudSnapshot() : null,
+      obstacles,
+      losBytes,
+      visionBytes,
+      hudSnapshot,
     };
   }
 
