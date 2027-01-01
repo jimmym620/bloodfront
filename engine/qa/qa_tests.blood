@@ -116,3 +116,15 @@ test "self-describing catalog filters by query and encodes to JSON" {
     let json = std.json.encode(full)
     assert json.contains("\"engine\":\"bloodfront\"") && json.contains("\"capture\"")
 }
+
+test "a large field is the same every time, and sound as its armies meet" (seed: u64) {
+    let base = tiny(seed)
+    let a = large_field(base, seed, 200, false)
+    let b = large_field(base, seed, 200, false)
+    assert a.world.live_count() == 200 && a.terrain.obstacles.len() > 0
+    assert a.alive(0) == 100 && a.alive(1) == 100
+    a.run(20)
+    b.run(20)
+    assert a.state_hash() == b.state_hash()
+    assert problems(a).len() == 0
+}

@@ -10,7 +10,7 @@ usage: bloodfront sim <target> [--ticks N] [--seed S] [--set k=v]... [--metrics 
        bloodfront capture <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] [--aov LIST] [--out DIR] [--golden DIR] [--tolerance N] [--set k=v]... [--json]
        bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
        bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
-       bloodfront bench <target> [--units N,N...] [--ticks N] [--seed S] [--fog] [--parallel] [--set k=v]...
+       bloodfront bench <target> [--units N,N...] [--ticks N] [--seed S] [--field] [--fog] [--parallel] [--set k=v]...
        bloodfront serve-native <target>
        bloodfront catalog [query]
 
@@ -20,6 +20,8 @@ capture  renders deterministic headless AOV PNGs (albedo,id,depth,los) + framing
 pick     exact pixel pick at X,Y returning entity ID, archetype, world coords, cover, exposure
 inspect  dumps one entity's full state, armor, weapon, order, cover, and hostile exposure
 bench    times large battles on the target's terrain and unit types; one JSON object per line.
+         --field fights on a large generated field instead, with the units spread out, after
+         60 untimed ticks that bring the armies into contact
          --parallel times each again on all cores and fails if the state hash ever differs
 serve-native  plays the target on all cores for a desktop host, over length-prefixed binary
          messages on stdin and stdout (see tools/cli/native_server.blood)
@@ -54,6 +56,8 @@ pub struct Options {
     pub fog: bool
     /// `bench` also times `step_parallel` and compares it with the serial run.
     pub parallel: bool
+    /// `bench` fights on a large generated field instead of the scenario's own.
+    pub field: bool
     pub params: Vec<bfqa.ParamOverride>
 }
 
@@ -141,19 +145,21 @@ priv fn bench_parallel(target: str, mut serial: bfground.Battle, mut twin: bfgro
     }
 }
 
+/// The battle `bench` times: packed onto the scenario's own field, or spread over a large
+/// generated one that has been played into contact.
+priv fn bench_setup(base: bfground.Battle, o: Options, units: u64) -> bfground.Battle {
+    if !o.field { return bench_battle(base, o.seed, units, o.fog) }
+    let b = bfqa.large_field(base, o.seed, units, o.fog)
+    b.run(bfqa.FIELD_WARMUP_TICKS)
+    b
+}
+
 /// Refills `b` for a benchmark: the scenario's own units, orders, orbit and economy go, and
 /// `units` of its mobile unit types stand in one block per faction, ordered to attack-move
 /// through the next faction's block.
 priv fn bench_battle(b: bfground.Battle, seed: u64, units: u64, fog: bool) -> bfground.Battle {
-    let config = b.config
-    config.fog_of_war = config.fog_of_war || fog
-    let empty_orbit = b.theater.clone()
-    empty_orbit.assets.clear()
-    let out = bfground.Battle.new(b.registry.clone(), b.terrain.clone(), move empty_orbit, seed, b.world.dt, config)
-    let kinds: Vec<u32> = []
-    for i in 0..out.registry.archetypes.len() {
-        if out.registry.archetypes[i].speed > 0.0 { kinds.push(i.to_u32()) }
-    }
+    let out = bfqa.bare_battle(b, b.terrain.clone(), seed, fog)
+    let kinds = bfqa.mobile_kinds(out.registry)
     let sides = out.registry.factions.len()
     if kinds.len() == 0 || sides == 0 { return out }
     let origin = out.terrain.origin
@@ -249,6 +255,7 @@ pub fn parse(args: Vec<str>) -> Options fails { BadArgs } {
         units: [500, 1000]
         fog: false
         parallel: false
+        field: false
         params: []
     }
     loop (i: u64 = 1) {
@@ -330,6 +337,9 @@ pub fn parse(args: Vec<str>) -> Options fails { BadArgs } {
             continue(i + 2)
         } else if flag == "--fog" && action == Action.Bench {
             o.fog = true
+            continue(i + 1)
+        } else if flag == "--field" && action == Action.Bench {
+            o.field = true
             continue(i + 1)
         } else if flag == "--parallel" && action == Action.Bench {
             o.parallel = true
@@ -429,10 +439,11 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
             let text = ""
             let clean = true
             for units in o.units {
-                let b = bench_battle(base, o.seed, units, o.fog)
-                if b.world.live_count() != units { return ("bloodfront: bench needs a faction and a unit type that can move", false) }
+                let b = bench_setup(base, o, units)
+                // A large field has already lost units to its warm-up.
+                if b.world.live_count() == 0 || !o.field && b.world.live_count() != units { return ("bloodfront: bench needs a faction and a unit type that can move", false) }
                 if o.parallel {
-                    let twin = bench_battle(base, o.seed, units, o.fog)
+                    let twin = bench_setup(base, o, units)
                     let report = bench_parallel(scenario, mut b, mut twin, units, o.ticks)
                     clean = clean && report.hash_match
                     text.push(std.json.encode(report))
@@ -623,7 +634,7 @@ pub fn run_hosted(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle, 
 
 test "bench takes a list of battle sizes and refuses nonsense" {
     let plain = parse(["bench"])?
-    assert plain.action == Action.Bench && plain.ticks == 100 && plain.units == [500, 1000] && !plain.fog && !plain.parallel && plain.json
+    assert plain.action == Action.Bench && plain.ticks == 100 && plain.units == [500, 1000] && !plain.fog && !plain.parallel && !plain.field && plain.json
     let set = parse(["bench", "--units", "20, 40", "--ticks", "5", "--fog", "--parallel"])?
     assert set.units == [20, 40] && set.ticks == 5 && set.fog && set.parallel
     assert (try parse(["bench", "--units", "0"])).is_err() && (try parse(["bench", "--units", "5,x"])).is_err()
