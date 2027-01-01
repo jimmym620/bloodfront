@@ -2,6 +2,8 @@
 // can be saved as JSON and compared with one from another machine. This module has no DOM or
 // renderer access; `main.ts` supplies a `BenchmarkHost` and feeds it one sample per drawn frame.
 
+import { GRAPHICS_QUALITY_LABELS, type GraphicsQuality, isGraphicsQuality } from './quality';
+
 export const BENCHMARK_SEED = 42n;
 const REPORT_KIND = 'bloodfront-benchmark';
 const REPORT_VERSION = 1;
@@ -74,6 +76,8 @@ export interface BenchmarkSystemInfo {
   height: number;
   dpr: number;
   desktop: boolean;
+  /** Graphics preset; missing in reports saved before presets existed. */
+  gfxQuality?: GraphicsQuality;
 }
 
 export interface BenchmarkReport {
@@ -109,6 +113,7 @@ export interface BenchmarkComparison {
   stages: BenchmarkStageComparison[];
   /** False when the two runs drew a different number of pixels, which skews the FPS columns. */
   sameResolution: boolean;
+  sameGraphics: boolean;
 }
 
 export interface BenchmarkProgress {
@@ -203,6 +208,7 @@ export function compareBenchmarkReports(
     score: compareValues(current.score, baseline.score, false),
     sameResolution:
       current.system.width === baseline.system.width && current.system.height === baseline.system.height,
+    sameGraphics: current.system.gfxQuality === baseline.system.gfxQuality,
     stages: current.stages.flatMap((stage) => {
       const other = baseline.stages.find((s) => s.targetUnits === stage.targetUnits);
       if (!other) return [];
@@ -239,6 +245,10 @@ export function formatResolution(system: Pick<BenchmarkSystemInfo, 'width' | 'he
   return `${system.width}×${system.height} @ ${round(system.dpr, 2)}x`;
 }
 
+export function formatGraphics(system: Pick<BenchmarkSystemInfo, 'gfxQuality'>): string {
+  return system.gfxQuality ? GRAPHICS_QUALITY_LABELS[system.gfxQuality] : 'n/a';
+}
+
 export function benchmarkFilename(system: Pick<BenchmarkSystemInfo, 'os' | 'simMode'>): string {
   const safe = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'unknown';
   return `bloodfront_bench_${safe(system.os)}_${safe(system.simMode)}.json`;
@@ -266,6 +276,7 @@ export function formatBenchmarkMarkdown(report: BenchmarkReport, baseline?: Benc
     ['Sim', formatSimMode],
     ['CPU threads', (s) => String(s.cpuThreads)],
     ['Resolution', formatResolution],
+    ['Graphics', formatGraphics],
     ['Host', (s) => (s.desktop ? 'Desktop app' : 'Browser')],
   ];
   for (const [name, get] of describe) {
@@ -299,6 +310,9 @@ export function formatBenchmarkMarkdown(report: BenchmarkReport, baseline?: Benc
   if (cmp) lines.push('', 'Positive deltas mean this PC is faster than the baseline.');
   if (cmp && !cmp.sameResolution) {
     lines.push('', '**Note:** the two runs used different resolutions, so FPS is not directly comparable.');
+  }
+  if (cmp && !cmp.sameGraphics) {
+    lines.push('', '**Note:** the two runs did not use the same graphics preset, so FPS is not directly comparable.');
   }
   const hashes = report.stages.map((s) => `${s.finalHash} (tick ${s.finalTick})`).join(', ');
   lines.push('', `Seed ${report.seed} · ${report.createdAt} · state hashes: ${hashes}`);
@@ -336,6 +350,7 @@ export function parseBenchmarkReportJson(text: string): BenchmarkReport | null {
   const report = value as BenchmarkReport;
   if (report.kind !== REPORT_KIND || report.version !== REPORT_VERSION) return null;
   if (!hasFields(report.system, SYSTEM_TEXT, SYSTEM_NUMBERS) || typeof report.system.desktop !== 'boolean') return null;
+  if (report.system.gfxQuality !== undefined && !isGraphicsQuality(report.system.gfxQuality)) return null;
   const { stages } = report;
   if (!Array.isArray(stages) || stages.length !== BENCHMARK_STAGES.length) return null;
   const valid = stages.every(

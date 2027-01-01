@@ -13,12 +13,14 @@ import {
   type BenchmarkSystemInfo,
   compareBenchmarkReports,
   formatDelta,
+  formatGraphics,
   formatMachine,
   formatResolution,
   formatSimMode,
 } from './benchmark';
 import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
+import { GRAPHICS_QUALITIES, GRAPHICS_QUALITY_LABELS, type GraphicsQuality } from './quality';
 import { type FrameRenderStats } from './renderer';
 import { type SimThreadMode } from './sim_client';
 import {
@@ -50,6 +52,7 @@ export interface HudCallbacks {
   onMinimapOrder: (worldX: number, worldZ: number) => void;
   onSpawnStressUnits?: (countPerSide: number) => void;
   onRunBenchmark?: () => void;
+  onSetGraphicsQuality?: (quality: GraphicsQuality) => void;
 }
 
 export interface ProfilerSnapshot {
@@ -271,6 +274,7 @@ export class TacticalHud {
   private readonly rtsPanelEl: HTMLElement;
   private readonly profilerPanelEl: HTMLElement;
   private readonly profilerBodyEl: HTMLElement;
+  private readonly gfxButtons = new Map<GraphicsQuality, HTMLButtonElement>();
   private readonly selectionCardEl: HTMLElement;
   private readonly abilityBarEl: HTMLElement;
   private readonly orbitalStatusEl: HTMLElement;
@@ -330,7 +334,7 @@ export class TacticalHud {
     benchBtn.className = 'ctrl-btn ctrl-btn-primary prof-stress-btn';
     benchBtn.textContent = 'RUN BENCHMARK';
     benchBtn.addEventListener('click', () => this.callbacks.onRunBenchmark?.());
-    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, stressRow, benchBtn);
+    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, this.buildGraphicsRow(), stressRow, benchBtn);
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -342,6 +346,38 @@ export class TacticalHud {
     this.btnKeysCloseEl = document.getElementById('btn-keys-close') as HTMLButtonElement | null;
 
     this.bindMinimapEvents();
+  }
+
+  private buildGraphicsRow(): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'prof-gfx-row';
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', 'Graphics quality');
+    const label = document.createElement('span');
+    label.textContent = 'GFX:';
+    row.append(label);
+    for (const quality of GRAPHICS_QUALITIES) {
+      const btn = document.createElement('button');
+      btn.id = `btn-gfx-${quality}`;
+      btn.type = 'button';
+      btn.className = 'ctrl-btn prof-stress-btn';
+      btn.textContent = GRAPHICS_QUALITY_LABELS[quality];
+      btn.addEventListener('click', () => {
+        btn.blur(); // keep SPACE (pause) from pressing it again
+        this.callbacks.onSetGraphicsQuality?.(quality);
+      });
+      this.gfxButtons.set(quality, btn);
+      row.append(btn);
+    }
+    return row;
+  }
+
+  /** Marks the graphics preset in use. */
+  public setGraphicsQuality(quality: GraphicsQuality): void {
+    for (const [value, btn] of this.gfxButtons) {
+      btn.classList.toggle('active', value === quality);
+      btn.setAttribute('aria-pressed', String(value === quality));
+    }
   }
 
   public bindKeybindEditor(inputMap: InputActionMap): void {
@@ -1324,6 +1360,7 @@ export class BenchmarkModal {
       ['GPU', system.gpu],
       ['SIM MODE', formatSimMode(system)],
       ['RESOLUTION', formatResolution(system)],
+      ['GRAPHICS', formatGraphics(system)],
     ];
     this.systemEl.replaceChildren(
       ...entries.map(([name, value]) => {

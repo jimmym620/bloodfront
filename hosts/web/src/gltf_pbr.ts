@@ -19,6 +19,16 @@ export interface PbrMaterialData {
   emissiveMimeType?: string;
 }
 
+/** The run of `PbrMeshAsset.indices` drawn with one material. */
+export interface PbrSubmesh {
+  firstIndex: number;
+  /** 0 when decimation left nothing of this material. */
+  indexCount: number;
+  material: PbrMaterialData;
+  /** Index in the glTF `materials` array, or -1 for geometry without a material. */
+  materialIndex: number;
+}
+
 export interface GltfAnimationTrack {
   nodeIndex: number;
   path: 'translation' | 'rotation' | 'scale';
@@ -80,7 +90,10 @@ export interface PbrMeshAsset {
   /** Interleaved 9 floats per vertex: [px, py, pz, nx, ny, nz, u, v, partId] */
   vertices: Float32Array;
   indices: Uint32Array;
+  /** The first submesh's material. */
   material: PbrMaterialData;
+  /** One per material, covering `indices` in order. Absent on procedurally built assets. */
+  submeshes?: PbrSubmesh[];
   animations: GltfAnimationClip[];
   hasUvs: boolean;
   skins: GltfSkinData[];
@@ -328,6 +341,41 @@ function extractTextureBytes(
   };
 }
 
+/** Extracts material factors and embedded albedo, normal, metallic-roughness and emissive textures. */
+function readMaterial(
+  def: GltfMaterial | undefined,
+  readTexture: (texIndex: number | undefined) => { bytes: Uint8Array; mimeType: string } | null,
+): PbrMaterialData {
+  const pbr = def?.pbrMetallicRoughness;
+  const material: PbrMaterialData = {
+    baseColorFactor: pbr?.baseColorFactor ?? [1, 1, 1, 1],
+    metallicFactor: pbr?.metallicFactor ?? 0.35,
+    roughnessFactor: pbr?.roughnessFactor ?? 0.55,
+    emissiveFactor: def?.emissiveFactor ?? [0, 0, 0],
+  };
+  const albedoTex = readTexture(pbr?.baseColorTexture?.index);
+  if (albedoTex) {
+    material.albedoImageBytes = albedoTex.bytes;
+    material.albedoMimeType = albedoTex.mimeType;
+  }
+  const normalTex = readTexture(def?.normalTexture?.index);
+  if (normalTex) {
+    material.normalImageBytes = normalTex.bytes;
+    material.normalMimeType = normalTex.mimeType;
+  }
+  const mrTex = readTexture(pbr?.metallicRoughnessTexture?.index);
+  if (mrTex) {
+    material.metallicRoughnessImageBytes = mrTex.bytes;
+    material.metallicRoughnessMimeType = mrTex.mimeType;
+  }
+  const emissiveTex = readTexture(def?.emissiveTexture?.index);
+  if (emissiveTex) {
+    material.emissiveImageBytes = emissiveTex.bytes;
+    material.emissiveMimeType = emissiveTex.mimeType;
+  }
+  return material;
+}
+
 /**
  * Parses a full glTF 2.0 `.glb` binary asset including node hierarchy transforms,
  * UV coordinates, PBR material properties & textures (albedo, normal, metallic-roughness, emissive),
@@ -445,7 +493,8 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
 
   const rawVerts: number[] = [];
   const rawBindVerts: number[] = [];
-  const rawIndices: number[] = [];
+  /** Triangle indices per glTF material index, -1 for primitives without one. */
+  const indicesByMaterial = new Map<number, number[]>();
   const rawVertexNodes: number[] = [];
   const rawJoints: number[] = [];
   const rawWeights: number[] = [];
@@ -455,15 +504,15 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
   let minY = Number.POSITIVE_INFINITY, maxY = Number.NEGATIVE_INFINITY;
   let minZ = Number.POSITIVE_INFINITY, maxZ = Number.NEGATIVE_INFINITY;
   let hasUvs = false;
-  let primaryMatIdx: number | undefined;
 
   for (const inst of meshInstances) {
     const mesh = doc.meshes[inst.meshIdx];
     const m = inst.world;
+    // Primitives that share their vertex data (one per material, say) also share the parsed vertices.
+    const parsedVertices = new Map<string, number>();
     for (const prim of mesh?.primitives ?? []) {
       if (prim.attributes.POSITION === undefined) continue;
       if (prim.mode !== undefined && prim.mode !== 4) continue;
-      if (primaryMatIdx === undefined && prim.material !== undefined) primaryMatIdx = prim.material;
 
       const pos = readFloats(doc, binView, prim.attributes.POSITION, 3);
       const norm = prim.attributes.NORMAL !== undefined ? readFloats(doc, binView, prim.attributes.NORMAL, 3) : null;
@@ -474,9 +523,13 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
       if (joints && weights) hasSkinning = true;
 
       const vCount = pos.length / 3;
-      const baseVertex = rawVerts.length / 9;
+      const { POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0 } = prim.attributes;
+      const vertexKey = [POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0].join();
+      const sharedBase = parsedVertices.get(vertexKey);
+      const baseVertex = sharedBase ?? rawVerts.length / 9;
+      parsedVertices.set(vertexKey, baseVertex);
 
-      for (let i = 0; i < vCount; i++) {
+      for (let i = 0; sharedBase === undefined && i < vCount; i++) {
         const lx = pos[i * 3]!, ly = pos[i * 3 + 1]!, lz = pos[i * 3 + 2]!;
         const px = m[0]! * lx + m[4]! * ly + m[8]! * lz + m[12]!;
         const py = m[1]! * lx + m[5]! * ly + m[9]! * lz + m[13]!;
@@ -514,6 +567,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
         }
       }
 
+      const materialIndex = prim.material ?? -1;
+      const rawIndices = indicesByMaterial.get(materialIndex) ?? [];
+      indicesByMaterial.set(materialIndex, rawIndices);
       if (prim.indices !== undefined) {
         const idx = readIndices(doc, binView, prim.indices);
         for (let i = 0; i < idx.length; i++) rawIndices.push(baseVertex + idx[i]!);
@@ -542,35 +598,30 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     vertices[i + 8] = rawVerts[i + 8]!;
   }
 
-  // Extract PBR material & embedded albedo, normal, metallic-roughness, and emissive textures.
-  const matDef = primaryMatIdx !== undefined ? doc.materials?.[primaryMatIdx] : doc.materials?.[0];
-  const pbr = matDef?.pbrMetallicRoughness;
-  const material: PbrMaterialData = {
-    baseColorFactor: pbr?.baseColorFactor ?? [1, 1, 1, 1],
-    metallicFactor: pbr?.metallicFactor ?? 0.35,
-    roughnessFactor: pbr?.roughnessFactor ?? 0.55,
-    emissiveFactor: matDef?.emissiveFactor ?? [0, 0, 0],
+  // One submesh per material, in order of first use; geometry without a material comes last.
+  const texCache = new Map<number, ReturnType<typeof extractTextureBytes>>();
+  const readTexture = (texIndex: number | undefined): ReturnType<typeof extractTextureBytes> => {
+    if (texIndex === undefined) return null;
+    let tex = texCache.get(texIndex);
+    if (tex === undefined) {
+      tex = extractTextureBytes(doc!, buffer, binOffset, texIndex);
+      texCache.set(texIndex, tex);
+    }
+    return tex;
   };
+  // A file whose primitives name no material at all uses its first one.
+  const noneAssigned = indicesByMaterial.size <= 1 && !Array.from(indicesByMaterial.keys()).some((i) => i >= 0);
+  const materialAt = (index: number): PbrMaterialData =>
+    readMaterial(doc!.materials?.[index < 0 && noneAssigned ? 0 : index], readTexture);
 
-  const albedoTex = extractTextureBytes(doc, buffer, binOffset, pbr?.baseColorTexture?.index);
-  if (albedoTex) {
-    material.albedoImageBytes = albedoTex.bytes;
-    material.albedoMimeType = albedoTex.mimeType;
-  }
-  const normalTex = extractTextureBytes(doc, buffer, binOffset, matDef?.normalTexture?.index);
-  if (normalTex) {
-    material.normalImageBytes = normalTex.bytes;
-    material.normalMimeType = normalTex.mimeType;
-  }
-  const mrTex = extractTextureBytes(doc, buffer, binOffset, pbr?.metallicRoughnessTexture?.index);
-  if (mrTex) {
-    material.metallicRoughnessImageBytes = mrTex.bytes;
-    material.metallicRoughnessMimeType = mrTex.mimeType;
-  }
-  const emissiveTex = extractTextureBytes(doc, buffer, binOffset, matDef?.emissiveTexture?.index);
-  if (emissiveTex) {
-    material.emissiveImageBytes = emissiveTex.bytes;
-    material.emissiveMimeType = emissiveTex.mimeType;
+  const groups = Array.from(indicesByMaterial).sort(([a], [b]) => Number(a < 0) - Number(b < 0));
+  const indices = new Uint32Array(groups.reduce((sum, [, list]) => sum + list.length, 0));
+  const submeshes: PbrSubmesh[] = [];
+  let firstIndex = 0;
+  for (const [materialIndex, list] of groups) {
+    indices.set(list, firstIndex);
+    submeshes.push({ firstIndex, indexCount: list.length, material: materialAt(materialIndex), materialIndex });
+    firstIndex += list.length;
   }
 
   // Parse skeletal skins (joints + inverseBindMatrices).
@@ -615,8 +666,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
 
   return {
     vertices,
-    indices: new Uint32Array(rawIndices),
-    material,
+    indices,
+    material: submeshes[0]?.material ?? materialAt(-1),
+    submeshes,
     animations,
     hasUvs,
     skins,

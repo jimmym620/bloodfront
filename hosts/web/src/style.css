@@ -648,6 +648,13 @@ kbd {
   justify-content: center;
 }
 
+.prof-gfx-row {
+  display: grid;
+  grid-template-columns: auto repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 5px;
+}
+
 .prof-desync {
   color: var(--accent-danger) !important;
 }
@@ -1589,7 +1596,7 @@ kbd {
 
 .drawer-clip-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
 }
 

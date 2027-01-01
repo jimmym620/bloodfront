@@ -1,7 +1,9 @@
 import particlesCode from '../../../engine/render/shaders/particles_compute.wgsl?raw';
 import postfxCode from '../../../engine/render/shaders/postfx.wgsl?raw';
 import shaderCode from '../../../engine/render/shaders/tactical.wgsl?raw';
+import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices } from './clips';
 import {
+  type PbrMaterialData,
   type PbrMeshAsset,
   type SkinningScratch,
   computeNodeWorldMatrices,
@@ -28,6 +30,12 @@ import {
   VFX_SKY_BEAM,
 } from './particles';
 import {
+  DEFAULT_GRAPHICS_QUALITY,
+  GRAPHICS_QUALITY_PROFILES,
+  type GraphicsQuality,
+  type GraphicsQualityProfile,
+} from './quality';
+import {
   type ChunkInfo,
   OBSTACLE_STRIDE_FLOATS,
   OVERLAY_LINE_FLOATS,
@@ -36,6 +44,8 @@ import {
   VFX_STRIDE_FLOATS,
   type WasmSim,
 } from './wasm';
+
+export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
 
 export type GridMode = 0 | 1 | 2;
 
@@ -94,6 +104,21 @@ interface GpuLodMesh {
   indexBuffer: GPUBuffer;
   indexCount: number;
   isSkinned?: boolean;
+  /** Set when this mesh has to be drawn once per material. */
+  submeshes?: SubmeshDraw[];
+}
+
+interface SubmeshDraw {
+  firstIndex: number;
+  indexCount: number;
+  bindGroup: GPUBindGroup;
+}
+
+/** One material of a multi-material unit. `textures` are the ones it owns, possibly shared with its siblings. */
+interface UnitMaterial {
+  materialIndex: number;
+  bindGroup: GPUBindGroup;
+  textures: GPUTexture[];
 }
 
 /** Coarser versions of a PBR asset, authored in the same model space as the asset itself. */
@@ -108,6 +133,9 @@ interface PbrExtraTextures {
   emissiveTexture?: GPUTexture | null;
 }
 
+/** Textures already uploaded for the asset being registered; its materials often share images. */
+type TextureCache = Map<Uint8Array, Map<GPUTextureFormat, Promise<GPUTexture>>>;
+
 interface UnitMeshEntry {
   lods: [GpuLodMesh, GpuLodMesh, GpuLodMesh];
   /** True when LOD2 follows the unit's real shape rather than being the generic impostor prism. */
@@ -116,9 +144,15 @@ interface UnitMeshEntry {
   normalTexture: GPUTexture | null;
   mrTexture: GPUTexture | null;
   emissiveTexture: GPUTexture | null;
+  /** The only material, or the first of `materials`. */
   bindGroup: GPUBindGroup;
+  /** Every material of a multi-material unit; empty for the rest. */
+  materials: UnitMaterial[];
   pbrAsset?: PbrMeshAsset;
-  animClipIndex: number;
+  /** Clip index for idle, walk, fire and die. */
+  clipSlots: readonly number[];
+  /** Clip every unit plays regardless of what it is doing, or null to choose per unit. */
+  overrideClip: number | null;
   animSpeed: number;
   skinScratch?: SkinningScratch;
   animVertices?: Float32Array;
@@ -152,23 +186,21 @@ interface UnitBucketDraw {
 const UNIFORM_BUFFER_FLOATS = 220;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
 const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
-const SHADOW_TILE_SIZE = 1024;
-const SHADOW_ATLAS_WIDTH = SHADOW_TILE_SIZE * 2;
-const SHADOW_ATLAS_HEIGHT = SHADOW_TILE_SIZE;
+const BLOOM_INTENSITY = 0.58;
 const SHADOW_NEAR_RADIUS = 38;
 const SHADOW_FAR_RADIUS = 145;
 const OVERLAY_VERTEX_FLOATS = 7;
 const SKINNED_UNIT_VERTEX_FLOATS = 17;
 const MAX_SKIN_JOINTS = 64;
-const SKIN_JOINT_BUFFER_BYTES = MAX_SKIN_JOINTS * 16 * 4;
+const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
+/** One palette per clip and phase bucket: 16 banks of 64 joints, 64 KB. */
+const SKIN_JOINT_BUFFER_BYTES = POSE_BANKS * POSE_BANK_FLOATS * 4;
 const MAX_POINT_LIGHTS = 16;
 const GPU_PARTICLE_BYTES = GPU_PARTICLE_FLOATS * 4;
 const PARTICLE_WORKGROUP_SIZE = 64; // matches `particles_cs`
 const PARTICLE_PARAMS_BYTES = 16;
 const MAX_MESH_SLOTS = 64;
 const MAX_BUCKETS = MAX_MESH_SLOTS * 3;
-const LOD0_MAX_DIST_SQ = 75 * 75;
-const LOD1_MAX_DIST_SQ = 165 * 165;
 const SUN_DIR: [number, number, number] = [0.56, 0.72, 0.41];
 
 function buildChunkIndices(widthSamples: number, depthSamples: number): Uint32Array {
@@ -267,6 +299,7 @@ function writeTexelSnappedLightViewProj(
   centerZ: number,
   radius: number,
   sunDir: [number, number, number],
+  shadowTileSize: number,
 ): void {
   const sLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
   const sx = sunDir[0] / sLen;
@@ -283,7 +316,7 @@ function writeTexelSnappedLightViewProj(
   const yz = zx * xy - zy * xx;
 
   // Project target into light space and snap to shadow-map cascade tile texel grid
-  const texelWorld = (radius * 2) / SHADOW_TILE_SIZE;
+  const texelWorld = (radius * 2) / shadowTileSize;
   const lx = Math.round((xx * centerX + xy * centerY + xz * centerZ) / texelWorld) * texelWorld;
   const ly = Math.round((yx * centerX + yy * centerY + yz * centerZ) / texelWorld) * texelWorld;
   const lz = zx * centerX + zy * centerY + zz * centerZ;
@@ -430,13 +463,15 @@ function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
 }
 
 /**
- * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning.
+ * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning,
+ * writing from float `outBase` on.
  * Returns the number of populated joints (`<= MAX_SKIN_JOINTS`).
  */
 function computeGpuJointMatrices(
   asset: PbrMeshAsset,
   worlds: Float32Array,
   outJointMats: Float32Array,
+  outBase = 0,
 ): number {
   const skin = asset.skins[0];
   if (!skin || skin.joints.length === 0) return 0;
@@ -459,7 +494,7 @@ function computeGpuJointMatrices(
     const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
     const aOff = clampedNode * 16;
     const bOff = j * 16;
-    const oOff = j * 16;
+    const oOff = outBase + j * 16;
 
     const a0 = worlds[aOff]!, a1 = worlds[aOff + 1]!, a2 = worlds[aOff + 2]!, a3 = worlds[aOff + 3]!;
     const a4 = worlds[aOff + 4]!, a5 = worlds[aOff + 5]!, a6 = worlds[aOff + 6]!, a7 = worlds[aOff + 7]!;
@@ -490,6 +525,80 @@ function computeGpuJointMatrices(
   return jointCount;
 }
 
+/**
+ * Fills all 16 pose banks (`clip * 4 + phase`, see `anim_bank_offset` in `tactical.wgsl`) for one
+ * skinned mesh. Phase buckets start a quarter of the clip apart. A pinned `overrideClip` puts the same
+ * pose in every bank, so a previewed clip plays in step with its skeleton gizmo.
+ */
+export function evaluatePoseBanks(
+  asset: PbrMeshAsset,
+  scratch: SkinningScratch,
+  timeSec: number,
+  clipSlots: readonly number[],
+  overrideClip: number | null,
+  out: Float32Array,
+): void {
+  for (let bank = 0; bank < POSE_BANKS; bank++) {
+    const phase = bank % ANIM_PHASES;
+    const clipIdx = clipSlots[Math.floor(bank / ANIM_PHASES)]!;
+    // Slots can share a clip: copy a bank that is already done instead of evaluating it again.
+    const twin = overrideClip !== null ? 0 : clipSlots.indexOf(clipIdx) * ANIM_PHASES + phase;
+    if (twin < bank) {
+      out.copyWithin(bank * POSE_BANK_FLOATS, twin * POSE_BANK_FLOATS, (twin + 1) * POSE_BANK_FLOATS);
+      continue;
+    }
+    const clip = asset.animations[overrideClip ?? clipIdx];
+    if (clip) sampleAnimationClip(clip, timeSec + (phase / ANIM_PHASES) * clip.duration, scratch.trsPose);
+    const worlds = computeNodeWorldMatrices(asset, scratch.trsPose, scratch.worldMatrices);
+    computeGpuJointMatrices(asset, worlds, out, bank * POSE_BANK_FLOATS);
+  }
+}
+
+type Texel = [number, number, number, number];
+
+function unorm8(value: number): number {
+  return Math.round(Math.min(1, Math.max(0, value)) * 255);
+}
+
+/** glTF factors are linear, but albedo and emissive textures are stored as sRGB. */
+function srgb8(linear: number): number {
+  return unorm8(linear <= 0.0031308 ? linear * 12.92 : 1.055 * linear ** (1 / 2.4) - 0.055);
+}
+
+/**
+ * 1x1 stand-ins for the textures a material lacks, so that flat-coloured materials need no shader
+ * support. `unit_fs` scales its own 0.44 roughness and 0.42 metallic by the MR map relative to the
+ * default texel (140, 40); the MR texel undoes that so that the authored values come out. Roughness
+ * tops out at 0.8 that way.
+ */
+export function bakeMaterialTexels(mat: PbrMaterialData): { albedo: Texel; mr: Texel; emissive: Texel | null } {
+  const [r, g, b] = mat.baseColorFactor;
+  const [er, eg, eb] = mat.emissiveFactor;
+  return {
+    albedo: [srgb8(r), srgb8(g), srgb8(b), 255],
+    mr: [255, unorm8((mat.roughnessFactor / 0.44) * (140 / 255)), unorm8((mat.metallicFactor / 0.42) * (40 / 255)), 255],
+    emissive: er > 0 || eg > 0 || eb > 0 ? [srgb8(er), srgb8(eg), srgb8(eb), 255] : null,
+  };
+}
+
+/**
+ * Pairs each run of `lod`'s triangles with the base mesh's material of the same glTF index. Null when
+ * the LOD was not authored with the same materials and has to be drawn with a single one.
+ */
+export function matchSubmeshes(
+  lod: PbrMeshAsset,
+  baseMaterialIndices: readonly number[],
+): Array<{ firstIndex: number; indexCount: number; material: number }> | null {
+  const draws = (lod.submeshes ?? [])
+    .filter((s) => s.indexCount > 0)
+    .map((s) => ({
+      firstIndex: s.firstIndex,
+      indexCount: s.indexCount,
+      material: baseMaterialIndices.indexOf(s.materialIndex),
+    }));
+  return draws.length > 0 && draws.every((d) => d.material >= 0) ? draws : null;
+}
+
 export class WebGpuRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: GPUCanvasContext;
@@ -516,7 +625,9 @@ export class WebGpuRenderer {
   private readonly defaultEmissiveTexture: GPUTexture;
   private readonly defaultUnitMatBindGroup: GPUBindGroup;
 
-  private readonly shadowTexture: GPUTexture;
+  private quality: GraphicsQuality = DEFAULT_GRAPHICS_QUALITY;
+  private profile: GraphicsQualityProfile = GRAPHICS_QUALITY_PROFILES[DEFAULT_GRAPHICS_QUALITY];
+  private shadowTexture: GPUTexture;
   private readonly lightViewProj = new Float32Array(16);
   private readonly lightViewProjFar = new Float32Array(16);
   private readonly lightViewScratch = new Float32Array(16);
@@ -686,7 +797,6 @@ export class WebGpuRenderer {
     skinBindGroupLayout: GPUBindGroupLayout,
     emptyBindGroup: GPUBindGroup,
     postBindGroupLayout: GPUBindGroupLayout,
-    shadowTexture: GPUTexture,
     shadowSampler: GPUSampler,
     linearSampler: GPUSampler,
     pipelines: {
@@ -723,7 +833,7 @@ export class WebGpuRenderer {
     this.skinBindGroupLayout = skinBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
-    this.shadowTexture = shadowTexture;
+    this.shadowTexture = this.createShadowAtlas();
     this.shadowSampler = shadowSampler;
     this.linearSampler = linearSampler;
 
@@ -831,13 +941,13 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      0, 4, 0, SHADOW_NEAR_RADIUS, SUN_DIR,
+      0, 4, 0, SHADOW_NEAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
     );
     writeTexelSnappedLightViewProj(
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      0, 4, 0, SHADOW_FAR_RADIUS, SUN_DIR,
+      0, 4, 0, SHADOW_FAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
     );
     this.resize();
   }
@@ -870,6 +980,16 @@ export class WebGpuRenderer {
       { width: 1, height: 1 },
     );
     return tex;
+  }
+
+  private createShadowAtlas(): GPUTexture {
+    const tile = this.profile.shadowTileSize;
+    return this.device.createTexture({
+      label: `2-Cascade Directional Shadow Atlas (${tile * 2}x${tile})`,
+      size: { width: tile * 2, height: tile },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
   }
 
   private createUniformBuffer(label: string, size: number): GPUBuffer {
@@ -997,10 +1117,14 @@ export class WebGpuRenderer {
     entry.normalTexture?.destroy();
     entry.mrTexture?.destroy();
     entry.emissiveTexture?.destroy();
+    for (const texture of new Set(entry.materials.flatMap((m) => m.textures))) texture.destroy();
     entry.jointBuffer?.destroy();
   }
 
-  /** Registers a full 3-tier LOD set for a unit mesh code. */
+  /**
+   * Registers a full 3-tier LOD set for a unit mesh code. A multi-material unit passes its materials in
+   * `materials` instead of `customTex` and `extraTextures`.
+   */
   public registerUnitLodSet(
     meshCode: number,
     lodSet: UnitLodSet,
@@ -1008,6 +1132,7 @@ export class WebGpuRenderer {
     pbrAsset?: PbrMeshAsset,
     extraTextures?: PbrExtraTextures,
     extraLods: PbrExtraLods = {},
+    materials: UnitMaterial[] = [],
   ): void {
     const prev = this.meshes.get(meshCode);
     if (prev) this.destroyMeshEntry(prev);
@@ -1023,22 +1148,31 @@ export class WebGpuRenderer {
           mrTex ?? this.defaultMrTexture,
           emissiveTex ?? this.defaultEmissiveTexture,
         )
-      : this.defaultUnitMatBindGroup;
+      : materials[0]?.bindGroup ?? this.defaultUnitMatBindGroup;
 
+    const withSubmeshes = (mesh: GpuLodMesh, source: PbrMeshAsset | undefined): GpuLodMesh => {
+      const draws = source && materials.length > 1 ? matchSubmeshes(source, materials.map((m) => m.materialIndex)) : null;
+      const submeshes = draws?.map(({ material, ...range }) => ({ ...range, bindGroup: materials[material]!.bindGroup }));
+      return { ...mesh, submeshes };
+    };
+    const clipSlots = resolveCanonicalClipIndices(pbrAsset?.animations ?? []);
     const hasAuthoredLod2 = Boolean(extraLods.lod2);
 
     if (pbrAsset && isGpuSkinnable(pbrAsset)) {
-      const skinnedLod0 = this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset);
+      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset), pbrAsset);
       // LOD1 shares LOD0's joint matrices when its skeleton matches, otherwise it draws unskinned.
       const sharesSkeleton = extraLods.lod1
         && isGpuSkinnable(extraLods.lod1)
         && extraLods.lod1.skins[0]!.joints.length === pbrAsset.skins[0]!.joints.length;
       const lod1 = !extraLods.lod1
         ? skinnedLod0
-        : sharesSkeleton
-          ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1)
-          : this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1);
-      const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
+        : withSubmeshes(
+            sharesSkeleton
+              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1)
+              : this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1),
+            extraLods.lod1,
+          );
+      const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2), extraLods.lod2);
 
       const jointBuffer = this.device.createBuffer({
         label: `Unit Mesh ${meshCode} Skin Joint Matrices`,
@@ -1052,12 +1186,11 @@ export class WebGpuRenderer {
       });
 
       const skinScratch = createSkinningScratch(pbrAsset);
-      const gpuJointMatrices = new Float32Array(MAX_SKIN_JOINTS * 16);
-      fillIdentityMatrices(gpuJointMatrices, MAX_SKIN_JOINTS);
+      const gpuJointMatrices = new Float32Array(POSE_BANKS * POSE_BANK_FLOATS);
+      fillIdentityMatrices(gpuJointMatrices, POSE_BANKS * MAX_SKIN_JOINTS);
 
-      // Initialize bind-pose joint matrices so skinned meshes render cleanly immediately (even with 0 clips)
-      const restWorlds = computeNodeWorldMatrices(pbrAsset, skinScratch.trsPose, skinScratch.worldMatrices);
-      computeGpuJointMatrices(pbrAsset, restWorlds, gpuJointMatrices);
+      // Initialize every bank so skinned meshes render cleanly immediately (with 0 clips, in bind pose)
+      evaluatePoseBanks(pbrAsset, skinScratch, 0, clipSlots, null, gpuJointMatrices);
       this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, SKIN_JOINT_BUFFER_BYTES);
 
       this.meshes.set(meshCode, {
@@ -1068,8 +1201,10 @@ export class WebGpuRenderer {
         mrTexture: mrTex,
         emissiveTexture: emissiveTex,
         bindGroup,
+        materials,
         pbrAsset,
-        animClipIndex: 0,
+        clipSlots,
+        overrideClip: null,
         animSpeed: 1.0,
         skinScratch,
         jointBuffer,
@@ -1079,9 +1214,9 @@ export class WebGpuRenderer {
       return;
     }
 
-    const lod0 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0);
-    const lod1 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1);
-    const lod2 = this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2);
+    const lod0 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0), pbrAsset);
+    const lod1 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1), extraLods.lod1 ?? pbrAsset);
+    const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2), extraLods.lod2);
 
     const hasAnim = Boolean(pbrAsset && pbrAsset.animations.length > 0);
     this.meshes.set(meshCode, {
@@ -1092,8 +1227,10 @@ export class WebGpuRenderer {
       mrTexture: mrTex,
       emissiveTexture: emissiveTex,
       bindGroup,
+      materials,
       pbrAsset,
-      animClipIndex: 0,
+      clipSlots,
+      overrideClip: null,
       animSpeed: 1.0,
       skinScratch: hasAnim ? createSkinningScratch(pbrAsset!) : undefined,
       animVertices: hasAnim ? new Float32Array(pbrAsset!.vertices.length) : undefined,
@@ -1121,7 +1258,9 @@ export class WebGpuRenderer {
       mrTexture: null,
       emissiveTexture: null,
       bindGroup,
-      animClipIndex: 0,
+      materials: [],
+      clipSlots: resolveCanonicalClipIndices([]),
+      overrideClip: null,
       animSpeed: 1.0,
     });
   }
@@ -1129,37 +1268,70 @@ export class WebGpuRenderer {
   /**
    * Registers a full glTF 2.0 PBR asset including all 4 embedded PBR maps, material factors, and animation clips.
    * `extraLods` supply its LOD1 and LOD2, drawn with the asset's own textures; without them LOD1 is the
-   * asset itself and LOD2 a generic prism.
+   * asset itself and LOD2 a generic prism. An asset with several materials is drawn once per material.
    */
   public async registerPbrAsset(meshCode: number, asset: PbrMeshAsset, extraLods: PbrExtraLods = {}): Promise<void> {
-    const mat = asset.material;
-    const [albedoTex, normalTex, mrTex, emissiveTex] = await Promise.all([
-      mat.albedoImageBytes
-        ? createGltfGpuTexture(this.device, mat.albedoImageBytes, mat.albedoMimeType, 'rgba8unorm-srgb')
-        : Promise.resolve(null),
-      mat.normalImageBytes
-        ? createGltfGpuTexture(this.device, mat.normalImageBytes, mat.normalMimeType, 'rgba8unorm')
-        : Promise.resolve(null),
-      mat.metallicRoughnessImageBytes
-        ? createGltfGpuTexture(this.device, mat.metallicRoughnessImageBytes, mat.metallicRoughnessMimeType, 'rgba8unorm')
-        : Promise.resolve(null),
-      mat.emissiveImageBytes
-        ? createGltfGpuTexture(this.device, mat.emissiveImageBytes, mat.emissiveMimeType, 'rgba8unorm-srgb')
-        : Promise.resolve(null),
-    ]);
     const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
+    const geometry: UnitLodSet = {
+      lod0: baseGeom,
+      lod1: extraLods.lod1 ? alignLodToBase(asset, extraLods.lod1) : baseGeom,
+      lod2: extraLods.lod2 ? alignLodToBase(asset, extraLods.lod2) : buildLod2ImpostorMesh(),
+    };
+    const textures: TextureCache = new Map();
+    if (asset.submeshes && asset.submeshes.length > 1) {
+      const materials = await Promise.all(
+        asset.submeshes.map(({ material, materialIndex }) => this.uploadUnitMaterial(material, materialIndex, textures)),
+      );
+      this.registerUnitLodSet(meshCode, geometry, null, asset, undefined, extraLods, materials);
+      return;
+    }
+    const [albedoTex, normalTexture, mrTexture, emissiveTexture] = await this.loadMaterialTextures(asset.material, textures);
     this.registerUnitLodSet(
       meshCode,
-      {
-        lod0: baseGeom,
-        lod1: extraLods.lod1 ? alignLodToBase(asset, extraLods.lod1) : baseGeom,
-        lod2: extraLods.lod2 ? alignLodToBase(asset, extraLods.lod2) : buildLod2ImpostorMesh(),
-      },
+      geometry,
       albedoTex,
       asset,
-      { normalTexture: normalTex, mrTexture: mrTex, emissiveTexture: emissiveTex },
+      { normalTexture, mrTexture, emissiveTexture },
       extraLods,
     );
+  }
+
+  /** Albedo, normal, metallic-roughness and emissive textures, or null for the ones a material lacks. */
+  private loadMaterialTextures(mat: PbrMaterialData, cache: TextureCache): Promise<Array<GPUTexture | null>> {
+    const load = async (bytes: Uint8Array | undefined, mime: string | undefined, format: GPUTextureFormat) => {
+      if (!bytes) return null;
+      const byFormat = cache.get(bytes) ?? new Map<GPUTextureFormat, Promise<GPUTexture>>();
+      cache.set(bytes, byFormat);
+      const texture = byFormat.get(format) ?? createGltfGpuTexture(this.device, bytes, mime, format);
+      byFormat.set(format, texture);
+      return texture;
+    };
+    return Promise.all([
+      load(mat.albedoImageBytes, mat.albedoMimeType, 'rgba8unorm-srgb'),
+      load(mat.normalImageBytes, mat.normalMimeType, 'rgba8unorm'),
+      load(mat.metallicRoughnessImageBytes, mat.metallicRoughnessMimeType, 'rgba8unorm'),
+      load(mat.emissiveImageBytes, mat.emissiveMimeType, 'rgba8unorm-srgb'),
+    ]);
+  }
+
+  /** Uploads one material of a multi-material unit, baking its factors where it has no texture. */
+  private async uploadUnitMaterial(mat: PbrMaterialData, materialIndex: number, cache: TextureCache): Promise<UnitMaterial> {
+    const [albedo, normal, mr, emissive] = await this.loadMaterialTextures(mat, cache);
+    const baked = bakeMaterialTexels(mat);
+    const albedoTex = albedo ?? this.createSolid1x1Texture('Baked Albedo', 'rgba8unorm-srgb', baked.albedo);
+    const mrTex = mr ?? this.createSolid1x1Texture('Baked MetallicRoughness', 'rgba8unorm', baked.mr);
+    const emissiveTex = emissive
+      ?? (baked.emissive ? this.createSolid1x1Texture('Baked Emissive', 'rgba8unorm-srgb', baked.emissive) : null);
+    return {
+      materialIndex,
+      bindGroup: this.createUnitMatBindGroup(
+        albedoTex,
+        normal ?? this.defaultNormalTexture,
+        mrTex,
+        emissiveTex ?? this.defaultEmissiveTexture,
+      ),
+      textures: [albedoTex, normal, mrTex, emissiveTex].filter((t) => t !== null && t !== undefined),
+    };
   }
 
   public static async create(
@@ -1211,12 +1383,6 @@ export class WebGpuRenderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    const shadowTexture = device.createTexture({
-      label: '2-Cascade Directional Shadow Atlas (2048x1024)',
-      size: { width: SHADOW_ATLAS_WIDTH, height: SHADOW_ATLAS_HEIGHT },
-      format: 'depth32float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    });
     const shadowSampler = device.createSampler({
       label: 'Shadow Comparison Sampler',
       compare: 'less-equal',
@@ -1608,7 +1774,6 @@ export class WebGpuRenderer {
       skinBgl,
       emptyBindGroup,
       postBgl,
-      shadowTexture,
       shadowSampler,
       linearSampler,
       {
@@ -1687,17 +1852,50 @@ export class WebGpuRenderer {
 
     const bloomTexW = 1 / bw;
     const bloomTexH = 1 / bh;
-    const fullTexW = 1 / w;
-    const fullTexH = 1 / h;
-    this.device.queue.writeBuffer(this.postUniformExtract, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, 0.58, 1.05, 0.24, 0, 0]));
-    this.device.queue.writeBuffer(this.postUniformBlurH, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, 0.58, 1.05, 0.24, 1.35, 0]));
-    this.device.queue.writeBuffer(this.postUniformBlurV, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, 0.58, 1.05, 0.24, 0, 1.35]));
+    this.device.queue.writeBuffer(this.postUniformExtract, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, BLOOM_INTENSITY, 1.05, 0.24, 0, 0]));
+    this.device.queue.writeBuffer(this.postUniformBlurH, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, BLOOM_INTENSITY, 1.05, 0.24, 1.35, 0]));
+    this.device.queue.writeBuffer(this.postUniformBlurV, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, BLOOM_INTENSITY, 1.05, 0.24, 0, 1.35]));
+    this.writeCompositeUniform();
+  }
+
+  private writeCompositeUniform(): void {
     // Composite pass uses full-resolution texel size for crisp FXAA anti-aliasing
-    this.device.queue.writeBuffer(this.postUniformComposite, 0, new Float32Array([fullTexW, fullTexH, 0.92, 0.58, 1.08, 0.24, 0, 0]));
+    const bloom = this.profile.bloomEnabled ? BLOOM_INTENSITY : 0;
+    this.device.queue.writeBuffer(
+      this.postUniformComposite,
+      0,
+      new Float32Array([1 / this.width, 1 / this.height, 0.92, bloom, 1.08, 0.24, 0, 0]),
+    );
+  }
+
+  public getGraphicsQuality(): GraphicsQuality {
+    return this.quality;
+  }
+
+  public getGraphicsProfile(): Readonly<GraphicsQualityProfile> {
+    return this.profile;
+  }
+
+  /** Switches graphics preset between frames; the next `render` draws with it. */
+  public setGraphicsQuality(quality: GraphicsQuality): void {
+    if (quality === this.quality) return;
+    const prevTileSize = this.profile.shadowTileSize;
+    this.quality = quality;
+    this.profile = GRAPHICS_QUALITY_PROFILES[quality];
+    if (this.profile.shadowTileSize !== prevTileSize) {
+      // Frames already submitted keep the old atlas alive until the GPU is done with them.
+      this.shadowTexture.destroy();
+      this.shadowTexture = this.createShadowAtlas();
+      this.frameBindGroup = this.createFrameBindGroup();
+    }
+    this.particleSlotCount = Math.min(this.particleSlotCount, this.profile.maxParticles);
+    this.frameStats.particleCapacity = this.profile.maxParticles;
+    this.writeCompositeUniform();
+    this.resize();
   }
 
   public resize(): { width: number; height: number; aspect: number } {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.profile.maxDpr);
     const rect = this.canvas.getBoundingClientRect();
     const nextW = Math.max(1, Math.round(rect.width * dpr));
     const nextH = Math.max(1, Math.round(rect.height * dpr));
@@ -1733,7 +1931,10 @@ export class WebGpuRenderer {
     this.waterLevel = waterLevel;
   }
 
-  /** Switches the active animation clip and playback speed for a registered unit mesh code. */
+  /**
+   * Pins every unit of a mesh code to one animation clip, at `speed`. `'auto'` goes back to choosing
+   * the clip from what each unit is doing.
+   */
   public setActiveClipForMesh(meshCode: number, clipName: string, speed = 1.0): void {
     const entry = this.meshes.get(meshCode);
     if (!entry) return;
@@ -1743,13 +1944,23 @@ export class WebGpuRenderer {
 
     const target = clipName.trim().toLowerCase();
     if (!target) return;
+    if (target === 'auto') {
+      entry.overrideClip = null;
+      return;
+    }
     let idx = anims.findIndex((c) => c.name.toLowerCase() === target);
     if (idx < 0) {
       idx = anims.findIndex((c) => c.name.toLowerCase().includes(target));
     }
     if (idx >= 0) {
-      entry.animClipIndex = idx;
+      entry.overrideClip = idx;
     }
+  }
+
+  /** Lets each unit of a mesh code play the clip that fits what it is doing again. */
+  public clearClipOverrideForMesh(meshCode: number): void {
+    const entry = this.meshes.get(meshCode);
+    if (entry) entry.overrideClip = null;
   }
 
   /** Returns the registered `PbrMeshAsset` for a mesh code (used by Rig Studio inspector). */
@@ -1834,13 +2045,13 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      centerX, centerY, centerZ, SHADOW_NEAR_RADIUS, SUN_DIR,
+      centerX, centerY, centerZ, SHADOW_NEAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
     );
     writeTexelSnappedLightViewProj(
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      centerX, centerY, centerZ, Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65), SUN_DIR,
+      centerX, centerY, centerZ, Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65), SUN_DIR, this.profile.shadowTileSize,
     );
 
     if (this.losWidth !== sim.gridWidth || this.losHeight !== sim.gridDepth) {
@@ -2030,6 +2241,9 @@ export class WebGpuRenderer {
       const camY = this.lastCameraEye[1]!;
       const camZ = this.lastCameraEye[2]!;
 
+      const lod0MaxDistSq = this.profile.lod0Dist ** 2;
+      const lod1MaxDistSq = this.profile.lod1Dist ** 2;
+
       let activeKeyCount = 0;
 
       for (let i = 0; i < unitCount; i++) {
@@ -2050,15 +2264,15 @@ export class WebGpuRenderer {
         }
         visibleUnits++;
 
-        // Distance-based 3-tier LOD selection (<75m -> LOD0, 75..165m -> LOD1, >165m -> LOD2)
+        // Distance-based 3-tier LOD selection (thresholds from the graphics preset)
         let lodTier: 0 | 1 | 2 = 0;
         if (doCull) {
           const dx = ux - camX;
           const dy = uy - camY;
           const dz = uz - camZ;
           const distSq = dx * dx + dy * dy + dz * dz;
-          if (distSq > LOD1_MAX_DIST_SQ) lodTier = 2;
-          else if (distSq > LOD0_MAX_DIST_SQ) lodTier = 1;
+          if (distSq > lod1MaxDistSq) lodTier = 2;
+          else if (distSq > lod0MaxDistSq) lodTier = 1;
         }
 
         const rawCode = Math.round(unitData[base + 11] ?? 0);
@@ -2301,11 +2515,11 @@ export class WebGpuRenderer {
 
   /** Uploads only the particles spawned since the last frame; `render` then simulates and draws all. */
   public uploadParticles(frame: GpuParticleFrame): void {
-    this.particleSlotCount = frame.slotCount;
+    this.particleSlotCount = Math.min(frame.slotCount, this.profile.maxParticles);
     this.particlePendingDt += frame.dt;
     this.frameStats.particles = frame.liveCount;
 
-    const beforeWrap = Math.min(frame.spawnCount, GPU_MAX_PARTICLES - frame.spawnStart);
+    const beforeWrap = Math.min(frame.spawnCount, frame.capacity - frame.spawnStart);
     this.writeParticleSlots(frame.data, frame.spawnStart, beforeWrap);
     this.writeParticleSlots(frame.data, 0, frame.spawnCount - beforeWrap);
   }
@@ -2365,8 +2579,8 @@ export class WebGpuRenderer {
 
   /**
    * Evaluates active glTF animation clips:
-   * - GPU-skinned meshes: computes only the small joint matrix palette (`<= 64` mat4 = 4 KB) on CPU
-   *   and uploads to `entry.jointBuffer` (zero CPU per-vertex deformation!).
+   * - GPU-skinned meshes: computes 16 small joint matrix palettes (64 KB) on CPU, one per clip and
+   *   phase, and uploads them to `entry.jointBuffer`; the vertex shader picks one per unit.
    * - Rigid animated meshes: evaluates hierarchical TRS transforms and updates vertex buffers.
    */
   private updateAnimatedPbrMeshes(timeSec: number): void {
@@ -2375,29 +2589,23 @@ export class WebGpuRenderer {
       if (!asset || asset.animations.length === 0) {
         continue;
       }
-      const clipIdx = ((entry.animClipIndex % asset.animations.length) + asset.animations.length) % asset.animations.length;
-      const clip = asset.animations[clipIdx];
-      if (!clip || clip.tracks.length === 0) continue;
-
       const animTime = timeSec * entry.animSpeed;
 
       if (entry.jointBuffer && entry.gpuJointMatrices && entry.skinScratch) {
-        sampleAnimationClip(clip, animTime, entry.skinScratch.trsPose);
-        const worlds = computeNodeWorldMatrices(asset, entry.skinScratch.trsPose, entry.skinScratch.worldMatrices);
-        const jointCount = computeGpuJointMatrices(asset, worlds, entry.gpuJointMatrices);
-        if (jointCount > 0) {
-          this.device.queue.writeBuffer(
-            entry.jointBuffer,
-            0,
-            entry.gpuJointMatrices.buffer,
-            entry.gpuJointMatrices.byteOffset,
-            jointCount * 64,
-          );
-        }
+        evaluatePoseBanks(asset, entry.skinScratch, animTime, entry.clipSlots, entry.overrideClip, entry.gpuJointMatrices);
+        this.device.queue.writeBuffer(
+          entry.jointBuffer,
+          0,
+          entry.gpuJointMatrices.buffer,
+          entry.gpuJointMatrices.byteOffset,
+          SKIN_JOINT_BUFFER_BYTES,
+        );
         continue;
       }
 
-      if (!entry.animVertices) continue;
+      // One vertex buffer serves every unit here, so they all play the same clip.
+      const clipIdx = entry.overrideClip ?? 0;
+      if (!entry.animVertices || asset.animations[clipIdx]!.tracks.length === 0) continue;
       const out = evaluateSkinnedVertices(asset, animTime, entry.animVertices, clipIdx, entry.skinScratch);
       this.device.queue.writeBuffer(entry.lods[0].vertexBuffer, 0, out.buffer, out.byteOffset, out.byteLength);
       // Only when LOD1 is a second copy of LOD0; an authored LOD1 has its own, smaller vertex buffer.
@@ -2445,7 +2653,7 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, SUN_DIR,
+      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, SUN_DIR, this.profile.shadowTileSize,
     );
 
     // Cascade 1 (Far): texel-snapped 145m radius covering the full battlefield
@@ -2455,7 +2663,7 @@ export class WebGpuRenderer {
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      fieldCenterX, midY, fieldCenterZ, farRadius, SUN_DIR,
+      fieldCenterX, midY, fieldCenterZ, farRadius, SUN_DIR, this.profile.shadowTileSize,
     );
   }
 
@@ -2596,8 +2804,9 @@ export class WebGpuRenderer {
 
     const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + 2-CSM + Bloom + FXAA Frame' });
     const shadowView = this.shadowTexture.createView();
+    const { shadowTileSize } = this.profile;
 
-    // PASS 1A: Cascade 0 (Near, 38m radius) -> Left 1024x1024 tile (uniform-only bind group 0!)
+    // PASS 1A: Cascade 0 (Near, 38m radius) -> Left tile (uniform-only bind group 0!)
     const shadowNearPass = encoder.beginRenderPass({
       label: 'Directional Shadow Pass (Cascade 0 Near)',
       colorAttachments: [],
@@ -2608,13 +2817,13 @@ export class WebGpuRenderer {
         depthStoreOp: 'store',
       },
     });
-    shadowNearPass.setViewport(0, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE, 0, 1);
-    shadowNearPass.setScissorRect(0, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+    shadowNearPass.setViewport(0, 0, shadowTileSize, shadowTileSize, 0, 1);
+    shadowNearPass.setScissorRect(0, 0, shadowTileSize, shadowTileSize);
     shadowNearPass.setBindGroup(0, this.shadowFrameBindGroup);
     drawCalls += this.drawShadowCasters(shadowNearPass, 'near');
     shadowNearPass.end();
 
-    // PASS 1B: Cascade 1 (Far, 145m radius) -> Right 1024x1024 tile (uniform-only bind group 0!)
+    // PASS 1B: Cascade 1 (Far, 145m radius) -> Right tile (uniform-only bind group 0!)
     const shadowFarPass = encoder.beginRenderPass({
       label: 'Directional Shadow Pass (Cascade 1 Far)',
       colorAttachments: [],
@@ -2624,8 +2833,8 @@ export class WebGpuRenderer {
         depthStoreOp: 'store',
       },
     });
-    shadowFarPass.setViewport(SHADOW_TILE_SIZE, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE, 0, 1);
-    shadowFarPass.setScissorRect(SHADOW_TILE_SIZE, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+    shadowFarPass.setViewport(shadowTileSize, 0, shadowTileSize, shadowTileSize, 0, 1);
+    shadowFarPass.setScissorRect(shadowTileSize, 0, shadowTileSize, shadowTileSize);
     shadowFarPass.setBindGroup(0, this.shadowFarBindGroup);
     drawCalls += this.drawShadowCasters(shadowFarPass, 'far');
     shadowFarPass.end();
@@ -2717,14 +2926,22 @@ export class WebGpuRenderer {
           scenePass.setPipeline(useSkinned ? this.skinnedUnitPipeline : this.unitPipeline);
           activeSkinned = useSkinned;
         }
-        scenePass.setBindGroup(1, entry.bindGroup);
         if (useSkinned) {
           scenePass.setBindGroup(2, entry.skinBindGroup!);
         }
         scenePass.setVertexBuffer(0, lodMesh.vertexBuffer);
         scenePass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
-        scenePass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
-        drawCalls++;
+        if (lodMesh.submeshes) {
+          for (const sub of lodMesh.submeshes) {
+            scenePass.setBindGroup(1, sub.bindGroup);
+            scenePass.drawIndexed(sub.indexCount, bucket.instanceCount, sub.firstIndex, 0, bucket.firstInstance);
+            drawCalls++;
+          }
+        } else {
+          scenePass.setBindGroup(1, entry.bindGroup);
+          scenePass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
+          drawCalls++;
+        }
       }
     }
 
@@ -2763,37 +2980,40 @@ export class WebGpuRenderer {
     }
     scenePass.end();
 
-    // PASS 3: Bloom Bright Extract (HDR -> BloomA)
-    const extractPass = encoder.beginRenderPass({
-      label: 'Bloom Extract',
-      colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-    });
-    extractPass.setPipeline(this.bloomExtractPipeline);
-    extractPass.setBindGroup(0, this.bgExtract);
-    extractPass.draw(3);
-    extractPass.end();
+    if (this.profile.bloomEnabled) {
+      // PASS 3: Bloom Bright Extract (HDR -> BloomA)
+      const extractPass = encoder.beginRenderPass({
+        label: 'Bloom Extract',
+        colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      extractPass.setPipeline(this.bloomExtractPipeline);
+      extractPass.setBindGroup(0, this.bgExtract);
+      extractPass.draw(3);
+      extractPass.end();
 
-    // PASS 4: Bloom Horizontal Blur (BloomA -> BloomB)
-    const blurHPass = encoder.beginRenderPass({
-      label: 'Bloom Blur H',
-      colorAttachments: [{ view: this.bloomTexB.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-    });
-    blurHPass.setPipeline(this.bloomBlurPipeline);
-    blurHPass.setBindGroup(0, this.bgBlurH);
-    blurHPass.draw(3);
-    blurHPass.end();
+      // PASS 4: Bloom Horizontal Blur (BloomA -> BloomB)
+      const blurHPass = encoder.beginRenderPass({
+        label: 'Bloom Blur H',
+        colorAttachments: [{ view: this.bloomTexB.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      blurHPass.setPipeline(this.bloomBlurPipeline);
+      blurHPass.setBindGroup(0, this.bgBlurH);
+      blurHPass.draw(3);
+      blurHPass.end();
 
-    // PASS 5: Bloom Vertical Blur (BloomB -> BloomA)
-    const blurVPass = encoder.beginRenderPass({
-      label: 'Bloom Blur V',
-      colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-    });
-    blurVPass.setPipeline(this.bloomBlurPipeline);
-    blurVPass.setBindGroup(0, this.bgBlurV);
-    blurVPass.draw(3);
-    blurVPass.end();
+      // PASS 5: Bloom Vertical Blur (BloomB -> BloomA)
+      const blurVPass = encoder.beginRenderPass({
+        label: 'Bloom Blur V',
+        colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      blurVPass.setPipeline(this.bloomBlurPipeline);
+      blurVPass.setBindGroup(0, this.bgBlurV);
+      blurVPass.draw(3);
+      blurVPass.end();
+      drawCalls += 3;
+    }
 
-    // PASS 6: FXAA + ACES Filmic Tonemap + Bloom Composite -> Swapchain
+    // PASS 6 (the composite uniform zeroes bloom when passes 3-5 are off): FXAA + ACES Filmic Tonemap + Bloom Composite -> Swapchain
     const compPass = encoder.beginRenderPass({
       label: 'FXAA + ACES Composite',
       colorAttachments: [
@@ -2809,7 +3029,7 @@ export class WebGpuRenderer {
     compPass.setBindGroup(0, this.bgComposite);
     compPass.draw(3);
     compPass.end();
-    drawCalls += 4;
+    drawCalls++;
 
     this.frameStats.drawCalls = drawCalls;
     this.frameStats.visibleChunks = visibleChunks;

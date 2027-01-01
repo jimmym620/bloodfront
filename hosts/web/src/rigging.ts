@@ -7,6 +7,7 @@ import {
   type GltfNodeHierarchy,
   type GltfSkinData,
   type NodeTrsTransform,
+  type PbrMaterialData,
   type PbrMeshAsset,
   computeNodeWorldMatrices,
   sampleAnimationClip,
@@ -893,6 +894,7 @@ export function autoRigAsset(
     vertices: normVerts,
     indices: asset.indices.slice(),
     material: { ...asset.material },
+    submeshes: asset.submeshes?.map((s) => ({ ...s })),
     animations,
     hasUvs: asset.hasUvs,
     skins: [skin],
@@ -1047,46 +1049,56 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     attributes.WEIGHTS_0 = appendFloatAccessor(builder, asset.skinning.weights.subarray(0, vCount * 4), 'VEC4', 4, false, 34962);
   }
 
-  const idxAcc = appendUint32IndexAccessor(builder, asset.indices);
+  // Every submesh writes its material, so material indices agree between the LODs of one unit, but
+  // one with no triangles left writes no primitive. The primitives share one set of vertices.
+  const multiMaterial = asset.submeshes && asset.submeshes.length > 1 ? asset.submeshes : null;
+  const primitives: Array<Record<string, unknown>> = multiMaterial
+    ? multiMaterial.flatMap((s, material) => {
+        if (s.indexCount === 0) return [];
+        const range = asset.indices.subarray(s.firstIndex, s.firstIndex + s.indexCount);
+        return [{ attributes, indices: appendUint32IndexAccessor(builder, range), material, mode: 4 }];
+      })
+    : [{ attributes, indices: appendUint32IndexAccessor(builder, asset.indices), material: 0, mode: 4 }];
 
   // Materials & optional embedded PBR textures
   const images: Array<{ bufferView: number; mimeType: string }> = [];
   const textures: Array<{ source: number }> = [];
+  const textureByBytes = new Map<Uint8Array, number>();
   const addTex = (bytes?: Uint8Array, mimeType = 'image/png'): { index: number } | undefined => {
     if (!bytes || bytes.byteLength === 0) return undefined;
+    const known = textureByBytes.get(bytes);
+    if (known !== undefined) return { index: known };
     const bv = appendBufferView(builder, bytes.slice());
     const imgIdx = images.length;
     images.push({ bufferView: bv, mimeType });
     const texIdx = textures.length;
     textures.push({ source: imgIdx });
+    textureByBytes.set(bytes, texIdx);
     return { index: texIdx };
   };
 
-  const pbrMr: Record<string, unknown> = {
-    baseColorFactor: [...asset.material.baseColorFactor],
-    metallicFactor: asset.material.metallicFactor,
-    roughnessFactor: asset.material.roughnessFactor,
-  };
-  const albedoRef = addTex(asset.material.albedoImageBytes, asset.material.albedoMimeType);
-  if (albedoRef) pbrMr.baseColorTexture = albedoRef;
-  const mrRef = addTex(asset.material.metallicRoughnessImageBytes, asset.material.metallicRoughnessMimeType);
-  if (mrRef) pbrMr.metallicRoughnessTexture = mrRef;
+  const buildMaterial = (mat: PbrMaterialData, name: string): Record<string, unknown> => {
+    const pbrMr: Record<string, unknown> = {
+      baseColorFactor: [...mat.baseColorFactor],
+      metallicFactor: mat.metallicFactor,
+      roughnessFactor: mat.roughnessFactor,
+    };
+    const albedoRef = addTex(mat.albedoImageBytes, mat.albedoMimeType);
+    if (albedoRef) pbrMr.baseColorTexture = albedoRef;
+    const mrRef = addTex(mat.metallicRoughnessImageBytes, mat.metallicRoughnessMimeType);
+    if (mrRef) pbrMr.metallicRoughnessTexture = mrRef;
 
-  const matObj: Record<string, unknown> = {
-    name: 'BloodfrontPBR',
-    pbrMetallicRoughness: pbrMr,
+    const matObj: Record<string, unknown> = { name, pbrMetallicRoughness: pbrMr };
+    const normRef = addTex(mat.normalImageBytes, mat.normalMimeType);
+    if (normRef) matObj.normalTexture = normRef;
+    const emisRef = addTex(mat.emissiveImageBytes, mat.emissiveMimeType);
+    if (emisRef) matObj.emissiveTexture = emisRef;
+    if (mat.emissiveFactor.some((v) => v !== 0)) matObj.emissiveFactor = [...mat.emissiveFactor];
+    return matObj;
   };
-  const normRef = addTex(asset.material.normalImageBytes, asset.material.normalMimeType);
-  if (normRef) matObj.normalTexture = normRef;
-  const emisRef = addTex(asset.material.emissiveImageBytes, asset.material.emissiveMimeType);
-  if (emisRef) matObj.emissiveTexture = emisRef;
-  if (
-    asset.material.emissiveFactor[0] !== 0 ||
-    asset.material.emissiveFactor[1] !== 0 ||
-    asset.material.emissiveFactor[2] !== 0
-  ) {
-    matObj.emissiveFactor = [...asset.material.emissiveFactor];
-  }
+  const materials = multiMaterial
+    ? multiMaterial.map((s, i) => buildMaterial(s.material, `BloodfrontPBR_${i}`))
+    : [buildMaterial(asset.material, 'BloodfrontPBR')];
 
   // Build glTF nodes from hierarchy (ensuring a dedicated mesh node if skinned)
   const hasSkin = asset.skins.length > 0 && asset.skins[0]!.joints.length > 0;
@@ -1206,10 +1218,10 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     meshes: [
       {
         name: 'RiggedMesh',
-        primitives: [{ attributes, indices: idxAcc, material: 0, mode: 4 }],
+        primitives,
       },
     ],
-    materials: [matObj],
+    materials,
     accessors: builder.accessors,
     bufferViews: builder.bufferViews,
     buffers: [{ byteLength: builder.byteLength }],

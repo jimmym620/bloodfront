@@ -7,9 +7,11 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { AssetManifest } from '../hosts/web/src/assets';
+import { CANONICAL_CLIPS, type CanonicalClip, matchCanonicalClips } from '../hosts/web/src/clips';
 import {
   type GltfAnimationClip,
   type GltfNodeHierarchy,
+  type PbrMaterialData,
   type PbrMeshAsset,
   computeNodeWorldMatrices,
   evaluateSkinnedVertices,
@@ -51,60 +53,15 @@ const VERTEX_FLOATS = 9;
 // Canonical clip names
 // ---------------------------------------------------------------------------
 
-const CANONICAL_CLIPS = ['idle', 'walk', 'fire', 'die'] as const;
-export type CanonicalClip = (typeof CANONICAL_CLIPS)[number];
-
-/** Keywords per canonical clip, best match first. */
-const CLIP_KEYWORDS: Record<CanonicalClip, string[]> = {
-  idle: ['idle', 'stand', 'breathe', 'breath', 'rest'],
-  walk: ['walk', 'run', 'stride', 'march', 'crawl', 'swim', 'fly', 'move'],
-  fire: ['fire', 'attack', 'shoot', 'strike', 'slash', 'bite', 'cast', 'ability'],
-  die: ['die', 'death', 'dying', 'dead', 'fall', 'collapse', 'defeat', 'ragdoll'],
-};
-
-/** Splits `Armature|SwordAttack_01` into `armature`, `sword`, `attack`, so `soldier` never matches `die`. */
-function clipWords(name: string): string[] {
-  return name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/).filter(Boolean);
-}
-
-function keywordPattern(keyword: string): RegExp {
-  const stem = keyword.replace(/e$/, '');
-  return new RegExp(`^(${keyword}(s|d|ed|cycle|loop|anim)?|${stem}${stem.at(-1)}?ing)$`);
-}
-
-const CLIP_PATTERNS = CANONICAL_CLIPS.map((canonical) => ({
-  canonical,
-  patterns: CLIP_KEYWORDS[canonical].map(keywordPattern),
-}));
-
 /**
  * Adds `idle`/`walk`/`fire`/`die` aliases for recognised clip names and moves the canonical clips to
- * the front, because the renderer plays clip 0 until told otherwise. Original names are kept.
+ * the front, because clip 0 stands in for any that is missing. Original names are kept.
  */
 export function mapCanonicalClips(clips: GltfAnimationClip[]): {
   clips: GltfAnimationClip[];
   mapped: Partial<Record<CanonicalClip, string>>;
 } {
-  const candidates = clips.flatMap((clip, index) => {
-    const words = clipWords(clip.name);
-    const hits = CLIP_PATTERNS.flatMap(({ canonical, patterns }) => {
-      const rank = patterns.findIndex((p) => words.some((w) => p.test(w)));
-      return rank >= 0 ? [{ canonical, rank }] : [];
-    });
-    return hits.map((hit) => ({ ...hit, index, exact: clip.name.toLowerCase() === hit.canonical, kinds: hits.length, words: words.length }));
-  });
-  // Prefer exact names, then names that mean only one thing (`Run` over `Run_Attack`), then plainer ones.
-  candidates.sort((a, b) =>
-    Number(b.exact) - Number(a.exact) || a.kinds - b.kinds || a.rank - b.rank || a.words - b.words || a.index - b.index);
-
-  const chosen = new Map<CanonicalClip, number>();
-  const used = new Set<number>();
-  for (const c of candidates) {
-    if (chosen.has(c.canonical) || used.has(c.index)) continue;
-    chosen.set(c.canonical, c.index);
-    used.add(c.index);
-  }
-
+  const chosen = matchCanonicalClips(clips);
   const front: GltfAnimationClip[] = [];
   const moved = new Set<number>();
   const mapped: Partial<Record<CanonicalClip, string>> = {};
@@ -363,10 +320,19 @@ function copyExactWeights(src: Float32Array, v: number, dst: Float32Array, at: n
   dst[at * 4 + top] = rest;
 }
 
+function withoutTextures(m: PbrMaterialData): PbrMaterialData {
+  return {
+    baseColorFactor: m.baseColorFactor,
+    metallicFactor: m.metallicFactor,
+    roughnessFactor: m.roughnessFactor,
+    emissiveFactor: m.emissiveFactor,
+  };
+}
+
 /**
  * Deterministic vertex-clustering decimation to at most `targetTris` triangles (or as near as the
  * shape allows). Vertices sharing a grid cell, and a dominant bone when skinned, collapse onto the
- * outermost of them. The bounding box, UVs, skeleton and clips are preserved. `silhouette` drops
+ * outermost of them. The bounding box, UVs, materials, skeleton and clips are preserved. `silhouette` drops
  * skinning, clips and textures.
  */
 export function decimatePbrAsset(
@@ -374,16 +340,11 @@ export function decimatePbrAsset(
   targetTris: number,
   options: { silhouette?: boolean } = {},
 ): PbrMeshAsset {
-  const { material } = asset;
   const source: PbrMeshAsset = options.silhouette
     ? {
         ...makeStatic(asset, toModelSpace(asset)),
-        material: {
-          baseColorFactor: material.baseColorFactor,
-          metallicFactor: material.metallicFactor,
-          roughnessFactor: material.roughnessFactor,
-          emissiveFactor: material.emissiveFactor,
-        },
+        material: withoutTextures(asset.material),
+        submeshes: asset.submeshes?.map((s) => ({ ...s, material: withoutTextures(s.material) })),
       }
     : asset;
   const sourceTris = triangleCount(source);
@@ -411,8 +372,10 @@ export function decimatePbrAsset(
     cluster: Uint32Array;
     /** Outermost source vertex of each cluster. */
     anchor: number[];
-    /** Source indices of the surviving triangles. */
+    /** Source indices of the surviving triangles, in source order. */
     tris: number[];
+    /** Where each surviving triangle starts in the source indices. */
+    origins: number[];
   }
 
   const clusterAt = (resolution: number): Clustering => {
@@ -439,6 +402,7 @@ export function decimatePbrAsset(
     const edges = new Map<number, number>();
     const seen = new Set<number>();
     const tris: number[] = [];
+    const origins: number[] = [];
     for (let i = 0; i + 2 < indices.length; i += 3) {
       let a = cluster[indices[i]!]!, b = cluster[indices[i + 1]!]!, c = cluster[indices[i + 2]!]!;
       if (a === b || b === c || a === c) continue;
@@ -454,8 +418,9 @@ export function decimatePbrAsset(
       if (seen.has(triKey)) continue;
       seen.add(triKey);
       tris.push(indices[i]!, indices[i + 1]!, indices[i + 2]!);
+      origins.push(i);
     }
-    return { cluster, anchor, tris };
+    return { cluster, anchor, tris, origins };
   };
 
   // Take the finest grid that fits; failing that, the smallest mesh any grid gave.
@@ -490,9 +455,17 @@ export function decimatePbrAsset(
     let drop = 0;
     for (let i = 3; i + 2 < indices.length; i += 3) if (area(i) < area(drop)) drop = i;
     const all = Array.from({ length: vCount }, (_, v) => v);
-    best = { cluster: Uint32Array.from(all), anchor: all, tris: Array.from(indices.slice(0, sourceTris * 3)).filter((_, i) => i < drop || i > drop + 2) };
+    const origins = Array.from({ length: sourceTris }, (_, t) => t * 3).filter((i) => i !== drop);
+    best = { cluster: Uint32Array.from(all), anchor: all, tris: origins.flatMap((i) => [indices[i]!, indices[i + 1]!, indices[i + 2]!]), origins };
   }
-  const { cluster, anchor, tris } = best as Clustering;
+  const { cluster, anchor, tris, origins } = best as Clustering;
+  let firstIndex = 0;
+  const submeshes = source.submeshes?.map((s) => {
+    const kept = origins.filter((i) => i >= s.firstIndex && i < s.firstIndex + s.indexCount).length;
+    const range = { ...s, firstIndex, indexCount: kept * 3 };
+    firstIndex += range.indexCount;
+    return range;
+  });
 
   // One output vertex per (cluster, piece): position and bones come from the cluster, UV from the piece.
   const slots = new Map<number, number>();
@@ -561,6 +534,7 @@ export function decimatePbrAsset(
     ...source,
     vertices: gather(source.vertices, normals),
     indices: outIndices,
+    submeshes,
     skinning: outSkinning,
     vertexNodeIndices: source.vertexNodeIndices && Int32Array.from(shape, (v) => source.vertexNodeIndices![v]!),
     rawBindVertices: source.rawBindVertices && gather(raw, rawNormals),
@@ -594,7 +568,7 @@ function inspectInput(buffer: ArrayBuffer): { rigidNodes: Set<number>; warnings:
 
   const materials = new Set((doc.meshes ?? []).flatMap((m) => (m.primitives ?? []).map((p) => p.material)));
   if (materials.size > 1) {
-    warnings.push(`Input uses ${materials.size} materials but the renderer draws one per unit; the first is used for every part. Bake them into one atlas.`);
+    warnings.push(`Input uses ${materials.size} materials. Multi-material LOD0 is supported natively, at one extra draw call per material; bake them into one atlas to save those.`);
   }
   if (new Set((doc.skins ?? []).map((s) => s.joints.join())).size > 1) {
     warnings.push('Input has several different skeletons; only the first is used.');
