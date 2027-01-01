@@ -6,7 +6,7 @@
 #   bloodfront capture <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] [--aov LIST] [--out DIR] [--golden DIR] [--set k=v]... [--json]
 #   bloodfront pick <target> [--tick T] [--seed S] [--cam SPEC] [--size WxH] --xy X,Y [--set k=v]... [--json]
 #   bloodfront inspect <target> [--tick T] [--seed S] --entity ID [--set k=v]... [--json]
-#   bloodfront bench <target> [--units 500,1000] [--ticks 100] [--seed S] [--fog] [--set k=v]...
+#   bloodfront bench <target> [--units 500,1000] [--ticks 100] [--seed S] [--fog] [--parallel] [--set k=v]...
 #   bloodfront catalog [query]
 #   bloodfront new <directory> [--name <pkg>]
 #   bloodfront validate-asset <file.glb> [--max-tris N] [--json]

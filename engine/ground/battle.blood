@@ -131,6 +131,23 @@ pub enum Event {
     OrbitFire { from: bfcore.Vec3, faction: u32, hit: bool }
 }
 
+/// Slots handled by one `Lane`: the unit of work the parallel phases hand to a thread.
+priv const LANE_SLOTS: u64 = 64
+
+/// Live units below which `step_parallel` runs on the calling thread alone.
+pub const PARALLEL_THRESHOLD: u64 = 256
+
+/// What the read-only phases work out for `LANE_SLOTS` neighbouring slots, plus the query
+/// buffer they use to do it. Each lane is written by one thread; the results are applied in
+/// slot order afterwards. Derived every tick and never part of the battle's state.
+priv struct Lane {
+    /// Where the unit in each slot aims, or `.None` when it has nothing to shoot this tick.
+    aims: Vec<Option<bfcore.Vec3>>
+    /// How far separation shoves the unit in each slot.
+    pushes: Vec<bfcore.Vec2>
+    scratch: Vec<u64>
+}
+
 /// A ground battle: caller-supplied definitions, the entity world, the terrain it is fought
 /// on and the orbital theater above it. `step` is the only thing that advances it.
 pub struct Battle {
@@ -154,6 +171,7 @@ pub struct Battle {
     priv flow_next: u64
     priv releases: Vec<bforbital.Release>
     priv query_scratch: Vec<u64>
+    priv lanes: Vec<Lane>
     /// Largest unit radius in the registry: how far from its cell a unit can still be struck.
     priv max_radius: f32
 }
@@ -191,6 +209,7 @@ pub fn Battle.new(
         flow_next: 0
         releases: []
         query_scratch: []
+        lanes: []
         max_radius: 0.0
     }
 }
@@ -455,7 +474,14 @@ const ACQUIRE_TRIES: u64 = 32
 /// Anyone else takes the nearest hostile within weapon range (and sight range for direct fire)
 /// that it can actually engage, or failing that the nearest hostile structure. Searches the
 /// spatial grid in widening rings, so a unit in contact only ever looks at its neighbourhood.
-priv fn Battle.pick_target(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, weapon: bfsim.WeaponDef, muzzle: bfcore.Vec3) -> Option<bfcore.Vec3> {
+priv fn Battle.pick_target(
+    b: Battle,
+    i: u64,
+    def: bfsim.ArchetypeDef,
+    weapon: bfsim.WeaponDef,
+    muzzle: bfcore.Vec3,
+    mut near: Vec<u64>,
+) -> Option<bfcore.Vec3> {
     let faction = b.world.faction[i]
     match b.world.order[i] {
         .Focus { target } => {
@@ -474,14 +500,14 @@ priv fn Battle.pick_target(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, weapo
     let inner: f32 = -1.0
     let ring = std.f32.min(max_d, std.f32.max(b.spatial.cell_size, weapon.min_range + b.spatial.cell_size))
     while true {
-        b.spatial.query_box(here, ring, mut b.query_scratch)
+        b.spatial.query_box(here, ring, mut near)
         let kept: u64 = 0
-        for q in 0..b.query_scratch.len() {
-            let j = b.query_scratch[q]
+        for q in 0..near.len() {
+            let j = near[q]
             if !b.registry.hostile(faction, b.world.faction[j]) { continue }
             let d = b.world.ground_position(j).dist(here)
             if d > inner && d >= weapon.min_range && d <= ring {
-                b.query_scratch[kept] = j
+                near[kept] = j
                 kept += 1
             }
         }
@@ -489,20 +515,20 @@ priv fn Battle.pick_target(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, weapo
         while kept > 0 {
             if tries == ACQUIRE_TRIES { return b.pick_structure(faction, def, weapon, muzzle) }
             let at: u64 = 0
-            let best_distance = b.world.ground_position(b.query_scratch[0]).dist(here)
+            let best_distance = b.world.ground_position(near[0]).dist(here)
             for q in 1..kept {
-                let j = b.query_scratch[q]
+                let j = near[q]
                 let d = b.world.ground_position(j).dist(here)
-                if d < best_distance || (d == best_distance && j < b.query_scratch[at]) {
+                if d < best_distance || (d == best_distance && j < near[at]) {
                     at = q
                     best_distance = d
                 }
             }
-            let best = b.query_scratch[at]
+            let best = near[at]
             if b.aim_point(faction, best, weapon, muzzle, def.sight_range) is .Some(aim) { return .Some(aim) }
             tries += 1
             kept -= 1
-            b.query_scratch[at] = b.query_scratch[kept]
+            near[at] = near[kept]
         }
         if ring >= max_d { return b.pick_structure(faction, def, weapon, muzzle) }
         inner = ring
@@ -540,7 +566,28 @@ priv fn Battle.pick_structure(b: Battle, faction: u32, def: bfsim.ArchetypeDef, 
     best
 }
 
-priv fn Battle.fire_unit(mut b: Battle, i: u64) {
+/// Works out the aim of every unit in lane `k` that is ready to fire. Nothing `fire_unit`
+/// changes bears on another unit's choice of target, so all aims can be found beforehand.
+priv fn Battle.acquire_lane(b: Battle, k: u64, mut lane: Lane) {
+    lane.aims.clear()
+    // Held locally so that threads filling neighbouring lanes do not share a cache line.
+    let near = std.mem.take(mut lane.scratch)
+    for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
+        lane.aims.push(b.acquire(i, mut near))
+    }
+    lane.scratch = move near
+}
+
+priv fn Battle.acquire(b: Battle, i: u64, mut near: Vec<u64>) -> Option<bfcore.Vec3> {
+    if !b.world.is_live_at(i) || b.world.cooldown[i] > 0 { return .None }
+    let def = b.registry.archetype(b.world.archetype[i])
+    let weapon = b.registry.weapon(def.weapon?)
+    if weapon.orbit_damage > 0.0 { return .None }
+    b.pick_target(i, def, weapon, raised(b.world.position(i), def.eye_height), mut near)
+}
+
+/// Runs unit `i`'s weapon for a tick; `target` is what `acquire` found for it.
+priv fn Battle.fire_unit(mut b: Battle, i: u64, target: Option<bfcore.Vec3>) {
     // Decay visual recoil & suppression every tick.
     if b.world.recoil[i] > 0.0 {
         b.world.recoil[i] = std.f32.max(0.0, b.world.recoil[i] - b.world.dt * 4.0)
@@ -573,7 +620,7 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64) {
         return
     }
     let muzzle = raised(b.world.position(i), def.eye_height)
-    let .Some(aim) = b.pick_target(i, def, weapon, muzzle) else {
+    let .Some(aim) = target else {
         b.world.turret_yaw[i] = bfcore.turn_toward(b.world.turret_yaw[i], b.world.yaw[i], std.f32.max(1.5, def.turn_rate) * b.world.dt)
         return
     }
@@ -787,41 +834,46 @@ priv fn Battle.try_nudge(mut b: Battle, i: u64, dx: f32, dz: f32) {
     }
 }
 
-/// Pushes overlapping units apart using `SpatialGrid` for O(N) scaling at 5,000+ units,
-/// without ever shoving a unit into a closed obstacle cell.
+/// Works out how far overlapping neighbours shove each unit in lane `k`, using `SpatialGrid`
+/// for O(N) scaling at 5,000+ units. Every push is measured from where units stood when the
+/// phase began, so the order lanes are worked in cannot matter.
+priv fn Battle.separate_lane(b: Battle, k: u64, mut lane: Lane) {
+    lane.pushes.clear()
+    let near = std.mem.take(mut lane.scratch)
+    for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
+        lane.pushes.push(b.separation(i, mut near))
+    }
+    lane.scratch = move near
+}
+
+/// Sum of the pushes on unit `i`: a quarter of each overlap, away from that neighbour.
 /// Exact zero-gap overlaps break ties deterministically by unit slot index.
-priv fn Battle.separate(mut b: Battle) {
-    let n = b.world.capacity()
-    for i in 0..n {
-        if !b.world.is_live_at(i) { continue }
-        let a = b.registry.archetype(b.world.archetype[i])
-        let pi = b.world.ground_position(i)
-        // The grid dates from the start of the tick; the margin covers movement since then.
-        let search_r = a.radius + b.max_radius + 2.0
-        b.spatial.query_box(pi, search_r, mut b.query_scratch)
-        for q in 0..b.query_scratch.len() {
-            let j = b.query_scratch[q]
-            if j <= i || !b.world.is_live_at(j) { continue }
-            let c = b.registry.archetype(b.world.archetype[j])
-            let apart = b.world.ground_position(j).sub(b.world.ground_position(i))
-            let gap = apart.len()
-            let room = a.radius + c.radius
-            if gap < room {
-                let push = if gap > 0.0001 {
-                    apart.scale((room - gap) * 0.25 / gap)
-                } else {
-                    let angle = (((i * 7 + j * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
-                    bfcore.Vec2 { x: angle.cos() * room * 0.25, y: angle.sin() * room * 0.25 }
-                }
-                if a.speed > 0.0 {
-                    b.try_nudge(i, 0.0 - push.x, 0.0 - push.y)
-                }
-                if c.speed > 0.0 {
-                    b.try_nudge(j, push.x, push.y)
-                }
-            }
+priv fn Battle.separation(b: Battle, i: u64, mut near: Vec<u64>) -> bfcore.Vec2 {
+    let total = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    if !b.world.is_live_at(i) { return total }
+    let a = b.registry.archetype(b.world.archetype[i])
+    if a.speed <= 0.0 { return total }
+    let here = b.world.ground_position(i)
+    // The grid dates from the start of the tick; the margin covers movement since then.
+    b.spatial.query_box(here, a.radius + b.max_radius + 2.0, mut near)
+    for j in near {
+        if j == i || !b.world.is_live_at(j) { continue }
+        let apart = here.sub(b.world.ground_position(j))
+        let gap = apart.len()
+        let room = a.radius + b.registry.archetype(b.world.archetype[j]).radius
+        if gap >= room { continue }
+        if gap > 0.0001 {
+            total = total.add(apart.scale((room - gap) * 0.25 / gap))
+        } else {
+            // Both units derive the same direction; the lower slot goes against it.
+            let lo = std.num.min(i, j)
+            let hi = std.num.max(i, j)
+            let angle = (((lo * 7 + hi * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
+            let reach = if i == lo { room * -0.25 } else { room * 0.25 }
+            total = total.add(bfcore.Vec2 { x: angle.cos() * reach, y: angle.sin() * reach })
         }
     }
+    total
 }
 
 /// Puts every unit back on the field and on the ground under it (craters may have moved it).
@@ -1064,6 +1116,40 @@ priv fn step_territory(mut rts: bfsim.RtsState, world: bfsim.World, grid: Spatia
 /// orbital releases, fire control, movement, spatial separation, then everything in flight.
 /// Units end every tick standing on the ground.
 pub fn Battle.step(mut b: Battle) {
+    if b.begin_step() { b.refresh_vision() }
+    b.begin_fire()
+    let lanes = std.mem.take(mut b.lanes)
+    for k in 0..lanes.len() {
+        b.acquire_lane(k, mut lanes[k])
+    }
+    b.fire_and_move(lanes)
+    for k in 0..lanes.len() {
+        b.separate_lane(k, mut lanes[k])
+    }
+    b.end_step(lanes)
+    b.lanes = move lanes
+}
+
+/// `step` with its read-only phases (fog of war, target acquisition, separation) spread over
+/// the threads of `std.tasks.Tasks`. Leaves exactly the state `step` would, for any number of
+/// threads. Small battles and single-threaded hosts take the serial path.
+pub fn Battle.step_parallel(mut b: Battle) needs { std.tasks.Tasks } {
+    if b.world.live_count() < PARALLEL_THRESHOLD || std.tasks.Tasks.width() <= 1 {
+        b.step()
+        return
+    }
+    if b.begin_step() { b.vision.refresh_parallel(b.terrain, b.registry, b.world, b.rts) }
+    b.begin_fire()
+    let lanes = std.mem.take(mut b.lanes)
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.acquire_lane(k, mut lane[0]) }
+    b.fire_and_move(lanes)
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.separate_lane(k, mut lane[0]) }
+    b.end_step(lanes)
+    b.lanes = move lanes
+}
+
+/// Everything before Fog of War. Returns whether fog is due for a refresh this tick.
+priv fn Battle.begin_step(mut b: Battle) -> bool {
     b.apply_commands()
     // Advance generic RTS production queues, research, capture points & resource harvesting.
     let supply = b.finishing_supply()
@@ -1079,19 +1165,39 @@ pub fn Battle.step(mut b: Battle) {
     // Nobody moves, arrives or dies between here and fire control, so this one rebuild serves both.
     b.spatial.rebuild(b.world)
     step_territory(mut b.rts, b.world, b.spatial)
-    if b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0 { b.refresh_vision() }
+    b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0
+}
+
+/// Orbital arrivals, and a lane for every `LANE_SLOTS` slots.
+priv fn Battle.begin_fire(mut b: Battle) {
     b.receive_support()
     b.max_radius = 0.0
     for a in b.registry.archetypes {
         b.max_radius = std.f32.max(b.max_radius, a.radius)
     }
+    while b.lanes.len() * LANE_SLOTS < b.world.capacity() {
+        b.lanes.push(Lane { aims: [], pushes: [], scratch: [] })
+    }
+}
+
+/// Fires every unit at the aim its lane holds, then moves them all, in slot order.
+priv fn Battle.fire_and_move(mut b: Battle, lanes: Vec<Lane>) {
     for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) { b.fire_unit(i) }
+        if b.world.is_live_at(i) { b.fire_unit(i, lanes[i / LANE_SLOTS].aims[i % LANE_SLOTS]) }
     }
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { b.move_unit(i) }
     }
-    b.separate()
+}
+
+/// Applies separation in slot order, without ever shoving a unit into a closed obstacle cell,
+/// then resolves everything in flight.
+priv fn Battle.end_step(mut b: Battle, lanes: Vec<Lane>) {
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) { continue }
+        let push = lanes[i / LANE_SLOTS].pushes[i % LANE_SLOTS]
+        if push.x != 0.0 || push.y != 0.0 { b.try_nudge(i, push.x, push.y) }
+    }
     // Shells are tested against where units stand now.
     if b.shots.len() > 0 { b.spatial.rebuild(b.world) }
     b.fly_shots()
@@ -1102,6 +1208,13 @@ pub fn Battle.step(mut b: Battle) {
 pub fn Battle.run(mut b: Battle, ticks: u64) {
     for _ in 0..ticks {
         b.step()
+    }
+}
+
+/// `step_parallel` repeated `steps` times.
+pub fn Battle.step_n_parallel(mut b: Battle, steps: u64) needs { std.tasks.Tasks } {
+    for _ in 0..steps {
+        b.step_parallel()
     }
 }
 

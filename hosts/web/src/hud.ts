@@ -3,7 +3,7 @@
 // - Selection Card (archetype, HP bar, directional armor diamond F/S/R/T, weapon reload, cover, quick actions, stance toggles)
 // - Orbital / Ability Bar (faction dominance meter, asset status, clickable cooldown slots)
 // - RTS Economy & Production Panel (auto-shown when `snap.rts` has resources, structures, techs, or VP)
-// - Performance Profiler Overlay (FPS, sim ms, render ms, draw calls, culled units, chunks, VFX, lockstep RTT)
+// - Performance Profiler Overlay (FPS, sim thread, sim ms/tick, render ms/frame, draw calls, culled units, chunks, VFX, lockstep RTT)
 
 import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
@@ -34,11 +34,15 @@ export interface HudCallbacks {
   onStartResearch: (techIndex: number) => void;
   onMinimapPan: (worldX: number, worldZ: number) => void;
   onMinimapOrder: (worldX: number, worldZ: number) => void;
+  onSpawnStressUnits?: () => void;
 }
 
 export interface ProfilerSnapshot {
   fps: number;
+  simThread: 'worker' | 'main';
+  /** Simulation cost per tick, on whichever thread runs it. */
   simMs: number;
+  /** Main-thread cost per rendered frame, without the simulation. */
   renderMs: number;
   renderStats: FrameRenderStats;
   lockstep: LockstepStats | null;
@@ -161,6 +165,7 @@ export class TacticalHud {
   private readonly factionBarEl: HTMLElement;
   private readonly rtsPanelEl: HTMLElement;
   private readonly profilerPanelEl: HTMLElement;
+  private readonly profilerBodyEl: HTMLElement;
   private readonly selectionCardEl: HTMLElement;
   private readonly abilityBarEl: HTMLElement;
   private readonly orbitalStatusEl: HTMLElement;
@@ -194,6 +199,20 @@ export class TacticalHud {
     this.factionBarEl = document.getElementById('faction-switcher')!;
     this.rtsPanelEl = document.getElementById('rts-panel')!;
     this.profilerPanelEl = document.getElementById('profiler-panel')!;
+    // The stats are rebuilt ~15x a second; the button lives outside them so clicks always land.
+    this.profilerBodyEl = document.createElement('div');
+    this.profilerBodyEl.className = 'prof-body';
+    const btnStress = document.createElement('button');
+    btnStress.id = 'btn-stress-units';
+    btnStress.type = 'button';
+    btnStress.className = 'ctrl-btn prof-stress-btn';
+    btnStress.title = 'Spawn 100 extra units per side to stress-test the simulation';
+    btnStress.textContent = '+200 UNITS';
+    btnStress.addEventListener('click', () => {
+      btnStress.blur(); // keep SPACE (pause) from pressing it again
+      this.callbacks.onSpawnStressUnits?.();
+    });
+    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, btnStress);
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -472,14 +491,19 @@ export class TacticalHud {
       }
     }
 
-    this.profilerPanelEl.innerHTML = `
+    const worker = prof.simThread === 'worker';
+    this.profilerBodyEl.innerHTML = `
       <div class="prof-header">
         <span>PROFILER</span>
         <span>${prof.fps} FPS</span>
       </div>
       <dl class="prof-grid">
-        <div class="prof-row"><dt>SIM</dt><dd>${prof.simMs.toFixed(2)} ms</dd></div>
-        <div class="prof-row"><dt>RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms</dd></div>
+        <div class="prof-row prof-row-wide">
+          <dt>SIM THREAD</dt>
+          <dd class="prof-badge ${worker ? 'prof-badge-worker' : 'prof-badge-main'}">${worker ? 'WORKER' : 'MAIN'}</dd>
+        </div>
+        <div class="prof-row prof-row-wide"><dt>${worker ? 'WORKER SIM' : 'MAIN SIM'}</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
+        <div class="prof-row prof-row-wide"><dt>MAIN RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
         <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
         <div class="prof-row"><dt>CHUNKS</dt><dd>${s.visibleChunks}</dd></div>
         <div class="prof-row"><dt>UNITS</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>

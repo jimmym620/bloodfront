@@ -1,7 +1,7 @@
 Package {
     name: "defilade_fixture"
     entry: "defilade_fixture.main"
-    caps: [.Stdio, .Env, .Fs]
+    caps: [.Stdio, .Env, .Fs, .Scheduler]
     test_caps: []
     deps: [
         Dep { name: "bfcore", caps: [] }

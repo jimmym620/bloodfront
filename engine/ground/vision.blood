@@ -8,6 +8,17 @@ pub const VIS_UNEXPLORED: u8 = 0u8
 pub const VIS_EXPLORED: u8 = 1u8
 pub const VIS_VISIBLE: u8 = 2u8
 
+/// A sight circle to stamp. Rows count through all alliances' grids, one after another.
+@derive(Copy)
+priv struct Sight {
+    first_row: u64
+    end_row: u64
+    /// Row of the alliance's own grid line 0.
+    base_row: u64
+    center: bfcore.Vec2
+    range: f32
+}
+
 /// Per-alliance visibility grids matching the terrain dimensions (`width * depth`).
 pub struct VisionMap {
     pub width: u64
@@ -15,6 +26,8 @@ pub struct VisionMap {
     pub alliances: u64
     /// `alliances * width * depth` bytes storing `VIS_UNEXPLORED`, `VIS_EXPLORED`, or `VIS_VISIBLE`.
     pub cells: Vec<u8>
+    /// Circles of the refresh under way; kept only to reuse the buffer.
+    priv sights: Vec<Sight>
 }
 
 pub fn VisionMap.new(terrain: Terrain, registry: bfsim.Registry) -> VisionMap {
@@ -27,6 +40,7 @@ pub fn VisionMap.new(terrain: Terrain, registry: bfsim.Registry) -> VisionMap {
         depth: terrain.depth
         alliances: max_a
         cells: Vec.filled(max_a * terrain.width * terrain.depth, VIS_UNEXPLORED)
+        sights: []
     }
 }
 
@@ -55,45 +69,74 @@ pub fn VisionMap.is_visible(v: VisionMap, terrain: Terrain, alliance: u32, p: bf
 /// Downgrades all `VIS_VISIBLE` cells to `VIS_EXPLORED` and stamps fresh shared sight circles
 /// for every live unit (and completed structure) belonging to each alliance.
 pub fn VisionMap.refresh(mut v: VisionMap, terrain: Terrain, registry: bfsim.Registry, world: bfsim.World, rts: bfsim.RtsState) {
-    // 1. Decay currently visible cells to explored shroud.
-    for i in 0..v.cells.len() {
-        if v.cells[i] == VIS_VISIBLE {
-            v.cells[i] = VIS_EXPLORED
-        }
-    }
+    v.collect_sights(terrain, registry, world, rts)
+    stamp_rows(mut v.cells, 0, v.width, v.sights, terrain)
+}
 
-    // 2. Reveal sight circles around live units.
+/// `refresh` on every thread of `std.tasks.Tasks`. Each thread owns a band of whole rows and
+/// stamps only the part of each circle inside it, so no cell has two writers and the result
+/// is the same however the rows are split.
+pub fn VisionMap.refresh_parallel(
+    mut v: VisionMap,
+    terrain: Terrain,
+    registry: bfsim.Registry,
+    world: bfsim.World,
+    rts: bfsim.RtsState,
+) needs { std.tasks.Tasks } {
+    v.collect_sights(terrain, registry, world, rts)
+    // Several bands per thread, because units crowd some rows and leave others empty.
+    let bands = std.tasks.Tasks.width() * 4
+    let rows = (v.alliances * v.depth + bands - 1) / bands
+    let width = v.width
+    let cells = std.mem.take(mut v.cells)
+    std.tasks.par_for_chunks_mut(mut cells, rows * width) { k, mut band =>
+        stamp_rows(mut band, k * rows, width, v.sights, terrain)
+    }
+    v.cells = move cells
+}
+
+/// Lists the sight circles of live units, and the modest base vision around structures.
+priv fn VisionMap.collect_sights(mut v: VisionMap, terrain: Terrain, registry: bfsim.Registry, world: bfsim.World, rts: bfsim.RtsState) {
+    v.sights.clear()
     for i in 0..world.capacity() {
         if !world.is_live_at(i) { continue }
         let fac = world.faction[i]
         if fac.to_u64() >= registry.factions.len() { continue }
-        let alliance = registry.factions[fac.to_u64()].alliance
         let def = registry.archetype(world.archetype[i])
         if def.sight_range <= 0.0 { continue }
-        v.reveal_circle(terrain, alliance, world.ground_position(i), def.sight_range)
+        v.add_sight(terrain, registry.factions[fac.to_u64()].alliance, world.ground_position(i), def.sight_range)
     }
-
-    // 3. Reveal modest base vision around friendly structures.
     for s in rts.structures {
         if !s.alive || s.faction.to_u64() >= registry.factions.len() { continue }
-        let alliance = registry.factions[s.faction.to_u64()].alliance
         let radius = rts.structure_defs[s.def.to_u64()].radius + 22.0
-        v.reveal_circle(terrain, alliance, s.pos, radius)
+        v.add_sight(terrain, registry.factions[s.faction.to_u64()].alliance, s.pos, radius)
     }
 }
 
-priv fn VisionMap.reveal_circle(mut v: VisionMap, terrain: Terrain, alliance: u32, center: bfcore.Vec2, range: f32) {
-    let .Some(base) = v.plane_offset(alliance) else { return }
-    let r2 = range * range
-    let z_span = grid_span(center.y - terrain.origin.y, range, terrain.cell, v.depth)
-    for iz in z_span.0..z_span.1 {
-        let dz = terrain.world_z(iz) - center.y
-        // Each row of a circle is one run of cells, so solve its ends once and fill between.
-        let half = std.f32.max(0.0, r2 - dz * dz).sqrt()
-        let x_span = grid_span(center.x - terrain.origin.x, half, terrain.cell, v.width)
-        let row = base + iz * v.width
-        for ix in x_span.0..x_span.1 {
-            v.cells[row + ix] = VIS_VISIBLE
+priv fn VisionMap.add_sight(mut v: VisionMap, terrain: Terrain, alliance: u32, center: bfcore.Vec2, range: f32) {
+    if alliance.to_u64() >= v.alliances { return }
+    let base_row = alliance.to_u64() * v.depth
+    let span = grid_span(center.y - terrain.origin.y, range, terrain.cell, v.depth)
+    v.sights.push(Sight { first_row: base_row + span.0, end_row: base_row + span.1, base_row, center, range })
+}
+
+/// Refreshes the whole rows in `cells`, the first of which is row `first`.
+priv fn stamp_rows(mut cells: [u8], first: u64, width: u64, sights: [Sight], terrain: Terrain) {
+    for i in 0..cells.len() {
+        if cells[i] == VIS_VISIBLE { cells[i] = VIS_EXPLORED }
+    }
+    let end = first + cells.len() / width
+    for s in sights {
+        let r2 = s.range * s.range
+        for row in std.num.max(first, s.first_row)..std.num.min(end, s.end_row) {
+            let dz = terrain.world_z(row - s.base_row) - s.center.y
+            // Each row of a circle is one run of cells, so solve its ends once and fill between.
+            let half = std.f32.max(0.0, r2 - dz * dz).sqrt()
+            let span = grid_span(s.center.x - terrain.origin.x, half, terrain.cell, width)
+            let start = (row - first) * width
+            for ix in span.0..span.1 {
+                cells[start + ix] = VIS_VISIBLE
+            }
         }
     }
 }

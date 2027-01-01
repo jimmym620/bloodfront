@@ -2,6 +2,7 @@
 // Renders onto a high-DPI 2D tactical canvas overlay (`#theater-canvas`) whenever the
 // active theater mode is `'space'` or `'galaxy'`.
 
+import { type SimClient } from './sim_client';
 import {
   type GalaxyFleetHud,
   type GalaxyPlanetHud,
@@ -9,7 +10,6 @@ import {
   SPECTATOR_FACTION,
   type SpaceShipHud,
   type SpaceSnapshot,
-  type WasmSim,
 } from './wasm';
 
 export type TheaterMode = 'ground' | 'space' | 'galaxy';
@@ -96,7 +96,7 @@ function generateStars(count: number): StarDot[] {
 }
 
 export class TheaterController {
-  private readonly sim: WasmSim;
+  private readonly sim: SimClient;
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly hudEl: HTMLElement;
@@ -108,6 +108,13 @@ export class TheaterController {
   // Live snapshots
   private spaceSnap: SpaceSnapshot | null = null;
   private galaxySnap: GalaxySnapshot | null = null;
+  // `undefined` until the first snapshot arrives, then whether this WASM has the theater at all.
+  private spaceAvailable: boolean | undefined;
+  private galaxyAvailable: boolean | undefined;
+  /** One theater step in flight at a time; battle time keeps accumulating meanwhile. */
+  private stepInFlight = false;
+  /** Holds back HUD rebuilds while a button in it is pressed, so the click is not lost. */
+  private hudPressed = false;
   private simAccum = 0;
   private hudSyncTimer = 0;
 
@@ -124,7 +131,7 @@ export class TheaterController {
   private readonly laneProgress = new Map<number, { startRem: number; lastRem: number }>();
 
   constructor(
-    sim: WasmSim,
+    sim: SimClient,
     canvas: HTMLCanvasElement,
     hudEl: HTMLElement,
     callbacks: TheaterCallbacks,
@@ -153,24 +160,46 @@ export class TheaterController {
     this.hudSyncTimer = 1; // force immediate HUD bar refresh
 
     if (next === 'space') {
-      this.spaceSnap = this.sim.readSpaceSnapshot();
-      this.fitSpaceView();
+      void this.refreshSpace().then(() => this.fitSpaceView());
     } else if (next === 'galaxy') {
-      this.galaxySnap = this.sim.readGalaxySnapshot();
-      this.fitGalaxyBounds();
+      void this.refreshGalaxy();
+    }
+  }
+
+  private async refreshSpace(): Promise<void> {
+    this.spaceSnap = await this.sim.spaceSnapshot();
+    this.spaceAvailable = this.spaceSnap !== null;
+    this.hudSyncTimer = 1;
+  }
+
+  private async refreshGalaxy(): Promise<void> {
+    this.galaxySnap = await this.sim.galaxySnapshot();
+    this.galaxyAvailable = this.galaxySnap !== null;
+    this.fitGalaxyBounds();
+    this.hudSyncTimer = 1;
+  }
+
+  /** Steps the active theater and fetches the snapshot that results. */
+  private async step(steps: number): Promise<void> {
+    this.stepInFlight = true;
+    try {
+      if (this.mode === 'space') {
+        void this.sim.spaceStep(steps);
+        this.spaceSnap = await this.sim.spaceSnapshot();
+      } else if (this.mode === 'galaxy') {
+        void this.sim.galaxyStep(steps);
+        this.galaxySnap = await this.sim.galaxySnapshot();
+        this.fitGalaxyBounds();
+      }
+    } finally {
+      this.stepInFlight = false;
     }
   }
 
   public stepOnce(): void {
-    if (this.mode === 'space') {
-      this.sim.spaceStep(1);
-      this.spaceSnap = this.sim.readSpaceSnapshot();
+    void this.step(1).then(() => {
       this.hudSyncTimer = 1;
-    } else if (this.mode === 'galaxy') {
-      this.sim.galaxyStep(1);
-      this.galaxySnap = this.sim.readGalaxySnapshot();
-      this.hudSyncTimer = 1;
-    }
+    });
   }
 
   public update(dtSec: number, paused: boolean, speedMult: number, nowSec: number): void {
@@ -179,47 +208,21 @@ export class TheaterController {
     this.resizeCanvas();
 
     if (!paused) {
-      this.simAccum += dtSec * speedMult;
-      if (this.mode === 'space') {
-        const stepDt = 1 / 30;
-        let steps = 0;
-        while (this.simAccum >= stepDt && steps < 4) {
-          this.simAccum -= stepDt;
-          steps++;
-        }
-        if (steps > 0) {
-          this.sim.spaceStep(steps);
-          this.spaceSnap = this.sim.readSpaceSnapshot();
-        }
-      } else if (this.mode === 'galaxy') {
-        // 4X strategic ticks advance at a readable ~4 ticks/sec at 1x speed
-        const stepDt = 0.25;
-        let steps = 0;
-        while (this.simAccum >= stepDt && steps < 3) {
-          this.simAccum -= stepDt;
-          steps++;
-        }
-        if (steps > 0) {
-          this.sim.galaxyStep(steps);
-          this.galaxySnap = this.sim.readGalaxySnapshot();
-          this.fitGalaxyBounds();
-        }
+      // 4X strategic ticks advance at a readable ~4 ticks/sec at 1x speed
+      const [stepDt, maxSteps] = this.mode === 'space' ? [1 / 30, 4] : [0.25, 3];
+      this.simAccum = Math.min(this.simAccum + dtSec * speedMult, stepDt * maxSteps);
+      const steps = this.stepInFlight ? 0 : Math.floor(this.simAccum / stepDt);
+      if (steps > 0) {
+        this.simAccum -= steps * stepDt;
+        void this.step(steps);
       }
     }
 
-    if (this.mode === 'space') {
-      if (!this.spaceSnap) this.spaceSnap = this.sim.readSpaceSnapshot();
-      this.renderSpace(nowSec);
-    } else if (this.mode === 'galaxy') {
-      if (!this.galaxySnap) {
-        this.galaxySnap = this.sim.readGalaxySnapshot();
-        this.fitGalaxyBounds();
-      }
-      this.renderGalaxy(nowSec);
-    }
+    if (this.mode === 'space') this.renderSpace(nowSec);
+    else this.renderGalaxy(nowSec);
 
     this.hudSyncTimer += dtSec;
-    if (this.hudSyncTimer >= 0.12) {
+    if (this.hudSyncTimer >= 0.12 && !this.hudPressed) {
       this.hudSyncTimer = 0;
       this.renderContextualHud();
     }
@@ -372,6 +375,15 @@ export class TheaterController {
   private bindPointerEvents(): void {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+    this.hudEl.addEventListener('pointerdown', () => {
+      this.hudPressed = true;
+    });
+    for (const type of ['pointerup', 'pointercancel']) {
+      window.addEventListener(type, () => {
+        this.hudPressed = false;
+      });
+    }
+
     this.canvas.addEventListener('wheel', (e) => {
       if (this.mode !== 'space') return;
       e.preventDefault();
@@ -386,14 +398,14 @@ export class TheaterController {
       const sy = e.clientY - rect.top;
 
       if (this.mode === 'space') {
-        this.handleSpaceClick(sx, sy, e.button);
+        void this.handleSpaceClick(sx, sy, e.button);
       } else if (this.mode === 'galaxy') {
-        this.handleGalaxyClick(sx, sy, e.button);
+        void this.handleGalaxyClick(sx, sy, e.button);
       }
     });
   }
 
-  private handleSpaceClick(sx: number, sy: number, button: number): void {
+  private async handleSpaceClick(sx: number, sy: number, button: number): Promise<void> {
     const snap = this.spaceSnap;
     if (!snap) return;
 
@@ -424,19 +436,18 @@ export class TheaterController {
     if (button === 2 && this.selectedShipRaw !== null) {
       const selShip = snap.ships.find((s, i) => shipRawId(s, i) === this.selectedShipRaw);
       if (hitShip && hitShip.rawId !== this.selectedShipRaw && (!selShip || hitShip.ship.faction !== selShip.faction)) {
-        const ok = this.sim.spaceOrderAttack(this.selectedShipRaw, hitShip.rawId);
+        const ok = await this.sim.spaceOrderAttack(this.selectedShipRaw, hitShip.rawId);
         this.callbacks.onToast(ok ? 'FLEET ENGAGE ORDER ISSUED' : 'ATTACK ORDER REJECTED');
       } else {
         const [wx, wz] = this.spaceScreenToWorld(sx, sy);
-        const ok = this.sim.spaceOrderMove(this.selectedShipRaw, wx, wz);
+        const ok = await this.sim.spaceOrderMove(this.selectedShipRaw, wx, wz);
         this.callbacks.onToast(ok ? `COURSE SET (${Math.round(wx)}, ${Math.round(wz)})` : 'MOVE ORDER REJECTED');
       }
-      this.spaceSnap = this.sim.readSpaceSnapshot();
-      this.hudSyncTimer = 1;
+      await this.refreshSpace();
     }
   }
 
-  private handleGalaxyClick(sx: number, sy: number, button: number): void {
+  private async handleGalaxyClick(sx: number, sy: number, button: number): Promise<void> {
     const snap = this.galaxySnap;
     if (!snap) return;
 
@@ -484,12 +495,12 @@ export class TheaterController {
     if (button === 2 && hitPlanet && this.selectedFleetIdx !== null) {
       const fleet = snap.fleets.find((f) => f.index === this.selectedFleetIdx);
       const fac = fleet ? fleet.faction : this.activeFaction();
-      const ok = this.sim.galaxyMoveFleet(fac, this.selectedFleetIdx, hitPlanet.index);
+      const fleetIdx = this.selectedFleetIdx;
+      const ok = await this.sim.galaxyMoveFleet(fac, fleetIdx, hitPlanet.index);
       this.callbacks.onToast(
-        ok ? `FLEET #${this.selectedFleetIdx} JUMPING TO ${hitPlanet.name.toUpperCase()}` : 'NO HYPERLANE ROUTE / ORDER REJECTED',
+        ok ? `FLEET #${fleetIdx} JUMPING TO ${hitPlanet.name.toUpperCase()}` : 'NO HYPERLANE ROUTE / ORDER REJECTED',
       );
-      this.galaxySnap = this.sim.readGalaxySnapshot();
-      this.hudSyncTimer = 1;
+      await this.refreshGalaxy();
     }
   }
 
@@ -542,7 +553,9 @@ export class TheaterController {
 
     const snap = this.spaceSnap;
     if (!snap) {
-      this.drawUnavailableNotice(cw, ch, 'SPACE FLEET THEATER', 'WASM space exports not present in current build — run ./scripts/build-wasm.sh');
+      if (this.spaceAvailable === false) {
+        this.drawUnavailableNotice(cw, ch, 'SPACE FLEET THEATER', 'WASM space exports not present in current build — run ./scripts/build-wasm.sh');
+      }
       ctx.restore();
       return;
     }
@@ -724,7 +737,9 @@ export class TheaterController {
 
     const snap = this.galaxySnap;
     if (!snap) {
-      this.drawUnavailableNotice(cw, ch, '4X STRATEGIC GALAXY MAP', 'WASM galaxy exports not present in current build — run ./scripts/build-wasm.sh');
+      if (this.galaxyAvailable === false) {
+        this.drawUnavailableNotice(cw, ch, '4X STRATEGIC GALAXY MAP', 'WASM galaxy exports not present in current build — run ./scripts/build-wasm.sh');
+      }
       ctx.restore();
       return;
     }
@@ -971,22 +986,21 @@ export class TheaterController {
     `;
 
     const btnBuild = this.hudEl.querySelector<HTMLButtonElement>('#btn-galaxy-build');
-    btnBuild?.addEventListener('click', () => {
+    btnBuild?.addEventListener('click', async () => {
       if (!selPlanet) return;
-      const ok = this.sim.galaxyQueueBuild(facIdx, selPlanet.index, 0, 0);
+      const ok = await this.sim.galaxyQueueBuild(facIdx, selPlanet.index, 0, 0);
       this.callbacks.onToast(
         ok ? `QUEUED SHIP AT ${selPlanet.name.toUpperCase()}` : 'INSUFFICIENT CREDITS/ALLOYS OR NOT OWNED',
       );
-      this.galaxySnap = this.sim.readGalaxySnapshot();
-      this.hudSyncTimer = 1;
+      await this.refreshGalaxy();
     });
 
     const btnInvade = this.hudEl.querySelector<HTMLButtonElement>('#btn-galaxy-invade');
-    btnInvade?.addEventListener('click', () => {
+    btnInvade?.addEventListener('click', async () => {
       if (!selFleet) return;
       const targetPlanetIdx = selPlanet ? selPlanet.index : selFleet.at_planet;
       const targetPlanet = snap?.planets.find((p) => p.index === targetPlanetIdx);
-      const ok = this.sim.galaxyLaunchInvasion(selFleet.faction, selFleet.index, targetPlanetIdx);
+      const ok = await this.sim.galaxyLaunchInvasion(selFleet.faction, selFleet.index, targetPlanetIdx);
       const planetName = targetPlanet?.name ?? `PLANET #${targetPlanetIdx}`;
       if (ok) {
         this.callbacks.onEscalateGround(`INVASION LAUNCHED ON ${planetName.toUpperCase()} — ESCALATING TO GROUND THEATER`);

@@ -2,7 +2,10 @@
 // plus optional external audio clips, dynamic procedural ambient/combat soundtrack on `ambientBus`,
 // and gain/distance-based priority voice stealing (MAX_ACTIVE_VOICES = 32).
 
-import { AUDIO_CUE_FLOATS, type WasmSim } from './wasm';
+import { type SimClient } from './sim_client';
+import { AUDIO_CUE_FLOATS } from './wasm';
+
+type SfxSource = Pick<SimClient, 'audioSampleRate' | 'audioSfxCount' | 'synthesizeSfx'>;
 
 export interface MixLevels {
   master: number;
@@ -408,7 +411,7 @@ export class WebAudioRuntime {
   }
 
   /** Must be called from a user gesture (pointerdown / keydown) to unlock WebAudio cleanly. */
-  public unlock(sim: WasmSim): void {
+  public unlock(sim: SfxSource): void {
     if (this.unlocked) {
       if (this.ctx && this.ctx.state === 'suspended') {
         void this.ctx.resume();
@@ -452,38 +455,14 @@ export class WebAudioRuntime {
       this.masterGain.connect(ctx.destination);
       this.applyLevels();
 
-      const sampleRate = sim.audioSampleRate();
-      const sfxCount = sim.audioSfxCount();
-      this.clips = [];
-      for (let i = 0; i < sfxCount; i++) {
-        const interleaved = sim.readAudioSfx(i);
-        const frames = Math.floor(interleaved.length / 2);
-        if (frames <= 0) continue;
-        const buf = ctx.createBuffer(2, frames, sampleRate);
-        const chL = buf.getChannelData(0);
-        const chR = buf.getChannelData(1);
-        for (let f = 0; f < frames; f++) {
-          chL[f] = interleaved[f * 2] ?? 0;
-          chR[f] = interleaved[f * 2 + 1] ?? 0;
-        }
-        this.clips[i] = buf;
-      }
-
       this.initAmbientSoundtrack(ctx, this.ambientBus);
 
       if (ctx.state === 'suspended') {
         void ctx.resume();
       }
       this.unlocked = true;
+      void this.loadProceduralClips(ctx, sim);
 
-      // Flush any external clips or ambient music queued before user gesture unlock.
-      if (this.pendingExternalLoads.size > 0) {
-        const queued = Array.from(this.pendingExternalLoads.entries());
-        this.pendingExternalLoads.clear();
-        for (const [k, url] of queued) {
-          void this.loadExternalClip(k, url);
-        }
-      }
       if (this.pendingAmbientMusicUrl) {
         const url = this.pendingAmbientMusicUrl;
         this.pendingAmbientMusicUrl = null;
@@ -491,6 +470,37 @@ export class WebAudioRuntime {
       }
     } catch {
       this.ctx = null;
+    }
+  }
+
+  /**
+   * Fetches the sim's procedural SFX bank one clip at a time, so ticks run in between, then loads
+   * external clips queued before the unlock on top. Cues whose clip is not in yet stay silent.
+   */
+  private async loadProceduralClips(ctx: AudioContext, sim: SfxSource): Promise<void> {
+    this.clips = [];
+    for (let i = 0; i < sim.audioSfxCount; i++) {
+      try {
+        const interleaved = await sim.synthesizeSfx(i);
+        const frames = Math.floor(interleaved.length / 2);
+        if (frames <= 0 || this.clips[i]) continue;
+        const buf = ctx.createBuffer(2, frames, sim.audioSampleRate);
+        const chL = buf.getChannelData(0);
+        const chR = buf.getChannelData(1);
+        for (let f = 0; f < frames; f++) {
+          chL[f] = interleaved[f * 2] ?? 0;
+          chR[f] = interleaved[f * 2 + 1] ?? 0;
+        }
+        this.clips[i] = buf;
+      } catch (err) {
+        console.warn(`[Bloodfront] Could not synthesize sound effect ${i}.`, err);
+      }
+    }
+
+    const queued = Array.from(this.pendingExternalLoads.entries());
+    this.pendingExternalLoads.clear();
+    for (const [k, url] of queued) {
+      void this.loadExternalClip(k, url);
     }
   }
 

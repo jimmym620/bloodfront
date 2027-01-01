@@ -149,6 +149,52 @@ test "a thousand units march, fight and replay to the same hash" {
     }
 }
 
+/// Steps two copies of a 1,000-unit battle, one on every core, and compares them each tick.
+priv fn sc_parallel_matches(seed: u64, fog: bool) needs { std.tasks.Tasks } {
+    let serial = sc_armies(seed)
+    let parallel = sc_armies(seed)
+    serial.config.fog_of_war = fog
+    parallel.config.fog_of_war = fog
+    for _ in 0..120 {
+        serial.step()
+        parallel.step_parallel()
+        assert serial.state_hash() == parallel.state_hash()
+    }
+    // Units have died by now, so lanes have gaps in them.
+    serial.run(40)
+    parallel.step_n_parallel(40)
+    assert serial.state_hash() == parallel.state_hash() && serial.stats == parallel.stats
+    assert serial.stats.shots > 500 && serial.stats.kills > 20
+    assert parallel.world.live_count() >= PARALLEL_THRESHOLD
+}
+
+test "a battle on every core matches the serial one tick for tick" {
+    provide { std.tasks.PoolTasks } { sc_parallel_matches(21, false) }
+}
+
+test "a battle on every core matches the serial one under fog of war" {
+    provide { std.tasks.PoolTasks } { sc_parallel_matches(22, true) }
+}
+
+test "a fog refresh split into bands matches the whole one" {
+    let b = sc_armies(23)
+    let whole = VisionMap.new(b.terrain, b.registry)
+    let banded = VisionMap.new(b.terrain, b.registry)
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..3 {
+            whole.refresh(b.terrain, b.registry, b.world, b.rts)
+            banded.refresh_parallel(b.terrain, b.registry, b.world, b.rts)
+            assert whole.cells == banded.cells
+            b.run(40)
+        }
+    }
+    let seen: u64 = 0
+    for c in whole.cells {
+        if c == VIS_VISIBLE { seen += 1 }
+    }
+    assert seen > 0 && seen < whole.cells.len()
+}
+
 test "the nearest engageable hostile is chosen in any search ring" {
     // Hostiles at growing distances: each time the nearest dies the next one out is engaged.
     let b = sc_battle(65, 3)

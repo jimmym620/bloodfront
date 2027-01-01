@@ -22,6 +22,8 @@ import {
   exportRiggedGlb,
   generateRiggedPresetGlb,
 } from './rigging';
+import { SimClient, planSteps } from './sim_client';
+import { type FramePacket } from './sim_worker';
 import { TheaterController, type TheaterMode } from './theaters';
 import {
   type AbilitySlotHud,
@@ -29,7 +31,6 @@ import {
   RENDER_UNIT_STRIDE_FLOATS,
   SPECTATOR_FACTION,
   VFX_STRIDE_FLOATS,
-  WasmSim,
   formatStateHash,
 } from './wasm';
 
@@ -38,6 +39,10 @@ const SIM_DT = 1 / SIM_HZ;
 const MAX_SUBSTEPS_PER_FRAME = 6;
 const LOCKSTEP_TURN_TICKS = 6;
 const HASH_REFRESH_INTERVAL_TICKS = 15;
+const LOS_REFRESH_INTERVAL_TICKS = 6;
+const VISION_REFRESH_INTERVAL_TICKS = 3;
+const HUD_REFRESH_INTERVAL_MS = 66;
+const STRESS_UNITS_PER_SIDE = 100;
 const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
 const GRID_MODE_LABELS: Record<GridMode, string> = {
   0: 'CONTOURS',
@@ -137,9 +142,12 @@ async function boot(): Promise<void> {
     return;
   }
 
-  let sim: WasmSim;
+  let sim: SimClient;
   try {
-    sim = await WasmSim.load('/bloodfront_sim.wasm');
+    // The dev bridge answers its agent synchronously from the live `WasmSim`, so `?ws=` sessions
+    // keep the simulation on this thread.
+    const devBridge = new URLSearchParams(window.location.search).has('ws');
+    sim = await SimClient.load('/bloodfront_sim.wasm', devBridge ? { useWorker: false } : {});
   } catch (err) {
     renderer.destroy();
     showError(
@@ -177,16 +185,25 @@ async function boot(): Promise<void> {
   let armedAbility: AbilitySlotHud | null = null;
   let armedBuildDefId: number | null = null;
   let lastHud: HudSnapshot | null = null;
-  let lastHash = sim.stateHash();
-  let lastHashTick = Number(sim.tick());
-  let terrainVersion = sim.terrainVersion();
-  let lastObstacleCount = sim.obstacleCount();
-  let cachedHeights = sim.readHeights();
+  let lastHashTick = sim.tick;
+  let lastLosTick = sim.tick;
+  let lastVisionTick = sim.tick;
+  let hashDirty = false;
+  // Single steps asked for while paused, run by the next tick request.
+  let manualSteps = 0;
   let cachedVisionBytes: Uint8Array | null = null;
   let losDirty = true;
   let fowDirty = true;
+  // `hudDirty` redraws the HUD at once and, via `hudStale`, again with a fresh sim snapshot.
   let hudDirty = true;
+  let hudStale = true;
   let lockstepNeedsInitialSubmit = false;
+  // The committed turn whose tick is in flight; its result hash is submitted with the next turn.
+  let lockstepTurnInFlight: number | null = null;
+  // Non-zero while a join or snapshot sync is replacing the world: no turns run meanwhile.
+  let lockstepSyncs = 0;
+  let cuesSinceFrame = 0;
+  let hudFresh = false;
   let combatIntensitySmooth = 0;
   let lastFps = 0;
   let smoothSimMs = 0;
@@ -194,7 +211,7 @@ async function boot(): Promise<void> {
 
   // Auto-load custom `.glb` PBR unit meshes declared by the loaded Blood scenario (mesh codes 16 + i).
   const loadCustomMeshes = async (): Promise<void> => {
-    const uris = sim.readCustomMeshUris();
+    const uris = sim.customMeshUris;
     if (uris.length === 0) return;
     await Promise.all(
       uris.map(async (uri, idx) => {
@@ -213,18 +230,18 @@ async function boot(): Promise<void> {
     const fx = gx - ix;
     const fz = gz - iz;
     const at = iz * sim.gridWidth + ix;
-    const h00 = cachedHeights[at] ?? 0;
-    const h10 = cachedHeights[at + 1] ?? 0;
-    const h01 = cachedHeights[at + sim.gridWidth] ?? 0;
-    const h11 = cachedHeights[at + sim.gridWidth + 1] ?? 0;
+    const h00 = sim.heights[at] ?? 0;
+    const h10 = sim.heights[at + 1] ?? 0;
+    const h01 = sim.heights[at + sim.gridWidth] ?? 0;
+    const h11 = sim.heights[at + sim.gridWidth + 1] ?? 0;
     const near = h00 + (h10 - h00) * fx;
     const far = h01 + (h11 - h01) * fx;
     return near + (far - near) * fz;
   };
   camera.setHeightSampler(sampleHeight);
 
-  const focusOnSelection = (): void => {
-    const c = sim.selectionCenter();
+  const focusOnSelection = async (): Promise<void> => {
+    const c = await sim.selectionCenter();
     if (c) camera.focusWorld(c[0], c[1], c[2], 78);
   };
 
@@ -236,19 +253,16 @@ async function boot(): Promise<void> {
     hudDirty = true;
   };
 
-  const refreshObstacles = (): void => {
-    lastObstacleCount = sim.obstacleCount();
-    const obstacles = sim.readObstacles();
-    renderer.uploadObstacles(obstacles);
+  const bakeMinimap = (): void => {
     hud.bakeMinimapTerrain(
-      cachedHeights,
+      sim.heights,
       sim.gridWidth,
       sim.gridDepth,
       sim.originX,
       sim.originZ,
       sim.worldWidth,
       sim.worldDepth,
-      obstacles,
+      sim.obstacles,
     );
   };
 
@@ -265,6 +279,7 @@ async function boot(): Promise<void> {
     return out;
   };
 
+  // Fire-and-forget: the sim runs these in order, before any tick requested afterwards.
   const applySimCommand = (cmd: NetCommand | CommittedNetCommand): void => {
     const ids = parseEntityIds(cmd.entityIds);
     const cmdFaction =
@@ -276,79 +291,80 @@ async function boot(): Promise<void> {
 
     if (cmd.kind === 'Move' && cmd.x !== undefined && cmd.z !== undefined) {
       if (ids !== null) {
-        if (cmdFaction !== undefined) sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, false, cmd.yaw);
-        else sim.orderMoveUnits(ids, cmd.x, cmd.z, false, cmd.yaw);
+        if (cmdFaction !== undefined) void sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, false, cmd.yaw);
+        else void sim.orderMoveUnits(ids, cmd.x, cmd.z, false, cmd.yaw);
       } else {
-        sim.orderMove(cmd.x, cmd.z, false, cmd.yaw);
+        void sim.orderMove(cmd.x, cmd.z, false, cmd.yaw);
       }
     } else if (cmd.kind === 'AttackMove' && cmd.x !== undefined && cmd.z !== undefined) {
       if (ids !== null) {
-        if (cmdFaction !== undefined) sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, true, cmd.yaw);
-        else sim.orderMoveUnits(ids, cmd.x, cmd.z, true, cmd.yaw);
+        if (cmdFaction !== undefined) void sim.orderMoveUnitsFor(cmdFaction, ids, cmd.x, cmd.z, true, cmd.yaw);
+        else void sim.orderMoveUnits(ids, cmd.x, cmd.z, true, cmd.yaw);
       } else {
-        sim.orderMove(cmd.x, cmd.z, true, cmd.yaw);
+        void sim.orderMove(cmd.x, cmd.z, true, cmd.yaw);
       }
     } else if (cmd.kind === 'Stop') {
       if (ids !== null) {
-        if (cmdFaction !== undefined) sim.orderStopUnitsFor(cmdFaction, ids);
-        else sim.orderStopUnits(ids);
+        if (cmdFaction !== undefined) void sim.orderStopUnitsFor(cmdFaction, ids);
+        else void sim.orderStopUnits(ids);
       } else {
-        sim.orderStop();
+        void sim.orderStop();
       }
     } else if (cmd.kind === 'SetFacing' && cmd.yaw !== undefined) {
-      if (ids !== null) sim.orderFacingUnits(ids, cmd.yaw);
-      else sim.orderFacing(cmd.yaw);
+      if (ids !== null) void sim.orderFacingUnits(ids, cmd.yaw);
+      else void sim.orderFacing(cmd.yaw);
     } else if (cmd.kind === 'FocusTarget' && cmd.target !== undefined) {
       try {
         const targetId = BigInt(cmd.target);
-        if (ids !== null) sim.orderFocusUnits(ids, targetId);
-        else sim.orderFocus(targetId);
+        if (ids !== null) void sim.orderFocusUnits(ids, targetId);
+        else void sim.orderFocus(targetId);
       } catch {
         // ignore invalid entity id string
       }
     } else if (cmd.kind === 'CallSupport' && cmd.x !== undefined && cmd.z !== undefined) {
       if (cmdFaction !== undefined) {
-        sim.callSupportFor(cmdFaction, cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
+        void sim.callSupportFor(cmdFaction, cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
       } else {
-        sim.callSupport(cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
+        void sim.callSupport(cmd.asset ?? 0, cmd.slot ?? 0, cmd.x, cmd.z);
       }
     } else if (cmd.kind === 'PlaceStructure' && cmd.x !== undefined && cmd.z !== undefined) {
       const defId = Number(cmd.structureKind ?? 0);
-      if (cmdFaction !== undefined) sim.placeStructureFor(cmdFaction, defId, cmd.x, cmd.z);
-      else sim.placeStructure(defId, cmd.x, cmd.z);
-      refreshObstacles();
+      if (cmdFaction !== undefined) void sim.placeStructureFor(cmdFaction, defId, cmd.x, cmd.z);
+      else void sim.placeStructure(defId, cmd.x, cmd.z);
     } else if (cmd.kind === 'QueueTrain') {
       const structure = Number(cmd.structureKind ?? 0);
       const recipe = Number(cmd.unitKind ?? 0);
-      if (cmdFaction !== undefined) sim.queueTrainFor(cmdFaction, structure, recipe);
-      else sim.queueTrain(structure, recipe);
+      if (cmdFaction !== undefined) void sim.queueTrainFor(cmdFaction, structure, recipe);
+      else void sim.queueTrain(structure, recipe);
     } else if (cmd.kind === 'StartResearch') {
       const tech = Number(cmd.techId ?? 0);
-      if (cmdFaction !== undefined) sim.startResearchFor(cmdFaction, tech);
-      else sim.startResearch(tech);
+      if (cmdFaction !== undefined) void sim.startResearchFor(cmdFaction, tech);
+      else void sim.startResearch(tech);
     } else if (cmd.kind === 'SetStance') {
       const stance = Number(cmd.stance ?? 0);
       if (ids !== null) {
-        if (cmdFaction !== undefined) sim.setStanceUnitsFor(cmdFaction, ids, stance);
-        else sim.setStanceUnits(ids, stance);
+        if (cmdFaction !== undefined) void sim.setStanceUnitsFor(cmdFaction, ids, stance);
+        else void sim.setStanceUnits(ids, stance);
       } else {
-        sim.setStance(stance);
+        void sim.setStance(stance);
       }
     }
   };
 
   let lockstep: LockstepClient | null = null;
 
+  /** Queues `cmd` for the next lockstep turn, for `ids` (read before later clicks change them). */
+  const queueLockstepCommand = async (cmd: NetCommand, ids: Promise<bigint[]>): Promise<void> => {
+    const faction =
+      cmd.faction ??
+      (currentFaction === SPECTATOR_FACTION ? Math.max(0, lockstep?.player ?? 0) : currentFaction);
+    const entityIds = cmd.entityIds ?? (await ids).map((id) => id.toString());
+    lockstep?.queueCommand({ ...cmd, entityIds, faction });
+  };
+
   const dispatchCommand = (cmd: NetCommand): void => {
     if (lockstep && lockstep.connected) {
-      const effectiveFaction =
-        cmd.faction ?? (currentFaction === SPECTATOR_FACTION ? Math.max(0, lockstep.player) : currentFaction);
-      const enriched: NetCommand = {
-        ...cmd,
-        entityIds: cmd.entityIds ?? sim.readSelectedIds().map((id) => id.toString()),
-        faction: effectiveFaction,
-      };
-      lockstep.queueCommand(enriched);
+      void queueLockstepCommand(cmd, sim.selectedIds());
     } else {
       applySimCommand(cmd);
     }
@@ -359,7 +375,7 @@ async function boot(): Promise<void> {
     onSelectFaction: (factionIndex) => {
       audio.unlock(sim);
       currentFaction = factionIndex;
-      sim.setPlayerFaction(factionIndex);
+      void sim.setPlayerFaction(factionIndex);
       clearArmedModes();
       losDirty = true;
       fowDirty = true;
@@ -394,7 +410,7 @@ async function boot(): Promise<void> {
     },
     onActionFocus: () => {
       audio.unlock(sim);
-      focusOnSelection();
+      void focusOnSelection();
     },
     onSetStance: (stance) => {
       audio.unlock(sim);
@@ -431,39 +447,30 @@ async function boot(): Promise<void> {
       dispatchCommand({ kind: attackMoveArmed ? 'AttackMove' : 'Move', x: wx, z: wz });
       clearArmedModes();
     },
+    onSpawnStressUnits: () => {
+      audio.unlock(sim);
+      if (lockstep && lockstep.connected) {
+        hud.showToast('STRESS TEST IS OFFLINE ONLY — IT WOULD DESYNC LOCKSTEP');
+        return;
+      }
+      void sim.spawnStressWave(STRESS_UNITS_PER_SIDE).then((count) => {
+        hud.showToast(count > 0 ? `STRESS WAVE: +${count} UNITS` : 'STRESS WAVE: NO UNITS COULD BE PLACED');
+        hashDirty = true;
+        hudDirty = true;
+      });
+    },
   });
 
   hud.bindKeybindEditor(inputMap);
 
   // Live Map & Scenario Editor controller
   const editor = new MapEditorController(sim, editorPanelEl, {
+    // The edited terrain, obstacles and units themselves arrive with the next frame packet.
     onWorldChanged: ({ terrainDirty, obstaclesDirty, unitsDirty }) => {
-      if (terrainDirty) {
-        terrainVersion = sim.terrainVersion();
-        renderer.syncDirtyTerrainChunks(sim);
-        cachedHeights = sim.readHeights();
-        hud.bakeMinimapTerrain(
-          cachedHeights,
-          sim.gridWidth,
-          sim.gridDepth,
-          sim.originX,
-          sim.originZ,
-          sim.worldWidth,
-          sim.worldDepth,
-          sim.readObstacles(),
-        );
-        losDirty = true;
-        fowDirty = true;
-      }
-      if (obstaclesDirty) {
-        refreshObstacles();
-        losDirty = true;
-      }
-      if (unitsDirty) {
-        hudDirty = true;
-      }
-      lastHash = sim.stateHash();
-      lastHashTick = Number(sim.tick());
+      if (terrainDirty || obstaclesDirty) losDirty = true;
+      if (terrainDirty) fowDirty = true;
+      if (unitsDirty) hudDirty = true;
+      hashDirty = true;
     },
     onToast: (msg, ms) => hud.showToast(msg, ms),
     onToolChanged: (tool, active) => {
@@ -554,14 +561,14 @@ async function boot(): Promise<void> {
   });
 
   const focusRigSlotUnit = (slot: number): void => {
-    const units = sim.readRenderUnits();
-    for (let i = 0; i < units.count; i++) {
+    const { units, unitCount } = sim.latestFrame;
+    for (let i = 0; i < unitCount; i++) {
       const b = i * RENDER_UNIT_STRIDE_FLOATS;
-      const meshCode = Math.round(units.data[b + 11] ?? 0);
+      const meshCode = Math.round(units[b + 11] ?? 0);
       if (meshCode === slot) {
-        const ux = units.data[b] ?? 0;
-        const uy = units.data[b + 1] ?? 0;
-        const uz = units.data[b + 2] ?? 0;
+        const ux = units[b] ?? 0;
+        const uy = units[b + 1] ?? 0;
+        const uz = units[b + 2] ?? 0;
         camera.focusWorld(ux, uy + 1.5, uz, 22);
         return;
       }
@@ -651,20 +658,9 @@ async function boot(): Promise<void> {
   });
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
-    cachedHeights = sim.readHeights();
-    const stats = renderer.initTerrainChunks(sim, cachedHeights);
-    terrainVersion = sim.terrainVersion();
-    lastObstacleCount = sim.obstacleCount();
-    hud.bakeMinimapTerrain(
-      cachedHeights,
-      sim.gridWidth,
-      sim.gridDepth,
-      sim.originX,
-      sim.originZ,
-      sim.worldWidth,
-      sim.worldDepth,
-      sim.readObstacles(),
-    );
+    const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
+    sim.releaseChunks();
+    bakeMinimap();
     losDirty = true;
     fowDirty = true;
     hudDirty = true;
@@ -673,15 +669,104 @@ async function boot(): Promise<void> {
     }
   };
 
+  // Audio cues and one-shot updates are consumed as each packet lands; units, VFX and order lines
+  // are drawn from `sim.latestFrame` by the render loop.
+  const applyFrameUpdates = (frame: FramePacket): void => {
+    if (frame.audioCueCount > 0) {
+      audio.playCues(frame.audioCues, frame.audioCueCount, camera.eye, camera.getRightAxis());
+      cuesSinceFrame += frame.audioCueCount;
+    }
+    if (frame.stateHash !== null) lastHashTick = frame.tick;
+    if (frame.hudSnapshot) {
+      lastHud = frame.hudSnapshot;
+      hudFresh = true;
+    }
+  };
+
+  sim.onFrame = (frame) => {
+    applyFrameUpdates(frame);
+    if (frame.steps > 0) {
+      smoothSimMs = smoothSimMs * 0.85 + (frame.workerSimMs / frame.steps) * 0.15;
+    }
+
+    if (frame.chunks || frame.heights) {
+      renderer.syncDirtyTerrainChunks(sim.terrainSource());
+      sim.releaseChunks();
+      losDirty = true;
+      fowDirty = true;
+    }
+    // Live RTS structure placement/destruction updates 3D obstacles + minimap
+    if (frame.obstacles) renderer.uploadObstacles(frame.obstacles);
+    if (frame.heights || frame.obstacles) bakeMinimap();
+
+    if (frame.losBytes) renderer.uploadLosOverlay(frame.losBytes, sim.gridWidth, sim.gridDepth);
+    if (frame.visionBytes && fowEnabled) {
+      cachedVisionBytes = frame.visionBytes;
+      renderer.uploadVisionOverlay(frame.visionBytes, sim.gridWidth, sim.gridDepth);
+    }
+
+    if (lockstepTurnInFlight !== null) {
+      const turn = lockstepTurnInFlight;
+      lockstepTurnInFlight = null;
+      lockstep?.submitTurn(turn + 1, formatStateHash(sim.stateHash));
+    }
+  };
+
+  sim.onWorld = (world) => {
+    applyFrameUpdates(world);
+    lastLosTick = world.tick;
+    lastVisionTick = world.tick;
+    particles.clear();
+    syncTerrainFull(false);
+  };
+
+  sim.onError = (message) => {
+    showError('Simulation Stopped', 'The battle simulation crashed. Reload to restart it.', message);
+  };
+
+  const joinLockstep = async (player: number, seed: number): Promise<void> => {
+    lockstepTurnInFlight = null;
+    lockstepNeedsInitialSubmit = false;
+    currentFaction = player;
+    lockstepSyncs++;
+    try {
+      await sim.reset(BigInt(seed), player);
+      lockstepNeedsInitialSubmit = true;
+    } finally {
+      lockstepSyncs--;
+    }
+  };
+
+  const syncLockstepSnapshot = async (turn: number, bytes: Uint8Array): Promise<void> => {
+    lockstepTurnInFlight = null;
+    lockstepSyncs++;
+    try {
+      if (await restoreSnapshotBytes(bytes, 'LOCKSTEP SYNCED')) {
+        lockstepNeedsInitialSubmit = false; // this turn stands in for the initial one
+        lockstep?.submitTurn(turn, formatStateHash(sim.stateHash));
+      }
+    } finally {
+      lockstepSyncs--;
+    }
+  };
+
+  const sendLockstepSnapshot = async (targetPlayer: number): Promise<void> => {
+    if (!lockstep) return;
+    // Name the turn now: the snapshot is taken after every turn already handed to the sim.
+    const turn = lockstep.pendingCommittedTurn()?.turn ?? lockstep.currentTurn;
+    const snap = await sim.saveSnapshot();
+    if (!snap) return;
+    lockstep.sendSnapshot(targetPlayer, turn, formatStateHash(snap.stateHash), bytesToBase64(snap.bytes));
+    hud.showToast(`SENT SNAPSHOT TO P${targetPlayer}`);
+  };
+
+  const reportLockstepError = (err: unknown): void => {
+    hud.showToast(`LOCKSTEP SYNC ERROR: ${err instanceof Error ? err.message : String(err)}`, 4000);
+  };
+
   lockstep = LockstepClient.maybeConnect(1, {
     onJoined: (player, seed) => {
-      sim.reset(BigInt(seed));
-      currentFaction = player;
-      sim.setPlayerFaction(player);
-      lastHash = sim.stateHash();
-      lastHashTick = Number(sim.tick());
-      lockstepNeedsInitialSubmit = true;
-      syncTerrainFull(false);
+      joinLockstep(player, seed).catch(reportLockstepError);
     },
     onTurnCommit: () => {
       // Buffered inside `lockstep` and consumed deterministically in `tickLoop` via `consumeTurn()`.
@@ -691,32 +776,14 @@ async function boot(): Promise<void> {
     },
     onToast: (msg) => hud.showToast(msg),
     onSnapshotRequested: (targetPlayer) => {
-      if (!lockstep) return;
-      const bytes = sim.saveSnapshot();
-      if (!bytes) return;
-      const snapshotBase64 = bytesToBase64(bytes);
-      lockstep.sendSnapshot(
-        targetPlayer,
-        lockstep.pendingCommittedTurn()?.turn ?? lockstep.currentTurn,
-        formatStateHash(sim.stateHash()),
-        snapshotBase64,
-      );
-      hud.showToast(`SENT SNAPSHOT TO P${targetPlayer}`);
+      sendLockstepSnapshot(targetPlayer).catch(reportLockstepError);
     },
     onSnapshotSync: (turn, _stateHash, snapshotBase64) => {
       if (!snapshotBase64) return;
       try {
-        const bytes = base64ToBytes(snapshotBase64);
-        const ok = restoreSnapshotBytes(bytes, 'LOCKSTEP SYNCED');
-        if (ok && lockstep) {
-          lockstepNeedsInitialSubmit = false;
-          lockstep.submitTurn(turn, formatStateHash(lastHash));
-        }
+        syncLockstepSnapshot(turn, base64ToBytes(snapshotBase64)).catch(reportLockstepError);
       } catch (err) {
-        hud.showToast(
-          `LOCKSTEP SYNC ERROR: ${err instanceof Error ? err.message : String(err)}`,
-          4000,
-        );
+        reportLockstepError(err);
       }
     },
   });
@@ -736,18 +803,15 @@ async function boot(): Promise<void> {
     btnAudio.classList.toggle('active', !audio.isMuted());
   };
 
-  const syncTelemetry = (unitCount: number): void => {
-    telTick.textContent = sim.tick().toString();
-    telUnits.textContent = unitCount.toString();
-    telHash.textContent = formatStateHash(lastHash);
+  const syncTelemetry = (): void => {
+    telTick.textContent = sim.tick.toString();
+    telUnits.textContent = sim.unitCount.toString();
+    telHash.textContent = formatStateHash(sim.stateHash);
   };
 
   const togglePause = (): void => {
     paused = !paused;
-    if (paused) {
-      lastHash = sim.stateHash();
-      lastHashTick = Number(sim.tick());
-    }
+    if (paused) hashDirty = true;
     syncHudControls();
   };
 
@@ -759,42 +823,19 @@ async function boot(): Promise<void> {
       syncHudControls();
       return;
     }
-    lastHash = sim.step(1);
-    lastHashTick = Number(sim.tick());
-    if (sim.terrainVersion() !== terrainVersion) {
-      terrainVersion = sim.terrainVersion();
-      renderer.syncDirtyTerrainChunks(sim);
-      cachedHeights = sim.readHeights();
-      hud.bakeMinimapTerrain(
-        cachedHeights,
-        sim.gridWidth,
-        sim.gridDepth,
-        sim.originX,
-        sim.originZ,
-        sim.worldWidth,
-        sim.worldDepth,
-        sim.readObstacles(),
-      );
-    }
+    manualSteps++;
     losDirty = true;
     fowDirty = true;
     hudDirty = true;
     syncHudControls();
-    syncTelemetry(sim.unitCount());
   };
 
-  const resetSim = (): void => {
+  const resetSim = async (): Promise<void> => {
     audio.unlock(sim);
-    sim.reset();
-    if (fowEnabled) {
-      sim.setFogOfWar(true);
-    }
-    particles.clear();
-    lastHash = sim.stateHash();
-    lastHashTick = Number(sim.tick());
+    manualSteps = 0;
     clearArmedModes();
-    syncTerrainFull(false);
-    syncTelemetry(sim.unitCount());
+    await sim.reset(undefined, undefined, fowEnabled);
+    syncTelemetry();
   };
 
   const cycleSpeed = (): void => {
@@ -823,7 +864,7 @@ async function boot(): Promise<void> {
 
   const toggleFogOfWar = (): void => {
     fowEnabled = !fowEnabled;
-    sim.setFogOfWar(fowEnabled);
+    void sim.setFogOfWar(fowEnabled);
     renderer.setFogOfWarEnabled(fowEnabled);
     if (!fowEnabled) {
       cachedVisionBytes = null;
@@ -851,17 +892,18 @@ async function boot(): Promise<void> {
     syncHudControls();
   };
 
-  const saveBinarySnapshot = (): void => {
-    const bytes = sim.saveSnapshot();
-    if (!bytes) {
+  const saveBinarySnapshot = async (): Promise<void> => {
+    const snap = await sim.saveSnapshot();
+    if (!snap) {
       hud.showToast('SNAPSHOT EXPORT UNAVAILABLE IN THIS WASM');
       return;
     }
+    const { bytes, tick } = snap;
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `bloodfront_tick_${sim.tick().toString()}.bfsnap`;
+    a.download = `bloodfront_tick_${tick}.bfsnap`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -870,26 +912,13 @@ async function boot(): Promise<void> {
     hud.showToast(`SAVED SNAPSHOT (${kb} KB)`);
   };
 
-  const restoreSnapshotBytes = (bytes: Uint8Array, toastMsg = 'SNAPSHOT RESTORED'): boolean => {
-    const ok = sim.loadSnapshot(bytes);
-    if (!ok) {
+  const restoreSnapshotBytes = async (bytes: Uint8Array, toastMsg = 'SNAPSHOT RESTORED'): Promise<boolean> => {
+    if (!(await sim.loadSnapshot(bytes))) {
       hud.showToast('INVALID OR INCOMPATIBLE SNAPSHOT');
       return false;
     }
-    particles.clear();
     clearArmedModes();
-    lastHash = sim.stateHash();
-    lastHashTick = Number(sim.tick());
-    syncTerrainFull(false);
-    refreshObstacles();
-    if (fowEnabled) {
-      cachedVisionBytes = sim.readVisionOverlay();
-      renderer.uploadVisionOverlay(cachedVisionBytes, sim.gridWidth, sim.gridDepth);
-      fowDirty = false;
-    }
-    losDirty = true;
-    hudDirty = true;
-    syncTelemetry(sim.unitCount());
+    syncTelemetry();
     hud.showToast(toastMsg);
     return true;
   };
@@ -903,13 +932,13 @@ async function boot(): Promise<void> {
   btnPlay.addEventListener('click', togglePause);
   btnStep.addEventListener('click', stepOnce);
   btnSpeed.addEventListener('click', cycleSpeed);
-  btnResetSim.addEventListener('click', resetSim);
+  btnResetSim.addEventListener('click', () => void resetSim());
   btnGrid.addEventListener('click', cycleGridMode);
   btnLos.addEventListener('click', toggleLos);
   btnOrders.addEventListener('click', toggleOrders);
   btnFow.addEventListener('click', toggleFogOfWar);
   btnPerf.addEventListener('click', toggleProfiler);
-  btnSave.addEventListener('click', saveBinarySnapshot);
+  btnSave.addEventListener('click', () => void saveBinarySnapshot());
   btnLoadSnap.addEventListener('click', () => {
     audio.unlock(sim);
     inputLoadSnap.click();
@@ -920,7 +949,7 @@ async function boot(): Promise<void> {
     if (!file) return;
     try {
       const buf = await file.arrayBuffer();
-      restoreSnapshotBytes(new Uint8Array(buf));
+      await restoreSnapshotBytes(new Uint8Array(buf));
     } catch (err) {
       hud.showToast(`Snapshot load error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
@@ -948,6 +977,25 @@ async function boot(): Promise<void> {
   let hoverWorld: [number, number, number] | null = null;
   let hoverCheckTimer = 0;
 
+  /** Right-click in lockstep: what is under the cursor decides which command goes to the peers. */
+  const orderContextLockstep = async (
+    origin: [number, number, number],
+    dir: [number, number, number],
+    x: number,
+    z: number,
+    attack: boolean,
+  ): Promise<void> => {
+    const hovered = sim.hoverUnit(origin, dir);
+    const ids = sim.selectedIds();
+    const target = await hovered;
+    await queueLockstepCommand(
+      target !== 0n
+        ? { kind: 'FocusTarget', target: target.toString() }
+        : { kind: attack ? 'AttackMove' : 'Move', x, z },
+      ids,
+    );
+  };
+
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
   canvas.addEventListener('pointerdown', (e) => {
@@ -960,7 +1008,7 @@ async function boot(): Promise<void> {
 
       if (editor.isActive()) {
         if (ground) {
-          editor.applyAtWorld(ground[0], ground[2], false);
+          void editor.applyAtWorld(ground[0], ground[2], false);
           editorDragging = true;
           canvas.setPointerCapture(e.pointerId);
         }
@@ -1055,7 +1103,7 @@ async function boot(): Promise<void> {
     hoverWorld = camera.raycastGround(ray.origin, ray.dir);
 
     if (editorDragging && editor.isActive() && hoverWorld) {
-      editor.applyAtWorld(hoverWorld[0], hoverWorld[2], true);
+      void editor.applyAtWorld(hoverWorld[0], hoverWorld[2], true);
       return;
     }
 
@@ -1067,7 +1115,7 @@ async function boot(): Promise<void> {
     const now = performance.now();
     if (now - hoverCheckTimer > 45) {
       hoverCheckTimer = now;
-      sim.hoverUnit(ray.origin, ray.dir);
+      void sim.hoverUnit(ray.origin, ray.dir);
     }
   });
 
@@ -1086,13 +1134,13 @@ async function boot(): Promise<void> {
         marqueeEl.classList.add('hidden');
         const [x0, y0] = camera.clientToNdc(lmbStartX, lmbStartY);
         const [x1, y1] = camera.clientToNdc(e.clientX, e.clientY);
-        sim.selectBox(camera.viewProj, x0, y0, x1, y1, e.shiftKey);
+        void sim.selectBox(camera.viewProj, x0, y0, x1, y1, e.shiftKey);
       } else {
         const now = performance.now();
         const isDouble = now - lastClickMs < 320;
         lastClickMs = now;
         const ray = camera.screenToRay(e.clientX, e.clientY);
-        sim.pickUnit(ray.origin, ray.dir, e.shiftKey, isDouble);
+        void sim.pickUnit(ray.origin, ray.dir, e.shiftKey, isDouble);
       }
       losDirty = true;
       hudDirty = true;
@@ -1121,22 +1169,10 @@ async function boot(): Promise<void> {
         } else {
           // Right-click tap: FocusTarget if enemy clicked, else Move.
           const ray = camera.screenToRay(e.clientX, e.clientY);
-          const hoveredTarget = sim.hoverUnit(ray.origin, ray.dir);
           if (lockstep && lockstep.connected) {
-            if (hoveredTarget !== 0n) {
-              dispatchCommand({ kind: 'FocusTarget', target: hoveredTarget.toString() });
-            } else {
-              dispatchCommand({
-                kind: e.shiftKey ? 'AttackMove' : 'Move',
-                x: start[0],
-                z: start[2],
-              });
-            }
+            void orderContextLockstep(ray.origin, ray.dir, start[0], start[2], e.shiftKey);
           } else {
-            const focused = hoveredTarget !== 0n ? sim.orderFocus(hoveredTarget) : 0;
-            if (focused === 0) {
-              sim.orderMove(start[0], start[2], e.shiftKey);
-            }
+            void sim.orderContext(ray.origin, ray.dir, start[0], start[2], e.shiftKey);
           }
         }
         hudDirty = true;
@@ -1159,7 +1195,7 @@ async function boot(): Promise<void> {
     if (lowerName.endsWith('.bfsnap')) {
       try {
         const buf = await file.arrayBuffer();
-        restoreSnapshotBytes(new Uint8Array(buf));
+        await restoreSnapshotBytes(new Uint8Array(buf));
       } catch (err) {
         hud.showToast(`Snapshot error: ${err instanceof Error ? err.message : String(err)}`, 4000);
       }
@@ -1216,7 +1252,7 @@ async function boot(): Promise<void> {
     // Ctrl+S / Cmd+S or bound saveSnapshot key (F5)
     if (((e.ctrlKey || e.metaKey) && e.code === 'KeyS') || (noMods && inputMap.matches('saveSnapshot', e))) {
       e.preventDefault();
-      saveBinarySnapshot();
+      void saveBinarySnapshot();
       return;
     }
 
@@ -1232,7 +1268,7 @@ async function boot(): Promise<void> {
     }
     if (inputMap.matches('resetSim', e) && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      if (e.shiftKey) resetSim();
+      if (e.shiftKey) void resetSim();
       else camera.reset();
       return;
     }
@@ -1268,7 +1304,7 @@ async function boot(): Promise<void> {
     }
     if (noMods && inputMap.matches('focus', e)) {
       e.preventDefault();
-      focusOnSelection();
+      void focusOnSelection();
       return;
     }
     if (noMods && inputMap.matches('stop', e)) {
@@ -1301,16 +1337,17 @@ async function boot(): Promise<void> {
       if (Number.isInteger(digit) && digit >= 0 && digit <= 9) {
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
-          const n = sim.controlGroup(digit, true, false);
-          hud.showToast(`CONTROL GROUP ${digit} ASSIGNED (${n})`);
+          void sim.controlGroup(digit, true, false).then((n) => {
+            hud.showToast(`CONTROL GROUP ${digit} ASSIGNED (${n})`);
+          });
           hudDirty = true;
         } else if (!e.altKey) {
           e.preventDefault();
-          const n = sim.controlGroup(digit, false, e.shiftKey);
           const now = performance.now();
-          if (n > 0 && lastGroupKey === digit && now - lastGroupTime < 350) {
-            focusOnSelection();
-          }
+          const doubleTap = lastGroupKey === digit && now - lastGroupTime < 350;
+          void sim.controlGroup(digit, false, e.shiftKey).then((n) => {
+            if (n > 0 && doubleTap) return focusOnSelection();
+          });
           lastGroupKey = digit;
           lastGroupTime = now;
           losDirty = true;
@@ -1322,8 +1359,9 @@ async function boot(): Promise<void> {
 
   // Initial sync & custom PBR mesh auto-loading
   syncTerrainFull(true);
-  const initialSnap = sim.readHudSnapshot();
+  const initialSnap = sim.hudSnapshot;
   if (initialSnap) {
+    lastHud = initialSnap;
     currentFaction = initialSnap.player_faction;
   }
   if (initialSnap?.rts?.fog_of_war) {
@@ -1332,17 +1370,20 @@ async function boot(): Promise<void> {
     fowDirty = true;
   }
   syncHudControls();
-  syncTelemetry(sim.unitCount());
+  syncTelemetry();
   void loadCustomMeshes();
 
-  DevBridgeClient.maybeConnect({
-    sim: () => sim,
-    onToast: (msg) => hud.showToast(msg),
-    onReloadRequested: () => {
-      void assets.reloadAll().then(() => loadCustomMeshes());
-      window.location.reload();
-    },
-  });
+  const bridgeSim = sim.mainThreadSim;
+  if (bridgeSim) {
+    DevBridgeClient.maybeConnect({
+      sim: () => bridgeSim,
+      onToast: (msg) => hud.showToast(msg),
+      onReloadRequested: () => {
+        void assets.reloadAll().then(() => loadCustomMeshes());
+        window.location.reload();
+      },
+    });
+  }
 
   const resizeObserver = new ResizeObserver(() => {
     renderer.resize();
@@ -1353,7 +1394,94 @@ async function boot(): Promise<void> {
   let accumulator = 0;
   let fpsFrames = 0;
   let fpsWindowStart = lastFrameMs;
+  let hudRequestMs = 0;
   let hudTimerMs = 0;
+
+  /** Asks the sim for the next packet, with whatever overlays are due. No-op while one is in flight. */
+  const requestFrame = (nowMs: number, steps: number, dtSec: number, useFastStep = true): boolean => {
+    const tick = sim.tick + steps;
+    const wantLos = losEnabled && (losDirty || tick - lastLosTick >= LOS_REFRESH_INTERVAL_TICKS);
+    const wantVision = fowEnabled && (fowDirty || tick - lastVisionTick >= VISION_REFRESH_INTERVAL_TICKS);
+    const wantHud = hudStale || nowMs - hudRequestMs >= HUD_REFRESH_INTERVAL_MS;
+    const wantHash = hashDirty || tick - lastHashTick >= HASH_REFRESH_INTERVAL_TICKS;
+    if (sim.inFlight) return false;
+
+    // Clear before asking: on the main thread the packet, and what it dirties, arrives right away.
+    if (wantLos) {
+      losDirty = false;
+      lastLosTick = tick;
+    }
+    if (wantVision) {
+      fowDirty = false;
+      lastVisionTick = tick;
+    }
+    if (wantHud) {
+      hudStale = false;
+      hudRequestMs = nowMs;
+    }
+    if (wantHash) hashDirty = false;
+    return sim.requestTick({
+      steps,
+      dtSec,
+      useFastStep,
+      wantOrders: ordersEnabled,
+      wantLos,
+      wantVision,
+      wantHud,
+      wantHash,
+    });
+  };
+
+  /** Advances battle time by `dt` seconds and keeps one request in flight when there is work. */
+  const pumpSim = (nowMs: number, dt: number): void => {
+    const inLockstep = lockstep !== null && lockstep.connected;
+    if (lockstep && inLockstep && lockstepNeedsInitialSubmit && lockstepSyncs === 0) {
+      lockstepNeedsInitialSubmit = false;
+      lockstep.submitTurn(0, formatStateHash(sim.stateHash));
+    }
+
+    if (paused) {
+      accumulator = 0;
+      if (manualSteps > 0) {
+        if (requestFrame(nowMs, manualSteps, 0, false)) manualSteps = 0;
+      } else {
+        requestFrame(nowMs, 0, dt);
+      }
+      return;
+    }
+
+    manualSteps = 0;
+    if (lockstep && inLockstep) {
+      const turnDt = SIM_DT * LOCKSTEP_TURN_TICKS;
+      accumulator += dt;
+      if (accumulator >= turnDt && !sim.inFlight && lockstepSyncs === 0) {
+        const turn = lockstep.consumeTurn();
+        if (turn) {
+          accumulator -= turnDt;
+          for (const cmd of turn.commands) applySimCommand(cmd);
+          lockstepTurnInFlight = turn.turn;
+          hudDirty = true;
+          requestFrame(nowMs, LOCKSTEP_TURN_TICKS, 0, false);
+          return;
+        }
+        accumulator = turnDt; // waiting for peer turn commit
+      }
+      accumulator = Math.min(accumulator, turnDt * 2);
+    } else {
+      // Never owe more than one packet's worth of ticks, however slow the sim is.
+      accumulator = Math.min(accumulator + dt * SPEED_OPTIONS[speedIdx]!, MAX_SUBSTEPS_PER_FRAME * SIM_DT);
+      const steps = planSteps(accumulator, SIM_DT, MAX_SUBSTEPS_PER_FRAME, smoothSimMs);
+      if (steps > 0) {
+        if (requestFrame(nowMs, steps, 0)) accumulator -= steps * SIM_DT;
+        return;
+      }
+    }
+
+    // Between ticks, refresh only when something the player did should show up.
+    if (sim.frameStale || hudStale || (losEnabled && losDirty) || (fowEnabled && fowDirty)) {
+      requestFrame(nowMs, 0, 0);
+    }
+  };
 
   const tickLoop = (nowMs: number): void => {
     const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.1);
@@ -1373,130 +1501,17 @@ async function boot(): Promise<void> {
       return;
     }
 
-    const simStartMs = performance.now();
-    let stepped = false;
-
-    if (lockstep && lockstep.connected) {
-      if (lockstepNeedsInitialSubmit) {
-        lockstepNeedsInitialSubmit = false;
-        lockstep.submitTurn(0, formatStateHash(lastHash));
-      }
-      if (!paused) {
-        accumulator += dt;
-        const turnDt = SIM_DT * LOCKSTEP_TURN_TICKS;
-        if (accumulator >= turnDt) {
-          const turn = lockstep.consumeTurn();
-          if (turn) {
-            accumulator -= turnDt;
-            for (const cmd of turn.commands) {
-              applySimCommand(cmd);
-            }
-            lastHash = sim.step(LOCKSTEP_TURN_TICKS);
-            lastHashTick = Number(sim.tick());
-            lockstep.submitTurn(turn.turn + 1, formatStateHash(lastHash));
-            stepped = true;
-            hudDirty = true;
-          } else {
-            // Waiting for peer turn commit
-            accumulator = turnDt;
-          }
-        }
-      } else {
-        accumulator = 0;
-        sim.stepVfx(dt);
-      }
-    } else if (!paused) {
-      accumulator += dt * SPEED_OPTIONS[speedIdx]!;
-      let steps = 0;
-      while (accumulator >= SIM_DT && steps < MAX_SUBSTEPS_PER_FRAME) {
-        accumulator -= SIM_DT;
-        steps++;
-      }
-      if (steps > 0) {
-        sim.stepFast(steps);
-        stepped = true;
-        const curTick = Number(sim.tick());
-        if (curTick - lastHashTick >= HASH_REFRESH_INTERVAL_TICKS) {
-          lastHash = sim.stateHash();
-          lastHashTick = curTick;
-        }
-      }
-    } else {
-      accumulator = 0;
-      sim.stepVfx(dt);
-    }
-
-    if (stepped) {
-      if (sim.terrainVersion() !== terrainVersion) {
-        terrainVersion = sim.terrainVersion();
-        renderer.syncDirtyTerrainChunks(sim);
-        cachedHeights = sim.readHeights();
-        hud.bakeMinimapTerrain(
-          cachedHeights,
-          sim.gridWidth,
-          sim.gridDepth,
-          sim.originX,
-          sim.originZ,
-          sim.worldWidth,
-          sim.worldDepth,
-          sim.readObstacles(),
-        );
-        losDirty = true;
-        fowDirty = true;
-      }
-
-      // Live RTS structure placement/destruction updates 3D obstacles + minimap
-      const curObsCount = sim.obstacleCount();
-      if (curObsCount !== lastObstacleCount) {
-        lastObstacleCount = curObsCount;
-        const obstacles = sim.readObstacles();
-        renderer.uploadObstacles(obstacles);
-        hud.bakeMinimapTerrain(
-          cachedHeights,
-          sim.gridWidth,
-          sim.gridDepth,
-          sim.originX,
-          sim.originZ,
-          sim.worldWidth,
-          sim.worldDepth,
-          obstacles,
-        );
-      }
-    }
-
-    const simElapsedMs = performance.now() - simStartMs;
-    smoothSimMs = smoothSimMs * 0.85 + simElapsedMs * 0.15;
+    if (hudDirty) hudStale = true;
+    pumpSim(nowMs, dt);
 
     const { aspect } = renderer.resize();
     camera.update(dt, aspect);
     renderer.setCameraForCulling(camera.viewProj, camera.eye);
 
-    // Drain & play spatialized procedural audio cues from Blood WASM.
-    const cues = sim.drainAudioCues();
-    if (cues.count > 0) {
-      audio.playCues(cues.data, cues.count, camera.eye, camera.getRightAxis());
-    }
-
-    // Update LOS overlay texture when active & dirty.
-    if (losEnabled && (losDirty || (stepped && Number(sim.tick()) % 6 === 0))) {
-      const losBytes = sim.readLosOverlay();
-      renderer.uploadLosOverlay(losBytes, sim.gridWidth, sim.gridDepth);
-      losDirty = false;
-    }
-
-    // Update Fog of War vision overlay texture when active & dirty.
-    if (fowEnabled && (fowDirty || (stepped && Number(sim.tick()) % 3 === 0))) {
-      const visionBytes = sim.readVisionOverlay();
-      cachedVisionBytes = visionBytes;
-      renderer.uploadVisionOverlay(visionBytes, sim.gridWidth, sim.gridDepth);
-      fowDirty = false;
-    }
-
     const renderStartMs = performance.now();
 
     // Upload units, VFX, and tactical overlay lines.
-    const units = sim.readRenderUnits();
-    const orderLines = ordersEnabled ? sim.readOrderLines() : { data: new Float32Array(0), count: 0 };
+    const { units, unitCount, vfx, vfxCount, orderLines, orderLineCount } = sim.latestFrame;
     const dragOverlay: DragOverlayState = {};
     if (rmbDown && rmbStartWorld && rmbCurrWorld) {
       dragOverlay.facingStart = rmbStartWorld;
@@ -1522,7 +1537,13 @@ async function boot(): Promise<void> {
       dragOverlay.targetColor =
         armedAbility.payload_kind === 'strike' ? [1.0, 0.56, 0.22] : [0.38, 0.92, 1.0];
     }
-    renderer.uploadUnitsAndOverlays(units.data, units.count, orderLines.data, orderLines.count, dragOverlay);
+    renderer.uploadUnitsAndOverlays(
+      units,
+      unitCount,
+      orderLines,
+      ordersEnabled ? orderLineCount : 0,
+      dragOverlay,
+    );
 
     // Live 3D Rig Studio skeleton gizmo overlay when SHOW BONES is toggled
     if (showRigBones) {
@@ -1531,15 +1552,15 @@ async function boot(): Promise<void> {
         const chunks: Float32Array[] = [];
         let totalFloats = 0;
         const maxGizmoUnits = 16;
-        for (let i = 0; i < units.count && chunks.length < maxGizmoUnits; i++) {
+        for (let i = 0; i < unitCount && chunks.length < maxGizmoUnits; i++) {
           const b = i * RENDER_UNIT_STRIDE_FLOATS;
-          const meshCode = Math.round(units.data[b + 11] ?? 0);
+          const meshCode = Math.round(units[b + 11] ?? 0);
           if (meshCode !== rigMeshSlot) continue;
-          const wx = units.data[b] ?? 0;
-          const wy = units.data[b + 1] ?? 0;
-          const wz = units.data[b + 2] ?? 0;
-          const yaw = units.data[b + 3] ?? 0;
-          const uScale = Math.max(units.data[b + 4] ?? 1, units.data[b + 5] ?? 1, units.data[b + 6] ?? 1);
+          const wx = units[b] ?? 0;
+          const wy = units[b + 1] ?? 0;
+          const wz = units[b + 2] ?? 0;
+          const yaw = units[b + 3] ?? 0;
+          const uScale = Math.max(units[b + 4] ?? 1, units[b + 5] ?? 1, units[b + 6] ?? 1);
           const part = buildSkeletonGizmoLines(rigAsset, nowMs * 0.001, [wx, wy, wz], uScale, activeRigClip, yaw);
           chunks.push(part);
           totalFloats += part.length;
@@ -1565,14 +1586,13 @@ async function boot(): Promise<void> {
       }
     }
 
-    const simVfx = sim.readVfx();
     // Trigger camera trauma on heavy explosions (kind 2) & orbital sky beams (kind 6), and drive dynamic audio tension.
     let traumaImpulse = 0;
-    for (let i = 0; i < simVfx.count; i++) {
+    for (let i = 0; i < vfxCount; i++) {
       const b = i * VFX_STRIDE_FLOATS;
-      const alpha = simVfx.data[b + 9] ?? 0;
-      const rad = simVfx.data[b + 10] ?? 1;
-      const kind = Math.round(simVfx.data[b + 11] ?? 0);
+      const alpha = vfx[b + 9] ?? 0;
+      const rad = vfx[b + 10] ?? 1;
+      const kind = Math.round(vfx[b + 11] ?? 0);
       if (kind === VFX_SKY_BEAM && alpha > 0.82) {
         traumaImpulse = Math.max(traumaImpulse, 0.55);
       } else if (kind === VFX_EXPLOSION && alpha > 0.85 && rad >= 1.8) {
@@ -1583,12 +1603,13 @@ async function boot(): Promise<void> {
       camera.addTrauma(traumaImpulse);
     }
 
-    const targetIntensity = Math.min(1, simVfx.count / 18 + cues.count / 10);
+    const targetIntensity = Math.min(1, vfxCount / 18 + cuesSinceFrame / 10);
+    cuesSinceFrame = 0;
     combatIntensitySmooth = combatIntensitySmooth * 0.94 + targetIntensity * 0.06;
     audio.setCombatIntensity(combatIntensitySmooth);
 
-    particles.reactToSimVfx(simVfx.data, simVfx.count, dt, sampleHeight);
-    const mergedVfx = particles.mergeWithSimVfx(simVfx.data, simVfx.count);
+    particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight);
+    const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
 
     renderer.render(camera.viewProj, camera.invViewProj, camera.eye, nowMs * 0.001);
@@ -1596,16 +1617,15 @@ async function boot(): Promise<void> {
     const renderElapsedMs = performance.now() - renderStartMs;
     smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
 
-    // Refresh HUD at ~15 Hz or immediately on user input.
-    if (hudDirty || nowMs - hudTimerMs >= 66) {
+    // Redraw the HUD immediately on user input, and whenever a fresh snapshot (~15 Hz) arrived.
+    if (hudDirty || hudFresh || nowMs - hudTimerMs >= HUD_REFRESH_INTERVAL_MS) {
       hudDirty = false;
+      hudFresh = false;
       hudTimerMs = nowMs;
-      syncTelemetry(units.count);
-      const snap = sim.readHudSnapshot();
-      if (snap) {
-        lastHud = snap;
+      syncTelemetry();
+      if (lastHud) {
         hud.render(
-          snap,
+          lastHud,
           camera.getGroundFrustumCorners(),
           armedAbility,
           attackMoveArmed,
@@ -1618,6 +1638,7 @@ async function boot(): Promise<void> {
       if (profilerVisible) {
         hud.renderProfiler({
           fps: lastFps,
+          simThread: sim.mode,
           simMs: smoothSimMs,
           renderMs: smoothRenderMs,
           renderStats: renderer.getFrameStats(),

@@ -1,0 +1,462 @@
+// Simulation host: owns a `WasmSim` and turns it into self-contained, transferable packets.
+//
+// Loaded as a dedicated module worker this file runs the battle off the render thread. Imported
+// from the main thread it only supplies `SimHost` + the message types, which `SimClient` uses
+// directly for its main-thread fallback, so both modes execute exactly the same code.
+//
+// Every message goes through one FIFO channel: a command posted before a tick is always applied
+// before that tick, and replies come back in the order the requests were made.
+
+import { type ChunkInfo, type HudSnapshot, WasmSim } from './wasm';
+
+/** One unit of work for the render loop's pipelined tick. `steps: 0` only refreshes the frame. */
+export interface TickRequest {
+  steps: number;
+  /** Seconds of VFX time to advance when `steps` is 0 (stepping the battle advances VFX itself). */
+  dtSec: number;
+  useFastStep: boolean;
+  wantOrders: boolean;
+  wantLos: boolean;
+  wantVision: boolean;
+  wantHud: boolean;
+  wantHash: boolean;
+  terrainVersionKnown: bigint;
+  obstacleCountKnown: number;
+}
+
+export interface ChunkPacket {
+  info: ChunkInfo;
+  vertices: Float32Array;
+}
+
+/** Everything the renderer needs for one frame. Nullable fields are sent only when they changed. */
+export interface FramePacket {
+  tick: number;
+  stateHash: bigint | null;
+  steps: number;
+  workerSimMs: number;
+  units: Float32Array;
+  unitCount: number;
+  vfx: Float32Array;
+  vfxCount: number;
+  orderLines: Float32Array;
+  orderLineCount: number;
+  audioCues: Float32Array;
+  audioCueCount: number;
+  terrainVersion: bigint;
+  chunks: ChunkPacket[] | null;
+  heights: Float32Array | null;
+  obstacleCount: number;
+  obstacles: Float32Array | null;
+  losBytes: Uint8Array | null;
+  visionBytes: Uint8Array | null;
+  hudSnapshot: HudSnapshot | null;
+}
+
+/** A frame with the complete terrain, for boot, reset and snapshot restore. */
+export interface WorldPacket extends FramePacket {
+  stateHash: bigint;
+  chunks: ChunkPacket[];
+  heights: Float32Array;
+  obstacles: Float32Array;
+}
+
+export interface BootPacket {
+  gridWidth: number;
+  gridDepth: number;
+  cellSize: number;
+  originX: number;
+  originZ: number;
+  worldWidth: number;
+  worldDepth: number;
+  chunkCount: number;
+  customMeshUris: string[];
+  audioSampleRate: number;
+  audioSfxCount: number;
+  initialHeights: Float32Array;
+  initialChunks: ChunkPacket[];
+  obstacles: Float32Array;
+  initialFrame: WorldPacket;
+}
+
+export interface SavedSnapshot {
+  bytes: Uint8Array;
+  tick: number;
+  stateHash: bigint;
+}
+
+type Vec3 = [number, number, number];
+
+const WORLD_REQUEST: TickRequest = {
+  steps: 0,
+  dtSec: 0,
+  useFastStep: true,
+  wantOrders: true,
+  wantLos: false,
+  wantVision: false,
+  wantHud: true,
+  wantHash: true,
+  terrainVersionKnown: 0n,
+  obstacleCountKnown: -1,
+};
+
+/** Archetype mix of a stress wave; an index the scenario lacks falls back to archetype 0. */
+const STRESS_ARCHETYPES = [0, 1, 2, 2, 1, 3] as const;
+
+export class SimHost {
+  /** Chunks whose WASM dirty flag an explicit `readAllChunks` cleared before a frame sent them. */
+  private readonly owedChunks = new Set<number>();
+
+  constructor(public readonly sim: WasmSim) {}
+
+  public boot(): BootPacket {
+    const { sim } = this;
+    const world = this.world();
+    return {
+      gridWidth: sim.gridWidth,
+      gridDepth: sim.gridDepth,
+      cellSize: sim.cellSize,
+      originX: sim.originX,
+      originZ: sim.originZ,
+      worldWidth: sim.worldWidth,
+      worldDepth: sim.worldDepth,
+      chunkCount: sim.chunkCount(),
+      customMeshUris: sim.readCustomMeshUris(),
+      audioSampleRate: sim.audioSampleRate(),
+      audioSfxCount: sim.audioSfxCount(),
+      initialHeights: world.heights,
+      initialChunks: world.chunks,
+      obstacles: world.obstacles,
+      initialFrame: world,
+    };
+  }
+
+  public tick(req: TickRequest): FramePacket {
+    const { sim } = this;
+    const startMs = performance.now();
+    let stateHash: bigint | null = null;
+    if (req.steps > 0) {
+      if (req.useFastStep) sim.stepFast(req.steps);
+      else stateHash = sim.step(req.steps);
+    } else if (req.dtSec > 0) {
+      sim.stepVfx(req.dtSec);
+    }
+    const workerSimMs = performance.now() - startMs;
+
+    const terrainVersion = sim.terrainVersion();
+    const terrainChanged = terrainVersion !== req.terrainVersionKnown;
+    const obstacleCount = sim.obstacleCount();
+    const units = sim.readRenderUnits();
+    const vfx = sim.readVfx();
+    const orders = req.wantOrders ? sim.readOrderLines() : { data: new Float32Array(0), count: 0 };
+    const cues = sim.drainAudioCues();
+
+    // `WasmSim` returns views of reused scratch arenas: copy once into buffers we can give away.
+    return {
+      tick: Number(sim.tick()),
+      stateHash: stateHash ?? (req.wantHash ? sim.stateHash() : null),
+      steps: req.steps,
+      workerSimMs,
+      units: units.data.slice(),
+      unitCount: units.count,
+      vfx: vfx.data.slice(),
+      vfxCount: vfx.count,
+      orderLines: orders.data.slice(),
+      orderLineCount: orders.count,
+      audioCues: cues.data.slice(),
+      audioCueCount: cues.count,
+      terrainVersion,
+      chunks: terrainChanged ? this.takeDirtyChunks() : null,
+      heights: terrainChanged ? sim.readHeights() : null,
+      obstacleCount,
+      obstacles: obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null,
+      losBytes: req.wantLos ? sim.readLosOverlay().slice() : null,
+      visionBytes: req.wantVision ? sim.readVisionOverlay().slice() : null,
+      hudSnapshot: req.wantHud ? sim.readHudSnapshot() : null,
+    };
+  }
+
+  public world(): WorldPacket {
+    const chunks = this.readChunks(() => true);
+    this.owedChunks.clear();
+    const frame = this.tick({ ...WORLD_REQUEST, terrainVersionKnown: this.sim.terrainVersion() });
+    return {
+      ...frame,
+      stateHash: frame.stateHash ?? this.sim.stateHash(),
+      chunks,
+      heights: this.sim.readHeights(),
+      obstacles: frame.obstacles ?? new Float32Array(0),
+    };
+  }
+
+  public readAllChunks(): ChunkPacket[] {
+    const chunks = this.readChunks(() => true);
+    for (const { info } of chunks) {
+      if (info.dirty) this.owedChunks.add(info.index);
+    }
+    return chunks;
+  }
+
+  /**
+   * Spawns `countPerSide` mixed units for each of factions 0 and 1 on facing west/east bands of
+   * the map and sends both at each other. Returns how many units were actually placed.
+   */
+  public spawnStressWave(countPerSide: number): number {
+    const { sim } = this;
+    const perSide = Math.max(0, Math.floor(countPerSide));
+    const rows = Math.max(1, Math.ceil(Math.sqrt(perSide * 2.5)));
+    const cols = Math.max(1, Math.ceil(perSide / rows));
+    let spawned = 0;
+    for (const faction of [0, 1]) {
+      const dir = faction === 0 ? 1 : -1;
+      const ids: bigint[] = [];
+      for (let i = 0; i < perSide; i++) {
+        const col = Math.floor(i / rows);
+        const row = i % rows;
+        // Bands at 14-36% and 64-86% of the width, over the middle 84% of the depth.
+        const inset = 0.36 - ((col + 0.5) / cols) * 0.22;
+        const nx = faction === 0 ? inset : 1 - inset;
+        const nz = 0.08 + ((row + (col % 2 === 0 ? 0.35 : 0.65)) / rows) * 0.84;
+        const x = sim.originX + nx * sim.worldWidth;
+        const z = sim.originZ + nz * sim.worldDepth;
+        const yaw = dir * Math.PI * 0.5;
+        const archetype = STRESS_ARCHETYPES[i % STRESS_ARCHETYPES.length]!;
+        let id = sim.spawnUnit(archetype, faction, x, z, yaw);
+        if (id === 0n && archetype !== 0) id = sim.spawnUnit(0, faction, x, z, yaw);
+        if (id !== 0n) ids.push(id);
+      }
+      spawned += ids.length;
+      if (ids.length > 0) {
+        const x = sim.originX + (0.5 + dir * 0.12) * sim.worldWidth;
+        sim.orderMoveUnitsFor(faction, ids, x, sim.originZ + sim.worldDepth * 0.5, true);
+      }
+    }
+    return spawned;
+  }
+
+  private takeDirtyChunks(): ChunkPacket[] {
+    const chunks = this.readChunks((info) => info.dirty || this.owedChunks.has(info.index));
+    this.owedChunks.clear();
+    for (const chunk of chunks) chunk.info.dirty = true;
+    return chunks;
+  }
+
+  private readChunks(wanted: (info: ChunkInfo) => boolean): ChunkPacket[] {
+    const out: ChunkPacket[] = [];
+    const count = this.sim.chunkCount();
+    for (let i = 0; i < count; i++) {
+      const info = this.sim.readChunkInfo(i);
+      if (!info || !wanted(info)) continue;
+      out.push({ info, vertices: this.sim.readChunkVertices(i, info.vertexCount) });
+    }
+    return out;
+  }
+}
+
+/**
+ * Commands and queries callable by name across the worker boundary. `SimClient` exposes each as
+ * an async method with the same arguments (minus the host).
+ */
+export const SIM_API = {
+  // Selection & picking
+  setPlayerFaction: (h: SimHost, faction: number) => h.sim.setPlayerFaction(faction),
+  pickUnit: (h: SimHost, origin: Vec3, dir: Vec3, toggle: boolean, sameType: boolean) =>
+    h.sim.pickUnit(origin, dir, toggle, sameType),
+  hoverUnit: (h: SimHost, origin: Vec3, dir: Vec3) => h.sim.hoverUnit(origin, dir),
+  selectBox: (
+    h: SimHost,
+    viewProj: Float32Array,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+    additive: boolean,
+  ) => h.sim.selectBox(viewProj, minX, minY, maxX, maxY, additive),
+  controlGroup: (h: SimHost, group: number, assign: boolean, additive: boolean) =>
+    h.sim.controlGroup(group, assign, additive),
+  selectionCenter: (h: SimHost) => h.sim.selectionCenter(),
+  selectedIds: (h: SimHost) => h.sim.readSelectedIds(),
+
+  // Orders
+  orderMove: (h: SimHost, x: number, z: number, attack: boolean, yaw?: number) =>
+    h.sim.orderMove(x, z, attack, yaw),
+  orderFocus: (h: SimHost, target: bigint) => h.sim.orderFocus(target),
+  orderFacing: (h: SimHost, yaw: number) => h.sim.orderFacing(yaw),
+  orderStop: (h: SimHost) => h.sim.orderStop(),
+  /** Right-click: focus the enemy under the ray, or else move to `(x, z)`. */
+  orderContext: (h: SimHost, origin: Vec3, dir: Vec3, x: number, z: number, attack: boolean) => {
+    const target = h.sim.hoverUnit(origin, dir);
+    const focused = target !== 0n ? h.sim.orderFocus(target) : 0;
+    return focused !== 0 ? focused : h.sim.orderMove(x, z, attack);
+  },
+  orderMoveUnits: (h: SimHost, ids: bigint[], x: number, z: number, attack: boolean, yaw?: number) =>
+    h.sim.orderMoveUnits(ids, x, z, attack, yaw),
+  orderFocusUnits: (h: SimHost, ids: bigint[], target: bigint) => h.sim.orderFocusUnits(ids, target),
+  orderFacingUnits: (h: SimHost, ids: bigint[], yaw: number) => h.sim.orderFacingUnits(ids, yaw),
+  orderStopUnits: (h: SimHost, ids: bigint[]) => h.sim.orderStopUnits(ids),
+  setStance: (h: SimHost, stance: number) => h.sim.setStance(stance),
+  setStanceUnits: (h: SimHost, ids: bigint[], stance: number) => h.sim.setStanceUnits(ids, stance),
+  orderMoveUnitsFor: (
+    h: SimHost,
+    faction: number,
+    ids: bigint[],
+    x: number,
+    z: number,
+    attack: boolean,
+    yaw?: number,
+  ) => h.sim.orderMoveUnitsFor(faction, ids, x, z, attack, yaw),
+  orderStopUnitsFor: (h: SimHost, faction: number, ids: bigint[]) => h.sim.orderStopUnitsFor(faction, ids),
+  setStanceUnitsFor: (h: SimHost, faction: number, ids: bigint[], stance: number) =>
+    h.sim.setStanceUnitsFor(faction, ids, stance),
+
+  // Orbital support & RTS economy
+  callSupport: (h: SimHost, asset: number, slot: number, x: number, z: number) =>
+    h.sim.callSupport(asset, slot, x, z),
+  callSupportFor: (h: SimHost, faction: number, asset: number, slot: number, x: number, z: number) =>
+    h.sim.callSupportFor(faction, asset, slot, x, z),
+  placeStructure: (h: SimHost, defId: number, x: number, z: number) => h.sim.placeStructure(defId, x, z),
+  placeStructureFor: (h: SimHost, faction: number, defId: number, x: number, z: number) =>
+    h.sim.placeStructureFor(faction, defId, x, z),
+  queueTrain: (h: SimHost, structure: number, recipe: number) => h.sim.queueTrain(structure, recipe),
+  queueTrainFor: (h: SimHost, faction: number, structure: number, recipe: number) =>
+    h.sim.queueTrainFor(faction, structure, recipe),
+  startResearch: (h: SimHost, tech: number) => h.sim.startResearch(tech),
+  startResearchFor: (h: SimHost, faction: number, tech: number) => h.sim.startResearchFor(faction, tech),
+
+  // Session configuration & map editor
+  setFogOfWar: (h: SimHost, enabled: boolean) => h.sim.setFogOfWar(enabled),
+  setParam: (h: SimHost, kv: string) => h.sim.setParam(kv),
+  sculptTerrain: (h: SimHost, x: number, z: number, radius: number, deltaH: number, mode: 0 | 1) =>
+    h.sim.sculptTerrain(x, z, radius, deltaH, mode),
+  addObstacle: (h: SimHost, cx: number, cz: number, sx: number, sy: number, sz: number) =>
+    h.sim.addObstacle(cx, cz, sx, sy, sz),
+  spawnUnit: (h: SimHost, archetype: number, faction: number, x: number, z: number, yaw: number) =>
+    h.sim.spawnUnit(archetype, faction, x, z, yaw),
+  spawnStressWave: (h: SimHost, countPerSide: number) => h.spawnStressWave(countPerSide),
+
+  // Space & 4X galaxy theaters
+  spaceStep: (h: SimHost, steps: number) => h.sim.spaceStep(steps),
+  spaceSnapshot: (h: SimHost) => h.sim.readSpaceSnapshot(),
+  spaceOrderMove: (h: SimHost, ship: bigint, x: number, z: number) => h.sim.spaceOrderMove(ship, x, z),
+  spaceOrderAttack: (h: SimHost, ship: bigint, target: bigint) => h.sim.spaceOrderAttack(ship, target),
+  galaxyStep: (h: SimHost, steps: number) => h.sim.galaxyStep(steps),
+  galaxySnapshot: (h: SimHost) => h.sim.readGalaxySnapshot(),
+  galaxyMoveFleet: (h: SimHost, faction: number, fleet: number, toPlanet: number) =>
+    h.sim.galaxyMoveFleet(faction, fleet, toPlanet),
+  galaxyQueueBuild: (h: SimHost, faction: number, planet: number, kindTag: number, defId: number) =>
+    h.sim.galaxyQueueBuild(faction, planet, kindTag, defId),
+  galaxyLaunchInvasion: (h: SimHost, faction: number, fleet: number, planet: number) =>
+    h.sim.galaxyLaunchInvasion(faction, fleet, planet),
+
+  // Readbacks
+  synthesizeSfx: (h: SimHost, kind: number) => h.sim.readAudioSfx(kind),
+  readHeights: (h: SimHost) => h.sim.readHeights(),
+  readAllChunks: (h: SimHost) => h.readAllChunks(),
+  readObstacles: (h: SimHost) => h.sim.readObstacles().slice(),
+  readLosOverlay: (h: SimHost) => h.sim.readLosOverlay().slice(),
+  readVisionOverlay: (h: SimHost) => h.sim.readVisionOverlay().slice(),
+  readHudSnapshot: (h: SimHost) => h.sim.readHudSnapshot(),
+  saveSnapshot: (h: SimHost): SavedSnapshot | null => {
+    const bytes = h.sim.saveSnapshot();
+    return bytes ? { bytes, tick: Number(h.sim.tick()), stateHash: h.sim.stateHash() } : null;
+  },
+
+  // Whole-world replacements: the reply carries the complete new world.
+  reset: (h: SimHost, seed?: bigint, playerFaction?: number, fogOfWar?: boolean): WorldPacket => {
+    h.sim.reset(seed);
+    if (playerFaction !== undefined) h.sim.setPlayerFaction(playerFaction);
+    if (fogOfWar) h.sim.setFogOfWar(true);
+    return h.world();
+  },
+  /** Replies `null`, leaving the battle alone, when the snapshot is refused. */
+  loadSnapshot: (h: SimHost, bytes: Uint8Array): WorldPacket | null =>
+    h.sim.loadSnapshot(bytes) ? h.world() : null,
+};
+
+export type SimApi = typeof SIM_API;
+export type SimMethod = keyof SimApi;
+
+/** Runs one named call; the single place where the typed table is indexed dynamically. */
+export function callSimApi(host: SimHost, method: SimMethod, args: unknown[]): unknown {
+  return (SIM_API[method] as (h: SimHost, ...rest: unknown[]) => unknown)(host, ...args);
+}
+
+export type WorkerRequest =
+  | { type: 'init'; id: number; wasmUrl: string }
+  | { type: 'tick'; id: number; req: TickRequest }
+  | { type: 'call'; id: number; method: SimMethod; args: unknown[] };
+
+export type WorkerResponse =
+  | { type: 'ok'; id: number; value: unknown }
+  | { type: 'error'; id: number; message: string };
+
+/** Collects the distinct buffers of every typed array inside a packet, for the transfer list. */
+export function collectTransferables(value: unknown, out = new Set<ArrayBuffer>()): Set<ArrayBuffer> {
+  if (ArrayBuffer.isView(value)) {
+    if (value.buffer instanceof ArrayBuffer && value.byteLength > 0) out.add(value.buffer);
+  } else if (Array.isArray(value)) {
+    // Only chunk lists hold buffers; skip long plain lists such as HUD blips.
+    for (const item of value) {
+      if (typeof item === 'object' && item !== null) collectTransferables(item, out);
+    }
+  } else if (typeof value === 'object' && value !== null) {
+    for (const [key, item] of Object.entries(value)) {
+      if (key !== 'hudSnapshot') collectTransferables(item, out);
+    }
+  }
+  return out;
+}
+
+export interface WorkerScopeLike {
+  onmessage: ((ev: MessageEvent<WorkerRequest>) => void) | null;
+  postMessage: (msg: WorkerResponse, transfer: Transferable[]) => void;
+}
+
+/** Serves `WorkerRequest`s on `scope` in strict arrival order. */
+export function serveSim(
+  scope: WorkerScopeLike,
+  load: (url: string) => Promise<WasmSim> = (url) => WasmSim.load(url),
+): void {
+  let host: SimHost | null = null;
+
+  const handle = (msg: WorkerRequest): unknown => {
+    if (!host) throw new Error('Simulation worker used before init.');
+    if (msg.type === 'tick') return host.tick(msg.req);
+    if (msg.type === 'call') return callSimApi(host, msg.method, msg.args);
+    throw new Error('Simulation worker is already initialised.');
+  };
+
+  const reply = (id: number, run: () => unknown): void => {
+    try {
+      const value = run();
+      scope.postMessage({ type: 'ok', id, value }, [...collectTransferables(value)]);
+    } catch (err) {
+      scope.postMessage({ type: 'error', id, message: err instanceof Error ? err.message : String(err) }, []);
+    }
+  };
+
+  scope.onmessage = (ev) => {
+    const msg = ev.data;
+    if (msg.type === 'init' && !host) {
+      load(msg.wasmUrl).then(
+        (sim) =>
+          reply(msg.id, () => {
+            host = new SimHost(sim);
+            return host.boot();
+          }),
+        (err: unknown) =>
+          reply(msg.id, () => {
+            throw err;
+          }),
+      );
+      return;
+    }
+    reply(msg.id, () => handle(msg));
+  };
+}
+
+// Only a real worker thread serves messages; importing this module elsewhere has no side effects.
+const workerScopeCtor = (globalThis as { WorkerGlobalScope?: new () => object }).WorkerGlobalScope;
+if (workerScopeCtor && globalThis instanceof workerScopeCtor) {
+  serveSim(globalThis as unknown as WorkerScopeLike);
+}

@@ -2,7 +2,7 @@
 // Drives terrain sculpting (raise/lower/flatten), live obstacle placement, live unit spawning,
 // and one-click scenario JSON export matching `engine/sim/loader.blood`'s schema.
 
-import { type WasmSim } from './wasm';
+import { type SimClient } from './sim_client';
 
 export type EditorTool = 'raise' | 'lower' | 'flatten' | 'obstacle' | 'spawn';
 
@@ -29,7 +29,7 @@ interface SpawnedUnitRecord {
 }
 
 export class MapEditorController {
-  private readonly sim: WasmSim;
+  private readonly sim: SimClient;
   private readonly panelEl: HTMLElement;
   private readonly callbacks: EditorCallbacks;
 
@@ -43,7 +43,7 @@ export class MapEditorController {
   private readonly placedObstacles: PlacedObstacleRecord[] = [];
   private readonly spawnedUnits: SpawnedUnitRecord[] = [];
 
-  constructor(sim: WasmSim, panelEl: HTMLElement, callbacks: EditorCallbacks) {
+  constructor(sim: SimClient, panelEl: HTMLElement, callbacks: EditorCallbacks) {
     this.sim = sim;
     this.panelEl = panelEl;
     this.callbacks = callbacks;
@@ -75,14 +75,14 @@ export class MapEditorController {
   }
 
   /** Applies the active editor tool at world coordinates `(wx, wz)`. */
-  public applyAtWorld(wx: number, wz: number, isDrag: boolean): boolean {
+  public async applyAtWorld(wx: number, wz: number, isDrag: boolean): Promise<boolean> {
     if (!this.active) return false;
 
     if (this.tool === 'raise' || this.tool === 'lower' || this.tool === 'flatten') {
       const mode: 0 | 1 = this.tool === 'flatten' ? 1 : 0;
       const stepDelta = (isDrag ? 0.35 : 1.0) * this.brushStrength;
       const deltaH = this.tool === 'lower' ? -stepDelta : this.tool === 'raise' ? stepDelta : 0;
-      const ok = this.sim.sculptTerrain(wx, wz, this.brushRadius, deltaH, mode);
+      const ok = await this.sim.sculptTerrain(wx, wz, this.brushRadius, deltaH, mode);
       if (ok !== 0) {
         this.callbacks.onWorldChanged({ terrainDirty: true, obstaclesDirty: false, unitsDirty: false });
         return true;
@@ -99,7 +99,7 @@ export class MapEditorController {
       const sx = Math.max(4, Math.round(this.brushRadius * 0.9));
       const sy = Math.max(2.5, Math.round(this.brushRadius * 0.45 * 10) / 10);
       const sz = sx;
-      const ok = this.sim.addObstacle(wx, wz, sx, sy, sz);
+      const ok = await this.sim.addObstacle(wx, wz, sx, sy, sz);
       if (ok !== 0) {
         this.placedObstacles.push({ cx: wx, cz: wz, sx, sy, sz });
         this.callbacks.onWorldChanged({ terrainDirty: false, obstaclesDirty: true, unitsDirty: false });
@@ -111,18 +111,14 @@ export class MapEditorController {
     }
 
     if (this.tool === 'spawn') {
-      const yaw = this.factionIndex === 0 ? 0 : Math.PI;
-      const id = this.sim.spawnUnit(this.archetypeIndex, this.factionIndex, wx, wz, yaw);
+      const archetype = this.archetypeIndex;
+      const faction = this.factionIndex;
+      const yaw = faction === 0 ? 0 : Math.PI;
+      const id = await this.sim.spawnUnit(archetype, faction, wx, wz, yaw);
       if (id !== 0n) {
-        this.spawnedUnits.push({
-          archetype: this.archetypeIndex,
-          faction: this.factionIndex,
-          x: wx,
-          z: wz,
-          yaw,
-        });
+        this.spawnedUnits.push({ archetype, faction, x: wx, z: wz, yaw });
         this.callbacks.onWorldChanged({ terrainDirty: false, obstaclesDirty: false, unitsDirty: true });
-        this.callbacks.onToast(`SPAWNED UNIT (ARCH ${this.archetypeIndex} · F${this.factionIndex})`);
+        this.callbacks.onToast(`SPAWNED UNIT (ARCH ${archetype} · F${faction})`);
         return true;
       }
       this.callbacks.onToast('SPAWN UNIT UNAVAILABLE IN CURRENT WASM');
@@ -137,8 +133,7 @@ export class MapEditorController {
    * (`armors`, `weapons`, `archetypes`, `factions`, `resources`, `techs`, `structures`)
    * plus optional `editor_map` metadata (ignored by `load_registry_json` / `load_rts_defs_json`).
    */
-  public buildScenarioJson(): Record<string, unknown> {
-    const heights = this.sim.readHeights();
+  public buildScenarioJson(heights: Float32Array = this.sim.heights): Record<string, unknown> {
     const roundedHeights = Array.from(heights, (h) => Math.round(h * 100) / 100);
 
     return {
@@ -314,14 +309,15 @@ export class MapEditorController {
     };
   }
 
-  public exportScenarioJson(): void {
-    const doc = this.buildScenarioJson();
+  public async exportScenarioJson(): Promise<void> {
+    // Read back after every edit already issued, rather than from the last rendered frame.
+    const doc = this.buildScenarioJson(await this.sim.readHeights());
     const text = JSON.stringify(doc, null, 2);
     const blob = new Blob([text], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `bloodfront_scenario_t${this.sim.tick().toString()}.json`;
+    a.download = `bloodfront_scenario_t${this.sim.tick}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -358,7 +354,7 @@ export class MapEditorController {
 
     const btnExport = this.panelEl.querySelector<HTMLButtonElement>('#btn-editor-export');
     btnExport?.addEventListener('click', () => {
-      this.exportScenarioJson();
+      void this.exportScenarioJson();
     });
   }
 

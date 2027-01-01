@@ -25,7 +25,15 @@ import {
   VFX_SKY_BEAM,
   VisualParticleSystem,
 } from './particles';
-import { type HudSnapshot, type RtsHud, VFX_STRIDE_FLOATS } from './wasm';
+import { type FrameRequest, SimClient, type SimWorkerLike, planSteps } from './sim_client';
+import { type FramePacket, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
+import {
+  type HudSnapshot,
+  RENDER_UNIT_STRIDE_FLOATS,
+  type RtsHud,
+  VFX_STRIDE_FLOATS,
+  type WasmSim,
+} from './wasm';
 
 function pad4(n: number): number {
   return (n + 3) & ~3;
@@ -835,5 +843,295 @@ describe('9. HUD dynamic RTS structure_defs, recipes & live stance sync', () => 
     expect(resolveHudStance({ ...baseSnap, selection: { stance: 'Defensive' } }, 0)).toBe(1);
     expect(resolveHudStance({ ...baseSnap, selection: { stance: 'HoldFire' } }, 0)).toBe(2);
     expect(resolveHudStance(baseSnap, 1)).toBe(1);
+  });
+});
+
+/** A tiny `WasmSim` stand-in that, like the real one, returns views of reused scratch buffers. */
+function makeFakeSim(log: string[] = []): WasmSim {
+  const units = new Float32Array(4 * RENDER_UNIT_STRIDE_FLOATS);
+  const los = new Uint8Array(16);
+  let tick = 0;
+  let terrain = 0n;
+  let dirty = new Set<number>([0, 1]);
+  let obstacles = 1;
+  let cues = 0;
+  let nextUnit = 1n;
+  const sim = {
+    gridWidth: 4,
+    gridDepth: 4,
+    cellSize: 2,
+    originX: -3,
+    originZ: -3,
+    worldWidth: 6,
+    worldDepth: 6,
+    step: (n: number) => {
+      tick += n;
+      cues = 1;
+      log.push(`step ${n}`);
+      return BigInt(tick) * 100n;
+    },
+    stepFast: (n: number) => {
+      tick += n;
+      cues = 1;
+      log.push(`fast ${n}`);
+      return BigInt(tick);
+    },
+    stepVfx: () => 0,
+    tick: () => BigInt(tick),
+    stateHash: () => BigInt(tick) * 100n,
+    terrainVersion: () => terrain,
+    obstacleCount: () => obstacles,
+    chunkCount: () => 2,
+    readChunkInfo: (i: number) => ({
+      index: i, minX: 0, minZ: 0, maxX: 1, maxZ: 1, dirty: dirty.has(i), vertexCount: 1, indexCount: 6,
+    }),
+    readChunkVertices: (i: number) => {
+      dirty.delete(i);
+      return new Float32Array(9).fill(i);
+    },
+    readHeights: () => new Float32Array(16).fill(Number(terrain)),
+    readObstacles: () => new Float32Array(obstacles * 8),
+    readRenderUnits: () => {
+      units[0] = tick;
+      return { data: units.subarray(0, 2 * RENDER_UNIT_STRIDE_FLOATS), count: 2 };
+    },
+    readVfx: () => ({ data: new Float32Array(0), count: 0 }),
+    readOrderLines: () => ({ data: new Float32Array(10), count: 1 }),
+    drainAudioCues: () => {
+      const count = cues;
+      cues = 0;
+      return { data: new Float32Array(count * 6), count };
+    },
+    readLosOverlay: () => los,
+    readVisionOverlay: () => los,
+    readHudSnapshot: () => ({ tick, blips: [] }),
+    readCustomMeshUris: () => ['a.glb'],
+    audioSampleRate: () => 22050,
+    audioSfxCount: () => 3,
+    readAudioSfx: (kind: number) => new Float32Array([kind, kind]),
+    sculptTerrain: () => {
+      terrain += 1n;
+      dirty = new Set([1]);
+      return 5;
+    },
+    addObstacle: () => ++obstacles,
+    orderStop: () => {
+      log.push('stop');
+      return 1;
+    },
+    spawnUnit: (_a: number, faction: number) => {
+      log.push(`spawn ${faction}`);
+      return nextUnit++;
+    },
+    orderMoveUnitsFor: () => 1,
+    reset: () => {
+      tick = 0;
+    },
+    loadSnapshot: (bytes: Uint8Array) => bytes[0] === 1,
+    destroy: () => {},
+  };
+  return sim as unknown as WasmSim;
+}
+
+/** Runs the real worker message loop in-process, with real structured cloning and transfers. */
+function makeLoopbackWorker(loadSim: (url: string) => Promise<WasmSim>): SimWorkerLike & { sent: WorkerRequest[] } {
+  const scope: Parameters<typeof serveSim>[0] = {
+    onmessage: null,
+    postMessage: (msg, transfer) => {
+      const data = structuredClone(msg, { transfer });
+      setTimeout(() => worker.onmessage?.({ data } as MessageEvent), 0);
+    },
+  };
+  serveSim(scope, loadSim);
+  const worker: SimWorkerLike & { sent: WorkerRequest[] } = {
+    sent: [],
+    onmessage: null,
+    onerror: null,
+    terminate: () => {},
+    postMessage: (msg: unknown) => {
+      const data = structuredClone(msg) as WorkerRequest;
+      worker.sent.push(data);
+      setTimeout(() => scope.onmessage?.({ data } as MessageEvent<WorkerRequest>), 0);
+    },
+  };
+  return worker;
+}
+
+const STEP_REQUEST: FrameRequest = {
+  steps: 1,
+  dtSec: 0,
+  useFastStep: true,
+  wantOrders: true,
+  wantLos: false,
+  wantVision: false,
+  wantHud: false,
+  wantHash: false,
+};
+
+const nextFrame = (client: SimClient): Promise<FramePacket> =>
+  new Promise((resolve) => {
+    client.onFrame = resolve;
+  });
+
+describe('10. SimClient: frame packets, backpressure & main-thread fallback', () => {
+  const loadWorkerClient = async (log: string[] = []) => {
+    const worker = makeLoopbackWorker(async () => makeFakeSim(log));
+    const client = await SimClient.load('sim.wasm', { useWorker: true, createWorker: () => worker });
+    return { client, worker };
+  };
+
+  test('boots in worker mode and transfers packets that own their buffers', async () => {
+    const { client } = await loadWorkerClient();
+    expect(client.mode).toBe('worker');
+    expect(client.mainThreadSim).toBeNull();
+    expect([client.gridWidth, client.audioSfxCount, client.customMeshUris[0]]).toEqual([4, 3, 'a.glb']);
+    expect(client.terrainSource().readChunkVertices(1, 1)[0]).toBe(1);
+
+    let arrived = nextFrame(client);
+    client.requestTick({ ...STEP_REQUEST, wantLos: true });
+    const first = await arrived;
+    expect(first.units.length).toBe(2 * RENDER_UNIT_STRIDE_FLOATS);
+    expect(first.units.buffer.byteLength).toBe(first.units.byteLength); // not the whole scratch arena
+    expect(first.losBytes?.length).toBe(16);
+    expect([first.chunks, first.heights, first.obstacles, first.visionBytes]).toEqual([null, null, null, null]);
+
+    // The worker's scratch survived the transfer, and the next tick does not touch this packet.
+    arrived = nextFrame(client);
+    client.requestTick({ ...STEP_REQUEST, wantLos: true });
+    const second = await arrived;
+    expect([first.units[0], second.units[0]]).toEqual([1, 2]);
+    expect(second.losBytes?.length).toBe(16);
+    expect(client.latestFrame).toBe(second);
+  });
+
+  test('collects each packet buffer once and never an empty one', () => {
+    const shared = new Float32Array(4);
+    const buffers = collectTransferables({
+      a: shared,
+      b: shared,
+      empty: new Float32Array(0),
+      chunks: [{ info: {}, vertices: new Float32Array(9) }],
+      tick: 3,
+      none: null,
+    });
+    expect(buffers.size).toBe(2);
+    expect(buffers.has(shared.buffer)).toBe(true);
+  });
+
+  test('sends terrain and obstacles only when they changed', async () => {
+    const { client } = await loadWorkerClient();
+    client.releaseChunks();
+    void client.sculptTerrain(0, 0, 4, 1, 0);
+    void client.addObstacle(0, 0, 1, 1, 1);
+    expect(client.frameStale).toBe(true);
+
+    let arrived = nextFrame(client);
+    client.requestTick({ ...STEP_REQUEST, steps: 0 });
+    const changed = await arrived;
+    expect(changed.chunks?.map((c) => c.info.index)).toEqual([1]);
+    expect(client.terrainSource().readChunkInfo(0)).toBeNull();
+    expect(client.terrainSource().readChunkInfo(1)?.dirty).toBe(true);
+    expect(client.heights[0]).toBe(1);
+    expect(client.obstacles.length).toBe(16);
+
+    arrived = nextFrame(client);
+    client.requestTick(STEP_REQUEST);
+    const unchanged = await arrived;
+    expect([unchanged.chunks, unchanged.heights, unchanged.obstacles]).toEqual([null, null, null]);
+  });
+
+  test('keeps at most one tick in flight and runs calls in issue order', async () => {
+    const log: string[] = [];
+    const { client, worker } = await loadWorkerClient(log);
+    const arrived = nextFrame(client);
+    const stopped = client.orderStop();
+    expect(client.requestTick(STEP_REQUEST)).toBe(true);
+    for (let i = 0; i < 50; i++) expect(client.requestTick(STEP_REQUEST)).toBe(false);
+    expect(client.inFlight).toBe(true);
+    expect(worker.sent.filter((m) => m.type === 'tick').length).toBe(1);
+
+    expect(await stopped).toBe(1);
+    await arrived;
+    expect(log).toEqual(['stop', 'fast 1']);
+    expect(client.inFlight).toBe(false);
+    expect(client.requestTick(STEP_REQUEST)).toBe(true);
+  });
+
+  test('replaces the world on reset and leaves it alone when a snapshot is refused', async () => {
+    const { client } = await loadWorkerClient();
+    const arrived = nextFrame(client);
+    client.requestTick({ ...STEP_REQUEST, steps: 5, useFastStep: false });
+    await arrived;
+    expect([client.tick, client.stateHash]).toEqual([5, 500n]);
+
+    let worlds = 0;
+    client.onWorld = () => worlds++;
+    expect(await client.loadSnapshot(new Uint8Array([9]))).toBeNull();
+    expect([worlds, client.tick]).toEqual([0, 5]);
+
+    await client.reset();
+    expect([worlds, client.tick, client.stateHash]).toEqual([1, 0, 0n]);
+    expect(client.terrainSource().readChunkInfo(0)).not.toBeNull();
+  });
+
+  test('spawns a stress wave on both sides and synthesizes SFX over the worker', async () => {
+    const log: string[] = [];
+    const { client } = await loadWorkerClient(log);
+    expect(await client.spawnStressWave(100)).toBe(200);
+    expect(log.filter((l) => l === 'spawn 0').length).toBe(100);
+    expect(log.filter((l) => l === 'spawn 1').length).toBe(100);
+    expect(Array.from(await client.synthesizeSfx(2))).toEqual([2, 2]);
+  });
+
+  test('falls back to the main thread when the worker cannot start', async () => {
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      for (const createWorker of [
+        () => {
+          throw new Error('blocked by CSP');
+        },
+        () => makeLoopbackWorker(() => Promise.reject(new Error('no wasm'))),
+      ]) {
+        const client = await SimClient.load('sim.wasm', {
+          useWorker: true,
+          createWorker,
+          loadSim: async () => makeFakeSim(),
+        });
+        expect(client.mode).toBe('main');
+      }
+    } finally {
+      console.warn = warn;
+    }
+
+    // Without a page (as here) the default is the main thread, where packets arrive at once.
+    const client = await SimClient.load('sim.wasm', { loadSim: async () => makeFakeSim() });
+    expect(client.mode).toBe('main');
+    expect(client.mainThreadSim).not.toBeNull();
+    expect(client.requestTick(STEP_REQUEST)).toBe(true);
+    expect([client.tick, client.inFlight, client.latestFrame.audioCueCount]).toEqual([1, false, 1]);
+    expect(await client.orderStop()).toBe(1);
+  });
+
+  test('reports a crashed simulation once and stops ticking', async () => {
+    const sim = makeFakeSim();
+    const client = await SimClient.load('sim.wasm', { useWorker: false, loadSim: async () => sim });
+    const errors: string[] = [];
+    client.onError = (message) => errors.push(message);
+    sim.stepFast = () => {
+      throw new Error('unreachable');
+    };
+    client.requestTick(STEP_REQUEST);
+    expect(client.requestTick(STEP_REQUEST)).toBe(false);
+    expect(errors).toEqual(['unreachable']);
+  });
+
+  test('planSteps runs due ticks but fewer per packet when they are expensive', () => {
+    const dt = 1 / 30;
+    expect(planSteps(dt * 0.5, dt, 6, 2)).toBe(0);
+    expect(planSteps(dt * 3.5, dt, 6, 2)).toBe(3);
+    expect(planSteps(dt * 20, dt, 6, 2)).toBe(6);
+    expect(planSteps(dt * 6.5, dt, 6, 15)).toBe(2);
+    expect(planSteps(dt * 6.5, dt, 6, 300)).toBe(1);
   });
 });

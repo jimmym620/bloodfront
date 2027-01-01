@@ -107,7 +107,7 @@ writeFileSync(
   `Package {
     name: "${pkgName}"
     entry: "${pkgName}.main"
-    caps: [.Stdio, .Env, .Fs]
+    caps: [.Stdio, .Env, .Fs, .Scheduler]
     test_caps: []
     deps: [
         Dep { name: "bfcore", caps: [] }
@@ -260,7 +260,9 @@ writeFileSync(
   `namespace ${pkgName}
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    bfcli.run(std.os.args(), NAME) { seed => build(seed) }
+    provide { std.tasks.PoolTasks } {
+        bfcli.run(std.os.args(), NAME) { seed => build(seed) }
+    }
 }
 `,
 );

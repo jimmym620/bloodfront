@@ -12,7 +12,7 @@ target="${1:-examples/skirmish_demo}"
 out="hosts/web/public/bloodfront_sim.wasm"
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
-blood build "$target" --target wasm32-unknown-unknown --emit cdylib -o "$out"
+blood build "$target" --release --opt 3 --target wasm32-unknown-unknown --emit cdylib -o "$out"
 [ -s "$out" ] || { echo "build produced no $out" >&2; exit 1; }
 echo "$out: $(wc -c < "$out" | tr -d ' ') bytes raw, $(gzip -9 -c "$out" | wc -c | tr -d ' ') bytes gzipped"
 
