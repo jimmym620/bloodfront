@@ -145,3 +145,24 @@ test "flow fields hold the costs a binary heap finds, and walk the same way" (se
         }
     }
 }
+
+test "obstacles ruled out by their box are never ones a segment hits" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = rough(mut rng)
+    for _ in 0..6000 {
+        let a = anywhere(t, mut rng)
+        let b = anywhere(t, mut rng)
+        // Also segments that end on or beside a face, where rounding decides.
+        if rng.next_u64() % 2 == 0 {
+            let face = t.obstacles[rng.next_u64() % t.obstacles.len()].bounds
+            b.x = face.min.x + rng.range_f32(-0.0001, 0.0001)
+            b.z = rng.range_f32(face.min.z, face.max.z)
+        }
+        let plain = t.ground_hit(a, b) ?? 2.0
+        for o in t.obstacles {
+            plain = std.f32.min(plain, o.bounds.segment_hit(a, b) ?? 2.0)
+        }
+        assert (t.first_hit(a, b) ?? 2.0) == plain
+        assert t.sight_clear(a, b) == (plain > 1.0)
+    }
+}

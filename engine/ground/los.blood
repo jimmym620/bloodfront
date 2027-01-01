@@ -73,10 +73,37 @@ priv fn Terrain.ground_blocks(t: Terrain, eye: bfcore.Vec3, low: bfcore.Vec3, hi
     }
 }
 
+/// How far outside a box a segment has to stay to be ruled out without clipping it: more than
+/// the rounding of the clip can make up.
+const MISS_MARGIN: f32 = 0.05
+
+/// The box around a segment, widened by `MISS_MARGIN`. Obstacles outside it cannot be hit, and
+/// most of a battlefield's are.
+priv fn sweep(a: bfcore.Vec3, b: bfcore.Vec3) -> bfcore.Aabb {
+    bfcore.Aabb {
+        min: bfcore.Vec3 {
+            x: std.f32.min(a.x, b.x) - MISS_MARGIN
+            y: std.f32.min(a.y, b.y) - MISS_MARGIN
+            z: std.f32.min(a.z, b.z) - MISS_MARGIN
+        }
+        max: bfcore.Vec3 {
+            x: std.f32.max(a.x, b.x) + MISS_MARGIN
+            y: std.f32.max(a.y, b.y) + MISS_MARGIN
+            z: std.f32.max(a.z, b.z) + MISS_MARGIN
+        }
+    }
+}
+
+/// False only when the two boxes are certainly apart.
+@inline(always) fn near_box(s: bfcore.Aabb, o: bfcore.Aabb) -> bool {
+    !(o.min.x > s.max.x || o.max.x < s.min.x || o.min.z > s.max.z || o.max.z < s.min.z || o.min.y > s.max.y || o.max.y < s.min.y)
+}
+
 /// Whether a rigid obstacle stands across the segment.
 priv fn Terrain.obstacle_blocks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> bool {
+    let around = sweep(a, b)
     for o in t.obstacles {
-        if o.bounds.segment_hit(a, b).is_some() { return true }
+        if near_box(around, o.bounds) && o.bounds.segment_hit(a, b).is_some() { return true }
     }
     false
 }
@@ -84,7 +111,9 @@ priv fn Terrain.obstacle_blocks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> b
 /// Where the segment first meets the ground or a rigid obstacle.
 pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
     let best = t.ground_hit(a, b)
+    let around = sweep(a, b)
     for o in t.obstacles {
+        if !near_box(around, o.bounds) { continue }
         if o.bounds.segment_hit(a, b) is .Some(at) {
             if at < (best ?? 2.0) { best = .Some(at) }
         }
