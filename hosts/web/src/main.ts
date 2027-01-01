@@ -1948,13 +1948,14 @@ async function boot(): Promise<void> {
     const renderElapsedMs = performance.now() - renderStartMs;
     smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
 
-    // The GPU's own timer, where there is one: the time until the queue drains below also includes
-    // waiting for the browser, which a lower resolution cannot shorten.
+    // Prefer the GPU's hardware timestamp timer when available: `onSubmittedWorkDone` also includes
+    // browser compositor / screenshot stalls that lower resolution cannot fix and that skew HUD/bench.
     const measuredGpuMs = renderer.getGpuFrameMs();
-    const needsGpuTiming = renderScale.getMode() === 'auto' && measuredGpuMs === null;
-    if (measuredGpuMs !== null) renderer.setRenderScale(renderScale.update(measuredGpuMs, nowMs));
-
-    if ((profilerVisible || benchRunner || needsGpuTiming) && !gpuTimingInFlight) {
+    if (measuredGpuMs !== null) {
+      lastGpuMs = measuredGpuMs;
+      smoothGpuMs = smoothGpuMs === 0 ? measuredGpuMs : smoothGpuMs * 0.8 + measuredGpuMs * 0.2;
+      renderer.setRenderScale(renderScale.update(measuredGpuMs, nowMs));
+    } else if ((profilerVisible || benchRunner || renderScale.getMode() === 'auto') && !gpuTimingInFlight) {
       gpuTimingInFlight = true;
       const gpuStartMs = performance.now();
       void renderer
