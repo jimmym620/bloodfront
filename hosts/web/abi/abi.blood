@@ -934,7 +934,7 @@ priv fn HostSession.restore(mut s: HostSession, bytes: [u8], move theater: bforb
     }
 }
 
-/// Restores a `BFS2` binary snapshot into the running session. Returns 1 on success, 0 on error.
+/// Restores a `BFS2` or `BFS3` binary snapshot into the running session. Returns 1 on success, 0 on error.
 /// The save holds the ground battle and the health of the fleet in its theater, but not the
 /// fleet battle itself: a save from the other side of the first `space_step` resets that.
 pub fn load_snapshot(handle: u64, bytes: [u8]) -> u32 {

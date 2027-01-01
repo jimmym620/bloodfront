@@ -1219,7 +1219,7 @@ export class WasmSim {
     return out;
   }
 
-  /** Restores a `BFS2` binary battle snapshot into the running session. */
+  /** Restores a `BFS2` or `BFS3` binary battle snapshot into the running session. */
   public loadSnapshot(bytes: Uint8Array): boolean {
     if (typeof this.exports.bf_load_snapshot !== 'function' || bytes.length === 0) return false;
     const ptr = this.ensureScratch(this.scratchU8, bytes.length);
