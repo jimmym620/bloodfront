@@ -65,12 +65,15 @@ import {
   VFX_SKY_BEAM,
   VFX_SMOKE,
   VFX_TRACER,
+  MAX_GPU_RIBBONS,
+  MAX_RIBBONS,
+  MAX_RIBBON_LEADERS,
   VisualParticleSystem,
 } from './particles';
 import { DEFAULT_PARTICLE_EFFECTS, parseParticleEffect, type ParticleEffect, type ParticleLayer } from './particle_effects';
-import { effectFromJson, effectSeconds, effectToJson } from './particle_editor';
+import { PRESETS, effectFromJson, effectSeconds, effectToJson } from './particle_editor';
 import { CURVE_SAMPLES, MAX_PARTICLE_STYLES, PARTICLE_STYLE_FLOATS, ParticleStyleTable, packParticleStyle, sampleCurve } from './particle_styles';
-import { PARTICLE_BATCH_STARTS, SORT_LOCAL, particleLayerScale, sortSize, sortSteps } from './particle_gpu';
+import { MAX_IN_VIEW, PARTICLE_BATCH_STARTS, SORT_LOCAL, particleLayerScale, sortSize, sortSteps } from './particle_gpu';
 import {
   EMPTY_TICK_PROFILE,
   RuntimeProfiler,
@@ -700,6 +703,96 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     bad({ toString: 1 }, /toString is not a field/);
     expect(() => parseParticleEffect([{ look: 'glow' }])).toThrow(/count is missing/);
     expect(() => parseParticleEffect({})).toThrow(/must be a list/);
+  });
+
+  test('accepts effects within effects, and says which are not possible', () => {
+    const ribbon = layer({ look: 'ribbon' });
+    const nest = (levels: number): ParticleLayer => layer(levels > 0 ? { onEnd: [nest(levels - 1)] } : {});
+    for (const good of [{ trail: [ribbon, layer()], onHit: [layer({ trail: [ribbon] })] }, { onEnd: [nest(2)] }]) {
+      const effect = [layer(good)];
+      expect(parseParticleEffect(JSON.parse(JSON.stringify(effect)))).toEqual(effect);
+    }
+    for (const effect of [...Object.values(DEFAULT_PARTICLE_EFFECTS), ...Object.values(PRESETS)]) expect(parseParticleEffect(effect)).toEqual(effect);
+    const bad = (fields: object, message: RegExp): void => expect(() => parseParticleEffect([{ ...layer(), ...fields }])).toThrow(message);
+    bad({ trail: [ribbon, ribbon] }, /effect\[0\]\.trail has more than one ribbon/);
+    bad({ onHit: [layer({ trail: [layer()] })] }, /onHit\[0\]\.trail: in onHit and onEnd it can only be a ribbon/);
+    bad({ onEnd: [nest(3)] }, /more than 3 effects deep/);
+  });
+
+  test('links the styles of effects within effects, also after their rows went to others', () => {
+    const table = new ParticleStyleTable();
+    const parts = [layer({ count: 2 }), layer({ count: 3, trail: [layer({ look: 'ribbon', life: [7, 7] })] })];
+    const parent = layer({ onHit: parts, onEnd: [layer({ count: 5 })] });
+    const field = (row: number, at: number): number => table.data[row * PARTICLE_STYLE_FLOATS + at]!;
+    const check = (row: number): void => {
+      const first = field(row, 100);
+      const second = field(first, 102);
+      expect([field(first, 104), field(second, 104), field(second, 102), field(field(row, 101), 104)]).toEqual([2, 3, -1, 5]);
+      expect(field(field(second, 18), 117)).toBe(7);
+      expect(field(row, 18)).toBe(-1);
+    };
+    check(table.rowOf(parent, 1));
+    // The parent's row stays in use while those of its parts are needed by others
+    for (let i = 0; i < MAX_PARTICLE_STYLES * 2; i++) {
+      table.rowOf(layer(), 100 + i);
+      if (i % 50 === 0) check(table.rowOf(parent, 100 + i));
+    }
+    // Alone, the same layer is not part of a list
+    expect(field(table.rowOf(parts[0]!, 9999), 102)).toBe(-1);
+  });
+
+  test('keeps the GPU at work until what it spawned itself is gone', () => {
+    const ps = new VisualParticleSystem();
+    const step = (dt: number) => {
+      ps.reactToSimVfx(new Float32Array(0), 0, dt);
+      return ps.takeGpuFrame();
+    };
+    ps.emit([layer({ count: 1, life: [0.5, 0.5], onEnd: [layer({ count: 9, life: [1, 1], onEnd: [layer({ look: 'heat', count: 1, life: [1, 1] })] })] })], 0, 0, 0);
+    const first = step(0.1);
+    expect([first.births, first.heat]).toEqual([true, true]);
+    const { epoch } = first;
+    step(1.5);
+    expect(ps.getCounts().particles).toBe(0);
+    expect([step(0.5).births, step(0).epoch]).toEqual([true, epoch]);
+    step(0.6);
+    expect([step(0).births, step(0).heat, step(0).epoch]).toEqual([false, false, epoch + 1]);
+  });
+
+  test('leads a ribbon behind an emitter, and lets it fade when that stops', () => {
+    const ps = new VisualParticleSystem();
+    const step = (dt: number) => {
+      ps.reactToSimVfx(new Float32Array(0), 0, dt);
+      return ps.takeGpuFrame();
+    };
+    const flyer = ps.play([layer({ look: 'ribbon', life: [2, 2] })], 1, 2, 3);
+    expect(ps.getCounts().particles).toBe(0);
+    let at = [1, 2, 3];
+    let age = 0;
+    for (let i = 1; i <= 5; i++) {
+      flyer.moveTo(1 + i, 2, 3 - i * i);
+      const frame = step(0.1);
+      expect([frame.leaderCount, frame.ribbonCount]).toEqual([1, 1]);
+      const [x, y, z, a, vx, vy, vz] = frame.leaders as unknown as [number, number, number, number, number, number, number];
+      expect([x, y, z].map((v) => Math.round(v * 1e3) / 1e3)).toEqual(at);
+      expect(a).toBeCloseTo(age, 5);
+      // The GPU moves it, and so draws the way in between
+      at = [x + vx * 0.1, y + vy * 0.1, z + vz * 0.1].map((v) => Math.round(v * 1e3) / 1e3);
+      expect(at).toEqual([1 + i, 2, 3 - i * i]);
+      age += 0.1;
+    }
+    flyer.stop();
+    const ended = step(0.1);
+    expect([ended.leaderCount, ended.leaders[7]]).toEqual([1, 0]);
+    expect([step(1).leaderCount, step(0).ribbonCount]).toEqual([0, 1]);
+    step(1.2);
+    expect(step(0).ribbonCount).toBe(0);
+  });
+
+  test('the shaders keep as many particles and ribbons as the host', () => {
+    const code = readFileSync(new URL('../../../engine/render/shaders/particles_compute.wgsl', import.meta.url), 'utf8');
+    const constant = (name: string): number => Number(new RegExp(`const ${name}: u32 = (\\d+)u`).exec(code)![1]);
+    expect([constant('RING_SLOTS'), constant('LEADER_SLOTS'), constant('HOST_RIBBONS'), constant('BORN_RIBBONS'), constant('MAX_IN_VIEW')])
+      .toEqual([GPU_MAX_PARTICLES, MAX_RIBBON_LEADERS, MAX_RIBBONS, MAX_GPU_RIBBONS, MAX_IN_VIEW]);
   });
 
   test('the shader splits the particles into the batches the host draws', () => {
@@ -3099,7 +3192,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(5);
+    expect(SHADER_ABI_VERSION).toBe(6);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3306,7 +3399,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(5);
+    expect(sdk.SHADER_ABI_VERSION).toBe(6);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

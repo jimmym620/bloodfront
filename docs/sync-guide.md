@@ -7,25 +7,25 @@ Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). D
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 5
+import { SHADER_ABI_VERSION } from './sdk'; // currently 6
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 5` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 6` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 5`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 6`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
-  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles` and `particlePictures` (bindings 0..6, made by `createVfxBindGroupLayout`; 5 and 6 are new in 5).
+  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6).
   - `@group(2)`: `jointMatrices` storage buffer (16 pose banks × 64 joints) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
-- `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles. Both belong to `hosts/web/src/particle_gpu.ts` alone.
+- `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles, spawns those set off on the GPU and lays the ribbons. Both belong to `hosts/web/src/particle_gpu.ts` alone.
 - `postfx.wgsl`:
-  - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4).
+  - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4), `heatTex` (binding 5, new in 6; black without hot air).
 
 ## 2. Customizing Biomes Without Forking Shaders
 
@@ -58,7 +58,7 @@ Never shoehorn buildings or landmarks into live unit slots:
 ## 4. Particles, Smoke & Fading Wrecks
 
 - **Call it as before:** `particles.reactToSimVfx(vfx, count, dt, sampleGroundHeight, camera.eye)` once a frame. It also advances the emitters below, so call it with `count` 0 when there are no events. The last argument is optional; with it, distant effects use fewer, larger puffs. Each event plays its effect once, at any frame rate.
-- **Effects are data:** an effect is a list of `ParticleLayer`s (`hosts/web/src/particle_effects.ts` describes every field). Each layer has a `look` (`streak`, `spark`, `glow`, `smoke`, `fire`, `debris` or `sprite`), and sets how many, where they start, how they move, and their size, colour and opacity over their life. `new VisualParticleSystem({ explosion: [...] })` or `particles.setEffects({ ... })` replaces the engine's own effects you name and keeps the rest.
+- **Effects are data:** an effect is a list of `ParticleLayer`s (`hosts/web/src/particle_effects.ts` describes every field). Each layer has a `look` (`streak`, `spark`, `glow`, `smoke`, `fire`, `debris`, `sprite`, `heat` or `ribbon`), and sets how many, where they start, how they move, and their size, colour and opacity over their life. `new VisualParticleSystem({ explosion: [...] })` or `particles.setEffects({ ... })` replaces the engine's own effects you name and keeps the rest.
 - **One-off effects:** `particles.emit(effect, x, y, z, { scale, dir, color, detail, smoke })` spawns each layer's `count`.
 - **Effects that keep going:** `const fire = particles.play(effect, x, y, z, { scale, dir, seconds })` also spawns each layer's `rate` every second. Use `fire.moveTo(x, y, z)` to attach it to something that moves and `fire.stop()` to end it; what is in the air lives on.
 
@@ -74,6 +74,17 @@ const emitter = particles.play(exhaust, x, y, z, { dir: [0, 0, 1] });
 
 - **Ground:** `collide` makes particles `bounce`, `slide` or `die` on the terrain. They pass through units and buildings.
 - **Trails:** a layer's `trail` is an effect its particles leave behind on their way. At most 256 particles carry one at a time; the rest fly without.
+- **Ribbons:** a layer with `look: 'ribbon'` is one unbroken strip. In a layer's `trail` it follows each of its particles; in an effect for `play` it follows the emitter, so `moveTo` draws a missile's trail. `life` is how long each piece stays, `size` its half width from new to old, and the colour, size and opacity curves run along it. It covers like smoke, or glows with `blend: 'add'`. `wind`, `turbulence`, `gravity` and `drag` carry it off. Up to 1,536 at once, 256 of them behind emitters, and 512 more behind particles the GPU spawned; whoever finds none free flies without. `emit` has nothing to follow and leaves ribbons out.
+
+```ts
+const missile = particles.play([
+  { look: 'ribbon', count: 1, size: [0.15, 0.6], life: [1.5, 1.5], color: [0.7, 0.7, 0.7], gravity: -0.3, drag: 1, lit: true },
+], x, y, z);
+missile.moveTo(nextX, nextY, nextZ); // every frame, then missile.stop()
+```
+
+- **Effects set off by particles:** `onHit` is an effect that appears wherever a particle of the layer hits the ground (it needs `collide`), `onEnd` one where its life runs out. The GPU spawns both, so they cost the CPU nothing however many there are. They can hold each other up to 3 deep: a shell that bursts into stars that leave sparks. At most 64 particles of each layer appear per hit. They live in slots of their own, a quarter of the preset's particles on top, and are not in `getCounts()`. Their `trail` can only be a ribbon.
+- **Hot air:** `look: 'heat'` bends the view of what is behind it; `glow` is how strongly. Units in front of it stay sharp, and the LOW preset leaves it out.
 - **Your own pictures:** `await renderer.registerParticleTexture('leaf', blob)`, then `{ look: 'sprite', texture: 'leaf', ... }`. `frames` plays a flipbook, `blend: 'add'` adds light, `lit` takes light from the sun and explosions. Up to 32 pictures, each stretched to 512 x 512.
 - **FX editor:** the FX button in the web host edits any effect while it plays. EXPORT saves a JSON file; `effectFromJson(text)` reads it in your game and `parseParticleEffect(layers)` checks layers from elsewhere. To have it in a game with its own page, create `new ParticleEditor(panel, particles, hooks)` and copy the `.fx-*` and `.panel-fx` rules of `style.css`.
 - **Smoke in crowded fights:** explosions close together leave less smoke each, so that units stay in view. This applies to the built-in explosion; pass `smoke` to `emit` for your own.
@@ -81,6 +92,7 @@ const emitter = particles.play(exhaust, x, y, z, { dir: [0, 0, 1] });
 - Particles are drawn into a layer of half the scene's resolution (a third or a quarter above about 1,350 pixels of height), from near to far, and those behind solid smoke are skipped. So the cost grows with how much of the screen they cover, far more than with their number. The simulation's flashes and shock rings lie under them, in the same layer; its tracers, beams and trails go on top.
 - A blast on an existing scorch mark renews that mark (`particles.spawnDecal`) in place of adding one.
 - The graphics preset sets how many can be alive at once, up to 131,072 on HIGH. Beyond that the oldest make way.
+- **Coming from ABI 5:** existing effects work as they are. The engine's explosions, heavy muzzle flashes and wreck fires now have hot air over them, and burning chunks a ribbon of smoke and a splash of dust and sparks. Code that reads the particle ring itself: word 14 was the style row and is now `packLink` in `particles.ts`.
 - **Coming from ABI 4:** in a layer, `kind: VFX_SMOKE` is now `look: 'smoke'` (and so on) and `bounces: true` is `collide: 'bounce'`. `emit` no longer takes `groundY`; the GPU knows the terrain.
 - Attach `new WreckManager()` to turn fallen infantry into fading corpses and destroyed vehicles/aircraft into charred burning wrecks (`wrecks.noteDeaths(frame.deaths)` per packet → `wrecks.ingestUnits(tick, units, count)` → `wrecks.step(dt, particles)` → `renderer.setWrecks(wrecks.instances)`).
 - A unit leaves the render stream when the Fog of War hides it as well as when it dies. `noteDeaths` takes the slot tags of the units the player saw die (`FramePacket.deaths`, `WasmSim.drainDeaths()`, or the `bf_death_count` / `bf_drain_deaths` exports), and once it has been called only listed units leave wrecks. A host that never calls it keeps the old behaviour, a wreck for every unit that vanishes, so call it to stop false wrecks. Add the two exports to your game's `web.blood` (see `tools/scaffold.ts`); a WASM without them is tolerated.
