@@ -102,6 +102,16 @@ export interface BloodWasmExports {
     yaw: number,
   ) => number;
   bf_order_stop_units_for?: (handle: bigint, faction: number, ptr: number, len: number) => number;
+  bf_game_command_for?: (
+    handle: bigint,
+    faction: number,
+    ptr: number,
+    len: number,
+    kind: number,
+    arg: bigint,
+    x: number,
+    z: number,
+  ) => number;
   bf_set_stance_units_for?: (
     handle: bigint,
     faction: number,
@@ -1213,6 +1223,23 @@ export class WasmSim {
     return this.exports.bf_queue_train_for(this.handle, faction >>> 0, structure >>> 0, recipe >>> 0);
   }
 
+  /**
+   * Files the game's own command `kind` once for each of `ids` that `faction` owns, or once for no
+   * unit when `ids` is empty. Returns how many were filed; 0 when the game has no such rules.
+   */
+  public gameCommandFor(
+    faction: number,
+    ids: readonly bigint[],
+    kind: number,
+    arg: bigint,
+    x: number,
+    z: number,
+  ): number {
+    if (typeof this.exports.bf_game_command_for !== 'function') return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_game_command_for(this.handle, faction >>> 0, ptr, len, kind >>> 0, arg, x, z);
+  }
+
   public startResearchFor(faction: number, tech: number): number {
     if (typeof this.exports.bf_start_research_for !== 'function') {
       return this.startResearch(tech);
@@ -1254,7 +1281,7 @@ export class WasmSim {
     return out;
   }
 
-  /** Restores a `BFS2` binary battle snapshot into the running session. */
+  /** Restores a binary battle snapshot into the running session. */
   public loadSnapshot(bytes: Uint8Array): boolean {
     if (typeof this.exports.bf_load_snapshot !== 'function' || bytes.length === 0) return false;
     const ptr = this.ensureScratch(this.scratchU8, bytes.length);

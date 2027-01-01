@@ -387,7 +387,7 @@ priv fn aov_png(frame: bfnative.CapturedFrame, name: str) -> Vec<u8> fails { ima
 
 /// Runs one `bloodfront` subcommand against the scenario `build` makes. Returns the report
 /// text and whether the run was clean.
-pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle, rules: bfground.GameRules = bfground.GameRules.none()) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks } {
     match o.action {
         .ServeNative => ("bloodfront: serve-native is a conversation, not a report: start it with `run`", false),
         .Catalog => {
@@ -399,7 +399,7 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
             let p_err = try bfqa.apply_params(mut b, o.params)
             if p_err is .Err(e) { return ("bloodfront: --set ${e.key}: ${e.reason}", false) }
             let start = std.perf.now_ns()
-            b.run(o.ticks)
+            b.run(o.ticks, rules)
             let elapsed = std.perf.now_ns() - start
             let m = bfqa.metrics(scenario, o.seed, b)
             m.elapsed_ms = (elapsed / 1000).to_f64() / 1000.0
@@ -409,14 +409,14 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
         },
         .Verify => {
             let param_err: Option<str> = .None
-            let v = bfqa.verify(scenario, o.seed, o.ticks, o.every) { seed =>
+            let v = bfqa.verify(scenario, o.seed, o.ticks, o.every, { seed =>
                 let b = build(seed)
                 let res = try bfqa.apply_params(mut b, o.params)
                 if res is .Err(e) {
                     param_err = .Some("--set ${e.key}: ${e.reason}")
                 }
                 b
-            }
+            }, rules)
             if param_err is .Some(msg) { return ("bloodfront: $msg", false) }
             let clean = v.ok
             let text = if o.json { std.json.encode(v) } else { verify_text(v) }
@@ -461,7 +461,7 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
             if p_res is .Err(e) {
                 return ("bloodfront: --set ${e.key}: ${e.reason}", false)
             }
-            b.run(o.ticks)
+            b.run(o.ticks, rules)
             let cam = try { bfnative.CameraSpec.parse(o.cam, b.terrain, o.width, o.height)? } catch {
                 bfnative.BadCamera { reason } => return ("bloodfront: --cam: $reason", false),
             }
@@ -551,7 +551,7 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
             if p_res is .Err(e) {
                 return ("bloodfront: --set ${e.key}: ${e.reason}", false)
             }
-            b.run(o.ticks)
+            b.run(o.ticks, rules)
             let cam = try { bfnative.CameraSpec.parse(o.cam, b.terrain, o.width, o.height)? } catch {
                 bfnative.BadCamera { reason } => return ("bloodfront: --cam: $reason", false),
             }
@@ -571,7 +571,7 @@ pub fn execute(o: Options, scenario: str, build: u64 -> bfground.Battle) -> (str
             if p_res is .Err(e) {
                 return ("bloodfront: --set ${e.key}: ${e.reason}", false)
             }
-            b.run(o.ticks)
+            b.run(o.ticks, rules)
             let info = bfnative.inspect_entity(b, o.entity_id)
             let text = if o.json {
                 std.json.encode(info)
@@ -594,8 +594,8 @@ priv fn read_args(args: Vec<str>) -> Option<Options> needs { std.sys.Stdio } {
 }
 
 /// Runs a subcommand that answers with one report, and prints it.
-priv fn report(o: Options, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
-    let result = execute(o, scenario, build)
+priv fn report(o: Options, scenario: str, build: u64 -> bfground.Battle, rules: bfground.GameRules) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let result = execute(o, scenario, build, rules)
     let line = result.0
     if !line.ends_with("\n") { line.push("\n") }
     std.sys.Stdio.write_out(line) catch {
@@ -605,20 +605,20 @@ priv fn report(o: Options, scenario: str, build: u64 -> bfground.Battle) -> u8 n
 }
 
 /// Entry point for a program's `main`: parses `args`, runs, prints, and returns the exit
-/// code (0 clean, 1 failed checks, 2 bad usage). `main` provides `std.tasks.PoolTasks`.
-pub fn run(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+/// code (0 clean, 1 failed checks, 2 bad usage). `rules` are the game's own, if it has any. `main` provides `std.tasks.PoolTasks`.
+pub fn run(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle, rules: bfground.GameRules = bfground.GameRules.none()) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let .Some(o) = read_args(args) else { return 2 }
-    if o.action == Action.ServeNative { return serve_native { seed => bfweb.adopt(build(seed)) } }
-    report(o, scenario, build)
+    if o.action == Action.ServeNative { return serve_native({ seed => bfweb.adopt(build(seed)) }, rules) }
+    report(o, scenario, build, rules)
 }
 
 /// `run` for a scenario with its own look: `create` makes the host session `serve-native` plays,
 /// usually the same `bfweb.adopt_styled` call as in the scenario's `bf_create`. Under plain `run`
 /// that session has default colours, meshes and ability labels.
-pub fn run_hosted(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle, create: u64 -> u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_hosted(args: Vec<str>, scenario: str, build: u64 -> bfground.Battle, create: u64 -> u64, rules: bfground.GameRules = bfground.GameRules.none()) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let .Some(o) = read_args(args) else { return 2 }
-    if o.action == Action.ServeNative { return serve_native(create) }
-    report(o, scenario, build)
+    if o.action == Action.ServeNative { return serve_native(create, rules) }
+    report(o, scenario, build, rules)
 }
 
 test "bench takes a list of battle sizes and refuses nonsense" {

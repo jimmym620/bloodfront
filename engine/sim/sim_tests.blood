@@ -111,7 +111,7 @@ test "command log orders by tick, keeps same-tick order and hands each command o
 priv fn drawn_command(mut t: std.Tape) -> Command {
     let unit = bfcore.EntityId.from_raw(t.pick_any())
     let p = bfcore.Vec2 { x: t.pick(2000).to_f32() - 1000.0, y: t.pick(2000).to_f32() * 0.25 }
-    let kind = t.pick(6)
+    let kind = t.pick(7)
     if kind == 0 {
         Command.Move { unit, to: p }
     } else if kind == 1 {
@@ -122,6 +122,8 @@ priv fn drawn_command(mut t: std.Tape) -> Command {
         Command.SetFacing { unit, yaw: p.y }
     } else if kind == 4 {
         Command.Stop { unit }
+    } else if kind == 5 {
+        Command.Game { call: GameCommand { faction: t.pick(4).to_u32(), kind: t.pick(9).to_u32(), unit, arg: t.pick_any(), at: p } }
     } else {
         Command.CallSupport { faction: t.pick(4).to_u32(), asset: t.pick(4).to_u32(), slot: t.pick(4).to_u32(), at: p }
     }

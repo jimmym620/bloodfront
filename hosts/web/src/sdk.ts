@@ -110,6 +110,7 @@ export { TacticalCamera } from './camera';
 export { AssetManager, manifestUrlForMesh } from './assets';
 export { WebAudioRuntime } from './audio';
 export { InputActionMap, type InputAction } from './input';
+export { applyNetCommand, type CommandSim } from './net_commands';
 export { LockstepClient, base64ToBytes, bytesToBase64, type CommittedNetCommand, type NetCommand } from './net';
 export {
   UNIT_VERTEX_FLOATS,

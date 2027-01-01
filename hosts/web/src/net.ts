@@ -14,7 +14,8 @@ export type NetCommandKind =
   | 'PlaceStructure'
   | 'QueueTrain'
   | 'StartResearch'
-  | 'SetStance';
+  | 'SetStance'
+  | 'Game';
 
 export interface NetCommand {
   kind: NetCommandKind;
@@ -30,6 +31,10 @@ export interface NetCommand {
   unitKind?: number | string;
   techId?: number | string;
   stance?: number | string;
+  /** For `Game`: the game's own command number. Its units are `entityIds`; without any, it is for no unit. */
+  code?: number;
+  /** For `Game`: a whole number of the game's choosing, such as a unit handle. */
+  arg?: string;
 }
 
 export type CommittedNetCommand = NetCommand & { player: number };

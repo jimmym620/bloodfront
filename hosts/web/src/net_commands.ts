@@ -2,6 +2,7 @@
 
 import type { CommittedNetCommand, NetCommand } from './net';
 import type { SimClient } from './sim_client';
+import { SPECTATOR_FACTION } from './wasm';
 
 export type CommandSim = Pick<
   SimClient,
@@ -14,6 +15,7 @@ export type CommandSim = Pick<
   | 'placeStructure' | 'placeStructureFor'
   | 'queueTrain' | 'queueTrainFor'
   | 'startResearch' | 'startResearchFor'
+  | 'gameCommandFor'
 >;
 
 const parseId = (raw: string): bigint | null => {
@@ -79,5 +81,11 @@ export function applyNetCommand(sim: CommandSim, cmd: NetCommand | CommittedNetC
     if (ids === null) void sim.setStance(stance);
     else if (faction !== undefined) void sim.setStanceUnitsFor(faction, ids, stance);
     else void sim.setStanceUnits(ids, stance);
+  } else if (cmd.kind === 'Game' && cmd.code !== undefined) {
+    const arg = parseId(cmd.arg ?? '0');
+    const units = ids ?? [];
+    // Units that were named but cannot be read must not turn it into a command for no unit.
+    if (arg === null || (units.length === 0 && listed !== undefined && listed.length > 0)) return;
+    void sim.gameCommandFor(faction ?? SPECTATOR_FACTION, units, cmd.code, arg, cmd.x ?? 0, cmd.z ?? 0);
   }
 }

@@ -1,0 +1,108 @@
+namespace bfground
+
+// A game's own command, made of nothing but the public hooks: a patrol between two points.
+
+priv const GR_PATROL: u32 = 7
+
+/// `b.game` holds four words per patrol: the unit, both ends, and which one it is heading for.
+priv fn gr_pack(p: bfcore.Vec2) -> u64 { (p.x.to_bits().to_u64() << 32) | p.y.to_bits().to_u64() }
+
+priv fn gr_point(word: u64) -> bfcore.Vec2 {
+    bfcore.Vec2 { x: std.f32.from_bits((word >> 32).to_u32()), y: std.f32.from_bits((word & 0xffff_ffff).to_u32()) }
+}
+
+priv fn gr_command(mut b: Battle, call: bfsim.GameCommand) -> bool {
+    let .Some(slot) = b.world.index_of(call.unit) else { return false }
+    if call.kind != GR_PATROL || b.world.faction[slot] != call.faction { return false }
+    for word in [call.unit.raw(), gr_pack(b.world.ground_position(slot)), gr_pack(call.at), 1u64] { b.game.push(word) }
+    b.apply(.Move { unit: call.unit, to: call.at })
+}
+
+priv fn gr_tick(mut b: Battle) {
+    for k in 0..b.game.len() / 4 {
+        let unit = bfcore.EntityId.from_raw(b.game[k * 4])
+        if b.world.index_of(unit) is .Some(slot) {
+            if b.world.order[slot] == bfsim.Order.Idle {
+                b.game[k * 4 + 3] = 1 - b.game[k * 4 + 3]
+                let to = gr_point(b.game[k * 4 + 1 + b.game[k * 4 + 3]])
+                let _ = b.apply(.Move { unit, to })
+            }
+        }
+    }
+}
+
+priv fn gr_rules() -> GameRules { GameRules { on_command: gr_command, on_tick: gr_tick } }
+
+priv fn gr_call(unit: bfcore.EntityId, faction: bfsim.FactionId, at: bfcore.Vec2) -> bfsim.Command {
+    .Game { call: bfsim.GameCommand { faction: faction.index, kind: GR_PATROL, unit, arg: 0, at } }
+}
+
+priv fn gr_patrol() -> Battle {
+    let b = sc_battle(33, 7)
+    let unit = sc_place(mut b, SC_WALKER, SC_US, -8.0, 0.0)
+    b.command(3, gr_call(unit, SC_US, sc_v2(8.0, 0.0)))
+    b
+}
+
+test "a game adds a patrol without touching the engine" {
+    let b = gr_patrol()
+    let turns: u64 = 0
+    let heading: u64 = 1
+    let west: f32 = 0.0
+    let east: f32 = 0.0
+    for _ in 0..900 {
+        b.step(gr_rules())
+        let x = b.world.pos_x[0]
+        west = std.f32.min(west, x)
+        east = std.f32.max(east, x)
+        if b.game.len() > 0 && b.game[3] != heading {
+            heading = b.game[3]
+            turns += 1
+        }
+    }
+    assert turns >= 4 && west < -6.0 && east > 6.0
+    assert b.stats.commands == 1 && b.stats.rejected == 0 && b.log.entries.len() == 1
+}
+
+test "a game's rules replay from the log and go on from a save" {
+    let b = gr_patrol()
+    let replay = sc_battle(33, 7)
+    let _ = sc_place(mut replay, SC_WALKER, SC_US, -8.0, 0.0)
+    replay.log = bfsim.CommandLog.decode(b.log.encode())?
+    b.run(200, gr_rules())
+    replay.run(200, gr_rules())
+    assert b.game.len() == 4 && replay.state_hash() == b.state_hash()
+
+    let bytes = b.save_snapshot()
+    let r = Battle.load_snapshot(bytes, b.registry.clone(), b.theater.clone())?
+    assert r.game == b.game && r.save_snapshot() == bytes
+    assert (try Battle.load_snapshot(bytes.view_of()[0..(bytes.len() - 1)], b.registry.clone(), b.theater.clone())).is_err()
+    for _ in 0..300 {
+        b.step(gr_rules())
+        r.step(gr_rules())
+        assert r.state_hash() == b.state_hash()
+    }
+    // What the rules remember decides what comes next, so it is part of the hash.
+    r.game[3] = 1 - r.game[3]
+    assert r.state_hash() != b.state_hash()
+}
+
+test "game commands that cannot be right never reach the game" {
+    let b = sc_battle(33, 7)
+    let unit = sc_place(mut b, SC_WALKER, SC_US, -8.0, 0.0)
+    let gone = sc_place(mut b, SC_WALKER, SC_US, 0.0, 0.0)
+    let _ = b.world.despawn(gone)
+    b.command(0, gr_call(gone, SC_US, sc_v2(8.0, 0.0)))
+    b.command(0, gr_call(unit, SC_US, sc_v2(std.f32.NAN, 0.0)))
+    b.command(0, gr_call(unit, SC_THEM, sc_v2(8.0, 0.0)))
+    b.step(gr_rules())
+    assert b.stats.rejected == 3 && b.game.len() == 0
+    // Off the map: brought back onto it.
+    b.command(1, gr_call(unit, SC_US, sc_v2(9000.0, 0.0)))
+    b.step(gr_rules())
+    assert b.stats.commands == 1 && gr_point(b.game[2]) == b.terrain.clamp(sc_v2(9000.0, 0.0))
+    // A game without rules refuses them all.
+    b.command(2, gr_call(unit, SC_US, sc_v2(8.0, 0.0)))
+    b.step()
+    assert b.stats.rejected == 4
+}

@@ -10,7 +10,7 @@ import { LockstepClient, bytesToBase64 } from './net';
 import { applyNetCommand } from './net_commands';
 import { SimClient, type SimWorkerLike } from './sim_client';
 import { FRAME_STREAMS, type WorkerRequest } from './sim_worker';
-import { formatStateHash } from './wasm';
+import { SPECTATOR_FACTION, formatStateHash } from './wasm';
 
 const HASH = 0xabn;
 const TURN_SEC = 0.1;
@@ -174,6 +174,21 @@ describe('committed commands', () => {
       ['orderFacingUnitsFor', 1, [7n], 1],
       ['orderFocusUnitsFor', 1, [7n], 9n],
       ['queueTrainFor', 1, 2, 3],
+    ]);
+  });
+
+  test('carry a game command to the units it lists, or to none', async () => {
+    const { sim, calls } = await fakeSim();
+    applyNetCommand(sim, { kind: 'Game', code: 7, arg: '4294967297', x: 3, z: -4, entityIds: ['7'], faction: 0, player: 1 });
+    applyNetCommand(sim, { kind: 'Game', code: 8, player: 1 });
+    applyNetCommand(sim, { kind: 'Game', code: 9 });
+    // Nothing readable to act on: dropped, not turned into a command for no unit.
+    applyNetCommand(sim, { kind: 'Game', code: 7, entityIds: ['x'], player: 1 });
+    applyNetCommand(sim, { kind: 'Game', code: 7, arg: 'x', player: 1 });
+    expect(calls).toEqual([
+      ['gameCommandFor', 1, [7n], 7, 4294967297n, 3, -4],
+      ['gameCommandFor', 1, [], 8, 0n, 0, 0],
+      ['gameCommandFor', SPECTATOR_FACTION, [], 9, 0n, 0, 0],
     ]);
   });
 

@@ -55,7 +55,7 @@ Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfspace`, `bfg
 ### 3.1 Simulation Core (`engine/core`, `engine/sim`)
 - **Storage**: `World` keeps one `Vec` column per component (position, yaw, health, cooldown, order, squad), indexed by slot. Generational `EntityId` handles come from `bfcore.Slots`; a slot keeps its index for life and freed slots are reused last-freed-first, so iteration order and handle values are the same on every run.
 - **Registries**: `Registry` holds every archetype, weapon, armor and faction definition the caller registers, with `problems()` validating them. The engine names no unit: systems read definitions by id.
-- **Command Log**: All player, AI, and agent inputs enter as typed `Command` records stamped with a target tick (`Move`, `AttackMove`, `FocusTarget`, `SetFacing`, `Stop`, `CallSupport`). `CommandLog.encode` / `decode` give the canonical replay bytes; seed + log is the whole replay.
+- **Command Log**: All player, AI, and agent inputs enter as typed `Command` records stamped with a target tick (`Move`, `AttackMove`, `FocusTarget`, `SetFacing`, `Stop`, `CallSupport`). `CommandLog.encode` / `decode` give the canonical replay bytes; seed + log is the whole replay. A game adds its own commands with `Command.Game` and `GameRules`, which also run once per tick; see `docs/sync-guide.md` section 7.
 - **Determinism**: `Battle.state_hash()` folds entities, RNG position, theater, terrain and shells in flight into one FNV-1a hash, so replay regressions are caught in `blood test` and `bloodfront verify`. CI holds the native and `wasm32` builds to the same `scripts/golden-hashes.json`; after an intended simulation change, run `scripts/check-golden.sh --update`.
 
 ### 3.2 Ground Combat (`engine/ground`)
