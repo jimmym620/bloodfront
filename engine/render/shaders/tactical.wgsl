@@ -1607,7 +1607,8 @@ struct GpuParticle {
   drag: f32,
   color: u32,
   kind: f32,
-  style: u32,
+  // Bits 0-7 row in `particleStyles`, 24-31 scale
+  link: u32,
   angle: f32,
 }
 
@@ -1624,6 +1625,28 @@ struct ParticleStyle {
   // 16 samples over its life: the way from the start size to the end size; colour and opacity
   sizes: array<vec4<f32>, 4>,
   colors: array<vec4<f32>, 16>,
+  links: vec4<f32>,
+  amount: vec4<f32>,
+  heightOutward: vec4<f32>,
+  riseForward: vec4<f32>,
+  // y: for a ribbon, seconds each piece stays
+  lifeDelay: vec4<f32>,
+  // x: start size, y: end size
+  body: vec4<f32>,
+  tint: vec4<f32>,
+}
+
+const RIBBON_POINTS: u32 = 30u;
+// Marks an entry of the draw order as piece `n` of ribbon `r`: r * 32 + n
+const RIBBON_BIT: u32 = 0x80000000u;
+
+// A strip behind a particle, as in particles_compute.wgsl.
+struct Ribbon {
+  // y: age of its leader when it was last there, z: scale, w: age of the ribbon now
+  clock: vec4<f32>,
+  // y: row in `particleStyles`, z: colour
+  owner: vec4<u32>,
+  points: array<vec4<f32>, RIBBON_POINTS>,
 }
 
 @group(1) @binding(1) var puffSampler: sampler;
@@ -1633,6 +1656,7 @@ struct ParticleStyle {
 @group(1) @binding(4) var<storage, read> particles: array<GpuParticle>;
 @group(1) @binding(5) var<storage, read> particleStyles: array<ParticleStyle>;
 @group(1) @binding(6) var particlePictures: texture_2d_array<f32>;
+@group(1) @binding(7) var<storage, read> ribbons: array<Ribbon>;
 // The particles' own render target, for `particle_layer_fs`
 @group(2) @binding(0) var particleLayer: texture_2d<f32>;
 
@@ -1669,7 +1693,8 @@ struct ParticleVsOut {
   @location(6) @interpolate(flat) blastDir: vec3<f32>,
   // x: fog, y: brightness, z: a number of its own, w: picture; for fire, the heat it loses over its life
   @location(7) @interpolate(flat) extra: vec4<f32>,
-  // Debris: place on the quad in the chunk's own axes. Sprites: xy place in the next frame, z: the way to it
+  // Debris: place on the quad in the chunk's own axes. Sprites: xy place in the next frame, z: the way to it.
+  // Ribbons: colour, with its light; `uv` is across it and seconds along it, `cellUv.x` how much it covers
   @location(8) place: vec3<f32>,
   // Debris: direction of sight, and up, in the chunk's own axes. Sprites: x: lit, y: share added
   @location(9) @interpolate(flat) sight: vec3<f32>,
@@ -1732,21 +1757,93 @@ fn tumble(seed: f32, angle: f32) -> mat3x3<f32> {
   );
 }
 
+struct LifeSample {
+  // Colour and opacity
+  color: vec4<f32>,
+  // The way from the start size to the end size
+  size: f32,
+}
+
+/// A style's curves at a share of the life.
+fn life_sample(row: u32, t: f32) -> LifeSample {
+  let sample = t * 15.0;
+  let first = u32(sample);
+  let second = min(first + 1u, 15u);
+  return LifeSample(
+    mix(particleStyles[row].colors[first], particleStyles[row].colors[second], fract(sample)),
+    mix(particleStyles[row].sizes[first / 4u][first % 4u], particleStyles[row].sizes[second / 4u][second % 4u], fract(sample)),
+  );
+}
+
+/// Size of a pixel in metres at a distance from the camera, and the focal length it follows from.
+fn pixel_size(dist: f32) -> vec2<f32> {
+  let focal = length(vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y));
+  return vec2<f32>(2.0 * dist / (focal * f32(textureDimensions(sceneDepthTex).y)), focal);
+}
+
+/// One piece of a ribbon. Neighbouring pieces share their corners, so there is no gap and no overlap.
+fn ribbon_piece(entry: u32, corner: vec2<f32>) -> ParticleVsOut {
+  let r = (entry & ~RIBBON_BIT) / 32u;
+  let clock = ribbons[r].clock;
+  let row = ribbons[r].owner.y;
+  let life = particleStyles[row].lifeDelay.y;
+  let step = life / f32(RIBBON_POINTS - 2u);
+  let count = i32(RIBBON_POINTS);
+  let head = i32(clock.y / step) + 1;
+  let first = head - (head - i32(entry % 32u) + 2 * count) % count;
+  let n = first + select(0, 1, corner.y > 0.0);
+  let pos = ribbons[r].points[n % count].xyz;
+  let back = ribbons[r].points[max(n - 1, max(0, head - count + 1)) % count].xyz;
+  let ahead = ribbons[r].points[min(n + 1, head) % count].xyz;
+
+  let born = min(f32(n) * step, clock.y);
+  let t = clamp((clock.w - born) / max(life, 1e-3), 0.0, 1.0);
+  let curve = life_sample(row, t);
+  let toEye = frame.cameraPos.xyz - pos;
+  let dist = max(length(toEye), 0.1);
+  let along = ahead - back;
+  let across = cross(along, toEye / dist);
+  let side = select(vec3<f32>(1.0, 0.0, 0.0), across / max(length(across), 1e-6), length(across) > 1e-5);
+  let pixel = pixel_size(dist).x;
+  let wide = max(mix(particleStyles[row].body.x, particleStyles[row].body.y, curve.size), 0.0) * sqrt(clock.z);
+  let width = max(wide, pixel * 0.7);
+
+  var color = pow(unpack4x8unorm(ribbons[r].owner.z).rgb, vec3<f32>(2.2)) * curve.color.rgb * particleStyles[row].look.z;
+  let fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9;
+  let added = particleStyles[row].frames.w;
+  if (particleStyles[row].light.x > 0.5) {
+    let up = normalize(cross(side, along) + vec3<f32>(0.0, 1e-4, 0.0));
+    let sun = (abs(dot(normalize(frame.sunDir.xyz), up)) * 0.5 + 0.5) * puff_sun_visibility(pos, width);
+    color *= frame.sunRadiance.rgb * (0.6 * sun) + frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb + blast_light(pos).color;
+  }
+
+  var out: ParticleVsOut;
+  out.uv = vec2<f32>(corner.x, born);
+  out.place = mix(color, frame.fogColor.rgb * (1.0 - added), fog);
+  out.cellUv = vec2<f32>(curve.color.a * wide / width, t);
+  out.traits = vec4<f32>(12.0, 0.0, clamp(wide, 0.05, 1.5), 0.0);
+  out.extra = vec4<f32>(fog, 1.0, fract(f32(r) * 0.61803399), particleStyles[row].look.w);
+  out.sight = vec3<f32>(0.0, added, 0.0);
+  out.clipPos = frame.viewProj * vec4<f32>(pos + side * corner.x * width, 1.0);
+  return out;
+}
+
 @vertex
 fn particle_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> ParticleVsOut {
   let corner = vec2<f32>(f32(vid & 1u), f32(vid >> 1u)) * 2.0 - 1.0;
+  if (slot >= RIBBON_BIT) {
+    return ribbon_piece(slot, corner);
+  }
   let p = particles[slot];
+  let style = p.link & 0xffu;
   let t = clamp(p.age / max(p.life, 1e-3), 0.0, 1.0);
   // A number of its own for each particle, the same for as long as it lives
   let seed = fract(f32(slot) * 0.61803399 + p.life * 7.31);
 
-  let look = particleStyles[p.style].look;
-  let sample = t * 15.0;
-  let first = u32(sample);
-  let second = min(first + 1u, 15u);
-  let curve = mix(particleStyles[p.style].colors[first], particleStyles[p.style].colors[second], fract(sample));
-  let sizeShare = mix(particleStyles[p.style].sizes[first / 4u][first % 4u], particleStyles[p.style].sizes[second / 4u][second % 4u], fract(sample));
-  let size = max(mix(p.startSize, p.endSize, sizeShare), 0.0);
+  let look = particleStyles[style].look;
+  let now = life_sample(style, t);
+  let curve = now.color;
+  let size = max(mix(p.startSize, p.endSize, now.size), 0.0);
   let color = unpack4x8unorm(p.color).rgb;
 
   let toEye = frame.cameraPos.xyz - p.pos;
@@ -1754,15 +1851,15 @@ fn particle_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> Parti
   let toCam = toEye / dist;
   let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), toCam));
   let up = cross(toCam, right);
-  // Size of a pixel in metres at this distance
-  let focal = length(vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y));
-  let pixel = 2.0 * dist / (focal * f32(textureDimensions(sceneDepthTex).y));
+  let lens = pixel_size(dist);
+  let pixel = lens.x;
+  let focal = lens.y;
   // Anything about to fill the view would only blind the player, and is the dearest to draw
   let close = 1.0 - smoothstep(0.55, 1.0, size * focal / dist);
 
   var out: ParticleVsOut;
   out.uv = corner;
-  out.extra = vec4<f32>(smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9, look.z, seed, select(look.w, particleStyles[p.style].light.y, p.kind > 8.5 && p.kind < 9.5));
+  out.extra = vec4<f32>(smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9, look.z, seed, select(look.w, particleStyles[style].light.y, p.kind > 8.5 && p.kind < 9.5));
   var world: vec3<f32>;
 
   if (p.kind > 7.5 && p.kind < 9.5) {
@@ -1839,7 +1936,7 @@ fn particle_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> Parti
     out.traits = vec4<f32>(p.kind, t, clamp(size * 0.6, 0.05, 2.5), 0.0);
 
     if (p.kind > 10.5) {
-      let frames = particleStyles[p.style].frames;
+      let frames = particleStyles[style].frames;
       let grid = frames.xy;
       let total = grid.x * grid.y;
       let at = select(t * (total - 1.0), (p.age * frames.z + seed * total) % total, frames.z > 0.0);
@@ -1850,8 +1947,8 @@ fn particle_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> Parti
       out.place = vec3<f32>((vec2<f32>(next % grid.x, floor(next / grid.x)) + inset) / grid, at - now);
       let texels = PICTURE_SIZE / max(grid.x, grid.y);
       out.traits.w = clamp(log2(texels * 0.5 * pixel / max(size, 1e-3)), 0.0, PICTURE_LAST_MIP);
-      out.sight = vec3<f32>(particleStyles[p.style].light.x, frames.w, 0.0);
-      if (particleStyles[p.style].light.x > 0.5) {
+      out.sight = vec3<f32>(particleStyles[style].light.x, frames.w, 0.0);
+      if (particleStyles[style].light.x > 0.5) {
         // Lit as a whole: flat pictures have no shape of their own
         let sun = max(dot(normalize(frame.sunDir.xyz), normal) * 0.5 + 0.5, 0.0) * puff_sun_visibility(p.pos, size);
         out.blastColor = frame.sunRadiance.rgb * (0.6 * sun) + frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb + blast_light(p.pos).color;
@@ -1930,6 +2027,31 @@ fn sprite_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
   return vec4<f32>(color * cover, cover * (1.0 - added));
 }
 
+/// A strip, soft at its sides. Where it covers it frays like smoke; the pattern stays where it was laid.
+fn ribbon_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
+  let across = 1.0 - input.uv.x * input.uv.x;
+  let added = input.sight.y;
+  let t = input.cellUv.y;
+  var texel = vec4<f32>(1.0);
+  let layer = i32(round(input.extra.w));
+  if (layer >= 0 && layer < i32(textureNumLayers(particlePictures))) {
+    texel = textureSampleLevel(particlePictures, puffSampler, vec2<f32>(t, input.uv.x * 0.5 + 0.5), layer, 0.0);
+    texel = vec4<f32>(pow(texel.rgb, vec3<f32>(2.2)), texel.a);
+  } else if (added < 0.5) {
+    let grain = value_noise(vec2<f32>(input.uv.y * 9.0 + input.extra.z * 90.0, input.uv.x * 1.3)) * 0.65
+      + value_noise(vec2<f32>(input.uv.y * 23.0, input.uv.x * 2.9 + input.extra.z * 50.0)) * 0.35;
+    texel.a = across * smoothstep(t * 0.75, t * 0.75 + 0.45, across * 0.55 + grain * 0.6);
+  } else {
+    // A hot core, as streaks have
+    texel = vec4<f32>(vec3<f32>(2.2) + 3.0 * across * across * (1.0 - t), across * across);
+  }
+  let cover = texel.a * input.cellUv.x * soft;
+  if (cover < 0.004) {
+    discard;
+  }
+  return vec4<f32>(input.place * texel.rgb * cover, cover * (1.0 - added));
+}
+
 /// Premultiplied: smoke covers what is behind it, sparks and fire add their light.
 @fragment
 fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
@@ -1946,6 +2068,9 @@ fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
   let fog = input.extra.x;
   let brightness = input.extra.y;
 
+  if (kind > 11.5) {
+    return ribbon_color(input, soft);
+  }
   if (kind > 10.5) {
     return sprite_color(input, soft);
   }
@@ -1996,6 +2121,53 @@ fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
     glow = pow(input.colorAlpha.rgb, vec3<f32>(1.6)) * (3.2 * exp(-r2 * 4.0) * (1.0 - r2));
   }
   return vec4<f32>(glow * (input.colorAlpha.a * soft * brightness * (1.0 - fog)), 0.0);
+}
+
+struct HeatVsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  // xy: most it bends the view by, in shares of the screen, z: time, w: soft fade in metres
+  @location(1) @interpolate(flat) bend: vec4<f32>,
+}
+
+/// Hot air: a patch facing the camera.
+@vertex
+fn heat_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> HeatVsOut {
+  let corner = vec2<f32>(f32(vid & 1u), f32(vid >> 1u)) * 2.0 - 1.0;
+  let p = particles[slot];
+  let style = p.link & 0xffu;
+  let now = life_sample(style, clamp(p.age / max(p.life, 1e-3), 0.0, 1.0));
+  let size = max(mix(p.startSize, p.endSize, now.size), 0.0);
+  let toEye = frame.cameraPos.xyz - p.pos;
+  let dist = max(length(toEye), 0.1);
+  let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), toEye));
+  let up = cross(toEye / dist, right);
+  let focal = pixel_size(dist).y;
+  let shown = size * focal / dist;
+  // A share of its size on screen, which keeps the swirls the same at any distance
+  let strength = now.color.a * particleStyles[style].look.z * shown * 0.035 * (1.0 - smoothstep(0.55, 1.0, shown));
+  let screen = vec2<f32>(textureDimensions(sceneDepthTex));
+
+  var out: HeatVsOut;
+  out.uv = corner;
+  out.bend = vec4<f32>(strength * screen.y / screen.x, strength, p.age * 3.0 + fract(f32(slot) * 0.61803399) * 50.0, clamp(size * 0.5, 0.1, 2.0));
+  out.clipPos = frame.viewProj * vec4<f32>(p.pos + (right * corner.x + up * corner.y) * select(0.0, size, strength > 1e-5), 1.0);
+  return out;
+}
+
+@fragment
+fn heat_fs(input: HeatVsOut) -> @location(0) vec4<f32> {
+  let r2 = dot(input.uv, input.uv);
+  if (r2 >= 1.0) {
+    discard;
+  }
+  let inFront = linear_depth(textureLoad(sceneDepthTex, vec2<i32>(input.clipPos.xy), 0)) - linear_depth(input.clipPos.z);
+  let time = input.bend.z;
+  // Swirls that climb
+  let p = input.uv * 5.0 + vec2<f32>(0.0, -time * 1.3);
+  let waves = wave(vec4<f32>(p.y * 1.3 + p.x * 0.7, p.x * 1.6 - time * 0.6 + p.y * 0.4, p.y * 2.9 - p.x * 1.1, p.x * 2.6 + p.y * 2.1 + time));
+  let edge = 1.0 - r2;
+  return vec4<f32>((waves.xy * 0.65 + waves.zw * 0.35) * input.bend.xy * (edge * edge * clamp(inFront / input.bend.w, 0.0, 1.0)), 0.0, 0.0);
 }
 
 @vertex

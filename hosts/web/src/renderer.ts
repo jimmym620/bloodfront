@@ -59,7 +59,7 @@ import {
   type GraphicsQualityProfile,
   scaledSceneSize,
 } from './quality';
-import { PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
+import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode } from './shaders';
 import {
   type ChunkInfo,
@@ -866,7 +866,7 @@ function isUnderParticles(vfxKind: number): boolean {
   return vfxKind === VFX_EXPLOSION || vfxKind === VFX_SHOCK_RING;
 }
 
-type ParticlePipelines = Pick<ParticleLayerDraw, 'particle' | 'flash' | 'depth' | 'solid'>;
+type ParticlePipelines = Pick<ParticleLayerDraw, 'particle' | 'flash' | 'depth' | 'solid'> & { heat: GPURenderPipeline };
 
 export class WebGpuRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -970,6 +970,8 @@ export class WebGpuRenderer {
   private bgBlurH: GPUBindGroup | null = null;
   private bgBlurV: GPUBindGroup | null = null;
   private bgComposite: GPUBindGroup | null = null;
+  /** The same while hot air bends the view. */
+  private bgCompositeHeat: GPUBindGroup | null = null;
 
   private terrainChunks: TerrainChunkGpu[] = [];
   public totalChunksRebuilt = 0;
@@ -1167,6 +1169,7 @@ export class WebGpuRenderer {
       vfx: GPURenderPipeline;
       particleLayer: GPURenderPipeline;
       particle: GPURenderPipeline;
+      heat: GPURenderPipeline;
       flash: GPURenderPipeline;
       layerDepth: GPURenderPipeline;
       layerSolid: GPURenderPipeline;
@@ -1216,7 +1219,7 @@ export class WebGpuRenderer {
     this.staticPropPipeline = pipelines.staticProp;
     this.vfxPipeline = pipelines.vfx;
     this.particleLayerPipeline = pipelines.particleLayer;
-    this.particlePipelines = { particle: pipelines.particle, flash: pipelines.flash, depth: pipelines.layerDepth, solid: pipelines.layerSolid };
+    this.particlePipelines = { particle: pipelines.particle, flash: pipelines.flash, depth: pipelines.layerDepth, solid: pipelines.layerSolid, heat: pipelines.heat };
     this.particleGpu = particleGpu;
     this.cullPipeline = pipelines.cull;
     this.overlayPipeline = pipelines.overlay;
@@ -1926,6 +1929,7 @@ export class WebGpuRenderer {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
 
@@ -2108,6 +2112,7 @@ export class WebGpuRenderer {
       flash,
       layerDepth,
       layerSolid,
+      heat,
       cull,
       overlay,
       orderLine,
@@ -2264,6 +2269,14 @@ export class WebGpuRenderer {
       }),
       layerDepthPipeline('layer_depth_fs'),
       layerDepthPipeline('layer_solid_fs'),
+      device.createRenderPipelineAsync({
+        label: 'Heat Map Pipeline',
+        layout: vfxLayout,
+        vertex: { module: shaderModule, entryPoint: 'heat_vs', buffers: PARTICLE_VERTEX_BUFFERS },
+        fragment: { module: shaderModule, entryPoint: 'heat_fs', targets: [{ format: HEAT_FORMAT, blend: HEAT_BLEND }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+        depthStencil: PARTICLE_LAYER_TEST,
+      }),
       device.createComputePipelineAsync({
         label: 'Unit Culling Pipeline',
         layout: cullLayout,
@@ -2368,6 +2381,7 @@ export class WebGpuRenderer {
         vfx,
         particleLayer,
         particle,
+        heat,
         flash,
         layerDepth,
         layerSolid,
@@ -2457,7 +2471,8 @@ export class WebGpuRenderer {
       this.bgSsaoBlur = makeSsaoBg(this.ssaoTexture);
     }
 
-    const makePostBg = (ub: GPUBuffer, src: GPUTexture, bloom: GPUTexture, ao = this.whiteTexture): GPUBindGroup =>
+    const noHeat = this.defaultEmissiveTexture.createView();
+    const makePostBg = (ub: GPUBuffer, src: GPUTexture, bloom: GPUTexture, ao = this.whiteTexture, heat = noHeat): GPUBindGroup =>
       this.device.createBindGroup({
         layout: this.postBindGroupLayout,
         entries: [
@@ -2466,13 +2481,16 @@ export class WebGpuRenderer {
           { binding: 2, resource: src.createView() },
           { binding: 3, resource: bloom.createView() },
           { binding: 4, resource: ao.createView() },
+          { binding: 5, resource: heat },
         ],
       });
 
     this.bgExtract = makePostBg(this.postUniformExtract, this.hdrTexture, this.bloomTexB);
     this.bgBlurH = makePostBg(this.postUniformBlurH, this.bloomTexA, this.bloomTexA);
     this.bgBlurV = makePostBg(this.postUniformBlurV, this.bloomTexB, this.bloomTexB);
-    this.bgComposite = makePostBg(this.postUniformComposite, this.hdrTexture, this.bloomTexA, this.ssaoBlurTexture ?? this.whiteTexture);
+    const compositeGroup = (heat?: GPUTextureView): GPUBindGroup => makePostBg(this.postUniformComposite, this.hdrTexture!, this.bloomTexA!, this.ssaoBlurTexture ?? this.whiteTexture, heat);
+    this.bgComposite = compositeGroup();
+    this.bgCompositeHeat = compositeGroup(this.particleGpu.heatView!);
 
     const bloomTexW = 1 / bw;
     const bloomTexH = 1 / bh;
@@ -4080,6 +4098,7 @@ export class WebGpuRenderer {
       drawCalls += this.particleGpu.encodeLayer(encoder, {
         frameGroup: this.frameBindGroup,
         ...this.particlePipelines,
+        heat: this.profile.heatShimmer ? this.particlePipelines.heat : null,
         quad: this.vfxQuadBuffer,
         flashes: this.vfxInstanceBuffer,
         flashCount: this.vfxUnderCount,
@@ -4179,7 +4198,7 @@ export class WebGpuRenderer {
       ],
     });
     compPass.setPipeline(this.compositePipeline);
-    compPass.setBindGroup(0, this.bgComposite);
+    compPass.setBindGroup(0, this.particleGpu.bendsView && this.profile.heatShimmer ? this.bgCompositeHeat! : this.bgComposite);
     compPass.draw(3);
     compPass.end();
     drawCalls++;

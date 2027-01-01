@@ -5,6 +5,7 @@ import {
   DEFAULT_PARTICLE_EFFECTS,
   LAYER_CHOICES,
   LAYER_LIMITS,
+  MAX_EFFECT_DEPTH,
   parseParticleEffect,
   type Gradient,
   type ParticleEffect,
@@ -16,6 +17,13 @@ import type { ParticleEmitter, VisualParticleSystem } from './particles';
 
 type LayerKey = keyof ParticleLayer;
 type NumberKey = keyof typeof LAYER_LIMITS;
+/** The effects a layer can hold. */
+type Part = 'trail' | 'onHit' | 'onEnd';
+const PARTS: ReadonlyArray<readonly [part: Part, name: string, title: string]> = [
+  ['trail', 'TRAIL', 'What this layer leaves on its way'],
+  ['onHit', 'GROUND HIT', 'What appears where it hits the ground'],
+  ['onEnd', 'END', 'What appears where its life runs out'],
+];
 
 /** Sliders by section: key, label, slider range and step. Typed numbers may go to the field's own limits. */
 const SECTIONS: ReadonlyArray<{ title: string; fields: ReadonlyArray<readonly [key: NumberKey, label: string, low: number, high: number, step: number]> }> = [
@@ -50,14 +58,38 @@ const NEW_LAYER: ParticleLayer = {
   look: 'smoke', count: 6, spread: 0.4, outward: [0.5, 2], rise: [1, 3], size: [0.4, 1.6], life: [1, 2], color: [0.5, 0.5, 0.5], gravity: -0.4, drag: 1.2,
 };
 
+const NEW_RIBBON: ParticleLayer = { look: 'ribbon', count: 1, size: [0.12, 0.4], life: [1, 1], color: [0.7, 0.7, 0.7], gravity: -0.4, drag: 1.5 };
+
+/** A first layer for an effect within a layer. */
+function firstLayer(part: Part, isBorn: boolean): ParticleLayer {
+  if (part !== 'trail') return { ...NEW_LAYER, size: [0.1, 0.5], life: [0.4, 0.8] };
+  return isBorn ? { ...NEW_RIBBON } : { ...NEW_LAYER, count: 0, rate: 20, size: [0.1, 0.4], life: [0.4, 0.8] };
+}
+
+/** The sliders that do something for a ribbon; the rest of a layer is about single particles. */
+const RIBBON_FIELDS: ReadonlySet<string> = new Set(['life', 'gravity', 'drag', 'wind', 'turbulence', 'turbulenceSize', 'size', 'glow']);
+
 /** Starting points that show what the system does beyond the engine's own effects. */
-const PRESETS: Readonly<Record<string, ParticleEffect>> = {
+export const PRESETS: Readonly<Record<string, ParticleEffect>> = {
   'spark fountain': [
     { look: 'streak', count: 0, rate: 220, forward: [9, 15], cone: 14, size: [0.06, 0.02], life: [0.9, 1.8], color: [1, 0.72, 0.28], shade: 0.2, gravity: 12, drag: 0.3, collide: 'bounce', bounciness: 0.45 },
     { look: 'glow', count: 0, rate: 10, spread: 0.1, size: [0.5, 0.7], life: [0.15, 0.3], color: [1, 0.6, 0.2], gravity: 0, drag: 0 },
   ],
   'energy swirl': [
     { look: 'glow', count: 0, rate: 320, shape: 'ring', spread: 1.8, rise: [1.5, 4], size: [0.14, 0.05], life: [1, 2.2], gravity: -2, drag: 0.6, turbulence: 4, turbulenceSize: 2.4, color: [1, 1, 1], colorCurve: [[0, 0.3, 1, 1], [0.5, 0.3, 0.5, 1], [1, 0.9, 0.2, 1]], opacityCurve: [[0, 0], [0.1, 1], [0.7, 0.8], [1, 0]], glow: 2 },
+  ],
+  fireworks: [
+    {
+      look: 'spark', count: 3, rise: [14, 18], outward: [1, 5], size: [0.14, 0.1], life: [1.0, 1.2], color: [1, 0.8, 0.5], gravity: 8, drag: 0.1,
+      trail: [{ look: 'ribbon', count: 1, size: [0.1, 0.02], life: [0.6, 0.6], color: [1, 0.6, 0.25], gravity: 0, drag: 0, blend: 'add' }],
+      onEnd: [
+        { look: 'heat', count: 1, size: [1, 3], life: [0.5, 0.7], gravity: 0, drag: 0 },
+        {
+          look: 'spark', count: 40, shape: 'ball', spread: 0.2, forward: [5, 9], cone: 180, size: [0.11, 0.05], life: [0.9, 1.5], color: [0.35, 0.75, 1], shade: 0.3, gravity: 4, drag: 1.2,
+          trail: [{ look: 'ribbon', count: 1, size: [0.06, 0.01], life: [0.45, 0.45], gravity: 0, drag: 0, blend: 'add' }],
+        },
+      ],
+    },
   ],
   'dust storm': [
     { look: 'smoke', count: 20, rate: 24, shape: 'box', spread: 9, size: [1.5, 3.5], life: [2.5, 5], color: [0.62, 0.52, 0.38], shade: 0.15, gravity: 0, drag: 0.8, wind: 3, turbulence: 2.5, turbulenceSize: 5, collide: 'slide', opacityCurve: [[0, 0], [0.3, 0.5], [0.7, 0.45], [1, 0]] },
@@ -77,9 +109,11 @@ export function effectFromJson(text: string): { name: string; effect: ParticleEf
   return { name, effect: parseParticleEffect(file.layers, 'layers') };
 }
 
-/** Seconds from the start of an effect until its last burst particle is gone. */
+/** Seconds from the start of an effect until its last burst particle, and what that sets off, is gone. */
 export function effectSeconds(effect: ParticleEffect): number {
-  return Math.max(0.5, ...effect.map((l) => l.life[1] + (l.delay?.[1] ?? 0)));
+  const after = (layer: ParticleLayer): number => Math.max(0, ...[...(layer.onHit ?? []), ...(layer.onEnd ?? [])].map(lasts));
+  const lasts = (layer: ParticleLayer): number => layer.life[1] + (layer.delay?.[1] ?? 0) + after(layer);
+  return Math.max(0.5, ...effect.map(lasts));
 }
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
@@ -116,8 +150,8 @@ export class ParticleEditor {
   private readonly effects = new Map<string, ParticleEffect>();
   private name = 'explosion';
   private selected = 0;
-  /** Layer whose trail is being edited instead of the effect itself. */
-  private trailOf: number | null = null;
+  /** The way to the effect being edited, from layer to layer. Empty: the effect itself. */
+  private path: ReadonlyArray<{ readonly layer: number; readonly part: Part }> = [];
   private readonly muted = new Set<ParticleLayer>();
   private looping = true;
   private open = false;
@@ -180,15 +214,17 @@ export class ParticleEditor {
     return this.effects.get(this.name) ?? [];
   }
 
-  /** The list of layers on show: the effect's, or those of one layer's trail. */
+  /** The list of layers on show: the effect's, or those of an effect within one of its layers. */
   private get layers(): ParticleEffect {
-    return this.trailOf === null ? this.current : (this.current[this.trailOf]?.trail ?? []);
+    return this.path.reduce<ParticleEffect>((layers, { layer, part }) => layers[layer]?.[part] ?? [], this.current);
   }
 
   private setLayers(layers: ParticleEffect): void {
-    const effect = this.trailOf === null
-      ? layers
-      : this.current.map((layer, i) => (i === this.trailOf ? { ...layer, trail: layers } : layer));
+    const replace = (effect: ParticleEffect, depth: number): ParticleEffect => {
+      const at = this.path[depth];
+      return at ? effect.map((layer, i) => (i === at.layer ? { ...layer, [at.part]: replace(layer[at.part] ?? [], depth + 1) } : layer)) : layers;
+    };
+    const effect = replace(this.current, 0);
     this.effects.set(this.name, effect);
     if (Object.hasOwn(DEFAULT_PARTICLE_EFFECTS, this.name)) this.particles.setEffects({ [this.name]: effect } as Partial<ParticleEffects>);
     // Wait for the end of a drag, or every step of it would set off the effect again
@@ -208,7 +244,7 @@ export class ParticleEditor {
   private select(name: string): void {
     this.name = name;
     this.selected = 0;
-    this.trailOf = null;
+    this.path = [];
     this.render();
     this.replay();
   }
@@ -242,14 +278,14 @@ export class ParticleEditor {
       const name = file.name.replace(/\.[^.]*$/, '').slice(0, 64);
       await this.hooks.registerTexture(name, file);
       if (!this.textures.includes(name)) this.textures.push(name);
-      this.change({ look: 'sprite', texture: name }, true);
+      this.change({ look: this.layers[this.selected]?.look === 'ribbon' ? 'ribbon' : 'sprite', texture: name }, true);
     });
   }
 
   private reset(): void {
     const original = (DEFAULT_PARTICLE_EFFECTS as unknown as Record<string, ParticleEffect>)[this.name] ?? PRESETS[this.name];
     if (!original) return;
-    this.trailOf = null;
+    this.path = [];
     this.setLayers(original);
     this.select(this.name);
   }
@@ -294,10 +330,12 @@ export class ParticleEditor {
 
   private layerList(): HTMLElement {
     const list = make('div', 'fx-layers');
-    if (this.trailOf !== null) {
-      list.append(button(`← TRAIL OF LAYER ${this.trailOf + 1}`, 'Back to the whole effect', () => {
-        this.selected = this.trailOf ?? 0;
-        this.trailOf = null;
+    const inside = this.path[this.path.length - 1];
+    if (inside) {
+      const name = PARTS.find(([part]) => part === inside.part)![1];
+      list.append(button(`← ${name} OF LAYER ${inside.layer + 1}`, 'Back to that layer', () => {
+        this.selected = inside.layer;
+        this.path = this.path.slice(0, -1);
         this.render();
       }, 'ctrl-btn fx-back'));
     }
@@ -320,7 +358,7 @@ export class ParticleEditor {
       }, `fx-small${isMuted ? ' off' : ''}`);
       row.append(
         pick,
-        ...(this.trailOf === null ? [mute] : []),
+        ...(inside ? [] : [mute]),
         button('⧉', 'Duplicate this layer', () => {
           this.setLayers([...this.layers.slice(0, i + 1), { ...layer }, ...this.layers.slice(i + 1)]);
           this.selected = i + 1;
@@ -334,7 +372,7 @@ export class ParticleEditor {
       list.append(row);
     });
     list.append(button('+ ADD LAYER', 'Add a layer', () => {
-      this.setLayers([...this.layers, this.trailOf === null ? { ...NEW_LAYER } : { ...NEW_LAYER, count: 0, rate: 20, size: [0.1, 0.4], life: [0.4, 0.8] }]);
+      this.setLayers([...this.layers, inside ? firstLayer(inside.part, this.isBorn) : { ...NEW_LAYER }]);
       this.selected = this.layers.length - 1;
       this.render();
     }, 'ctrl-btn drawer-full-btn'));
@@ -349,34 +387,47 @@ export class ParticleEditor {
       choices.append(field);
     };
     addChoice('look', 'Look', 'smoke');
-    addChoice('shape', 'Shape', 'disc');
-    addChoice('collide', 'On the ground', 'none');
+    const isRibbon = layer.look === 'ribbon';
+    if (!isRibbon) {
+      addChoice('shape', 'Shape', 'disc');
+      addChoice('collide', 'On the ground', 'none');
+    }
     if (layer.look === 'sprite' || layer.look === 'glow') addChoice('facing', 'Facing', 'camera');
-    if (layer.look === 'sprite') addChoice('blend', 'Blend', 'cover');
+    if (layer.look === 'sprite' || isRibbon) addChoice('blend', 'Blend', 'cover');
 
-    const sections = SECTIONS.map(({ title, fields }) => {
-      const rows = fields.filter(([key]) => key !== 'burn' || layer.look === 'fire').map((field) => this.numberField(layer, ...field));
-      if (title === 'Look') rows.unshift(this.colorField(layer));
-      if (title === 'Look' && layer.look === 'sprite') rows.unshift(...this.spriteFields(layer));
-      return this.section(title, rows);
+    const sections = SECTIONS.flatMap(({ title, fields }) => {
+      const rows = fields.filter(([key]) => (isRibbon ? RIBBON_FIELDS.has(key) : key !== 'burn' || layer.look === 'fire')).map((field) => this.numberField(layer, ...field));
+      if (title === 'Look' && layer.look !== 'heat') rows.unshift(this.colorField(layer));
+      if (title === 'Look' && (layer.look === 'sprite' || isRibbon)) rows.unshift(...this.spriteFields(layer));
+      return rows.length > 0 ? [this.section(title, rows)] : [];
     });
     sections.push(this.section('Over its life', [
       this.curveField(layer, 'sizeCurve', 'Size: start → end', [[0, 0], [1, 1]]),
       this.curveField(layer, 'opacityCurve', 'Opacity', [[0, 1], [1, 0]]),
       this.gradientField(layer),
     ]));
-    if (this.trailOf === null) {
-      const trail = make('div', 'fx-row');
-      trail.append(button(layer.trail ? `EDIT TRAIL (${layer.trail.length})` : 'ADD TRAIL', 'Particles this layer leaves on its way', () => {
-        if (!layer.trail) this.change({ trail: [{ ...NEW_LAYER, count: 0, rate: 20, size: [0.1, 0.4], life: [0.4, 0.8] }] });
-        this.trailOf = this.selected;
+    const depth = this.path.filter(({ part }) => part !== 'trail').length;
+    for (const [part, name, title] of PARTS) {
+      // A trail has no trail of its own, and a ribbon has no particles
+      if (isRibbon || (part === 'trail' ? this.path[this.path.length - 1]?.part === 'trail' : depth >= MAX_EFFECT_DEPTH)) continue;
+      const row = make('div', 'fx-row');
+      const held = layer[part];
+      row.append(button(held ? `EDIT ${name} (${held.length})` : `ADD ${name}`, title, () => {
+        // Nothing hits the ground that passes through it
+        if (!held) this.change({ [part]: [firstLayer(part, this.isBorn)], ...(part === 'onHit' && { collide: layer.collide && layer.collide !== 'none' ? layer.collide : 'bounce' }) });
+        this.path = [...this.path, { layer: this.selected, part }];
         this.selected = 0;
         this.render();
       }));
-      if (layer.trail) trail.append(button('REMOVE TRAIL', 'Leave nothing behind', () => this.change({ trail: undefined }, true)));
-      sections.push(trail);
+      if (held) row.append(button(`REMOVE ${name}`, 'Take it out of this layer', () => this.change({ [part]: undefined }, true)));
+      sections.push(row);
     }
     return [choices, ...sections];
+  }
+
+  /** Whether the layers on show are spawned by the GPU. */
+  private get isBorn(): boolean {
+    return this.path.some(({ part }) => part !== 'trail');
   }
 
   private section(title: string, rows: HTMLElement[]): HTMLElement {
@@ -482,7 +533,7 @@ export class ParticleEditor {
     tick.checked = layer.lit === true;
     tick.addEventListener('change', () => this.change({ lit: tick.checked || undefined }));
     lit.append(make('span', 'fx-label', 'Lit by sun and explosions'), tick);
-    return [picture, grid, lit];
+    return layer.look === 'ribbon' ? [picture, lit] : [picture, grid, lit];
   }
 
   /** A curve from 0 to 1 with points to drag. Double-click adds or removes one. */

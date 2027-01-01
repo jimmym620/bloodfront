@@ -2,12 +2,23 @@
 // compute passes, and draws them. `VisualParticleSystem` decides what to spawn.
 
 import { MAX_PARTICLE_STYLES, MAX_PARTICLE_TEXTURES, PARTICLE_STYLE_FLOATS, particleTextureSlot } from './particle_styles';
-import { GPU_MAX_PARTICLES, GPU_PARTICLE_FLOATS, type GpuParticleFrame } from './particles';
+import { GPU_MAX_PARTICLES, GPU_PARTICLE_FLOATS, MAX_GPU_RIBBONS, MAX_RIBBONS, MAX_RIBBON_LEADERS, type GpuParticleFrame } from './particles';
 import { particleBakeCode, particlesCode } from './shaders';
 
 const PARTICLE_BYTES = GPU_PARTICLE_FLOATS * 4;
 /** `ParticleParams` in particles_compute.wgsl. */
-const PARAMS_BYTES = 160;
+const PARAMS_BYTES = 176;
+/** Particles born on the GPU that can be alive at once, on top of the host's. Fewer on the lower presets. */
+export const MAX_BORN = GPU_MAX_PARTICLES / 4;
+const FIRST_BORN = GPU_MAX_PARTICLES + MAX_RIBBON_LEADERS;
+/** Where hot air starts in the draw order, and how much of it: `MAX_IN_VIEW` and `MAX_HEAT` in particles_compute.wgsl. */
+export const MAX_IN_VIEW = GPU_MAX_PARTICLES;
+const MAX_HEAT = 4096;
+/** `Ribbon` in particles_compute.wgsl: 2 vec4 and 30 points. */
+const RIBBON_BYTES = 512;
+const RIBBON_PIECES = 29;
+/** `Births`: 4 counters, of which the first is for one frame, and 4096 of 48 bytes. */
+const BIRTHS_BYTES = 16 + 4096 * 48;
 const MOVE_WORKGROUP = 64;
 /** Entries one workgroup sorts on its own: `LOCAL` in particles_compute.wgsl. */
 export const SORT_LOCAL = 256;
@@ -18,12 +29,15 @@ const UNIFORM_ALIGN = 256;
  * the layer's depth closes where it is already solid. As in particles_compute.wgsl.
  */
 export const PARTICLE_BATCH_STARTS = [0, 512, 1536, 4096, 12288, 36864] as const;
-/** `ParticleDraws`: how many are in view, then one draw for each batch. */
-const DRAWS_BYTES = 4 + PARTICLE_BATCH_STARTS.length * 16;
+/** `ParticleDraws`: how many are in view, how much hot air, then a draw for each batch and one for hot air. */
+const COUNTS_BYTES = 8;
+const DRAWS_BYTES = COUNTS_BYTES + (PARTICLE_BATCH_STARTS.length + 1) * 16;
+export const HEAT_FORMAT: GPUTextureFormat = 'rg16float';
 const LAYER_DEPTH_FORMAT = 'depth32float';
 const STYLE_BYTES = PARTICLE_STYLE_FLOATS * 4;
-/** Dispatch arguments for each block size of the sort, `sortArgs` in particles_compute.wgsl. */
-const SORT_ARGS_BYTES = 120;
+/** Dispatch arguments for each block size of the sort, then for the births: `sortArgs` in particles_compute.wgsl. */
+const SORT_ARGS_BYTES = 132;
+const SPAWN_ARGS_AT = 120;
 /** Pictures for sprites are kept at this size, with mips down to 8. */
 export const PARTICLE_TEXTURE_SIZE = 512;
 const TEXTURE_MIPS = 7;
@@ -62,7 +76,7 @@ export function sortSteps(count: number): SortStep[] {
   return steps;
 }
 
-type ComputeEntry = 'particles_cs' | 'prepare_cs' | 'sort_blocks_cs' | 'merge_blocks_cs' | 'merge_mirrored_cs' | 'merge_straight_cs';
+type ComputeEntry = 'particles_cs' | 'ribbons_cs' | 'prepare_cs' | 'spawn_cs' | 'sort_blocks_cs' | 'merge_blocks_cs' | 'merge_mirrored_cs' | 'merge_straight_cs';
 
 const SORT_ENTRIES: Readonly<Record<SortStep['kind'], ComputeEntry>> = {
   sortBlocks: 'sort_blocks_cs',
@@ -80,7 +94,7 @@ async function compile(device: GPUDevice, label: string, code: string): Promise<
   return module;
 }
 
-/** Layout of the group the VFX and particle pipelines read: scene depth, puff atlas, particles, their styles, sprite pictures. */
+/** Layout of the group the VFX and particle pipelines read: scene depth, puff atlas, particles, their styles, sprite pictures, ribbons. */
 export function createVfxBindGroupLayout(device: GPUDevice): GPUBindGroupLayout {
   const { VERTEX, FRAGMENT } = GPUShaderStage;
   return device.createBindGroupLayout({
@@ -93,6 +107,7 @@ export function createVfxBindGroupLayout(device: GPUDevice): GPUBindGroupLayout 
       { binding: 4, visibility: VERTEX, buffer: { type: 'read-only-storage' } },
       { binding: 5, visibility: VERTEX, buffer: { type: 'read-only-storage' } },
       { binding: 6, visibility: FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 7, visibility: VERTEX, buffer: { type: 'read-only-storage' } },
     ],
   });
 }
@@ -118,6 +133,11 @@ export const PARTICLE_LAYER_ADD: GPUBlendState = {
   color: PARTICLE_LAYER_BLEND.color,
   alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
 };
+/** Hot air adds up. */
+export const HEAT_BLEND: GPUBlendState = {
+  color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+  alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+};
 /** What is drawn into the layer stays in front of the layer's depth. */
 export const PARTICLE_LAYER_TEST: GPUDepthStencilState = { format: LAYER_DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: 'less' };
 /** For the passes that write that depth. */
@@ -132,6 +152,8 @@ export interface ParticleLayerDraw {
   solid: GPURenderPipeline;
   /** `particle_fs` */
   particle: GPURenderPipeline;
+  /** `heat_fs`, or null to leave hot air out */
+  heat: GPURenderPipeline | null;
   /** `vfx_fs`, for flashes on the ground under the particles */
   flash: GPURenderPipeline;
   /** Two triangles, as `vfx_vs` reads them. */
@@ -155,6 +177,8 @@ export class ParticleGpu {
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly styles: GPUBuffer;
   private readonly sortArgs: GPUBuffer;
+  private readonly births: GPUBuffer;
+  private readonly ribbons: GPUBuffer;
   private readonly argsGroup: GPUBindGroup;
   private bindGroup: GPUBindGroup;
   private terrain: GPUTexture;
@@ -169,13 +193,27 @@ export class ParticleGpu {
   private readonly stepsBySize = new Map<number, SortStep[]>();
   private layer: GPUTexture | null = null;
   private layerDepth: GPUTexture | null = null;
+  private heatMap: GPUTexture | null = null;
   private layerGroup: GPUBindGroup | null = null;
   /** As `sceneGroup`, with the layer's depth for the scene's. */
   private layerSceneGroup: GPUBindGroup | null = null;
   /** Part of the layer the scene covers; the last pixel may stick out of an odd-sized one. */
   private layerView: readonly [number, number] = [1, 1];
   private slotCount = 0;
+  /** Entries the draw order may hold in this frame. */
+  private mostDrawn = 0;
   private pendingDt = 0;
+  private leaderCount = 0;
+  private ribbonCount = 0;
+  private bornSlots = 0;
+  private hasBirths = false;
+  private hasHeat = false;
+  /** `GpuParticleFrame.epoch` of what the GPU's own slots hold. */
+  private epoch = 0;
+  private wantedEpoch = 0;
+  private frame = 0;
+  /** Seconds the particles have moved for, since the last epoch. */
+  private clock = 0;
   private wind: readonly [number, number] = [1.1, 0.45];
 
   private constructor(
@@ -191,13 +229,15 @@ export class ParticleGpu {
   ) {
     const { STORAGE, VERTEX, INDIRECT, UNIFORM, COPY_DST, COPY_SRC } = GPUBufferUsage;
     const buffer = (label: string, size: number, usage: number): GPUBuffer => device.createBuffer({ label, size, usage });
-    this.ring = buffer('GPU Particle Ring', GPU_MAX_PARTICLES * PARTICLE_BYTES, STORAGE | COPY_DST | COPY_SRC);
+    this.ring = buffer('GPU Particle Ring', (FIRST_BORN + MAX_BORN) * PARTICLE_BYTES, STORAGE | COPY_DST | COPY_SRC);
     // COPY_SRC lets `scripts/webgpu-smoke.ts` check the order and the count
-    this.order = buffer('Particle Draw Order', 2 ** MAX_SORT_LOG2 * 8, STORAGE | VERTEX | COPY_DST | COPY_SRC);
+    this.order = buffer('Particle Draw Order', (MAX_IN_VIEW + MAX_HEAT) * 8, STORAGE | VERTEX | COPY_DST | COPY_SRC);
     this.draws = buffer('Particle Draws', DRAWS_BYTES, STORAGE | INDIRECT | COPY_DST | COPY_SRC);
     this.params = buffer('Particle Compute UB', PARAMS_BYTES, UNIFORM | COPY_DST);
     this.styles = buffer('Particle Styles', MAX_PARTICLE_STYLES * STYLE_BYTES, STORAGE | COPY_DST);
     this.sortArgs = buffer('Particle Sort Args', SORT_ARGS_BYTES, STORAGE | INDIRECT);
+    this.births = buffer('Particle Births', BIRTHS_BYTES, STORAGE | COPY_DST | COPY_SRC);
+    this.ribbons = buffer('Particle Ribbons', (MAX_RIBBONS + MAX_GPU_RIBBONS) * RIBBON_BYTES, STORAGE | COPY_DST | COPY_SRC);
     this.argsGroup = device.createBindGroup({
       label: 'Particle Args BG',
       layout: argsLayout,
@@ -232,13 +272,14 @@ export class ParticleGpu {
       entries: [
         ...(['uniform', 'storage', 'storage', 'read-only-storage'] as const).map((type, binding) => ({ binding, visibility: COMPUTE, buffer: { type } })),
         { binding: 4, visibility: COMPUTE, texture: { sampleType: 'unfilterable-float' as const } },
+        ...[5, 6].map((binding) => ({ binding, visibility: COMPUTE, buffer: { type: 'storage' as const } })),
       ],
     });
     const blockLayout = device.createBindGroupLayout({
       label: 'Particle Sort Block Size BGL',
       entries: [{ binding: 0, visibility: COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true } }],
     });
-    // Only the first two passes may bind these: the sort reads them as its dispatch arguments
+    // Only the passes before the sort may bind these: it reads them as its dispatch arguments, as `spawn_cs` does
     const argsLayout = device.createBindGroupLayout({
       label: 'Particle Args BGL',
       entries: [0, 1].map((binding) => ({ binding, visibility: COMPUTE, buffer: { type: 'storage' as const } })),
@@ -247,11 +288,11 @@ export class ParticleGpu {
     const moveLayout = device.createPipelineLayout({ bindGroupLayouts: [layout, blockLayout, argsLayout] });
     const pipeline = (entryPoint: ComputeEntry, own = sortLayout): Promise<GPUComputePipeline> =>
       device.createComputePipelineAsync({ label: `Particles ${entryPoint}`, layout: own, compute: { module, entryPoint } });
-    const [move, prepare, sortBlocks, mergeBlocks, mirrored, straight] = await Promise.all([
-      pipeline('particles_cs', moveLayout), pipeline('prepare_cs', moveLayout), pipeline('sort_blocks_cs'), pipeline('merge_blocks_cs'), pipeline('merge_mirrored_cs'), pipeline('merge_straight_cs'),
+    const [move, ribbons, prepare, spawn, sortBlocks, mergeBlocks, mirrored, straight] = await Promise.all([
+      pipeline('particles_cs', moveLayout), pipeline('ribbons_cs', moveLayout), pipeline('prepare_cs', moveLayout), pipeline('spawn_cs'), pipeline('sort_blocks_cs'), pipeline('merge_blocks_cs'), pipeline('merge_mirrored_cs'), pipeline('merge_straight_cs'),
     ]);
     return new ParticleGpu(device, {
-      particles_cs: move, prepare_cs: prepare, sort_blocks_cs: sortBlocks, merge_blocks_cs: mergeBlocks, merge_mirrored_cs: mirrored, merge_straight_cs: straight,
+      particles_cs: move, ribbons_cs: ribbons, prepare_cs: prepare, spawn_cs: spawn, sort_blocks_cs: sortBlocks, merge_blocks_cs: mergeBlocks, merge_mirrored_cs: mirrored, merge_straight_cs: straight,
     }, layout, blockLayout, argsLayout, mip, sceneLayout, puffs, layerLayout);
   }
 
@@ -259,6 +300,7 @@ export class ParticleGpu {
   public resize(sceneDepth: GPUTextureView, sceneWidth: number, sceneHeight: number): void {
     this.layer?.destroy();
     this.layerDepth?.destroy();
+    this.heatMap?.destroy();
     const scale = particleLayerScale(sceneHeight);
     this.layerView = [sceneWidth / scale, sceneHeight / scale];
     this.layer = this.device.createTexture({
@@ -271,6 +313,12 @@ export class ParticleGpu {
       label: 'Particle Layer Depth',
       size: { width: this.layer.width, height: this.layer.height },
       format: LAYER_DEPTH_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.heatMap = this.device.createTexture({
+      label: 'Heat Map',
+      size: { width: this.layer.width, height: this.layer.height },
+      format: HEAT_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.layerGroup = this.device.createBindGroup({
@@ -300,6 +348,7 @@ export class ParticleGpu {
         { binding: 4, resource: { buffer: this.ring } },
         { binding: 5, resource: { buffer: this.styles } },
         { binding: 6, resource: this.pictures.createView({ dimension: '2d-array' }) },
+        { binding: 7, resource: { buffer: this.ribbons } },
       ],
     });
   }
@@ -316,6 +365,8 @@ export class ParticleGpu {
       entries: [
         ...[this.params, this.ring, this.order, this.styles].map((buffer, binding) => ({ binding, resource: { buffer } })),
         { binding: 4, resource: this.terrain.createView() },
+        { binding: 5, resource: { buffer: this.births } },
+        { binding: 6, resource: { buffer: this.ribbons } },
       ],
     });
   }
@@ -392,15 +443,33 @@ export class ParticleGpu {
     this.slotCount = Math.min(this.slotCount, maxParticles);
   }
 
-  /** Whether any slot may hold a live particle. */
+  /** Whether there may be anything to move or draw. */
   public get active(): boolean {
-    return this.slotCount > 0;
+    return this.slotCount > 0 || this.leaderCount > 0 || this.ribbonCount > 0 || this.hasBirths;
+  }
+
+  /** How far hot air bends the view, in shares of the screen. Filled by `encodeLayer` while `bendsView`. */
+  public get heatView(): GPUTextureView | null {
+    return this.heatMap?.createView() ?? null;
+  }
+
+  public get bendsView(): boolean {
+    return this.hasHeat;
   }
 
   /** Uploads only the particles spawned since the last frame. */
   public upload(frame: GpuParticleFrame, maxParticles: number): void {
     this.slotCount = Math.min(frame.slotCount, maxParticles);
     this.pendingDt += frame.dt;
+    this.leaderCount = frame.leaderCount;
+    this.ribbonCount = frame.ribbonCount;
+    this.hasBirths = frame.births;
+    this.hasHeat = frame.heat;
+    this.wantedEpoch = frame.epoch;
+    this.bornSlots = Math.floor(maxParticles / 4);
+    if (frame.leaderCount > 0) {
+      this.device.queue.writeBuffer(this.ring, GPU_MAX_PARTICLES * PARTICLE_BYTES, frame.leaders.buffer, frame.leaders.byteOffset, frame.leaderCount * PARTICLE_BYTES);
+    }
     const beforeWrap = Math.min(frame.spawnCount, frame.capacity - frame.spawnStart);
     this.writeSlots(frame.data, frame.spawnStart, beforeWrap);
     this.writeSlots(frame.data, 0, frame.spawnCount - beforeWrap);
@@ -416,16 +485,32 @@ export class ParticleGpu {
     this.device.queue.writeBuffer(this.ring, at, ring.buffer, ring.byteOffset + at, count * PARTICLE_BYTES);
   }
 
+  /** Empties the slots the host never writes. */
+  private clearOwn(encoder: GPUCommandEncoder): void {
+    encoder.clearBuffer(this.ring, FIRST_BORN * PARTICLE_BYTES);
+    encoder.clearBuffer(this.ribbons);
+    this.epoch = this.wantedEpoch;
+    this.clock = 0;
+  }
+
   /** Moves the particles on, and puts those in view in order from near to far. */
   public encodeSimulation(encoder: GPUCommandEncoder, frustumPlanes: Float32Array, eye: ArrayLike<number>, timeSec: number): void {
     const dt = this.pendingDt;
     this.pendingDt = 0;
-    if (this.slotCount === 0) return;
-    const count = sortSize(this.slotCount);
+    if (!this.active) return;
+    if (this.epoch !== this.wantedEpoch) this.clearOwn(encoder);
+    this.clock += dt;
+    this.frame = (this.frame + 1) >>> 0;
+    const ringGroups = Math.ceil(this.slotCount / MOVE_WORKGROUP);
+    const ownSlots = this.hasBirths ? MAX_RIBBON_LEADERS + this.bornSlots : this.leaderCount;
+    const ribbons = this.ribbonCount + (this.hasBirths ? MAX_GPU_RIBBONS : 0);
+    const count = Math.min(MAX_IN_VIEW, sortSize(this.slotCount + ownSlots + ribbons * RIBBON_PIECES));
+    this.mostDrawn = this.slotCount + ownSlots + ribbons * RIBBON_PIECES;
     this.paramsF32.set(frustumPlanes, 0);
-    this.paramsF32.set([eye[0] ?? 0, eye[1] ?? 0, eye[2] ?? 0, dt, this.wind[0], this.wind[1], timeSec, 0], 24);
-    this.paramsU32.set([this.slotCount, 0, ...this.terrainCells], 32);
+    this.paramsF32.set([eye[0] ?? 0, eye[1] ?? 0, eye[2] ?? 0, dt, this.wind[0], this.wind[1], timeSec, this.clock], 24);
+    this.paramsU32.set([this.slotCount, this.frame, ...this.terrainCells], 32);
     this.paramsF32.set(this.terrainOrigin, 36);
+    this.paramsU32.set([ringGroups * MOVE_WORKGROUP, ownSlots, this.bornSlots, this.ribbonCount], 40);
     this.device.queue.writeBuffer(this.params, 0, this.paramsData);
 
     let steps = this.stepsBySize.get(count);
@@ -433,16 +518,28 @@ export class ParticleGpu {
       steps = sortSteps(count);
       this.stepsBySize.set(count, steps);
     }
-    encoder.clearBuffer(this.draws, 0, 4);
+    encoder.clearBuffer(this.draws, 0, COUNTS_BYTES);
+    encoder.clearBuffer(this.births, 0, 4);
     encoder.clearBuffer(this.order, 0, count * 8);
     const pass = encoder.beginComputePass({ label: 'GPU Particle Simulation + Sort' });
     pass.setBindGroup(0, this.bindGroup);
     pass.setBindGroup(1, this.blockSizes, [0]);
     pass.setBindGroup(2, this.argsGroup);
-    pass.setPipeline(this.pipelines.particles_cs);
-    pass.dispatchWorkgroups(Math.ceil(this.slotCount / MOVE_WORKGROUP));
+    const moveGroups = ringGroups + Math.ceil(ownSlots / MOVE_WORKGROUP);
+    if (moveGroups > 0) {
+      pass.setPipeline(this.pipelines.particles_cs);
+      pass.dispatchWorkgroups(moveGroups);
+    }
+    if (ribbons > 0) {
+      pass.setPipeline(this.pipelines.ribbons_cs);
+      pass.dispatchWorkgroups(ribbons);
+    }
     pass.setPipeline(this.pipelines.prepare_cs);
     pass.dispatchWorkgroups(1);
+    if (this.hasBirths) {
+      pass.setPipeline(this.pipelines.spawn_cs);
+      pass.dispatchWorkgroupsIndirect(this.sortArgs, SPAWN_ARGS_AT);
+    }
     for (const step of steps) {
       pass.setPipeline(this.pipelines[SORT_ENTRIES[step.kind]]);
       if ('size' in step) pass.setBindGroup(1, this.blockSizes, [Math.log2(step.size) * UNIFORM_ALIGN]);
@@ -484,17 +581,18 @@ export class ParticleGpu {
     };
 
     writeDepth('Particle Layer Depth', lent.depth, 'clear');
-    const batches = Math.max(1, PARTICLE_BATCH_STARTS.filter((start) => start < this.slotCount).length);
+    const isActive = this.active;
+    const batches = Math.max(1, PARTICLE_BATCH_STARTS.filter((start) => start < this.mostDrawn).length);
     for (let k = 0; k < batches; k++) {
       if (k > 0) writeDepth('Particle Layer Solid', lent.solid, 'load');
       const pass = begin('Particle Layer Pass', {
         colorAttachments: [{ view: color, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: k === 0 ? 'clear' : 'load', storeOp: 'store' }],
         depthStencilAttachment: { view: depth, depthReadOnly: true },
       }, this.layerSceneGroup!);
-      if (this.slotCount > 0) {
+      if (isActive) {
         pass.setPipeline(lent.particle);
         pass.setVertexBuffer(0, this.order, PARTICLE_BATCH_STARTS[k]! * 8);
-        pass.drawIndirect(this.draws, 4 + k * 16);
+        pass.drawIndirect(this.draws, COUNTS_BYTES + k * 16);
         drawCalls++;
       }
       if (k === batches - 1 && lent.flashCount > 0) {
@@ -506,14 +604,26 @@ export class ParticleGpu {
       }
       pass.end();
     }
+    if (this.hasHeat && lent.heat) {
+      const pass = begin('Heat Map', {
+        colorAttachments: [{ view: this.heatMap!.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+        depthStencilAttachment: { view: depth, depthReadOnly: true },
+      }, this.layerSceneGroup!);
+      pass.setPipeline(lent.heat);
+      pass.setVertexBuffer(0, this.order, MAX_IN_VIEW * 8);
+      pass.drawIndirect(this.draws, COUNTS_BYTES + PARTICLE_BATCH_STARTS.length * 16);
+      pass.end();
+      drawCalls++;
+    }
     return drawCalls;
   }
 
   public destroy(): void {
     this.layer?.destroy();
     this.layerDepth?.destroy();
+    this.heatMap?.destroy();
     for (const resource of [
-      this.ring, this.order, this.draws, this.params, this.styles, this.sortArgs, this.terrain, this.pictures, ...this.puffs,
+      this.ring, this.order, this.draws, this.params, this.styles, this.sortArgs, this.births, this.ribbons, this.terrain, this.pictures, ...this.puffs,
     ]) resource.destroy();
   }
 }

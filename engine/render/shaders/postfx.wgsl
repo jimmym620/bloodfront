@@ -17,6 +17,8 @@ struct PostParams {
 @group(0) @binding(2) var srcTex: texture_2d<f32>;
 @group(0) @binding(3) var bloomTex: texture_2d<f32>;
 @group(0) @binding(4) var aoTex: texture_2d<f32>;
+// How far hot air bends the view, in shares of the screen: `heat_fs` in tactical.wgsl. Black without any.
+@group(0) @binding(5) var heatTex: texture_2d<f32>;
 
 struct FullscreenOut {
   @builtin(position) pos: vec4<f32>,
@@ -201,25 +203,28 @@ fn sample_tonemapped_luma(uv: vec2<f32>, exposure: f32) -> f32 {
 fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let texel = post.p0.xy;
   let exposure = post.p1.x;
+  // Where much hot air overlaps it bends the view no further than a hundredth of the screen
+  let heat = textureSampleLevel(heatTex, linearSampler, input.uv, 0.0).xy;
+  let uv = input.uv + heat / (1.0 + length(heat) * 100.0);
 
   // `texel` is one of the scene's, which may be larger than the screen's.
   // FXAA 3.11 edge-directed anti-aliasing + cardinal neighbors for sharper edge detection & local contrast
-  let center = textureSample(srcTex, linearSampler, input.uv);
+  let center = textureSample(srcTex, linearSampler, uv);
   let hdrM = center.rgb;
-  let hdrN = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(0.0, -texel.y)).rgb;
-  let hdrS = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(0.0, texel.y)).rgb;
-  let hdrW = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(-texel.x, 0.0)).rgb;
-  let hdrE = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(texel.x, 0.0)).rgb;
+  let hdrN = textureSample(srcTex, linearSampler, uv + vec2<f32>(0.0, -texel.y)).rgb;
+  let hdrS = textureSample(srcTex, linearSampler, uv + vec2<f32>(0.0, texel.y)).rgb;
+  let hdrW = textureSample(srcTex, linearSampler, uv + vec2<f32>(-texel.x, 0.0)).rgb;
+  let hdrE = textureSample(srcTex, linearSampler, uv + vec2<f32>(texel.x, 0.0)).rgb;
 
   let lumaM = dot(aces_filmic(hdrM * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let lumaN = dot(aces_filmic(hdrN * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let lumaS = dot(aces_filmic(hdrS * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let lumaW = dot(aces_filmic(hdrW * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let lumaE = dot(aces_filmic(hdrE * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let lumaNW = sample_tonemapped_luma(input.uv + vec2<f32>(-texel.x, -texel.y), exposure);
-  let lumaNE = sample_tonemapped_luma(input.uv + vec2<f32>(texel.x, -texel.y), exposure);
-  let lumaSW = sample_tonemapped_luma(input.uv + vec2<f32>(-texel.x, texel.y), exposure);
-  let lumaSE = sample_tonemapped_luma(input.uv + vec2<f32>(texel.x, texel.y), exposure);
+  let lumaNW = sample_tonemapped_luma(uv + vec2<f32>(-texel.x, -texel.y), exposure);
+  let lumaNE = sample_tonemapped_luma(uv + vec2<f32>(texel.x, -texel.y), exposure);
+  let lumaSW = sample_tonemapped_luma(uv + vec2<f32>(-texel.x, texel.y), exposure);
+  let lumaSE = sample_tonemapped_luma(uv + vec2<f32>(texel.x, texel.y), exposure);
 
   let lumaMinCard = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
   let lumaMaxCard = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
@@ -236,21 +241,21 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
 
   let rgbA = 0.5 * (
-    textureSample(srcTex, linearSampler, input.uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-    textureSample(srcTex, linearSampler, input.uv + dir * (2.0 / 3.0 - 0.5)).rgb
+    textureSample(srcTex, linearSampler, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+    textureSample(srcTex, linearSampler, uv + dir * (2.0 / 3.0 - 0.5)).rgb
   );
   let rgbB = rgbA * 0.5 + 0.25 * (
-    textureSample(srcTex, linearSampler, input.uv + dir * -0.5).rgb +
-    textureSample(srcTex, linearSampler, input.uv + dir * 0.5).rgb
+    textureSample(srcTex, linearSampler, uv + dir * -0.5).rgb +
+    textureSample(srcTex, linearSampler, uv + dir * 0.5).rgb
   );
   let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let aaHdr = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
   // Lasers, smoke and overlay lines lower the scene's alpha by their own coverage, so what is drawn over
   // the opaque scene is not darkened by the crevices behind it
-  let ao = mix(1.0, textureSample(aoTex, linearSampler, input.uv).r, post.p1.z * center.a);
+  let ao = mix(1.0, textureSample(aoTex, linearSampler, uv).r, post.p1.z * center.a);
   let hdr = ao * select(hdrM, aaHdr, lumaRange > max(0.025, lumaMax * 0.0625));
 
-  let bloom = textureSample(bloomTex, linearSampler, input.uv).rgb;
+  let bloom = textureSample(bloomTex, linearSampler, uv).rgb;
   let bloomAdd = bloom * post.p0.w;
 
   var col = aces_filmic((hdr + bloomAdd) * exposure);

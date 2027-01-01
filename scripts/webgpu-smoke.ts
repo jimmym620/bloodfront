@@ -2,7 +2,7 @@
 // Renders the web host's real renderer headlessly on Dawn and fails on any WebGPU validation error.
 // Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
-// which the GPU draws particles.
+// which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself and what hot air bends.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -107,6 +107,17 @@ function renderFrames(count: number): void {
       return [x, stats.centerY + 1, stats.centerZ, x, stats.centerY + (isRibbon ? 12 : 1), stats.centerZ + 2, 1, 0.6, 0.25, 0.8, isRibbon ? 0.4 : 2.5, kind];
     });
     renderer.uploadVfx(new Float32Array([...vfx.data.subarray(0, vfx.count * 12), ...extra]), vfx.count + 7);
+    particles.reactToSimVfx(new Float32Array(0), 0, dt);
+    renderer.uploadParticles(particles.takeGpuFrame());
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+  }
+}
+
+/** Only the particles that are there move on: no battle, no explosions. */
+function renderFramesQuietly(count: number, dt = 1 / 30): void {
+  for (let i = 0; i < count; i++) {
+    renderer.uploadVfx(new Float32Array(0), 0);
+    camera.update(dt, renderer.resize().aspect);
     particles.reactToSimVfx(new Float32Array(0), 0, dt);
     renderer.uploadParticles(particles.takeGpuFrame());
     renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
@@ -377,27 +388,33 @@ await check('a single unit after none');
 const { PARTICLE_BATCH_STARTS, PARTICLE_TEXTURE_SIZE } = await import(join(web, 'src/particle_gpu.ts'));
 camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 60);
 renderFrames(40);
+const fromEye = (at: ArrayLike<number>): number => Math.hypot(at[0]! - camera.eye[0]!, at[1]! - camera.eye[1]!, at[2]! - camera.eye[2]!);
 for (const bursts of [0, 2, 40, 400]) {
   particles.clear();
   for (let i = 0; i < bursts; i++) {
     particles.spawnExplosionBurst(stats.centerX + Math.sin(i) * 60, stats.centerY, stats.centerZ + Math.cos(i * 1.7) * 60, 1, false);
   }
   renderFrames(1);
-  const { order, draws, ring } = (renderer as unknown as { particleGpu: { order: GPUBuffer; draws: GPUBuffer; ring: GPUBuffer } }).particleGpu;
-  const [drawn, ...batches] = (await readU32(draws, draws.size)) as unknown as [number, ...number[]];
+  const { order, draws, ring, ribbons } = (renderer as unknown as { particleGpu: Record<'order' | 'draws' | 'ring' | 'ribbons', GPUBuffer> }).particleGpu;
+  const [drawn, , ...batches] = (await readU32(draws, draws.size)) as unknown as [number, number, ...number[]];
   // Each batch takes up where the one before ends: full but for the last one in use
   const shared = PARTICLE_BATCH_STARTS.every((start, k) =>
     batches[k * 4 + 1] === Math.max(0, Math.min(drawn, PARTICLE_BATCH_STARTS[k + 1] ?? Infinity) - start));
   const entries = await readU32(order, Math.max(1, drawn) * 8);
+  const ribbonPoints = new Float32Array((await readU32(ribbons, ribbons.size)).buffer);
   const slots = new Float32Array((await readU32(ring, ring.size)).buffer);
   const distances = Array.from({ length: drawn }, (_, i) => {
-    const at = entries[i * 2 + 1]! * 16;
-    return Math.hypot(slots[at]! - camera.eye[0]!, slots[at + 1]! - camera.eye[1]!, slots[at + 2]! - camera.eye[2]!);
+    const entry = entries[i * 2 + 1]!;
+    if (entry < 0x80000000) return fromEye(slots.subarray(entry * 16, entry * 16 + 3));
+    // A piece of ribbon, by its middle
+    const first = ((entry & 0x7fffffff) >> 5) * 128 + 8;
+    const [a, b] = [entry & 31, ((entry & 31) + 1) % 30].map((n) => ribbonPoints.subarray(first + n * 4, first + n * 4 + 3));
+    return fromEye(a!.map((v, k) => (v + b![k]!) / 2));
   });
   const nearToFar = distances.every((d, i) => i === 0 || d >= distances[i - 1]! - 1e-3);
   const unique = new Set(Array.from({ length: drawn }, (_, i) => entries[i * 2 + 1]!)).size === drawn;
   const alive = particles.getCounts().particles;
-  assert(nearToFar && unique && shared && drawn <= alive && (bursts === 0 || drawn > 0), `${alive} particles: ${drawn} in view, each drawn once from near to far`);
+  assert(nearToFar && unique && shared && (bursts === 0 || drawn > 0), `${alive} particles: ${drawn} in view, each drawn once from near to far`);
 }
 await check('particles');
 
@@ -407,6 +424,9 @@ await check('particles');
   camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 22);
   renderFrames(40);
   particles.clear();
+  // Hot air behind solid smoke is skipped too, which shows: it would bend the smoke in front of it
+  const { explosion } = particles.getEffects();
+  particles.setEffects({ explosion: explosion.filter((layer: { look: string }) => layer.look !== 'heat') });
   for (let i = 0; i < 300; i++) particles.spawnExplosionBurst(stats.centerX + Math.sin(i) * 12, stats.centerY, stats.centerZ + Math.cos(i * 1.7) * 12, 1, false);
   renderFrames(14);
   const again = async (): Promise<Uint8Array> => {
@@ -424,6 +444,7 @@ await check('particles');
   for (let i = 0; i < all.length; i++) apart += Math.abs(all[i]! - skipping[i]!);
   apart /= all.length;
   assert(apart > 0 && apart < 1, `skipping what solid smoke hides changes the picture by ${apart.toFixed(2)} of 255`);
+  particles.setEffects({ explosion });
   particles.clear();
   await check('flashes without particles');
   camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 60);
@@ -436,7 +457,7 @@ const picture = new Uint8Array(PARTICLE_TEXTURE_SIZE ** 2 * 4).fill(255);
 for (const name of ['one', 'two', 'three']) gpuParticles.registerTexture(name, picture); // the third needs more room
 particles.clear();
 const common = { count: 60, spread: 20, size: [0.3, 0.3], life: [9, 9], gravity: 20, drag: 0.1 } as const;
-const looks = ['streak', 'spark', 'glow', 'smoke', 'fire', 'debris', 'sprite'] as const;
+const looks = ['streak', 'spark', 'glow', 'smoke', 'fire', 'debris', 'sprite', 'heat'] as const;
 const collisions = ['bounce', 'slide', 'none'] as const;
 particles.emit(looks.flatMap((look) => collisions.map((collide) => ({ ...common, look, collide, wind: 0, turbulence: 0 }))), stats.centerX, stats.maxHeight + 4, stats.centerZ);
 particles.emit([
@@ -470,6 +491,99 @@ await check('every particle look');
   const died = Array.from({ length: 500 }, (_, i) => ring[(looks.length * 180 + 180 + i) * 16 + 7]!).filter((life) => life === 0).length;
   assert(under === 0 && fell === looks.length * 60, `terrain stops particles that collide (${under} got through) and no others (${fell} fell)`);
   assert(died === 500, `particles that end on the ground did (${died} of 500)`);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Ribbons, effects set off on the GPU, and hot air
+// ---------------------------------------------------------------------------------------------------
+{
+  const gpu = (renderer as unknown as { particleGpu: Record<'order' | 'draws' | 'ring' | 'ribbons' | 'births', GPUBuffer> }).particleGpu;
+  const plain = { size: [0.2, 0.2], gravity: 0, drag: 0, wind: 0, turbulence: 0 } as const;
+  const [X, Y, Z] = [stats.centerX, stats.maxHeight + 3, stats.centerZ];
+  const pieces = async (): Promise<number> => {
+    const [drawn] = await readU32(gpu.draws, 4);
+    const entries = await readU32(gpu.order, Math.max(1, drawn!) * 8);
+    return Array.from({ length: drawn! }, (_, i) => entries[i * 2 + 1]!).filter((entry) => entry >= 0x80000000).length;
+  };
+  const wayAt = (t: number): readonly [number, number, number] => [X + Math.cos(t) * 8, Y + Math.sin(t * 2), Z + Math.sin(t) * 8];
+
+  // A ribbon of a second behind an emitter on its rounds, longer than it stays
+  particles.clear();
+  camera.focusWorld(X, stats.centerY, Z, 50);
+  renderFramesQuietly(40);
+  const flyer = particles.play([{ ...plain, look: 'ribbon', count: 1, life: [1, 1], lit: true }], ...wayAt(0));
+  for (let i = 1; i <= 75; i++) {
+    flyer.moveTo(...wayAt(i / 30));
+    renderFramesQuietly(1);
+  }
+  await check('a ribbon behind an emitter');
+  const ribbon = new Float32Array((await readU32(gpu.ribbons, 512)).buffer);
+  let off = 0;
+  for (let n = 0; n < 30; n++) {
+    const [x, y, z] = ribbon.subarray(8 + n * 4, 11 + n * 4) as unknown as [number, number, number];
+    const nearest = Math.min(...Array.from({ length: 751 }, (_, k) => {
+      const [wx, wy, wz] = wayAt(k / 300);
+      return Math.hypot(x - wx, y - wy, z - wz);
+    }));
+    off = Math.max(off, nearest);
+  }
+  const whole = await pieces();
+  // 28 cover its whole life; the one after that may be out of sight by then
+  assert(off < 0.05 && whole >= 28 && whole <= 29, `a ribbon lies along the way its emitter took (within ${off.toFixed(3)} m, ${whole} pieces)`);
+  flyer.stop();
+  renderFramesQuietly(15);
+  const fading = await pieces();
+  renderFramesQuietly(20);
+  assert(fading > 10 && fading < 20 && (await pieces()) === 0, `it fades when that stops: ${fading} pieces after half its life, then none`);
+
+  // Each of 200 that fall leaves 3 on the ground. Each of 50 in the air becomes 2, and each of those 4.
+  const bornBefore = (await readU32(gpu.births, 16))[1]!;
+  particles.emit([
+    { ...plain, look: 'debris', count: 200, spread: 10, life: [9, 9], gravity: 30, collide: 'die', onHit: [{ ...plain, look: 'smoke', count: 3, life: [5, 5] }] },
+    {
+      ...plain, look: 'spark', count: 50, height: [9, 9], life: [0.3, 0.3], trail: [{ ...plain, look: 'ribbon', count: 1, life: [0.5, 0.5] }],
+      onEnd: [{
+        ...plain, look: 'spark', count: 2, outward: [3, 3], life: [0.3, 0.3], trail: [{ ...plain, look: 'ribbon', count: 1, life: [0.5, 0.5], blend: 'add' }],
+        onEnd: [{ ...plain, look: 'glow', count: 4, life: [5, 5] }],
+      }],
+    },
+  ], X, Y, Z);
+  renderFramesQuietly(60);
+  await check('effects set off on the GPU');
+  const born = (await readU32(gpu.births, 16))[1]! - bornBefore;
+  const slots = new Float32Array((await readU32(gpu.ring, gpu.ring.size)).buffer).subarray((131072 + 256) * 16);
+  const alive = Array.from({ length: slots.length / 16 }, (_, i) => slots.subarray(i * 16, i * 16 + 16)).filter((p) => p[7]! > 0);
+  const onGround = alive.filter((p) => p[13] === 8 && p[1]! < stats.maxHeight + 0.5).length;
+  const inAir = alive.filter((p) => p[13] === 2 && p[1]! > stats.maxHeight + 9).length;
+  assert(born === 200 * 3 + 50 * 2 + 50 * 2 * 4 && onGround === 600 && inAir === 400, `the GPU spawned ${born} particles: ${onGround} where others hit the ground, ${inAir} where others ended`);
+
+  // Hot air bends the picture where it is, and nowhere else
+  particles.clear();
+  camera.focusWorld(X, stats.centerY, Z, 30);
+  renderFramesQuietly(40);
+  const picture = async (): Promise<Uint8Array> => {
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+  const still = await picture();
+  particles.emit([{ ...plain, look: 'heat', count: 4, size: [3, 3], life: [9, 9], opacityCurve: [[0, 1]] }], X, stats.centerY + 7, Z);
+  renderFramesQuietly(1, 0);
+  const bent = await picture();
+  let inside = 0;
+  let outside = 0;
+  for (let i = 0; i < still.length; i++) {
+    const x = (i / 3 | 0) % size.width;
+    const isFar = Math.min(x, size.width - x) < 200;
+    if (isFar) outside = Math.max(outside, Math.abs(still[i]! - bent[i]!));
+    else inside = Math.max(inside, Math.abs(still[i]! - bent[i]!));
+  }
+  await check('hot air');
+  assert(inside > 20 && outside === 0, `hot air moves the picture behind it (by up to ${inside} of 255) and nothing else (${outside})`);
+  renderer.setGraphicsQuality('low');
+  renderFramesQuietly(2);
+  await check('hot air on the low preset');
+  renderer.setGraphicsQuality('high');
+  particles.clear();
 }
 
 // ---------------------------------------------------------------------------------------------------

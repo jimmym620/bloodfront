@@ -1,12 +1,12 @@
 // The GPU's table of particle styles: everything the particles of one `ParticleLayer` have in common,
 // curves included. Each particle carries the number of its row.
 
-import { LOOK_KINDS, type Curve, type Gradient, type ParticleLayer } from './particle_effects';
+import { LOOK_KINDS, type Curve, type Gradient, type ParticleEffect, type ParticleLayer } from './particle_effects';
 
 /** Rows in the table, `ParticleStyle` in particles_compute.wgsl and tactical.wgsl. */
 export const MAX_PARTICLE_STYLES = 256;
-/** 5 vec4 of settings, 4 of size samples and 16 of colour samples. */
-export const PARTICLE_STYLE_FLOATS = 100;
+/** 5 vec4 of settings, 4 of size samples, 16 of colour samples and 7 to spawn from on the GPU. */
+export const PARTICLE_STYLE_FLOATS = 128;
 /** Samples a curve is baked into, evenly from birth to death. */
 export const CURVE_SAMPLES = 16;
 export const MAX_PARTICLE_TEXTURES = 32;
@@ -14,6 +14,7 @@ export const MAX_PARTICLE_TEXTURES = 32;
 const DEGREES = Math.PI / 180;
 const FACINGS = ['camera', 'ground', 'flight'] as const;
 const COLLISIONS = ['none', 'bounce', 'slide', 'die'] as const;
+const SHAPES = ['disc', 'ring', 'ball', 'box'] as const;
 
 const textureSlots = new Map<string, number>();
 
@@ -46,6 +47,7 @@ function defaultOpacity(look: ParticleLayer['look'], t: number): number {
     case 'fire': return 0.9 * (1 - smooth(Math.max(0, (t - 0.3) / 0.7)));
     case 'glow': return (1 - t) * (1 - t);
     case 'debris': return Math.min(1, (1 - t) * 6);
+    case 'heat': return smooth(Math.min(1, t / 0.2)) * (1 - smooth(t));
     default: return 1 - t * t;
   }
 }
@@ -57,8 +59,25 @@ function defaultSize(look: ParticleLayer['look'], t: number): number {
 
 /** Whether the air carries a layer's particles unless it says otherwise. */
 function floats(layer: ParticleLayer): boolean {
-  return layer.look === 'smoke' || layer.look === 'fire' || (layer.look === 'spark' && layer.gravity < 0);
+  const { look } = layer;
+  return look === 'smoke' || look === 'fire' || look === 'heat' || (look === 'ribbon' && layer.blend !== 'add') || (look === 'spark' && layer.gravity < 0);
 }
+
+/** The strip a layer's particles draw behind them. An emitter's own ribbon is its own. */
+export function ribbonOf(layer: ParticleLayer): ParticleLayer | undefined {
+  return layer.look === 'ribbon' ? layer : layer.trail?.find((l) => l.look === 'ribbon');
+}
+
+/** Rows of the table a row refers to, -1 for none. */
+export interface StyleLinks {
+  /** First layer of `onHit` and of `onEnd`. */
+  readonly onHit: number;
+  readonly onEnd: number;
+  readonly ribbon: number;
+  /** Next layer of the `onHit` or `onEnd` this one belongs to. */
+  readonly next: number;
+}
+const NO_LINKS: StyleLinks = { onHit: -1, onEnd: -1, ribbon: -1, next: -1 };
 
 /** What a layer does where it says nothing itself. */
 export function layerDefaults(layer: ParticleLayer) {
@@ -78,7 +97,7 @@ export function layerDefaults(layer: ParticleLayer) {
   } as const;
 }
 
-export function packParticleStyle(layer: ParticleLayer, out: Float32Array, at: number): void {
+export function packParticleStyle(layer: ParticleLayer, out: Float32Array, at: number, links = NO_LINKS): void {
   const { look } = layer;
   const usual = layerDefaults(layer);
   const [spinLow, spinHigh] = layer.spin ?? usual.spin;
@@ -97,9 +116,24 @@ export function packParticleStyle(layer: ParticleLayer, out: Float32Array, at: n
     layer.texture === undefined ? -1 : particleTextureSlot(layer.texture),
     // frames: columns, rows, frames per second, share added instead of covering
     layer.frames?.columns ?? 1, layer.frames?.rows ?? 1, layer.frames?.fps ?? 0, layer.blend === 'add' ? 1 : 0,
-    // light: lit, heat that fire loses over its life
-    layer.lit ? 1 : 0, 1.035 / (layer.burn ?? usual.burn), 0, 0,
+    // light: lit, heat that fire loses over its life, row of its ribbon, what it is drawn as
+    layer.lit ? 1 : 0, 1.035 / (layer.burn ?? usual.burn), links.ribbon, LOOK_KINDS[look],
   ], at);
+
+  // For particles born on the GPU: what `spawnLayer` in particles.ts reads from the layer itself
+  const pair = (range: readonly [number, number] | undefined): readonly [number, number] => range ?? [0, 0];
+  out.set([
+    // links: first rows of onHit and onEnd, next row, cosine of the cone
+    links.onHit, links.onEnd, links.next, Math.cos((layer.cone ?? 0) * DEGREES),
+    // amount: count, most of them, shape, radius
+    layer.count, layer.maxCount ?? layer.count, SHAPES.indexOf(layer.shape ?? 'disc'), layer.spread ?? 0,
+    ...pair(layer.height), ...pair(layer.outward),
+    ...pair(layer.rise), ...pair(layer.forward),
+    ...layer.life, ...pair(layer.delay),
+    ...layer.size, layer.gravity, layer.drag,
+    // tint: colour, below 0 for that of the particle it comes from, and how far brightness strays
+    ...(layer.color ?? [-1, -1, -1]), layer.shade ?? 0,
+  ], at + 100);
 
   const sizeCurve: Curve | undefined = layer.sizeCurve;
   const colorCurve: Gradient | undefined = layer.colorCurve;
@@ -121,11 +155,45 @@ export class ParticleStyleTable {
   private dirtyTo = 0;
   private readonly rows = new Map<ParticleLayer, number>();
   private readonly owners: ParticleLayer[] = [];
+  private readonly links: StyleLinks[] = [];
+  /** Copies of the layers of each `onHit` and `onEnd`: the next row in the list is part of a row. */
+  private readonly members = new WeakMap<ParticleEffect, ParticleLayer[]>();
   private readonly busyUntil = new Float64Array(MAX_PARTICLE_STYLES);
 
-  /** Row of a layer whose new particles will be gone at `until`. */
-  public rowOf(layer: ParticleLayer, until: number): number {
+  /** Row of a layer whose new particles of this scale will be gone at `until`. */
+  public rowOf(layer: ParticleLayer, until: number, scale = 1): number {
+    const ribbon = ribbonOf(layer);
+    if (!layer.onHit && !layer.onEnd && !ribbon) return this.rowFor(layer, until, NO_LINKS);
+    return this.linkedRow(layer, until, Math.max(1, Math.sqrt(scale)), -1);
+  }
+
+  /** `longer` stretches the lives of what comes after. */
+  private linkedRow(layer: ParticleLayer, until: number, longer: number, next: number): number {
+    const ribbon = ribbonOf(layer);
+    return this.rowFor(layer, until, {
+      onHit: this.firstRow(layer.onHit, until, longer),
+      onEnd: this.firstRow(layer.onEnd, until, longer),
+      // A ribbon layer stands for its own row
+      ribbon: !ribbon || ribbon === layer ? -1 : this.rowFor(ribbon, until + ribbon.life[1], NO_LINKS),
+      next,
+    });
+  }
+
+  private firstRow(effect: ParticleEffect | undefined, until: number, longer: number): number {
+    if (!effect) return -1;
+    let members = this.members.get(effect);
+    if (!members) {
+      members = effect.map((layer) => ({ ...layer }));
+      this.members.set(effect, members);
+    }
+    return members.reduceRight((next, layer) => this.linkedRow(layer, until + layer.life[1] * longer + (layer.delay?.[1] ?? 0), longer, next), -1);
+  }
+
+  private rowFor(layer: ParticleLayer, until: number, links: StyleLinks): number {
     let row = this.rows.get(layer);
+    const known = row === undefined ? undefined : this.links[row]!;
+    // A row it refers to may have been given to another layer since
+    const isSame = known && known.onHit === links.onHit && known.onEnd === links.onEnd && known.ribbon === links.ribbon && known.next === links.next;
     if (row === undefined) {
       row = this.owners.length;
       if (row === MAX_PARTICLE_STYLES) {
@@ -137,7 +205,10 @@ export class ParticleStyleTable {
       this.rows.set(layer, row);
       this.owners[row] = layer;
       this.busyUntil[row] = 0;
-      packParticleStyle(layer, this.data, row * PARTICLE_STYLE_FLOATS);
+    }
+    if (!isSame) {
+      this.links[row] = links;
+      packParticleStyle(layer, this.data, row * PARTICLE_STYLE_FLOATS, links);
       this.dirtyFrom = Math.min(this.dirtyFrom, row);
       this.dirtyTo = Math.max(this.dirtyTo, row + 1);
     }

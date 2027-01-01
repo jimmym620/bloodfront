@@ -15,6 +15,8 @@ export const VFX_SMOKE = 8;
 export const VFX_FIRE = 9;
 export const VFX_DEBRIS = 10;
 export const VFX_SPRITE = 11;
+export const VFX_RIBBON = 12;
+export const VFX_HEAT = 13;
 
 /**
  * - `streak`: a bright line along the way it flies
@@ -24,8 +26,11 @@ export const VFX_SPRITE = 11;
  * - `fire`: flame that cools into smoke of its own colour
  * - `debris`: a tumbling solid chunk
  * - `sprite`: your own picture or flipbook, see `texture`
+ * - `heat`: hot air, which bends the view of what is behind it. `glow` is how strongly
+ * - `ribbon`: one unbroken strip behind whatever leaves it: put it in a layer's `trail`, or in an effect
+ *   for `play`, where it follows the emitter. `life` is how long each piece of it stays
  */
-export type ParticleLook = 'streak' | 'spark' | 'glow' | 'smoke' | 'fire' | 'debris' | 'sprite';
+export type ParticleLook = 'streak' | 'spark' | 'glow' | 'smoke' | 'fire' | 'debris' | 'sprite' | 'heat' | 'ribbon';
 
 export const LOOK_KINDS: Readonly<Record<ParticleLook, number>> = {
   streak: VFX_TRACER,
@@ -35,6 +40,8 @@ export const LOOK_KINDS: Readonly<Record<ParticleLook, number>> = {
   fire: VFX_FIRE,
   debris: VFX_DEBRIS,
   sprite: VFX_SPRITE,
+  heat: VFX_HEAT,
+  ribbon: VFX_RIBBON,
 };
 
 /** Lowest and highest value; each particle gets one in between. */
@@ -114,17 +121,25 @@ export interface ParticleLayer {
   readonly stretch?: number;
   /** Sprites and glows: face the camera (default), lie on the ground, or stand along the flight. */
   readonly facing?: 'camera' | 'ground' | 'flight';
-  /** Sprites: the name given to `renderer.registerParticleTexture`. */
+  /** Sprites and ribbons: the name given to `renderer.registerParticleTexture`. */
   readonly texture?: string;
   /** Sprites: a picture made of frames, played `fps` times a second, or once over its life at 0. */
   readonly frames?: { readonly columns: number; readonly rows: number; readonly fps?: number };
-  /** Sprites: cover what is behind (default) or add light to it. */
+  /** Sprites and ribbons: cover what is behind (default) or add light to it. */
   readonly blend?: 'cover' | 'add';
-  /** Sprites: take light from the sun, sky and explosions. */
+  /** Sprites and ribbons: take light from the sun, sky and explosions. */
   readonly lit?: boolean;
 
-  /** Particles left behind on its way, `rate` a second each. Their own trails are ignored. */
+  // ---- What comes of it ----
+  /** Particles left behind on its way, `rate` a second each, and at most one `ribbon`. */
   readonly trail?: ParticleEffect;
+  /**
+   * Spawned by the GPU each time it hits the ground, which needs `collide`. `forward` speeds go straight
+   * off the ground. Of each layer at most 64 appear at once; `rate` is not used.
+   */
+  readonly onHit?: ParticleEffect;
+  /** The same where its life runs out, but not when the ground ends it. `forward` is the way it flew. */
+  readonly onEnd?: ParticleEffect;
 }
 
 export type ParticleEffect = readonly ParticleLayer[];
@@ -166,8 +181,15 @@ export const DEFAULT_PARTICLE_EFFECTS: ParticleEffects = {
       look: 'debris', count: 1, maxCount: 4, spread: 0.3, height: [0.4, 0.8], outward: [4, 8], rise: [8, 13], size: [0.13, 0.13], life: [1.1, 1.7], color: [0.30, 0.27, 0.25], gravity: 15, drag: 0.2, collide: 'bounce', bounciness: 0.25, friction: 0.5, spin: [-500, 500], glow: 0.9,
       trail: [
         { look: 'fire', count: 0, rate: 26, spread: 0.04, rise: [0, 0.4], size: [0.13, 0.42], life: [0.5, 0.95], color: [0.34, 0.32, 0.30], shade: 0.2, gravity: -0.5, drag: 2 },
+        { look: 'ribbon', count: 1, size: [0.1, 0.42], life: [1.0, 1.0], color: [0.27, 0.26, 0.25], gravity: -0.5, drag: 1.5, lit: true, opacityCurve: [[0, 0.7], [0.5, 0.45], [1, 0]] },
+      ],
+      onHit: [
+        { look: 'smoke', count: 1, outward: [0.3, 1.0], rise: [0.4, 1.1], size: [0.2, 0.8], life: [0.6, 1.0], color: [0.50, 0.44, 0.36], shade: 0.2, gravity: 0, drag: 2.5 },
+        { look: 'spark', count: 3, maxCount: 5, forward: [2, 6], cone: 65, size: [0.07, 0.03], life: [0.2, 0.5], color: [1.0, 0.70, 0.30], gravity: 12, drag: 0.5 },
       ],
     },
+    // The air over the fire
+    { look: 'heat', count: 1, maxCount: 2, spread: 0.3, height: [0.8, 1.4], rise: [1.0, 2.2], size: [1.4, 2.8], life: [0.9, 1.5], gravity: -0.4, drag: 1.0 },
   ],
   muzzle: [
     { look: 'spark', count: 2, maxCount: 4, forward: [7, 16], outward: [0, 2.5], rise: [0.5, 3.5], size: [0.11, 0.03], life: [0.2, 0.45], color: [1.0, 0.74, 0.32], gravity: 18, drag: 1.0, collide: 'bounce' },
@@ -175,6 +197,7 @@ export const DEFAULT_PARTICLE_EFFECTS: ParticleEffects = {
   heavyMuzzle: [
     { look: 'fire', count: 2, spread: 0.1, forward: [5, 11], outward: [0, 0.8], rise: [0.0, 0.6], size: [0.22, 0.85], life: [0.35, 0.6], color: [0.40, 0.38, 0.36], shade: 0.2, gravity: -0.6, drag: 5.0 },
     { look: 'smoke', count: 2, spread: 0.15, forward: [2, 6], outward: [0.2, 1.0], rise: [0.2, 0.9], size: [0.3, 1.3], life: [0.8, 1.5], color: [0.44, 0.42, 0.40], shade: 0.2, gravity: -0.5, drag: 3.0 },
+    { look: 'heat', count: 1, forward: [3, 5], size: [0.5, 1.3], life: [0.35, 0.6], gravity: -0.5, drag: 3.0 },
   ],
   skyBeam: [
     { look: 'streak', count: 1, spread: 1.1, outward: [1.5, 5], rise: [12, 30], size: [0.14, 0.04], life: [0.35, 0.8], gravity: -6, drag: 0.8 },
@@ -191,6 +214,7 @@ export const DEFAULT_PARTICLE_EFFECTS: ParticleEffects = {
     { look: 'fire', count: 2, rate: 13, spread: 0.55, height: [0.0, 0.3], outward: [0, 0.3], rise: [1.6, 3.4], size: [0.6, 0.3], life: [0.6, 1.1], color: [0.24, 0.23, 0.22], shade: 0.2, gravity: -1.6, drag: 1.0, glow: 0.7, burn: 1.0, sizeCurve: [[0, 0.6], [0.25, 0], [1, 1]] },
     { look: 'smoke', count: 1, rate: 4, spread: 0.4, height: [0.9, 1.5], outward: [0, 0.3], rise: [1.8, 3.0], size: [0.55, 2.0], life: [1.6, 2.8], color: [0.26, 0.25, 0.24], shade: 0.3, gravity: -0.5, drag: 0.7, opacityCurve: [[0, 0], [0.15, 0.6], [0.4, 0.5], [1, 0]] },
     { look: 'spark', count: 0, rate: 3, spread: 0.6, height: [0.2, 0.8], outward: [0.2, 1.0], rise: [1.5, 4.0], size: [0.08, 0.03], life: [0.8, 1.8], color: [1.0, 0.46, 0.13], gravity: -0.6, drag: 0.9 },
+    { look: 'heat', count: 0, rate: 2, spread: 0.3, height: [0.8, 1.4], rise: [1.2, 2.0], size: [0.9, 1.5], life: [0.9, 1.5], gravity: -0.5, drag: 0.8 },
   ],
 };
 
@@ -219,16 +243,23 @@ export const LAYER_CHOICES: Readonly<Record<keyof typeof CHOICES, readonly strin
 const PAIRS: ReadonlySet<string> = new Set(['delay', 'life', 'height', 'outward', 'rise', 'forward', 'size', 'spin']);
 const REQUIRED = ['look', 'count', 'life', 'gravity', 'drag', 'size'] as const;
 const MAX_LAYERS = 32;
+/** How deep `onHit` and `onEnd` may sit within each other. */
+export const MAX_EFFECT_DEPTH = 3;
 const MAX_CURVE_POINTS = 32;
 
 /** Checks an effect read from outside and returns it, or throws saying which field is wrong. */
-export function parseParticleEffect(data: unknown, name = 'effect', isTrail = false): ParticleEffect {
-  if (!Array.isArray(data)) throw new Error(`${name} must be a list of layers`);
-  if (data.length > MAX_LAYERS) throw new Error(`${name} has more than ${MAX_LAYERS} layers`);
-  return data.map((layer: unknown, i) => parseLayer(layer, `${name}[${i}]`, isTrail));
+export function parseParticleEffect(data: unknown, name = 'effect'): ParticleEffect {
+  return parseLayers(data, name, false, 0);
 }
 
-function parseLayer(data: unknown, at: string, isTrail: boolean): ParticleLayer {
+/** `depth` counts the `onHit`s and `onEnd`s it is in. */
+function parseLayers(data: unknown, name: string, isTrail: boolean, depth: number): ParticleEffect {
+  if (!Array.isArray(data)) throw new Error(`${name} must be a list of layers`);
+  if (data.length > MAX_LAYERS) throw new Error(`${name} has more than ${MAX_LAYERS} layers`);
+  return data.map((layer: unknown, i) => parseLayer(layer, `${name}[${i}]`, isTrail, depth));
+}
+
+function parseLayer(data: unknown, at: string, isTrail: boolean, depth: number): ParticleLayer {
   if (typeof data !== 'object' || data === null) throw new Error(`${at} must be an object`);
   const given = data as Record<string, unknown>;
   const numbers = (key: string, value: unknown, length: number, [low, high]: Range): number[] => {
@@ -274,7 +305,14 @@ function parseLayer(data: unknown, at: string, isTrail: boolean): ParticleLayer 
       layer[key] = { columns: whole('columns'), rows: whole('rows'), fps: number('frames.fps', f.fps ?? 0, [0, 240]) };
     } else if (key === 'trail') {
       if (isTrail) throw new Error(`${at}.trail: a trail cannot have a trail of its own`);
-      layer[key] = parseParticleEffect(value, `${at}.trail`, true);
+      const trail = parseLayers(value, `${at}.trail`, true, depth);
+      const ribbons = trail.filter((l) => l.look === 'ribbon').length;
+      if (ribbons > 1) throw new Error(`${at}.trail has more than one ribbon`);
+      if (depth > 0 && ribbons < trail.length) throw new Error(`${at}.trail: in onHit and onEnd it can only be a ribbon`);
+      layer[key] = trail;
+    } else if (key === 'onHit' || key === 'onEnd') {
+      if (depth === MAX_EFFECT_DEPTH) throw new Error(`${at}.${key} is more than ${MAX_EFFECT_DEPTH} effects deep`);
+      layer[key] = parseLayers(value, `${at}.${key}`, false, depth + 1);
     } else {
       throw new Error(`${at}.${key} is not a field of a layer`);
     }

@@ -20,7 +20,7 @@ import {
   type ParticleLayer,
   type Range,
 } from './particle_effects';
-import { ParticleStyleTable } from './particle_styles';
+import { ParticleStyleTable, ribbonOf } from './particle_styles';
 import { VFX_STRIDE_FLOATS } from './wasm';
 
 export {
@@ -36,12 +36,19 @@ export {
   VFX_FIRE,
   VFX_DEBRIS,
   VFX_SPRITE,
+  VFX_RIBBON,
+  VFX_HEAT,
 } from './particle_effects';
 
 /** Slots in the GPU particle ring; once full, new particles replace the oldest. */
 export const GPU_MAX_PARTICLES = 131072;
 export const MAX_PARTICLES = GPU_MAX_PARTICLES;
 export const MAX_DECALS = 256;
+/** Emitters that can draw a ribbon at once. Each leads it with an unseen particle, in slots after the ring. */
+export const MAX_RIBBON_LEADERS = 256;
+/** Ribbons at once: those handed out here, then those of particles born on the GPU. */
+export const MAX_RIBBONS = 1536;
+export const MAX_GPU_RIBBONS = 512;
 
 // GPU particle layout (16 x 4 bytes), identical to `GpuParticle` in particles_compute.wgsl:
 // [0..2]: x, y, z          [3]:  age
@@ -49,7 +56,7 @@ export const MAX_DECALS = 256;
 // [8]:    startSize        [9]:  endSize
 // [10]:   gravity          [11]: drag
 // [12]:   rgba8unorm color [13]: kind (`LOOK_KINDS`)
-// [14]:   u32 style row    [15]: angle
+// [14]:   u32 `packLink`   [15]: angle
 // An age below 0 is a particle still waiting to appear.
 export const GPU_PARTICLE_FLOATS = 16;
 
@@ -68,6 +75,10 @@ const MAX_CARRIERS = 256;
 /** A new scorch mark this close to an older one, as a share of that one's radius, renews it instead. */
 const DECAL_RENEW_SHARE = 0.7;
 const TAU = Math.PI * 2;
+/** Ribbons looked at for a free one; a particle that finds none flies without. */
+const RIBBON_TRIES = 32;
+/** Longer than any battle: a leader goes when its emitter stops. */
+const LEADER_LIFE_SEC = 1e9;
 
 /** Layers behind `spawnTracer` and `spawnSmokePuff`, whose callers give the numbers themselves. */
 const PLAIN_TRACER: ParticleLayer = { look: 'streak', count: 1, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 };
@@ -106,6 +117,17 @@ export interface GpuParticleFrame {
   liveCount: number;
   /** Seconds to advance the particles by. */
   dt: number;
+  /** One particle for each emitter with a ribbon, to upload whole. */
+  leaders: Float32Array;
+  leaderCount: number;
+  /** Ribbons `0..ribbonCount` of `MAX_RIBBONS` may be in view. */
+  ribbonCount: number;
+  /** Whether particles born on the GPU, by `onHit` or `onEnd`, may be alive. */
+  births: boolean;
+  /** Whether hot air may be in view. */
+  heat: boolean;
+  /** Changes when all is gone: what is left in the GPU's own slots is then void. */
+  epoch: number;
   /** The table of `ParticleStyleTable`; rows `[stylesFrom, stylesTo)` have changed. */
   styles: Float32Array;
   stylesFrom: number;
@@ -160,6 +182,30 @@ export class ParticleEmitter {
   }
 }
 
+/** The unseen particle at the head of an emitter's ribbon. */
+interface Leader {
+  layer: ParticleLayer;
+  emitter: ParticleEmitter;
+  /** Counts from 1; 0 if there was no free one. */
+  ribbon: number;
+  age: number;
+  /** Where the GPU has it. */
+  readonly at: [number, number, number];
+}
+
+/** What a layer leaves for after its particles are gone. */
+interface Aftermath {
+  /** Seconds the particles it spawns on the GPU may outlive it, at scale 1. 0 if there are none. */
+  born: number;
+  heat: boolean;
+}
+
+/** Bits 0-7: row in the style table, 8-23: ribbon, counted from 1, 24-31: scale as 2^((n - 128) / 16). */
+function packLink(row: number, ribbon: number, scale: number): number {
+  const size = Math.min(255, Math.max(0, Math.round(Math.log2(Math.max(scale, 1e-3)) * 16 + 128)));
+  return (row | (ribbon << 8) | (size << 24)) >>> 0;
+}
+
 /** A chunk with a trail, moved like `advance` in particles_compute.wgsl moves it on the GPU. */
 interface Carrier {
   layer: ParticleLayer;
@@ -203,6 +249,12 @@ export class VisualParticleSystem {
     capacity: GPU_MAX_PARTICLES,
     liveCount: 0,
     dt: 0,
+    leaders: new Float32Array(MAX_RIBBON_LEADERS * GPU_PARTICLE_FLOATS),
+    leaderCount: 0,
+    ribbonCount: 0,
+    births: false,
+    heat: false,
+    epoch: 0,
     styles: new Float32Array(0),
     stylesFrom: 0,
     stylesTo: 0,
@@ -210,6 +262,18 @@ export class VisualParticleSystem {
   private readonly styleTable = new ParticleStyleTable();
   private emitters: ParticleEmitter[] = [];
   private carriers: Carrier[] = [];
+  private readonly leaders: (Leader | null)[] = [];
+
+  /** When each ribbon has faded and can be used again. */
+  private readonly ribbonFree = new Float64Array(MAX_RIBBONS);
+  private ribbonCursor = 0;
+  private ribbonCount = 0;
+  // When the last of what the GPU keeps on its own is gone
+  private ribbonsUntil = 0;
+  private birthsUntil = 0;
+  private heatUntil = 0;
+  private epoch = 0;
+  private readonly aftermaths = new WeakMap<ParticleLayer, Aftermath>();
 
   private effects: ParticleEffects;
   // VFX events in the last frame, by `eventKey`: what is not among them has just happened.
@@ -269,7 +333,7 @@ export class VisualParticleSystem {
     r: number, g: number, b: number,
     startSize: number, endSize: number,
     life: number, gravity: number, drag: number,
-    layer: ParticleLayer, age = 0,
+    layer: ParticleLayer, age = 0, scale = 1,
   ): void {
     const slot = this.cursor;
     this.cursor = (slot + 1) % this.capacity;
@@ -282,6 +346,9 @@ export class VisualParticleSystem {
       this.liveCount--;
     }
     const lifeSec = Math.min(life, MAX_PARTICLE_LIFE_SEC);
+    const strip = ribbonOf(layer);
+    // The GPU starts a ribbon when its particle is born
+    if (strip) age = Math.min(age, 0);
     const gone = this.clockSec + Math.min(lifeSec - age, MAX_PARTICLE_LIFE_SEC);
     const expiry = Math.max(this.clockBin + 1, Math.ceil(gone * EXPIRY_BINS_PER_SEC));
     this.slotExpiry[slot] = expiry;
@@ -304,8 +371,56 @@ export class VisualParticleSystem {
     buf[o + 11] = drag;
     this.ringU32[o + 12] = packRgba8(r, g, b);
     buf[o + 13] = LOOK_KINDS[layer.look];
-    this.ringU32[o + 14] = this.styleTable.rowOf(layer, gone);
+    const ribbon = strip ? this.takeRibbon(gone + strip.life[1]) : 0;
+    this.ringU32[o + 14] = packLink(this.styleTable.rowOf(layer, gone, scale), ribbon, scale);
+    this.noteAftermath(layer, gone, scale);
     buf[o + 15] = this.nextRand() * TAU;
+  }
+
+  /** A ribbon in use until then, counted from 1, or 0 if none is free. */
+  private takeRibbon(until: number): number {
+    for (let i = 0; i < RIBBON_TRIES; i++) {
+      const ribbon = this.ribbonCursor;
+      this.ribbonCursor = (ribbon + 1) % MAX_RIBBONS;
+      if (this.ribbonFree[ribbon]! > this.clockSec) continue;
+      this.ribbonFree[ribbon] = until;
+      this.ribbonCount = Math.max(this.ribbonCount, ribbon + 1);
+      if (until < Infinity) this.ribbonsUntil = Math.max(this.ribbonsUntil, until);
+      return ribbon + 1;
+    }
+    return 0;
+  }
+
+  private aftermathOf(layer: ParticleLayer): Aftermath {
+    let after = this.aftermaths.get(layer);
+    if (!after) {
+      after = { born: 0, heat: layer.look === 'heat' };
+      for (const child of [...(layer.onHit ?? []), ...(layer.onEnd ?? [])]) {
+        const next = this.aftermathOf(child);
+        after.born = Math.max(after.born, (child.delay?.[1] ?? 0) + child.life[1] + next.born + (ribbonOf(child)?.life[1] ?? 0));
+        after.heat ||= next.heat;
+      }
+      this.aftermaths.set(layer, after);
+    }
+    return after;
+  }
+
+  private noteAftermath(layer: ParticleLayer, gone: number, scale: number): void {
+    const { born, heat } = this.aftermathOf(layer);
+    const until = gone + born * Math.max(1, Math.sqrt(scale));
+    if (born > 0) this.birthsUntil = Math.max(this.birthsUntil, until);
+    if (heat) this.heatUntil = Math.max(this.heatUntil, until);
+  }
+
+  /** Nothing is left on the GPU. */
+  private forgetGpuOwn(): void {
+    this.ribbonFree.fill(0);
+    this.ribbonCursor = 0;
+    this.ribbonCount = 0;
+    this.ribbonsUntil = 0;
+    this.birthsUntil = 0;
+    this.heatUntil = 0;
+    this.epoch++;
   }
 
   /** Moves the particle clock on and uncounts everything that has expired by then. */
@@ -321,7 +436,8 @@ export class VisualParticleSystem {
     }
     this.clockBin = nowBin;
 
-    if (this.liveCount === 0) {
+    if (this.liveCount === 0 && this.leaders.length === 0 && this.clockSec >= Math.max(this.ribbonsUntil, this.birthsUntil)) {
+      if (this.ribbonCount > 0 || this.birthsUntil > 0) this.forgetGpuOwn();
       // Restart from slot 0, so a quiet battlefield only processes the slots it uses.
       this.cursor = 0;
       this.slotCount = 0;
@@ -339,11 +455,56 @@ export class VisualParticleSystem {
     frame.capacity = this.capacity;
     frame.liveCount = this.liveCount;
     frame.dt = this.pendingDt;
+    this.writeLeaders(frame);
+    frame.ribbonCount = this.ribbonCount;
+    frame.births = this.clockSec < this.birthsUntil;
+    frame.heat = this.clockSec < this.heatUntil;
+    frame.epoch = this.epoch;
     frame.styles = this.styleTable.data;
     [frame.stylesFrom, frame.stylesTo] = this.styleTable.takeDirty();
     this.pendingSpawns = 0;
     this.pendingDt = 0;
     return frame;
+  }
+
+  /**
+   * Puts each leader where the GPU last had it, at the speed that takes it to its emitter in this frame.
+   * One whose emitter has stopped is ended, and its ribbon fades.
+   */
+  private writeLeaders(frame: GpuParticleFrame): void {
+    const { leaders } = this;
+    const { dt, leaders: out } = frame;
+    const words = new Uint32Array(out.buffer);
+    frame.leaderCount = leaders.length;
+    for (let i = 0; i < leaders.length; i++) {
+      const o = i * GPU_PARTICLE_FLOATS;
+      const leader = leaders[i];
+      out.fill(0, o, o + GPU_PARTICLE_FLOATS);
+      if (!leader) continue;
+      const { layer, emitter, ribbon, at } = leader;
+      const gone = this.clockSec + layer.life[1];
+      if (!emitter.playing) {
+        if (ribbon > 0) this.ribbonFree[ribbon - 1] = gone;
+        this.ribbonsUntil = Math.max(this.ribbonsUntil, gone);
+        leaders[i] = null;
+        continue;
+      }
+      const { scale = 1, color } = emitter.options;
+      const to = [emitter.x, emitter.y, emitter.z] as const;
+      for (let k = 0; k < 3; k++) {
+        out[o + k] = at[k]!;
+        out[o + 4 + k] = dt > 0 ? (to[k]! - at[k]!) / dt : 0;
+        if (dt > 0) at[k] = to[k]!;
+      }
+      out[o + 3] = leader.age;
+      out[o + 7] = LEADER_LIFE_SEC;
+      const [r, g, b] = layer.color ?? color ?? [1, 1, 1];
+      words[o + 12] = packRgba8(r, g, b);
+      out[o + 13] = LOOK_KINDS.ribbon;
+      words[o + 14] = packLink(this.styleTable.rowOf(layer, gone, scale), ribbon, scale);
+      leader.age += dt;
+    }
+    while (leaders.length > 0 && !leaders[leaders.length - 1]) leaders.pop();
   }
 
   /**
@@ -423,6 +584,7 @@ export class VisualParticleSystem {
   public emit(effect: ParticleEffect, x: number, y: number, z: number, options: EmitOptions = {}): void {
     const { scale = 1, detail = 1, smoke = 1 } = options;
     for (const layer of effect) {
+      if (layer.look === 'ribbon') continue;
       const share = detail * (layer.look === 'smoke' ? smoke : 1);
       this.spawnLayer(layer, Math.min(layer.count * scale, layer.maxCount ?? layer.count) * share, x, y, z, options);
     }
@@ -440,7 +602,16 @@ export class VisualParticleSystem {
     const emitter = new ParticleEmitter(effect, x, y, z, options, options.seconds ?? Infinity);
     this.emit(effect, x, y, z, options);
     this.emitters.push(emitter);
+    for (const layer of effect) if (layer.look === 'ribbon') this.lead(layer, emitter);
     return emitter;
+  }
+
+  /** Draws a ribbon behind an emitter. */
+  private lead(layer: ParticleLayer, emitter: ParticleEmitter): void {
+    const free = this.leaders.indexOf(null);
+    const slot = free < 0 ? this.leaders.length : free;
+    if (slot >= MAX_RIBBON_LEADERS) return;
+    this.leaders[slot] = { layer, emitter, ribbon: this.takeRibbon(Infinity), age: 0, at: [emitter.x, emitter.y, emitter.z] };
   }
 
   /**
@@ -507,9 +678,9 @@ export class VisualParticleSystem {
         px + vx * since, py + vy * since, pz + vz * since, vx, vy, vz,
         tint[0] * shade, tint[1] * shade, tint[2] * shade,
         layer.size[0] * size, layer.size[1] * size,
-        life, layer.gravity, layer.drag, layer, Math.min(since, life * 0.5) - wait,
+        life, layer.gravity, layer.drag, layer, Math.min(since, life * 0.5) - wait, scale,
       );
-      if (layer.trail && this.carriers.length < MAX_CARRIERS) {
+      if (layer.trail?.some((l) => l.look !== 'ribbon') && this.carriers.length < MAX_CARRIERS) {
         const emitter = new ParticleEmitter(layer.trail, px, py, pz, { scale, detail }, life);
         this.carriers.push({ layer, emitter, vx, vy, vz, wait });
       }
@@ -545,7 +716,7 @@ export class VisualParticleSystem {
     const time = Math.min(dt, emitter.secondsLeft);
     for (let i = 0; i < effect.length; i++) {
       const layer = effect[i]!;
-      if (!layer.rate) continue;
+      if (!layer.rate || layer.look === 'ribbon') continue;
       owed[i]! += layer.rate * time * detail * (options.detail ?? 1);
       const due = Math.min(Math.floor(owed[i]!), Math.max(0, limit - this.pendingSpawns));
       // What found no room is lost, or it would all come at once later
@@ -853,9 +1024,16 @@ export class VisualParticleSystem {
     this.slotExpiry.fill(0);
     this.crowd.fill(0);
     this.styleTable.resetClock();
+    this.forgetGpuOwn();
+    for (const leader of this.leaders) {
+      if (!leader) continue;
+      leader.age = 0;
+      leader.ribbon = this.takeRibbon(Infinity);
+    }
   }
 
   public clear(): void {
+    this.leaders.length = 0;
     this.clearParticles();
     for (const emitter of this.emitters) emitter.stop();
     this.emitters = [];
