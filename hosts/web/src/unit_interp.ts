@@ -17,8 +17,9 @@ const COL_TURRET_YAW = 16;
 const MAX_GLIDE_TICKS = 6;
 /** A unit that moved further than 18 m in one step was teleported, or its slot has a new owner. */
 const MAX_JUMP_SQ = 18 * 18;
-/** Share of each newly measured pace that goes into the running average. */
-const PACE_WEIGHT = 0.25;
+/** Asymmetric jitter-buffer smoothing: widens quickly on slowdowns, tightens gently on recovery. */
+const PACE_UP_WEIGHT = 0.40;
+const PACE_DOWN_WEIGHT = 0.12;
 /** From here on a unit is drawn exactly where the latest tick put it. */
 const SETTLED_ALPHA = 0.999;
 
@@ -126,16 +127,23 @@ export class UnitInterpolator {
       this.pace = 1;
       this.intervalMs = expectedTickMs;
     } else {
+      // Bake where units were visually drawn at this instant so an early tick never snaps forward.
+      const prevAlpha = this.alpha(nowMs, false);
+      if (this.prevEpoch !== 0 && prevAlpha < SETTLED_ALPHA) {
+        this.bakeCurrentVisualPose(units, count, stride, prevAlpha);
+      }
       const arrived = this.curr;
       this.curr = this.prev;
       this.prev = arrived;
       this.prevEpoch = this.epoch;
       // Packets hold varying numbers of ticks and the speed can change, so average the pace, not the time.
       const spanMs = deltaTicks * expectedTickMs;
-      const minMs = spanMs * 0.85;
+      const minMs = spanMs * 0.92;
       const maxMs = Math.max(spanMs * 4, 250);
       const measuredMs = Math.min(maxMs, Math.max(minMs, nowMs - this.currArrivalMs));
-      this.pace += (measuredMs / spanMs - this.pace) * PACE_WEIGHT;
+      const measuredPace = measuredMs / spanMs;
+      const weight = measuredPace > this.pace ? PACE_UP_WEIGHT : PACE_DOWN_WEIGHT;
+      this.pace += (measuredPace - this.pace) * weight;
       this.intervalMs = Math.min(maxMs, Math.max(minMs, spanMs * this.pace));
     }
     this.lastTick = tick;
@@ -181,6 +189,35 @@ export class UnitInterpolator {
     this.curr.stamp.fill(0);
     this.prevEpoch = 0;
     this.epoch = 1;
+  }
+
+  /**
+   * Bakes each unit's currently displayed pose into `curr` right before `curr` becomes `prev`,
+   * keeping motion C0-continuous (zero forward snaps) when ticks arrive before `alpha` reaches 1.
+   */
+  private bakeCurrentVisualPose(units: Float32Array, count: number, stride: number, alpha: number): void {
+    const prev = this.prev;
+    const curr = this.curr;
+    const prevEpoch = this.prevEpoch;
+    const currEpoch = this.epoch;
+    for (let i = 0, s = 0; i < count; i++, s += stride) {
+      const tag = unitSlotTag(units[s + COL_FLAGS]!);
+      if (tag === 0) continue;
+      if (curr.stamp[tag] !== currEpoch || prev.stamp[tag] !== prevEpoch || prev.mesh[tag] !== curr.mesh[tag]) {
+        continue;
+      }
+      const px = prev.x[tag]!;
+      const pz = prev.z[tag]!;
+      const dx = curr.x[tag]! - px;
+      const dz = curr.z[tag]! - pz;
+      if (dx * dx + dz * dz > MAX_JUMP_SQ) continue;
+      const py = prev.y[tag]!;
+      curr.x[tag] = px + dx * alpha;
+      curr.y[tag] = py + (curr.y[tag]! - py) * alpha;
+      curr.z[tag] = pz + dz * alpha;
+      curr.yaw[tag] = lerpAngle(prev.yaw[tag]!, curr.yaw[tag]!, alpha);
+      curr.turret[tag] = lerpAngle(prev.turret[tag]!, curr.turret[tag]!, alpha);
+    }
   }
 
   private store(units: Float32Array, count: number, stride: number): void {

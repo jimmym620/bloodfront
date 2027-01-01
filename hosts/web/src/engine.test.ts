@@ -2001,10 +2001,10 @@ describe('multi-material GLB', () => {
     expect(matchSubmeshes({ ...asset, submeshes: undefined }, [0, 1])).toBeNull();
   });
 
-  test('bakes factors into texels', () => {
+  test('bakes direct 0..1 glTF roughness and metallic factors into texels', () => {
     const [red, glowing] = parse().submeshes!.map((s) => bakeMaterialTexels(s.material));
-    expect(red).toEqual({ albedo: [255, 0, 0, 255], mr: [255, 159, 0, 255], emissive: null });
-    expect(glowing).toEqual({ albedo: [0, 0, 255, 255], mr: [255, 80, 95, 255], emissive: [0, 255, 188, 255] });
+    expect(red).toEqual({ albedo: [255, 0, 0, 255], mr: [255, 128, 0, 255], emissive: null });
+    expect(glowing).toEqual({ albedo: [0, 0, 255, 255], mr: [255, 64, 255, 255], emissive: [0, 255, 188, 255] });
   });
 });
 
@@ -2013,9 +2013,11 @@ describe('per-unit animation', () => {
   const FIRING = 16;
   const named = (...names: string[]) => names.map((name) => ({ name }));
 
-  test('maps clip names to idle, walk, fire and die, falling back to the first clip', () => {
+  test('maps clip names to idle, walk, fire and die, preferring looped mocap walk over bare Walk', () => {
     expect(resolveCanonicalClipIndices(named('die', 'fire', 'walk', 'idle'))).toEqual([3, 2, 1, 0]);
     expect(resolveCanonicalClipIndices(named('Armature|Idle_Loop', 'Run', 'Death'))).toEqual([0, 1, 0, 2]);
+    expect(resolveCanonicalClipIndices(named('Idle_Loop', 'Walk', 'Walk_Loop', 'Jog_Fwd_Loop'))).toEqual([0, 2, 0, 0]);
+    expect(resolveCanonicalClipIndices(named('Idle_Loop', 'Walk', 'Jog_Fwd_Loop'))).toEqual([0, 2, 0, 0]);
     expect(resolveCanonicalClipIndices(named('wobble'))).toEqual([0, 0, 0, 0]);
     expect(resolveCanonicalClipIndices([])).toEqual([0, 0, 0, 0]);
   });
@@ -2614,13 +2616,40 @@ describe('sub-tick unit interpolation', () => {
     expect(run(TICK_MS / 2, TICK_MS / 2)).toBeCloseTo(TICK_MS / 2, 6);
     expect(run(TICK_MS * 3, TICK_MS, 3)).toBeCloseTo(TICK_MS * 3, 6);
     expect(run(5000, TICK_MS)).toBeCloseTo(250, 1);
-    expect(run(1, TICK_MS)).toBeCloseTo(TICK_MS * 0.85, 1);
+    expect(run(1, TICK_MS)).toBeCloseTo(TICK_MS * 0.92, 1);
 
-    // One slow tick only nudges the pace.
+    // One slow tick widens the jitter buffer faster (0.40) than it tightens on recovery (0.12).
     const interp = new UnitInterpolator();
     interp.ingest(units, 1, 20, 0, 0, TICK_MS);
     interp.ingest(units, 1, 20, 1, 60, TICK_MS);
-    expect(interp.intervalMs).toBeCloseTo(TICK_MS * 0.75 + 60 * 0.25, 4);
+    expect(interp.intervalMs).toBeCloseTo(TICK_MS * 0.6 + 60 * 0.4, 4);
+  });
+
+  test('bakes the current visual pose on early tick arrival (C0 continuity, zero snap)', () => {
+    const a = pack20({ tag: 1, x: 0 });
+    const b = pack20({ tag: 1, x: 10 });
+    const c = pack20({ tag: 1, x: 20 });
+    const interp = twoTicks(a, b);
+    // Tick 12 arrives halfway through the glide from 0 -> 10 (drawn pose is at x=5).
+    const arriveEarly = TICK_MS * 1.5;
+    const beforeIngest = drawn(interp, b, arriveEarly)[0]![0]!;
+    interp.ingest(c, 1, 20, 12, arriveEarly, TICK_MS);
+    const rightAfterIngest = drawn(interp, c, arriveEarly)[0]![0]!;
+    expect(beforeIngest).toBeCloseTo(5, 4);
+    expect(rightAfterIngest).toBeCloseTo(5, 4);
+  });
+
+  test('sub-tick VFX advection slides tracers smoothly even with zero ground decals', () => {
+    const ps = new VisualParticleSystem();
+    const vfx = new Float32Array(12);
+    // VFX_TRACER (kind=0) pointing +X from x=10 to x=15.5
+    vfx.set([10, 1, 0, 15.5, 1, 0, 0.2, 0.6, 1.0, 0.96, 0.22, 0]);
+    const atHalf = ps.mergeWithSimVfx(vfx, 1, 0.5);
+    expect(atHalf.count).toBe(1);
+    expect(atHalf.data[3]!).toBeLessThan(15.5);
+    expect(atHalf.data[3]!).toBeCloseTo(15.5 - 7.8 * 0.5, 4);
+    const atEnd = ps.mergeWithSimVfx(vfx, 1, 1.0);
+    expect(atEnd.data[3]!).toBeCloseTo(15.5, 4);
   });
 
   test('10,000 units ingest and pack without new buffers, and quickly', () => {

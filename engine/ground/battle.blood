@@ -420,6 +420,44 @@ pub fn Battle.spawn(
     id
 }
 
+/// Spawns a unit and charges `supply_cost` against its faction's `rts.economies[f].supply_used`
+/// (reclaimed automatically when the unit dies). Useful for starting armies in RTS scenarios.
+pub fn Battle.spawn_with_supply(
+    mut b: Battle,
+    archetype: bfsim.ArchetypeId,
+    faction: bfsim.FactionId,
+    at: bfcore.Vec2,
+    yaw: f32,
+    squad: u32,
+    supply_cost: u32,
+) -> bfcore.EntityId {
+    let id = b.spawn(archetype, faction, at, yaw, squad)
+    b.world.supply_cost[id.index.to_u64()] = supply_cost
+    let fi = faction.index.to_u64()
+    if fi < b.rts.economies.len() {
+        b.rts.economies[fi].supply_used += supply_cost
+    }
+    id
+}
+
+/// Recomputes each faction's `supply_used` from live units, assigning `default_cost` to any live
+/// unit whose `supply_cost` is still 0 (for example starting armies placed via `Battle.spawn`).
+pub fn Battle.sync_supply_used(mut b: Battle, default_cost: u32) {
+    for f in 0..b.rts.economies.len() {
+        b.rts.economies[f].supply_used = 0
+    }
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) { continue }
+        if b.world.supply_cost[i] == 0 && default_cost > 0 {
+            b.world.supply_cost[i] = default_cost
+        }
+        let fi = b.world.faction[i].to_u64()
+        if fi < b.rts.economies.len() {
+            b.rts.economies[fi].supply_used += b.world.supply_cost[i]
+        }
+    }
+}
+
 /// Files a command to run at `tick`. A tick already played means "now": the command is
 /// stamped with the current tick, so the log stays a faithful replay.
 pub fn Battle.command(mut b: Battle, tick: u64, command: bfsim.Command) {

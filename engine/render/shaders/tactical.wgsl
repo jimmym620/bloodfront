@@ -544,18 +544,8 @@ fn shadow_skinned_unit_vs(
   let scale = unit.scale;
   let bank = anim_bank_offset(unit.flags, unit.hpFrac, unit.recoil);
   let skinned = skin_vertex_local(localPos, vec3<f32>(0.0, 1.0, 0.0), joints, weights, bank);
-  let anim = animate_unit_local(
-    skinned[0],
-    skinned[1],
-    partId,
-    yaw,
-    unit.turretYaw,
-    unit.recoil,
-    pos,
-    unit.flags,
-  );
   let uScale = max(scale.x, max(scale.y, scale.z));
-  let scaled = anim[0] * uScale;
+  let scaled = skinned[0] * uScale;
   let c = cos(yaw);
   let s = sin(yaw);
   let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
@@ -899,18 +889,8 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
 
   let bank = anim_bank_offset(unit.flags, unit.hpFrac, unit.recoil);
   let skinned = skin_vertex_local(input.localPos, input.localNormal, input.joints, input.weights, bank);
-  let anim = animate_unit_local(
-    skinned[0],
-    skinned[1],
-    input.partId,
-    yaw,
-    unit.turretYaw,
-    unit.recoil,
-    pos,
-    unit.flags,
-  );
-  let animPos = anim[0];
-  let animNormal = anim[1];
+  let animPos = skinned[0];
+  let animNormal = skinned[1];
 
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = animPos * uScale;
@@ -1021,9 +1001,12 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
     emissive = vetAccent * (select(0.70, 2.9, isFiring) + vetBoost * 0.45);
   }
 
-  // Modulate metallic & roughness from glTF MR map (G=roughness, B=metallic; default fallback 140/255 & 40/255 = 1.0x)
-  roughness = clamp(roughness * (mrSample.g / (140.0 / 255.0)), 0.08, 0.98);
-  metallic = clamp(metallic * (mrSample.b / (40.0 / 255.0)), 0.0, 1.0);
+  // Authored glTF PBR textures carry direct 0..1 roughness (G) & metallic (B) with A=1;
+  // the procedural fallback uses A=0 so procedural per-part metallic/roughness defaults stay intact.
+  if (mrSample.a > 0.5) {
+    roughness = clamp(mrSample.g, 0.06, 0.98);
+    metallic = clamp(mrSample.b, 0.0, 1.0);
+  }
   // Additive HDR glow from glTF emissive map
   emissive += emissiveSample * 2.2;
 

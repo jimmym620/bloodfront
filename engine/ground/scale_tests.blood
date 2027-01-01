@@ -790,3 +790,18 @@ test "per-tick flow build cap prevents mass-order thrashing and keeps parallel p
     }
     assert serial.flow_count() >= 18
 }
+
+test "spawn_with_supply and sync_supply_used track and reclaim starting army supply" {
+    let b = sc_battle(117, 16)
+    b.rts.economies[0].supply_cap = 50
+    let a = b.spawn_with_supply(SC_WALKER, SC_US, sc_v2(-16.0, 0.0), 0.0, bfsim.NO_SQUAD, 3)
+    let _ = b.spawn(SC_WALKER, SC_US, sc_v2(-45.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    assert b.rts.economies[0].supply_used == 3
+    b.sync_supply_used(2)
+    assert b.rts.economies[0].supply_used == 5
+    // Killing unit `a` in combat reclaims its 3 supply automatically.
+    let _ = sc_place(mut b, SC_TANK, SC_THEM, -8.0, 0.0)
+    b.world.health[a.index.to_u64()] = 1.0
+    b.run(30)
+    assert b.alive(0) == 1 && b.rts.economies[0].supply_used == 2
+}
