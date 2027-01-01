@@ -286,7 +286,7 @@ pub struct Battle {
     priv lanes: Vec<Lane>
     priv hostiles: Roster
     /// The unit behind each entry of `spatial`, where it stood when separation began.
-    priv spots: Vec<Mark>
+    priv spots: Marks
     priv spot_reach: f32
     priv flights: Vec<Flight>
     /// What the shots resolved so far this tick changed for the ones still to come.
@@ -333,7 +333,7 @@ pub fn Battle.new(
         query_scratch: []
         lanes: []
         hostiles: Roster { alliances: [], side_of: [], starts: [], marks: [] }
-        spots: []
+        spots: Marks.default()
         spot_reach: 0.0
         flights: []
         scars: []
@@ -1138,13 +1138,16 @@ priv fn Battle.separate_lane(b: Battle, k: u64, mut lane: Lane) {
 /// Notes where the units of `spatial` stand now, and how far from a unit's edge the cells of
 /// those touching it can be, for `separation` to read.
 priv fn Battle.note_spots(mut b: Battle) {
-    b.spots.clear()
+    let spots = std.mem.take(mut b.spots)
+    spots.make_room(b.spatial.entries.len())
     let widest: f32 = 0.0
-    for slot in b.spatial.entries {
+    for k in 0..b.spatial.entries.len() {
+        let slot = b.spatial.entries[k]
         let m = b.mark(slot)
         widest = std.f32.max(widest, m.radius)
-        b.spots.push(m)
+        spots.put(k, m)
     }
+    b.spots = move spots
     // The grid dates from the start of the tick, so a neighbour may have left its cell by as
     // far as the fastest unit gets in one.
     let pace: f32 = 0.0
@@ -1170,25 +1173,7 @@ priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let c = cell_box(b.spatial, here.sub(reach), here.add(reach))
     for cz in c.min_z..(c.max_z + 1) {
         let row = cz * b.spatial.cols
-        for m in b.spots[b.spatial.offsets[row + c.min_x]..b.spatial.offsets[row + c.max_x + 1]] {
-            let apart = bfcore.Vec2 { x: here.x - m.x, y: here.y - m.z }
-            let room = a.radius + m.radius
-            // Generous, so that rounding never rules out what the exact test below would keep.
-            if apart.len_sq() > room * room * 1.001 { continue }
-            let j = m.slot.to_u64()
-            let gap = apart.len()
-            if j == i || gap >= room { continue }
-            if gap > 0.0001 {
-                total = total.add(apart.scale((room - gap) * 0.25 / gap))
-            } else {
-                // Both units derive the same direction; the lower slot goes against it.
-                let lo = std.num.min(i, j)
-                let hi = std.num.max(i, j)
-                let angle = (((lo * 7 + hi * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
-                let shove = if i == lo { room * -0.25 } else { room * 0.25 }
-                total = total.add(bfcore.Vec2 { x: angle.cos() * shove, y: angle.sin() * shove })
-            }
-        }
+        total = b.spots.push(b.spatial.offsets[row + c.min_x], b.spatial.offsets[row + c.max_x + 1], i, here, a.radius, total)
     }
     total
 }
