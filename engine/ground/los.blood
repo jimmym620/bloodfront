@@ -47,6 +47,40 @@ pub fn Terrain.ground_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<
     .Some(hit)
 }
 
+/// Which of two sightlines from `eye` go under the heightfield: one to `low`, one to `high`
+/// straight above it. The answers are those of `ground_hit`, found in one walk and without
+/// placing the hit. Once the upper line is blocked the lower one no longer matters and reads
+/// as blocked too.
+priv fn Terrain.ground_blocks(t: Terrain, eye: bfcore.Vec3, low: bfcore.Vec3, high: bfcore.Vec3) -> (bool, bool) {
+    if t.below_ground(eye) { return (true, true) }
+    let gx = (eye.x - t.origin.x) / t.cell
+    let gz = (eye.z - t.origin.y) / t.cell
+    let x = dda_axis(gx, (high.x - eye.x) / t.cell)
+    let z = dda_axis(gz, (high.z - eye.z) / t.cell)
+    loop (next_x: f32 = x.0, next_z: f32 = z.0, low_blocked: bool = false, steps: u64 = 0) {
+        let at = std.f32.min(std.f32.min(next_x, next_z), 1.0)
+        let above = eye.lerp(high, at)
+        // Both lines pass over the same spot of ground.
+        let floor = t.height_at(above.x, above.z) - GRAZE
+        if above.y < floor { break (true, true) }
+        let blocked = low_blocked || eye.y + (low.y - eye.y) * at < floor
+        if at >= 1.0 || steps > 100000 { break (blocked, false) }
+        if next_x <= next_z {
+            continue(next_x + x.1, next_z, blocked, steps + 1)
+        } else {
+            continue(next_x, next_z + z.1, blocked, steps + 1)
+        }
+    }
+}
+
+/// Whether a rigid obstacle stands across the segment.
+priv fn Terrain.obstacle_blocks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> bool {
+    for o in t.obstacles {
+        if o.bounds.segment_hit(a, b).is_some() { return true }
+    }
+    false
+}
+
 /// Where the segment first meets the ground or a rigid obstacle.
 pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
     let best = t.ground_hit(a, b)
@@ -60,7 +94,7 @@ pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f
 
 /// True when nothing stands between the two points.
 pub fn Terrain.sight_clear(t: Terrain, from: bfcore.Vec3, to: bfcore.Vec3) -> bool {
-    t.first_hit(from, to).is_none()
+    !t.obstacle_blocks(from, to) && !t.ground_blocks(from, to, to).1
 }
 
 /// How much of a target a viewer can see.
@@ -78,7 +112,9 @@ pub enum Exposure {
 /// point is `hull_height` above the ground and the top of the target `eye_height` above it.
 pub fn Terrain.exposure(t: Terrain, eye: bfcore.Vec3, target: bfcore.Vec3, hull_height: f32, eye_height: f32) -> Exposure {
     let top = bfcore.Vec3 { x: target.x, y: target.y + eye_height, z: target.z }
-    if !t.sight_clear(eye, top) { return .Hidden }
+    if t.obstacle_blocks(eye, top) { return .Hidden }
     let hull = bfcore.Vec3 { x: target.x, y: target.y + hull_height, z: target.z }
-    if t.sight_clear(eye, hull) { .Exposed } else { .HullDown }
+    let ground = t.ground_blocks(eye, hull, top)
+    if ground.1 { return .Hidden }
+    if ground.0 || t.obstacle_blocks(eye, hull) { .HullDown } else { .Exposed }
 }

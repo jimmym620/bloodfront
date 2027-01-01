@@ -1,0 +1,78 @@
+namespace bfground
+
+// Every shortcut the simulation takes for speed, against the plain method on random input.
+
+/// Bumpy ground 24 cells a side with boxes on it, some of them floating.
+priv fn rough(mut rng: bfcore.Rng) -> Terrain {
+    let t = Terrain.flat(24, 24, 2.0, bfcore.Vec2 { x: -23.0, y: -23.0 }, 0.0)
+    for i in 0..t.heights.len() {
+        // Every third sample level, so that equal neighbours come up too.
+        t.heights[i] = if i % 3 == 0 { 0.0 } else { rng.range_f32(-4.0, 4.0) }
+    }
+    for _ in 0..6 {
+        let x = rng.range_f32(-22.0, 18.0)
+        let z = rng.range_f32(-22.0, 18.0)
+        let y = rng.range_f32(-2.0, 4.0)
+        t.add_obstacle(bfcore.Aabb {
+            min: bfcore.Vec3 { x, y, z }
+            max: bfcore.Vec3 { x: x + rng.range_f32(0.5, 6.0), y: y + rng.range_f32(0.5, 4.0), z: z + rng.range_f32(0.5, 6.0) }
+        })
+    }
+    t
+}
+
+/// A point on, above or just off the field.
+priv fn anywhere(t: Terrain, mut rng: bfcore.Rng) -> bfcore.Vec3 {
+    let x = rng.range_f32(-28.0, 28.0)
+    let z = rng.range_f32(-28.0, 28.0)
+    bfcore.Vec3 { x, y: t.height_at(x, z) + rng.range_f32(-0.5, 5.0), z }
+}
+
+test "sightlines answer what walking to the first hit answers" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = rough(mut rng)
+    let seen: [u64; 3] = [0, 0, 0]
+    for _ in 0..4000 {
+        let eye = anywhere(t, mut rng)
+        let spot = anywhere(t, mut rng)
+        let target = t.on_ground(bfcore.Vec2 { x: spot.x, y: spot.z })
+        let hull = raised(target, 1.0)
+        let top = raised(target, 2.2)
+        assert t.sight_clear(eye, spot) == t.first_hit(eye, spot).is_none()
+        let plain = if t.first_hit(eye, top).is_some() {
+            Exposure.Hidden
+        } else if t.first_hit(eye, hull).is_none() {
+            Exposure.Exposed
+        } else {
+            Exposure.HullDown
+        }
+        assert t.exposure(eye, target, 1.0, 2.2) == plain
+        let which: u64 = match plain {
+            .Hidden => 0,
+            .HullDown => 1,
+            .Exposed => 2,
+        }
+        seen[which] += 1
+    }
+    assert seen[0] > 0 && seen[1] > 0 && seen[2] > 0
+}
+
+test "the ground is blended exactly as std.f32.lerp would" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let t = Terrain.flat(2, 2, 1.0, bfcore.Vec2 { x: 0.0, y: 0.0 }, 0.0)
+    let odd: [f32; 8] = [0.0, -0.0, 1.0, -1.0, 7.25, 1.0e38, -3.0e38, std.f32.INFINITY]
+    for i in 0..20000u64 {
+        for k in 0..4u64 {
+            t.heights[k] = if rng.next_u64() % 4 == 0 {
+                odd[rng.next_u64() % 8]
+            } else {
+                rng.range_f32(-50.0, 50.0)
+            }
+        }
+        let x = if i % 7 == 0 { (rng.next_u64() % 2).to_f32() } else { rng.next_f32() }
+        let z = if i % 11 == 0 { (rng.next_u64() % 2).to_f32() } else { rng.next_f32() }
+        let near = std.f32.lerp(t.heights[0], t.heights[1], x)
+        let far = std.f32.lerp(t.heights[2], t.heights[3], x)
+        assert t.height_at(x, z).to_bits() == std.f32.lerp(near, far, z).to_bits()
+    }
+}
