@@ -27,6 +27,24 @@ struct FrameUniforms {
   pointLights: array<vec4<f32>, 16>,
   // rgb: linear color, w: intensity
   pointColors: array<vec4<f32>, 16>,
+  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 220..283; SHADER_ABI_VERSION = 2)
+  fogColor: vec4<f32>,
+  sunRadiance: vec4<f32>,
+  sunWarmth: vec4<f32>,
+  skyZenith: vec4<f32>,
+  skyHorizon: vec4<f32>,
+  groundBounce: vec4<f32>,
+  terrainLoam: vec4<f32>,
+  terrainGrass: vec4<f32>,
+  terrainRockDark: vec4<f32>,
+  terrainRockLight: vec4<f32>,
+  terrainRidgeBase: vec4<f32>,
+  terrainCrest: vec4<f32>,
+  // rgb: dark boulder rock tone, w: upward-facing lichen blend strength
+  boulderDark: vec4<f32>,
+  boulderLight: vec4<f32>,
+  foliagePrimary: vec4<f32>,
+  foliageSecondary: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -94,12 +112,6 @@ fn load_unit(index: u32) -> UnitState {
 }
 
 const PI: f32 = 3.14159265;
-const FOG_COLOR: vec3<f32> = vec3<f32>(0.022, 0.042, 0.068);
-const SUN_RADIANCE: vec3<f32> = vec3<f32>(2.45, 2.22, 1.88);
-const SUN_WARMTH: vec3<f32> = vec3<f32>(0.55, 0.36, 0.22);
-const SKY_ZENITH: vec3<f32> = vec3<f32>(0.024, 0.052, 0.105);
-const SKY_HORIZON: vec3<f32> = vec3<f32>(0.095, 0.155, 0.215);
-const GROUND_BOUNCE: vec3<f32> = vec3<f32>(0.035, 0.042, 0.052);
 
 // ============================================================================
 // Shared PBR, PCF Soft Shadows, Dynamic Point Lights & Fog-of-War Helpers
@@ -234,20 +246,20 @@ fn eval_sky_ibl(dir: vec3<f32>, roughness: f32, sunVis: f32) -> vec3<f32> {
   let blur = mix(0.05, 0.75, roughness);
 
   let zenithT = smoothstep(0.0, mix(0.7, 2.2, roughness), dir.y);
-  var sky = mix(SKY_HORIZON * 1.3, SKY_ZENITH * 2.2, zenithT);
+  var sky = mix(frame.skyHorizon.rgb * 1.3, frame.skyZenith.rgb * 2.2, zenithT);
 
   // Warm haze hugs the horizon and is strongest below the sun
   let flatLen = max(length(dir.xz) * length(sun.xz), 1e-4);
   let towardSun = 0.5 + 0.5 * dot(dir.xz, sun.xz) / flatLen;
   let haze = exp(-abs(dir.y) * mix(7.0, 1.6, roughness)) * mix(1.0, 0.45, roughness);
-  sky += SUN_WARMTH * haze * (0.12 + 0.38 * towardSun * towardSun);
+  sky += frame.sunWarmth.rgb * haze * (0.12 + 0.38 * towardSun * towardSun);
 
   // The same sun energy spread over a wider lobe is dimmer
   let sunDot = max(dot(dir, sun), 0.0);
-  sky += SUN_WARMTH * (pow(sunDot, mix(24.0, 2.0, roughness)) * mix(0.9, 0.12, roughness) * sunVis);
-  sky += SUN_RADIANCE * (pow(sunDot, mix(420.0, 12.0, roughness)) * mix(1.6, 0.0, sqrt(roughness)) * sunVis);
+  sky += frame.sunWarmth.rgb * (pow(sunDot, mix(24.0, 2.0, roughness)) * mix(0.9, 0.12, roughness) * sunVis);
+  sky += frame.sunRadiance.rgb * (pow(sunDot, mix(420.0, 12.0, roughness)) * mix(1.6, 0.0, sqrt(roughness)) * sunVis);
 
-  return mix(GROUND_BOUNCE, sky, smoothstep(-blur, blur, dir.y));
+  return mix(frame.groundBounce.rgb, sky, smoothstep(-blur, blur, dir.y));
 }
 
 fn eval_point_lights(
@@ -319,7 +331,7 @@ fn eval_pbr_lighting(
 
   let spec = (D * G * F) / max(4.0 * ndv * ndl, 1e-4);
   let kd = (vec3<f32>(1.0) - F) * (1.0 - metallic);
-  let direct = (kd * albedo / PI + spec) * SUN_RADIANCE * ndl * shadowVis;
+  let direct = (kd * albedo / PI + spec) * frame.sunRadiance.rgb * ndl * shadowVis;
 
   // Sky light: diffuse from around the normal, specular from around the mirror direction
   let envF = fresnel_schlick_roughness(ndv, f0, r);
@@ -469,8 +481,8 @@ fn skin_vertex_local(
 // ============================================================================
 
 // Obstacle instances give the centre of their box; the mesh stands on y = 0.
-fn obstacle_world_pos(localPos: vec3<f32>, center: vec3<f32>, size: vec3<f32>) -> vec3<f32> {
-  return center + (localPos - vec3<f32>(0.0, 0.5, 0.0)) * size;
+fn obstacle_world_pos(localPos: vec3<f32>, center: vec3<f32>, size: vec3<f32>, yaw: f32) -> vec3<f32> {
+  return center + rotate_yaw((localPos - vec3<f32>(0.0, 0.5, 0.0)) * size, yaw);
 }
 
 fn rotate_yaw(v: vec3<f32>, yaw: f32) -> vec3<f32> {
@@ -489,8 +501,9 @@ fn shadow_obstacle_vs(
   @location(0) localPos: vec3<f32>,
   @location(4) instCenter: vec3<f32>,
   @location(5) instSize: vec3<f32>,
+  @location(6) instYaw: f32,
 ) -> @builtin(position) vec4<f32> {
-  return frame.lightViewProj * vec4<f32>(obstacle_world_pos(localPos, instCenter, instSize), 1.0);
+  return frame.lightViewProj * vec4<f32>(obstacle_world_pos(localPos, instCenter, instSize, instYaw), 1.0);
 }
 
 @vertex
@@ -500,6 +513,16 @@ fn shadow_prop_vs(
   @location(5) instScaleTint: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
   let worldPos = instPosYaw.xyz + rotate_yaw(localPos * instScaleTint.xyz, instPosYaw.w);
+  return frame.lightViewProj * vec4<f32>(worldPos, 1.0);
+}
+
+@vertex
+fn shadow_static_prop_vs(
+  @location(0) localPos: vec3<f32>,
+  @location(4) instPosYaw: vec4<f32>,
+  @location(5) instScaleHp: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+  let worldPos = instPosYaw.xyz + rotate_yaw(localPos * instScaleHp.xyz, instPosYaw.w);
   return frame.lightViewProj * vec4<f32>(worldPos, 1.0);
 }
 
@@ -583,13 +606,13 @@ fn skybox_fs(input: SkyOut) -> @location(0) vec4<f32> {
   let sun = normalize(frame.sunDir.xyz);
 
   let up = clamp(dir.y, -0.25, 1.0);
-  var sky = mix(FOG_COLOR, SKY_HORIZON, smoothstep(-0.18, 0.06, up));
-  sky = mix(sky, SKY_ZENITH, smoothstep(0.04, 0.62, up));
+  var sky = mix(frame.fogColor.rgb, frame.skyHorizon.rgb, smoothstep(-0.18, 0.06, up));
+  sky = mix(sky, frame.skyZenith.rgb, smoothstep(0.04, 0.62, up));
 
   // Warm atmospheric sun glow & crisp HDR sun disc
   let sunDot = max(dot(dir, sun), 0.0);
-  sky += SUN_WARMTH * pow(sunDot, 10.0) * 0.45;
-  sky += vec3<f32>(2.8, 2.2, 1.5) * pow(sunDot, 320.0);
+  sky += frame.sunWarmth.rgb * pow(sunDot, 10.0) * 0.45;
+  sky += frame.sunRadiance.rgb * 1.15 * pow(sunDot, 320.0);
 
   return vec4<f32>(sky, 1.0);
 }
@@ -630,22 +653,22 @@ fn line_factor(coord: f32, widthPx: f32) -> f32 {
   return 1.0 - smoothstep(0.0, widthPx, dist);
 }
 
-// Rich 4-layer splat: (1) valley grass/loam, (2) slope rock strata, (3) alpine ridge stone, (4) charred crater rim
+// Rich 4-layer splat driven by biome theme uniforms: (1) valley ground, (2) slope strata, (3) ridge stone, (4) crater scorch
 fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, detail: f32) -> vec4<f32> {
-  // Layer 1: Valley grass & dark fertile loam
-  let cLoam  = vec3<f32>(0.055, 0.072, 0.062);
-  let cGrass = vec3<f32>(0.095, 0.145, 0.088);
+  // Layer 1: Valley ground & fertile loam / desert floor / snow plains
+  let cLoam = frame.terrainLoam.rgb;
+  let cGrass = frame.terrainGrass.rgb;
   let valleyCol = mix(cLoam, cGrass, smoothstep(0.25, 0.78, detail));
 
   // Layer 2: Slope rock strata with geological elevation banding
   let strataBand = 0.5 + 0.5 * sin(worldPos.y * 3.4 + detail * 2.8);
-  let cRockDark = vec3<f32>(0.065, 0.074, 0.088);
-  let cRockLight = vec3<f32>(0.145, 0.152, 0.165);
+  let cRockDark = frame.terrainRockDark.rgb;
+  let cRockLight = frame.terrainRockLight.rgb;
   let strataCol = mix(cRockDark, cRockLight, strataBand * 0.65 + detail * 0.35);
 
-  // Layer 3: Alpine ridge stone & sunlit ochre-slate crests
-  let cRidgeBase = vec3<f32>(0.245, 0.232, 0.185);
-  let cAlpineCrest = vec3<f32>(0.420, 0.395, 0.335);
+  // Layer 3: Elevated ridge stone & sunlit crests
+  let cRidgeBase = frame.terrainRidgeBase.rgb;
+  let cAlpineCrest = frame.terrainCrest.rgb;
   let ridgeCol = mix(cRidgeBase, cAlpineCrest, smoothstep(0.68, 1.0, hNorm) * (0.6 + 0.4 * detail));
 
   // Layer 4: Excavated charred crater rim & scorched regolith
@@ -788,7 +811,7 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   color = apply_fog_of_war(color, input.worldPos);
 
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  color = mix(color, FOG_COLOR, fogT * 0.92);
+  color = mix(color, frame.fogColor.rgb, fogT * 0.92);
 
   return vec4<f32>(color, 1.0);
 }
@@ -921,6 +944,40 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   return out;
 }
 
+struct StaticPropVsIn {
+  @location(0) localPos: vec3<f32>,
+  @location(1) localNormal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) partId: f32,
+  // Per-instance 64-byte static prop / 3D structure transform & palette:
+  @location(4) instPosYaw: vec4<f32>,
+  @location(5) instScaleHp: vec4<f32>,
+  @location(6) instPrimaryFlags: vec4<f32>,
+  @location(7) instAccentEmissive: vec4<f32>,
+}
+
+@vertex
+fn static_prop_vs(input: StaticPropVsIn) -> UnitVsOut {
+  let scale = input.instScaleHp.xyz;
+  let yaw = input.instPosYaw.w;
+  let worldPos = input.instPosYaw.xyz + rotate_yaw(input.localPos * scale, yaw);
+  let invScale = vec3<f32>(1.0 / max(scale.x, 0.01), 1.0 / max(scale.y, 0.01), 1.0 / max(scale.z, 0.01));
+  let worldNormal = rotate_yaw(normalize(input.localNormal * invScale), yaw);
+
+  var out: UnitVsOut;
+  out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
+  out.worldPos = worldPos;
+  out.worldNormal = worldNormal;
+  out.primaryColor = input.instPrimaryFlags.rgb;
+  out.accentColor = input.instAccentEmissive.rgb;
+  out.uv = input.uv;
+  out.partId = input.partId;
+  out.localHeight = clamp(input.localPos.y, 0.0, 1.0);
+  out.hpAndFlags = vec2<f32>(input.instScaleHp.w, input.instPrimaryFlags.w);
+  out.vetAndSupp = vec2<f32>(input.instAccentEmissive.w, 0.0);
+  return out;
+}
+
 @fragment
 fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let baseN = normalize(input.worldNormal);
@@ -1043,7 +1100,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   color = apply_fog_of_war(color, input.worldPos);
 
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  color = mix(color, FOG_COLOR, fogT * 0.58);
+  color = mix(color, frame.fogColor.rgb, fogT * 0.58);
 
   return vec4<f32>(color, 1.0);
 }
@@ -1058,6 +1115,7 @@ struct ObstacleVsIn {
   @location(3) partId: f32,
   @location(4) instCenter: vec3<f32>,
   @location(5) instSize: vec3<f32>,
+  @location(6) instYaw: f32,
 }
 
 struct ObstacleVsOut {
@@ -1074,11 +1132,11 @@ struct ObstacleVsOut {
 
 @vertex
 fn obstacle_vs(input: ObstacleVsIn) -> ObstacleVsOut {
-  let worldPos = obstacle_world_pos(input.localPos, input.instCenter, input.instSize);
+  let worldPos = obstacle_world_pos(input.localPos, input.instCenter, input.instSize, input.instYaw);
   var out: ObstacleVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
   out.worldPos = worldPos;
-  out.worldNormal = normalize(input.localNormal / max(input.instSize, vec3<f32>(0.01)));
+  out.worldNormal = rotate_yaw(normalize(input.localNormal / max(input.instSize, vec3<f32>(0.01))), input.instYaw);
   out.localPos = input.localPos;
   out.metricPos = worldPos - input.instCenter;
   out.partId = input.partId;
@@ -1177,7 +1235,7 @@ fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
   color = apply_fog_of_war(color, input.worldPos);
 
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  color = mix(color, FOG_COLOR, fogT * 0.85);
+  color = mix(color, frame.fogColor.rgb, fogT * 0.85);
   return vec4<f32>(color, 1.0);
 }
 
@@ -1223,7 +1281,7 @@ fn shade_prop(input: PropVsOut, albedo: vec3<f32>, roughness: f32, ao: f32) -> v
   color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
   color = apply_fog_of_war(color, input.worldPos);
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  return vec4<f32>(mix(color, FOG_COLOR, fogT * 0.92), 1.0);
+  return vec4<f32>(mix(color, frame.fogColor.rgb, fogT * 0.92), 1.0);
 }
 
 @vertex
@@ -1235,11 +1293,11 @@ fn boulder_vs(input: PropVsIn) -> PropVsOut {
 fn boulder_fs(input: PropVsOut) -> @location(0) vec4<f32> {
   let grit = terrain_detail_fbm(input.worldPos.xz * 1.7 + vec2<f32>(input.worldPos.y * 1.3));
   let strata = 0.5 + 0.5 * sin(input.worldPos.y * 9.0 + grit * 5.0);
-  var albedo = mix(vec3<f32>(0.118, 0.124, 0.134), vec3<f32>(0.215, 0.200, 0.168), input.tint);
+  var albedo = mix(frame.boulderDark.rgb, frame.boulderLight.rgb, input.tint);
   albedo *= 0.68 + grit * 0.5 + strata * 0.14;
-  // Lichen settles on faces that look up
+  // Lichen settles on upward-facing boulders in biomes where boulderDark.w > 0
   let lichen = smoothstep(0.55, 0.9, input.worldNormal.y) * smoothstep(0.45, 0.7, grit);
-  albedo = mix(albedo, vec3<f32>(0.105, 0.130, 0.072), lichen * 0.55);
+  albedo = mix(albedo, vec3<f32>(0.105, 0.130, 0.072), lichen * frame.boulderDark.w);
   return shade_prop(input, albedo, 0.88, mix(0.45, 1.0, smoothstep(0.1, 0.55, input.localHeight)));
 }
 
@@ -1254,8 +1312,8 @@ fn foliage_vs(input: PropVsIn) -> PropVsOut {
 
 @fragment
 fn foliage_fs(input: PropVsOut) -> @location(0) vec4<f32> {
-  let green = vec3<f32>(0.085, 0.150, 0.052);
-  let straw = vec3<f32>(0.215, 0.190, 0.085);
+  let green = frame.foliagePrimary.rgb;
+  let straw = frame.foliageSecondary.rgb;
   var albedo = mix(green, straw, input.tint * 0.8);
   albedo *= 0.55 + 0.75 * input.localHeight;
   return shade_prop(input, albedo, 0.82, mix(0.4, 1.0, input.localHeight));
@@ -1425,8 +1483,8 @@ const PARTICLE_RIBBON_SEC: f32 = 0.045;
 fn gpu_particle_vs(input: GpuParticleVsIn) -> VfxVsOut {
   let age = input.posAge.w;
   let life = input.velLife.w;
-  if (life <= 0.0 || age >= life) {
-    // Dead slot: park the whole quad outside the clip volume.
+  // Dead slot or alpha-blended smoke (`kind == 8`, drawn by `gpu_smoke_vs`): park outside clip volume.
+  if (life <= 0.0 || age >= life || input.kind > 7.5) {
     var dead: VfxVsOut;
     dead.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     return dead;
@@ -1439,6 +1497,59 @@ fn gpu_particle_vs(input: GpuParticleVsIn) -> VfxVsOut {
   let pos = input.posAge.xyz;
   let tail = select(pos, pos - input.velLife.xyz * PARTICLE_RIBBON_SEC, input.kind < 0.5);
   return vfx_quad(input.corner, pos, tail, input.color.rgb, alpha, radius, input.kind);
+}
+
+@vertex
+fn gpu_smoke_vs(input: GpuParticleVsIn) -> VfxVsOut {
+  let age = input.posAge.w;
+  let life = input.velLife.w;
+  if (life <= 0.0 || age >= life || input.kind < 7.5) {
+    var dead: VfxVsOut;
+    dead.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    return dead;
+  }
+
+  let t = clamp(age / life, 0.0, 1.0);
+  let fadeIn = smoothstep(0.0, 0.14, t);
+  let fadeOut = pow(1.0 - t, 1.35);
+  let alpha = fadeIn * fadeOut * 0.72;
+  let radius = mix(input.sizes.x, input.sizes.y, sqrt(t));
+  var out = vfx_quad(input.corner, input.posAge.xyz, input.posAge.xyz, input.color.rgb, alpha, radius, 2.0);
+  out.kind = t;
+  out.softFade = clamp(radius * 0.75, 0.25, 3.2);
+  return out;
+}
+
+@fragment
+fn smoke_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
+  let sceneDepth = textureLoad(sceneDepthTex, vec2<i32>(input.clipPos.xy), 0);
+  let depthDiff = linear_depth(sceneDepth) - linear_depth(input.clipPos.z);
+  if (depthDiff <= 0.0) {
+    discard;
+  }
+
+  let r = length(input.uv);
+  if (r >= 1.0) {
+    discard;
+  }
+  let ageT = clamp(input.kind, 0.0, 1.0);
+  let n1 = value_noise(input.uv * 2.6 + vec2<f32>(ageT * 1.4, -ageT * 1.1));
+  let n2 = value_noise(input.uv * 5.4 - vec2<f32>(ageT * 2.1, ageT * 1.7));
+  let puff = n1 * 0.65 + n2 * 0.35;
+  let radial = 1.0 - smoothstep(0.18, 0.96, r + (0.5 - puff) * 0.42);
+  let soft = clamp(depthDiff / max(input.softFade, 0.05), 0.0, 1.0);
+  let a = input.colorAlpha.a * radial * soft;
+  if (a < 0.01) {
+    discard;
+  }
+
+  // Lit dark battle smoke / dust (directional sun + sky hemisphere, never an additive white orb)
+  let topLight = clamp(0.55 + input.uv.y * 0.35 + (puff - 0.5) * 0.35, 0.18, 1.0);
+  let albedo = pow(max(input.colorAlpha.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  let ambient = mix(frame.groundBounce.rgb, frame.skyHorizon.rgb, topLight) * 1.6;
+  let sunFill = frame.sunRadiance.rgb * (0.28 * topLight);
+  let lit = albedo * (ambient + sunFill);
+  return vec4<f32>(lit, a);
 }
 
 @fragment

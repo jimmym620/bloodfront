@@ -21,13 +21,15 @@ export const VFX_SHIELD_RIPPLE = 4;
 export const VFX_DROP_TRAIL = 5;
 export const VFX_SKY_BEAM = 6;
 export const VFX_KIND_DECAL = 7;
+/** Alpha-blended dark battle smoke & dust (drawn by `gpu_smoke_vs` + `smoke_fs`, never additive). */
+export const VFX_SMOKE = 8;
 
 // GPU particle layout (16 x 4 bytes), identical to `GpuParticle` in particles_compute.wgsl:
 // [0..2]: x, y, z          [3]:  age
 // [4..6]: vx, vy, vz       [7]:  life
 // [8]:    startSize        [9]:  endSize
 // [10]:   gravity          [11]: drag
-// [12]:   rgba8unorm color [13]: kind (0 = tracer ribbon, 1 = spark/ember, 2 = smoke/explosion)
+// [12]:   rgba8unorm color [13]: kind (0 = tracer, 1 = spark, 2 = fire/glow, 8 = alpha-blended smoke)
 // [14]:   floorY           [15]: restitution (0 = no ground collision)
 export const GPU_PARTICLE_FLOATS = 16;
 
@@ -244,7 +246,18 @@ export class VisualParticleSystem {
     this.pushParticle(x, y, z, vx, vy, vz, r, g, b, width, width * 0.4, life, 6.5, 0.0, 0.5);
   }
 
-  /** Spawns sparks, rising embers, billowing smoke, tracer shrapnel, and an optional ground scorch decal. */
+  /** Spawns an alpha-blended dark battle smoke or dust puff (rendered in the non-additive smoke pass). */
+  public spawnSmokePuff(
+    x: number, y: number, z: number,
+    vx = 0, vy = 2.2, vz = 0,
+    r = 0.20, g = 0.19, b = 0.18,
+    startSize = 1.0, endSize = 3.8,
+    life = 1.6, gravity = -0.65, drag = 0.9,
+  ): void {
+    this.pushParticle(x, y, z, vx, vy, vz, r, g, b, startSize, endSize, life, gravity, VFX_SMOKE, drag);
+  }
+
+  /** Spawns sparks, rising embers, billowing dark smoke, tracer shrapnel, and an optional ground scorch decal. */
   public spawnExplosionBurst(
     x: number,
     y: number,
@@ -315,12 +328,23 @@ export class VisualParticleSystem {
       );
     }
 
-    // Billowing smoke & fire puffs
+    // Inner fireball flash (additive) + billowing dark battle smoke (alpha-blended VFX_SMOKE)
+    this.pushParticle(
+      x, y + 0.55, z,
+      0, 1.4 * scale, 0,
+      1.0, 0.52, 0.16,
+      0.95 * scale,
+      2.1 * scale,
+      0.34 + this.nextRand() * 0.18,
+      -0.4,
+      VFX_EXPLOSION,
+      1.2,
+    );
     const smokeCount = Math.min(8, Math.round(5 * scale));
     for (let i = 0; i < smokeCount; i++) {
       const ang = this.nextRand() * 6.283185;
       const drift = (0.7 + this.nextRand() * 2.2) * scale;
-      const warm = this.nextRand() * 0.16;
+      const tone = 0.16 + this.nextRand() * 0.10;
       this.pushParticle(
         x + Math.cos(ang) * 0.6 * scale,
         y + 0.65,
@@ -328,14 +352,14 @@ export class VisualParticleSystem {
         Math.cos(ang) * drift,
         (2.0 + this.nextRand() * 2.8) * scale,
         Math.sin(ang) * drift,
-        0.38 + warm,
-        0.32 + warm * 0.6,
-        0.28,
-        1.05 * scale,
-        3.8 * scale,
-        1.0 + this.nextRand() * 0.9,
+        tone + 0.03,
+        tone + 0.01,
+        tone,
+        1.1 * scale,
+        4.0 * scale,
+        1.2 + this.nextRand() * 1.1,
         -0.75,
-        2.0,
+        VFX_SMOKE,
         0.9,
       );
     }
