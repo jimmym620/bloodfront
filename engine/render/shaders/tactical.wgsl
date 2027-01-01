@@ -1024,7 +1024,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let vetBoost = smoothstep(0.5, 3.0, vetLevel);
   let vetAccent = mix(accLin, vec3<f32>(1.15, 0.88, 0.32), vetBoost * 0.55);
 
-  // Preserve authored glTF/Bloodlathe PBR colors (skin, cloth, metal) with a subtle faction
+  // Preserve authored glTF 2.0 PBR colors (skin, cloth, metal) with a subtle faction
   // tint instead of crushing opposing hues to black, while keeping procedural white meshes 100% faction-colored.
   let authoredWeight = smoothstep(0.015, 0.06, length(texSample - vec3<f32>(1.0)));
   let authoredAlbedo = mix(texSample, texSample * (vec3<f32>(0.82) + primLin * 0.36), 0.35);
