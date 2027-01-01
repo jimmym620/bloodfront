@@ -671,6 +671,51 @@ kbd {
   color: var(--accent-danger) !important;
 }
 
+.prof-ok {
+  color: #5ee3a8 !important;
+}
+
+.prof-warn {
+  color: var(--accent-paused) !important;
+}
+
+.prof-spikes {
+  grid-column: span 2;
+  margin-top: 3px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(118, 154, 184, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.prof-spikes-hdr {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-muted);
+  letter-spacing: 0.06em;
+}
+
+.prof-spike-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  color: #f5b971;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.prof-spike-item span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prof-spike-none {
+  color: rgba(154, 176, 196, 0.65);
+}
+
 /* Unit stance row inside selection card */
 .sel-stance-row {
   display: flex;

@@ -32,6 +32,13 @@ priv fn read_frame(mut r: std.bytes.Reader) -> (u64, u64, u32) fails { BadReques
     for _ in 0..3 { let _ = skip_list(mut r, 4)? }
     if get_u32(mut r)? != 0 || get_u8(mut r)? != 0 || get_u8(mut r)? != 0 { fail BadRequest { reason: "unasked terrain" } }
     for _ in 0..3 { let _ = skip_list(mut r, 1)? }
+    // 8 u32 tick-profile counters (flow_rebuilds..unit_capacity)
+    let prof_live: u32 = 0
+    for k in 0u64..bfweb.TICK_PROFILE_U32S {
+        let w = get_u32(mut r)?
+        if k == 6 { prof_live = w }
+    }
+    if tick > 0 && prof_live != units { fail BadRequest { reason: "tick profile live count" } }
     if !r.is_empty() { fail BadRequest { reason: "bytes after the frame" } }
     (tick, hash, units)
 }

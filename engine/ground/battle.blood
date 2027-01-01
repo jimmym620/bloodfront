@@ -19,6 +19,8 @@ pub struct Config {
     pub max_shot_ticks: u32
     /// Flow fields kept for reuse; the oldest is replaced first.
     pub flow_cache: u64
+    /// Maximum stale flow fields refreshed per tick after a `nav_version` bump (`0` = unlimited).
+    pub flow_refresh_budget: u64 = 2
     /// When true, enforces per-alliance Fog of War & spotter vision for indirect fire.
     pub fog_of_war: bool
 }
@@ -32,7 +34,31 @@ pub fn Config.default() -> Config {
         direct_range: 12.0
         max_shot_ticks: 1800
         flow_cache: 256
+        flow_refresh_budget: 2
         fog_of_war: false
+    }
+}
+
+/// Number of `u32` counters written by host tick-profile exports.
+pub const TICK_PROFILE_U32S: u64 = 8
+
+/// Per-tick simulation work counters for host profilers (observational; never hashed).
+@derive(Copy)
+pub struct TickProfile {
+    pub flow_rebuilds: u32
+    pub flow_stale: u32
+    pub craters: u32
+    pub nav_bumps: u32
+    pub shots_in_flight: u32
+    pub kills: u32
+    pub live_units: u32
+    pub unit_capacity: u32
+}
+
+pub fn TickProfile.zero() -> TickProfile {
+    TickProfile {
+        flow_rebuilds: 0, flow_stale: 0, craters: 0, nav_bumps: 0
+        shots_in_flight: 0, kills: 0, live_units: 0, unit_capacity: 0
     }
 }
 
@@ -270,6 +296,8 @@ pub struct Battle {
     pub config: Config
     pub shots: Vec<Shot>
     pub stats: Stats
+    /// Observational per-tick work counters for host profilers (never affects determinism).
+    pub last_profile: TickProfile
     /// When true, `step` appends observational `Event` records to `events` for VFX/audio hosts.
     pub record_events: bool
     pub events: Vec<Event>
@@ -281,6 +309,12 @@ pub struct Battle {
     priv flow_at: Vec<u64>
     /// Goal cells of the flow fields `plan_moves` found missing.
     priv flows_wanted: Vec<u64>
+    /// Indices into `flows` chosen for amortized refresh this tick.
+    priv stale_flows: Vec<u64>
+    priv step_start_craters: u64
+    priv step_start_kills: u64
+    priv step_start_nav: u64
+    priv step_flow_rebuilds: u32
     priv releases: Vec<bforbital.Release>
     priv query_scratch: Vec<u64>
     priv lanes: Vec<Lane>
@@ -322,6 +356,7 @@ pub fn Battle.new(
             shots: 0, hits: 0, hits_front: 0, hits_side: 0, hits_rear: 0, hits_top: 0, kills: 0, craters: 0
             strikes: 0, pods: 0, pod_units: 0, orbit_shots: 0, orbit_hits: 0, commands: 0, rejected: 0
         }
+        last_profile: TickProfile.zero()
         record_events: false
         events: []
         engaged_until: []
@@ -329,6 +364,11 @@ pub fn Battle.new(
         flow_next: 0
         flow_at: []
         flows_wanted: []
+        stale_flows: []
+        step_start_craters: 0
+        step_start_kills: 0
+        step_start_nav: 0
+        step_flow_rebuilds: 0
         releases: []
         query_scratch: []
         lanes: []
@@ -888,11 +928,63 @@ priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2) -> bfcore.Vec2 {
     goal
 }
 
-/// Index into `flows` of the up-to-date field leading to `cell`, if there is one.
+/// Index into `flows` of the usable field leading to `cell`, if there is one.
+/// With `flow_refresh_budget > 0`, slightly stale fields remain usable while `refresh_stale_flows`
+/// updates a bounded number each tick; `FlowField.next_cell` checks current step walkability live.
 priv fn Battle.find_flow(b: Battle, cell: u64) -> Option<u64> {
     if cell >= b.flow_at.len() { return .None }
     let k = b.flow_at[cell]
-    if k < b.flows.len() && b.flows[k].goal == cell && b.flows[k].nav_version == b.terrain.nav_version { .Some(k) } else { .None }
+    if k >= b.flows.len() || b.flows[k].goal != cell { return .None }
+    if b.config.flow_refresh_budget == 0 && b.flows[k].nav_version != b.terrain.nav_version { return .None }
+    .Some(k)
+}
+
+/// Picks up to `flow_refresh_budget` stale cached flow fields in deterministic slot order.
+priv fn Battle.collect_stale_flows(mut b: Battle) {
+    b.stale_flows.clear()
+    let budget = b.config.flow_refresh_budget
+    if budget == 0 { return }
+    for k in 0..b.flows.len() {
+        if b.flows[k].nav_version != b.terrain.nav_version {
+            b.stale_flows.push(k)
+            if b.stale_flows.len() >= budget { return }
+        }
+    }
+}
+
+/// Refreshes up to `flow_refresh_budget` stale cached flow fields serially.
+priv fn Battle.refresh_stale_flows(mut b: Battle) {
+    b.collect_stale_flows()
+    for q in 0..b.stale_flows.len() {
+        let k = b.stale_flows[q]
+        let cell = b.flows[k].goal
+        b.flows[k] = FlowField.build(b.terrain, b.terrain.cell_center(cell))
+        b.step_flow_rebuilds += 1
+    }
+}
+
+/// Parallel twin of `refresh_stale_flows`: refreshes the exact same indices in slot order.
+priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tasks } {
+    b.collect_stale_flows()
+    if b.stale_flows.len() == 0 { return }
+    if b.stale_flows.len() == 1 {
+        let k = b.stale_flows[0]
+        let cell = b.flows[k].goal
+        b.flows[k] = FlowField.build(b.terrain, b.terrain.cell_center(cell))
+        b.step_flow_rebuilds += 1
+        return
+    }
+    let goals: Vec<u64> = []
+    for q in 0..b.stale_flows.len() {
+        goals.push(b.flows[b.stale_flows[q]].goal)
+    }
+    let built = std.tasks.par_map(goals) { cell => FlowField.build(b.terrain, b.terrain.cell_center(cell)) }
+    let q: u64 = 0
+    for field in move built {
+        b.flows[b.stale_flows[q]] = move field
+        b.step_flow_rebuilds += 1
+        q += 1
+    }
 }
 
 /// Keeps `field` for reuse, in place of a stale one for the same goal, or of the oldest when
@@ -952,6 +1044,9 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
         }
         if b.flows[field].direction(b.terrain, pos) is .Some(d) {
             d
+        } else if !at_bucket && b.flows[field].nav_version != b.terrain.nav_version {
+            // A newly blocked/steep edge severed this unit's stale route: rebuild this field now.
+            return Stride { pos, yaw, state: .NoField { cell } }
         } else if !at_bucket {
             // Unreachable goal (e.g. walled-off island): stop instead of freezing forever.
             return Stride { pos, yaw, state: .Blocked }
@@ -982,6 +1077,7 @@ priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfc
     // A stride follows one field at most, so this builds no more than that one.
     while stride.state is .NoField { cell } {
         b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
+        b.step_flow_rebuilds += 1
         stride = b.stride(i, def, goal, arrive)
     }
     b.world.pos_x[i] = stride.pos.x
@@ -1072,6 +1168,7 @@ priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks
     }
     if b.flows_wanted.len() == 0 { return }
     let built = std.tasks.par_map(b.flows_wanted) { cell => FlowField.build(b.terrain, b.terrain.cell_center(cell)) }
+    b.step_flow_rebuilds += b.flows_wanted.len().to_u32()
     for field in move built { b.keep_flow(move field) }
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.plan_lane(k, mut lane[0], true) }
 }
@@ -1489,6 +1586,7 @@ pub fn Battle.step(mut b: Battle) {
         b.acquire_lane(k, mut lanes[k])
     }
     b.fire_units(lanes)
+    b.refresh_stale_flows()
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { b.move_unit(i, .None) }
     }
@@ -1520,6 +1618,7 @@ pub fn Battle.step_parallel(mut b: Battle) needs { std.tasks.Tasks } {
     b.add_lanes(mut lanes)
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.acquire_lane(k, mut lane[0]) }
     b.fire_units(lanes)
+    b.refresh_stale_flows_parallel()
     b.plan_moves(mut lanes)
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { b.move_unit(i, lanes[i / LANE_SLOTS].strides[i % LANE_SLOTS]) }
@@ -1552,6 +1651,10 @@ priv fn Battle.trace_shots(b: Battle, mut flights: Vec<Flight>) needs { std.task
 
 /// Everything before Fog of War. Returns whether fog is due for a refresh this tick.
 priv fn Battle.begin_step(mut b: Battle) -> bool {
+    b.step_start_craters = b.stats.craters
+    b.step_start_kills = b.stats.kills
+    b.step_start_nav = b.terrain.nav_version
+    b.step_flow_rebuilds = 0u32
     b.apply_commands()
     // Advance generic RTS production queues, research, capture points & resource harvesting.
     let supply = b.finishing_supply()
@@ -1622,6 +1725,20 @@ priv fn Battle.end_step(mut b: Battle, lanes: Vec<Lane>) {
         }
     }
     b.world.tick += 1
+    let stale: u32 = 0
+    for f in b.flows {
+        if f.nav_version != b.terrain.nav_version { stale += 1 }
+    }
+    b.last_profile = TickProfile {
+        flow_rebuilds: b.step_flow_rebuilds
+        flow_stale: stale
+        craters: (b.stats.craters - b.step_start_craters).to_u32()
+        nav_bumps: (b.terrain.nav_version - b.step_start_nav).to_u32()
+        shots_in_flight: b.shots.len().to_u32()
+        kills: (b.stats.kills - b.step_start_kills).to_u32()
+        live_units: b.world.live_count().to_u32()
+        unit_capacity: b.world.capacity().to_u32()
+    }
 }
 
 pub fn Battle.run(mut b: Battle, ticks: u64) {

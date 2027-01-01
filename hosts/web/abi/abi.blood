@@ -21,6 +21,9 @@ pub const RENDER_UNIT_STRIDE: u64 = bfrender.UNIT_INSTANCE_FLOATS
 /// Floats per cue written by `drain_audio_cues`.
 pub const AUDIO_CUE_STRIDE: u64 = bfaudio.AUDIO_CUE_FLOATS
 
+/// `u32` counters written by `write_tick_profile`.
+pub const TICK_PROFILE_U32S: u64 = bfground.TICK_PROFILE_U32S
+
 pub struct HostSession {
     pub battle: bfground.Battle
     pub render: bfrender.RenderState
@@ -32,6 +35,8 @@ pub struct HostSession {
     /// The strategic map and its treaties. No factions until `ensure_galaxy`.
     pub galaxy: bfgalaxy.Galaxy
     pub diplomacy: bfgalaxy.DiplomacyMatrix
+    /// Accumulated per-packet work counters across the most recent `play` / `step_fast_parallel`.
+    pub last_profile: bfground.TickProfile
     /// Assets the ground battle brought itself, once `space` has added its ships after them.
     priv ground_assets: Option<u64>
     priv space_bytes: Vec<u8>
@@ -67,6 +72,7 @@ priv fn make_session(
         space
         galaxy
         diplomacy
+        last_profile: bfground.TickProfile.zero()
         ground_assets: .None
         space_bytes: []
         galaxy_bytes: []
@@ -120,10 +126,28 @@ pub fn destroy(handle: u64) -> u32 {
     if std.hot.try_box_drop<HostSession>(handle) { 1 } else { 0 }
 }
 
+priv fn fold_profile(acc: bfground.TickProfile, p: bfground.TickProfile) -> bfground.TickProfile {
+    bfground.TickProfile {
+        flow_rebuilds: acc.flow_rebuilds + p.flow_rebuilds
+        flow_stale: p.flow_stale
+        craters: acc.craters + p.craters
+        nav_bumps: acc.nav_bumps + p.nav_bumps
+        shots_in_flight: p.shots_in_flight
+        kills: acc.kills + p.kills
+        live_units: p.live_units
+        unit_capacity: p.unit_capacity
+    }
+}
+
 /// Runs `steps` ticks and feeds what happened to VFX, audio and selection.
 priv fn HostSession.play(mut s: HostSession, steps: u32) {
     let count = steps.to_u64()
-    s.battle.run(count)
+    let acc = bfground.TickProfile.zero()
+    for _ in 0..count {
+        s.battle.step()
+        acc = fold_profile(acc, s.battle.last_profile)
+    }
+    if count > 0 { s.last_profile = acc }
     s.after_steps(count)
 }
 
@@ -209,7 +233,12 @@ pub fn step(handle: u64, steps: u32) -> u64 {
 
 /// `step_fast` on every thread of `std.tasks.Tasks`: the same battle, sooner. Returns the new tick.
 pub fn HostSession.step_fast_parallel(mut s: HostSession, steps: u64) -> u64 needs { std.tasks.Tasks } {
-    s.battle.step_n_parallel(steps)
+    let acc = bfground.TickProfile.zero()
+    for _ in 0..steps {
+        s.battle.step_parallel()
+        acc = fold_profile(acc, s.battle.last_profile)
+    }
+    if steps > 0 { s.last_profile = acc }
     s.after_steps(steps)
     s.battle.world.tick
 }
@@ -274,6 +303,27 @@ pub fn terrain_version(handle: u64) -> u64 {
 
 pub fn unit_count(handle: u64) -> u32 {
     std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.world.live_count().to_u32() } ?? 0
+}
+
+/// Writes `TICK_PROFILE_U32S` (`8`) work counters for the most recent step packet:
+/// `[flow_rebuilds, flow_stale, craters, nav_bumps, shots_in_flight, kills, live_units, unit_capacity]`.
+pub fn write_tick_profile(handle: u64, mut out: [u32]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        if out.len() < TICK_PROFILE_U32S {
+            0u32
+        } else {
+            let p = s.last_profile
+            out[0] = p.flow_rebuilds
+            out[1] = p.flow_stale
+            out[2] = p.craters
+            out[3] = p.nav_bumps
+            out[4] = p.shots_in_flight
+            out[5] = p.kills
+            out[6] = p.live_units
+            out[7] = p.unit_capacity
+            TICK_PROFILE_U32S.to_u32()
+        }
+    } ?? 0
 }
 
 /// Writes the full heightmap row-major (`z * width + x`).

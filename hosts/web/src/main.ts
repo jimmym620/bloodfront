@@ -23,6 +23,7 @@ import {
   bytesToBase64,
 } from './net';
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
+import { RuntimeProfiler } from './profiler';
 import {
   DynamicScaleController,
   type GraphicsQuality,
@@ -63,6 +64,7 @@ const HASH_REFRESH_INTERVAL_TICKS = 15;
 const LOS_REFRESH_INTERVAL_TICKS = 6;
 const VISION_REFRESH_INTERVAL_TICKS = 3;
 const HUD_REFRESH_INTERVAL_MS = 66;
+const MINIMAP_CRATER_BAKE_INTERVAL_MS = 250;
 const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
 /** The seed every mode boots with (`WasmSim.load`); RESET returns to it after a benchmark. */
 const BOOT_SEED = 0x51a7_c0de_2026n;
@@ -304,6 +306,12 @@ async function boot(): Promise<void> {
   let cachedVisionBytes: Uint8Array | null = null;
   let losDirty = true;
   let fowDirty = true;
+  // Passive crater edits piggyback onto the next real sim tick instead of firing a blocking
+  // `steps: 0` worker round-trip between ticks.
+  let terrainLosDirty = false;
+  let terrainFowDirty = false;
+  let minimapCraterDirty = false;
+  let lastMinimapBakeMs = 0;
   // `hudDirty` redraws the HUD at once and, via `hudStale`, again with a fresh sim snapshot.
   let hudDirty = true;
   let hudStale = true;
@@ -320,6 +328,7 @@ async function boot(): Promise<void> {
   let smoothRenderMs = 0;
   let smoothGpuMs = 0;
   let gpuTimingInFlight = false;
+  const profiler = new RuntimeProfiler();
   // The run in progress, and the unsmoothed timings it samples.
   let benchRunner: BenchmarkRunner | null = null;
   let benchBusy = false;
@@ -586,6 +595,27 @@ async function boot(): Promise<void> {
       });
     },
     onRunBenchmark: () => void openBenchmark(),
+    onCopyTrace: () => {
+      const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
+      const targetSimHz = paused ? 0 : SIM_HZ * speed;
+      const trace = profiler.exportTrace(performance.now(), targetSimHz, {
+        simThread: sim.mode,
+        simThreads: sim.simThreads,
+        gfxQuality: renderer.getGraphicsQuality(),
+        renderScale: { mode: renderScale.getMode(), ...renderer.getRenderResolution() },
+        interpEnabled,
+        fps: lastFps,
+      });
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(trace).then(
+          () => hud.showToast('COPIED TELEMETRY TRACE JSON'),
+          () => hud.showToast('CLIPBOARD BLOCKED — SEE CONSOLE'),
+        );
+      } else {
+        console.log(trace);
+        hud.showToast('TRACE LOGGED TO CONSOLE');
+      }
+    },
     onSetGraphicsQuality: (quality) => {
       applyGraphicsQuality(quality);
       saveGraphicsQuality(quality);
@@ -839,21 +869,51 @@ async function boot(): Promise<void> {
   };
 
   sim.onFrame = (frame) => {
+    const arriveMs = performance.now();
     applyFrameUpdates(frame);
     if (frame.steps > 0) {
       newSimMs = frame.workerSimMs / frame.steps;
       smoothSimMs = smoothSimMs * 0.85 + newSimMs * 0.15;
     }
 
+    const terrainApplyStartMs = performance.now();
+    let chunksUpdated = 0;
     if (frame.chunks || frame.heights) {
-      renderer.syncDirtyTerrainChunks(sim.terrainSource());
+      chunksUpdated = renderer.syncDirtyTerrainChunks(sim.terrainSource());
       sim.releaseChunks();
-      losDirty = true;
-      fowDirty = true;
+      terrainLosDirty = true;
+      terrainFowDirty = true;
     }
-    // Live RTS structure placement/destruction updates 3D obstacles + minimap
-    if (frame.obstacles) renderer.uploadObstacles(frame.obstacles);
-    if (frame.heights || frame.obstacles) bakeMinimap();
+    // Live RTS structure placement/destruction updates 3D obstacles + minimap immediately;
+    // rapid crater height edits throttle minimap re-bake to 4 Hz so bombardment doesn't stall CPU.
+    if (frame.obstacles) {
+      renderer.uploadObstacles(frame.obstacles);
+      bakeMinimap();
+      minimapCraterDirty = false;
+      lastMinimapBakeMs = arriveMs;
+    } else if (frame.heights) {
+      if (arriveMs - lastMinimapBakeMs >= MINIMAP_CRATER_BAKE_INTERVAL_MS) {
+        bakeMinimap();
+        minimapCraterDirty = false;
+        lastMinimapBakeMs = arriveMs;
+      } else {
+        minimapCraterDirty = true;
+      }
+    }
+    const terrainApplyMs = chunksUpdated > 0 || frame.obstacles ? performance.now() - terrainApplyStartMs : 0;
+
+    profiler.recordSimPacket({
+      nowMs: arriveMs,
+      tick: frame.tick,
+      steps: frame.steps,
+      stepMs: frame.workerSimMs,
+      readbackMs: frame.workerReadbackMs,
+      terrainMs: frame.workerTerrainMs,
+      terrainApplyMs,
+      units: frame.unitCount,
+      chunksUpdated,
+      profile: frame.tickProfile,
+    });
 
     if (frame.losBytes) renderer.uploadLosOverlay(frame.losBytes, sim.gridWidth, sim.gridDepth);
     if (frame.visionBytes && fowEnabled) {
@@ -870,6 +930,11 @@ async function boot(): Promise<void> {
 
   sim.onWorld = (world) => {
     interpolator.reset();
+    profiler.reset();
+    terrainLosDirty = false;
+    terrainFowDirty = false;
+    minimapCraterDirty = false;
+    lastMinimapBakeMs = performance.now();
     applyFrameUpdates(world);
     lastLosTick = world.tick;
     lastVisionTick = world.tick;
@@ -1729,8 +1794,8 @@ async function boot(): Promise<void> {
   /** Asks the sim for the next packet, with whatever overlays are due. No-op while one is in flight. */
   const requestFrame = (nowMs: number, steps: number, dtSec: number, useFastStep = true): boolean => {
     const tick = sim.tick + steps;
-    const wantLos = losEnabled && (losDirty || tick - lastLosTick >= LOS_REFRESH_INTERVAL_TICKS);
-    const wantVision = fowEnabled && (fowDirty || tick - lastVisionTick >= VISION_REFRESH_INTERVAL_TICKS);
+    const wantLos = losEnabled && (losDirty || (steps > 0 && terrainLosDirty) || tick - lastLosTick >= LOS_REFRESH_INTERVAL_TICKS);
+    const wantVision = fowEnabled && (fowDirty || (steps > 0 && terrainFowDirty) || tick - lastVisionTick >= VISION_REFRESH_INTERVAL_TICKS);
     const wantHud = hudStale || nowMs - hudRequestMs >= HUD_REFRESH_INTERVAL_MS;
     const wantHash = hashDirty || tick - lastHashTick >= HASH_REFRESH_INTERVAL_TICKS;
     if (sim.inFlight) return false;
@@ -1738,10 +1803,12 @@ async function boot(): Promise<void> {
     // Clear before asking: on the main thread the packet, and what it dirties, arrives right away.
     if (wantLos) {
       losDirty = false;
+      terrainLosDirty = false;
       lastLosTick = tick;
     }
     if (wantVision) {
       fowDirty = false;
+      terrainFowDirty = false;
       lastVisionTick = tick;
     }
     if (wantHud) {
@@ -1832,6 +1899,11 @@ async function boot(): Promise<void> {
     }
 
     if (hudDirty) hudStale = true;
+    if (minimapCraterDirty && nowMs - lastMinimapBakeMs >= MINIMAP_CRATER_BAKE_INTERVAL_MS) {
+      bakeMinimap();
+      minimapCraterDirty = false;
+      lastMinimapBakeMs = nowMs;
+    }
     pumpSim(nowMs, dt);
 
     const { aspect } = renderer.resize();
@@ -1876,6 +1948,7 @@ async function boot(): Promise<void> {
       dragOverlay.targetColor =
         armedAbility.payload_kind === 'strike' ? [1.0, 0.56, 0.22] : [0.38, 0.92, 1.0];
     }
+    const packStartMs = performance.now();
     renderer.uploadUnitsAndOverlays(
       units,
       unitCount,
@@ -1885,6 +1958,7 @@ async function boot(): Promise<void> {
       undefined,
       unitInterp,
     );
+    const packElapsedMs = performance.now() - packStartMs;
 
     // Live 3D Rig Studio skeleton gizmo overlay when SHOW BONES is toggled
     if (showRigBones) {
@@ -1988,6 +2062,15 @@ async function boot(): Promise<void> {
         });
     }
 
+    profiler.recordRenderFrame({
+      nowMs,
+      tick: sim.tick,
+      packMs: packElapsedMs,
+      renderMs: renderElapsedMs,
+      gpuMs: measuredGpuMs ?? (smoothGpuMs > 0 ? smoothGpuMs : renderElapsedMs),
+      units: unitCount,
+    });
+
     if (benchRunner) {
       const stats = renderer.getFrameStats();
       benchRunner.pushFrame(frameDeltaMs, {
@@ -2024,6 +2107,8 @@ async function boot(): Promise<void> {
       }
       if (profilerVisible) {
         const frameCostMs = Math.max(0.1, Math.max(smoothRenderMs, smoothGpuMs));
+        const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
+        const targetSimHz = paused ? 0 : SIM_HZ * speed;
         hud.renderProfiler({
           fps: lastFps,
           simThread: sim.mode,
@@ -2034,6 +2119,7 @@ async function boot(): Promise<void> {
           uncappedFps: Math.round(1000 / frameCostMs),
           renderStats: renderer.getFrameStats(),
           renderScale: { mode: renderScale.getMode(), ...renderer.getRenderResolution() },
+          telemetry: profiler.snapshot(nowMs, targetSimHz),
           lockstep: lockstep ? lockstep.getStats() : null,
         });
       }

@@ -778,6 +778,8 @@ export class WebGpuRenderer {
   private propField: PropField | null = null;
   private scatteredProps: PropSet | null = null;
   private propsDirty = false;
+  private propsRefreshImmediate = true;
+  private lastPropRefreshSec = -1;
 
   // Zero-alloc VFX + persistent ground decal + dynamic point light scratch buffers
   private vfxInstanceBuffer: GPUBuffer;
@@ -2258,6 +2260,7 @@ export class WebGpuRenderer {
     this.waterLevel = waterLevel;
     if (this.propField) this.propField.waterLevel = this.propWaterLevel();
     this.propsDirty = true;
+    this.propsRefreshImmediate = true;
   }
 
   /** Shows or hides the environment rocks and foliage. */
@@ -2297,9 +2300,16 @@ export class WebGpuRenderer {
   }
 
   /** Refits the scattered props after craters, terrain edits, flooding or construction. */
-  private refreshScatteredProps(): void {
+  private refreshScatteredProps(timeSec: number): void {
     if (!this.propsDirty) return;
+    // Rapid artillery cratering edits terrain up to 20x/sec; throttle prop re-grounding to 4 Hz
+    // while keeping terrain init, flooding, and obstacle placement immediate.
+    if (!this.propsRefreshImmediate && this.lastPropRefreshSec >= 0 && timeSec - this.lastPropRefreshSec < 0.25) {
+      return;
+    }
     this.propsDirty = false;
+    this.propsRefreshImmediate = false;
+    this.lastPropRefreshSec = timeSec;
     if (!this.scatteredProps || !this.propField) return;
     const placed = groundProps(this.scatteredProps, this.propField);
     this.uploadPropBatch('boulder', placed.boulder);
@@ -2510,6 +2520,7 @@ export class WebGpuRenderer {
     };
     this.scatteredProps = scatterEnvironmentProps(this.propField);
     this.propsDirty = true;
+    this.propsRefreshImmediate = true;
     return {
       centerX,
       centerY,
@@ -2592,6 +2603,7 @@ export class WebGpuRenderer {
     this.obstacleBoxes = data.slice(0, count * OBSTACLE_STRIDE_FLOATS);
     if (this.propField) this.propField.obstacles = this.obstacleBoxes;
     this.propsDirty = true;
+    this.propsRefreshImmediate = true;
     if (count <= 0) return;
     if (count > this.obstacleCap) {
       this.obstacleCap = Math.max(count * 2, 32);
@@ -3143,7 +3155,7 @@ export class WebGpuRenderer {
     // Update texel-snapped shadow frustum & animated glTF meshes
     this.updateShadowFrustum(invViewProj, cameraEye);
     this.updateAnimatedPbrMeshes(timeSec);
-    this.refreshScatteredProps();
+    this.refreshScatteredProps(timeSec);
     writeProjectionTerms(viewProj, this.ssaoUniformData);
 
     const u = this.uniformData;

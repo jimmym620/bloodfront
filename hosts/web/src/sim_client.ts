@@ -10,6 +10,7 @@
 //   - Everything in `SIM_API` is an async method (`await sim.pickUnit(...)`). Calls and ticks are
 //     executed in the order they were issued.
 
+import { EMPTY_TICK_PROFILE, TICK_PROFILE_U32S, decodeTickProfile } from './profiler';
 import {
   type BootPacket,
   type ChunkPacket,
@@ -629,6 +630,10 @@ export class ByteReader {
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 
+  public remaining(): number {
+    return this.bytes.byteLength - this.at;
+  }
+
   public u8(): number {
     return this.view.getUint8(this.advance(1));
   }
@@ -741,11 +746,21 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
   const obstacles = r.u8() ? r.f32Vec() : null;
   const losBytes = r.blob();
   const visionBytes = r.blob();
+  const hudSnapshot = r.json<HudSnapshot>();
+  let tickProfile = { ...EMPTY_TICK_PROFILE };
+  if (r.remaining() >= TICK_PROFILE_U32S * 4) {
+    const words = new Uint32Array(TICK_PROFILE_U32S);
+    for (let i = 0; i < TICK_PROFILE_U32S; i++) words[i] = r.u32();
+    tickProfile = decodeTickProfile(words);
+  }
   return {
     tick,
     stateHash: tickHashes(req) ? hash : null,
     steps: req.steps,
     workerSimMs,
+    workerReadbackMs: 0,
+    workerTerrainMs: 0,
+    tickProfile,
     units,
     unitCount: units.length / RENDER_UNIT_STRIDE_FLOATS,
     vfx,
@@ -761,7 +776,7 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     obstacles,
     losBytes: req.wantLos ? losBytes : null,
     visionBytes: req.wantVision ? visionBytes : null,
-    hudSnapshot: r.json<HudSnapshot>(),
+    hudSnapshot,
   };
 }
 

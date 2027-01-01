@@ -21,6 +21,7 @@ import {
 } from './benchmark';
 import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
+import { type ProfilerTelemetryView } from './profiler';
 import {
   GRAPHICS_QUALITIES,
   GRAPHICS_QUALITY_LABELS,
@@ -61,6 +62,7 @@ export interface HudCallbacks {
   onMinimapOrder: (worldX: number, worldZ: number) => void;
   onSpawnStressUnits?: (countPerSide: number) => void;
   onRunBenchmark?: () => void;
+  onCopyTrace?: () => void;
   onSetGraphicsQuality?: (quality: GraphicsQuality) => void;
   onSetRenderScale?: (mode: RenderScaleMode) => void;
 }
@@ -81,6 +83,8 @@ export interface ProfilerSnapshot {
   renderStats: FrameRenderStats;
   /** Resolution the 3D scene is drawn at. */
   renderScale: { mode: RenderScaleMode; scale: number; width: number; height: number };
+  /** Rolling sim Hz, stage timings, Blood work counters, and recent lag spikes. */
+  telemetry?: ProfilerTelemetryView;
   lockstep: LockstepStats | null;
 }
 
@@ -382,12 +386,26 @@ export class TacticalHud {
       });
       stressRow.append(btn);
     }
+    const actionRow = document.createElement('div');
+    actionRow.style.cssText = 'display:flex;gap:5px';
     const benchBtn = document.createElement('button');
     benchBtn.id = 'btn-prof-bench';
     benchBtn.type = 'button';
     benchBtn.className = 'ctrl-btn ctrl-btn-primary prof-stress-btn';
+    benchBtn.style.flex = '1';
     benchBtn.textContent = 'RUN BENCHMARK';
     benchBtn.addEventListener('click', () => this.callbacks.onRunBenchmark?.());
+    const traceBtn = document.createElement('button');
+    traceBtn.id = 'btn-prof-trace';
+    traceBtn.type = 'button';
+    traceBtn.className = 'ctrl-btn prof-stress-btn';
+    traceBtn.title = 'Copy a JSON telemetry trace (stage timings + recent lag spikes) to clipboard';
+    traceBtn.textContent = 'COPY TRACE';
+    traceBtn.addEventListener('click', () => {
+      traceBtn.blur();
+      this.callbacks.onCopyTrace?.();
+    });
+    actionRow.append(benchBtn, traceBtn);
     this.gfxRow = new SegmentedRow(
       'GFX:', 'Graphics quality', 'btn-gfx',
       GRAPHICS_QUALITIES.map((q) => [q, GRAPHICS_QUALITY_LABELS[q]] as const),
@@ -398,7 +416,7 @@ export class TacticalHud {
       RENDER_SCALE_MODES.map((m) => [m, RENDER_SCALE_LABELS[m]] as const),
       (mode) => this.callbacks.onSetRenderScale?.(mode),
     );
-    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, this.gfxRow.el, this.scaleRow.el, stressRow, benchBtn);
+    this.profilerPanelEl.replaceChildren(this.profilerBodyEl, this.gfxRow.el, this.scaleRow.el, stressRow, actionRow);
     this.selectionCardEl = document.getElementById('selection-card')!;
     this.abilityBarEl = document.getElementById('ability-slots')!;
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
@@ -694,6 +712,32 @@ export class TacticalHud {
     const badge = formatSimMode({ simMode: thread, simThreads: prof.simThreads ?? 1 });
     const gpuMs = prof.gpuMs ?? prof.renderMs;
     const uncappedFps = prof.uncappedFps ?? Math.round(1000 / Math.max(0.1, Math.max(prof.renderMs, gpuMs)));
+    const tel = prof.telemetry;
+    let telHtml = '';
+    if (tel) {
+      const rateRatio = tel.targetSimHz > 0 ? tel.actualSimHz / tel.targetSimHz : 1;
+      const rateClass = tel.targetSimHz <= 0 ? '' : rateRatio >= 0.85 ? 'prof-ok' : rateRatio >= 0.55 ? 'prof-warn' : 'prof-desync';
+      const rateText = tel.targetSimHz > 0
+        ? `${tel.actualSimHz.toFixed(1)} / ${tel.targetSimHz.toFixed(0)} Hz`
+        : 'PAUSED';
+      const st = tel.stages;
+      const lp = tel.lastProfile;
+      const spikeRows = tel.recentSpikes.length === 0
+        ? '<div class="prof-spike-none">NO LAG SPIKES (≥16ms)</div>'
+        : tel.recentSpikes.slice(0, 3).map((sp) => (
+            `<div class="prof-spike-item"><span>T${sp.tick} · ${sp.totalMs.toFixed(1)}ms</span><span>${sp.cause}</span></div>`
+          )).join('');
+      telHtml = `
+        <div class="prof-row prof-row-wide"><dt>SIM RATE</dt><dd class="${rateClass}">${rateText}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>SIM P95 / MAX</dt><dd>${tel.simP95Ms.toFixed(1)} / ${tel.simMaxMs.toFixed(1)} ms</dd></div>
+        <div class="prof-row prof-row-wide"><dt>STAGES (ms)</dt><dd>S:${st.step.toFixed(1)} R:${st.readback.toFixed(1)} T:${st.terrain.toFixed(1)} P:${st.pack.toFixed(1)}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>FLOWS / CRATERS</dt><dd>${lp.flowRebuilds} built (${lp.flowStale} stale) · ${lp.craters} cr</dd></div>
+        <div class="prof-spikes">
+          <div class="prof-spikes-hdr"><span>SPIKES (5S: ${tel.spikesLast5s})</span><span>CAUSE</span></div>
+          ${spikeRows}
+        </div>
+      `;
+    }
     this.profilerBodyEl.innerHTML = `
       <div class="prof-header">
         <span>PROFILER</span>
@@ -717,6 +761,7 @@ export class TacticalHud {
         <div class="prof-row"><dt>SIM VFX</dt><dd>${s.vfx}</dd></div>
         <div class="prof-row"><dt>DECALS</dt><dd>${s.decals}</dd></div>
         <div class="prof-row prof-row-full"><dt>LOCKSTEP</dt><dd class="${netClass}">${netText}</dd></div>
+        ${telHtml}
       </dl>
     `;
   }

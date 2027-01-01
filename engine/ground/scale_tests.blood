@@ -713,3 +713,47 @@ test "fog of war refreshes on its interval and decides what a faction sees" {
     b.run(8)
     assert b.sees(0, 1, theirs)
 }
+
+test "amortized flow refresh spreads nav_version rebuilds across ticks and matches parallel" {
+    let serial = sc_battle(109, 24)
+    let parallel = sc_battle(109, 24)
+    serial.config.flow_refresh_budget = 2
+    parallel.config.flow_refresh_budget = 2
+    serial.terrain.max_climb = 1.5
+    parallel.terrain.max_climb = 1.5
+    // Give 10 walkers well-separated goal buckets so 10 distinct flow fields enter the cache.
+    for i in 0u64..10 {
+        let z = -36.0 + i.to_f32() * 8.0
+        let a = sc_place(mut serial, SC_WALKER, SC_US, -40.0, z)
+        let b = sc_place(mut parallel, SC_WALKER, SC_US, -40.0, z)
+        let goal = sc_v2(36.0, z)
+        serial.command(0, .Move { unit: a, to: goal })
+        parallel.command(0, .Move { unit: b, to: goal })
+    }
+    serial.step()
+    provide { std.tasks.PoolTasks } { parallel.step_parallel() }
+    let cached = serial.flow_count()
+    assert cached >= 6 && serial.last_profile.flow_rebuilds == cached.to_u32()
+    assert serial.last_profile.flow_stale == 0
+    assert serial.state_hash() == parallel.state_hash()
+
+    // Carve a steep crater far from the walkers so nav_version bumps without severing routes.
+    let before_nav = serial.terrain.nav_version
+    let _ = serial.terrain.crater(sc_v2(0.0, 44.0), 4.0, 6.0)
+    let _ = parallel.terrain.crater(sc_v2(0.0, 44.0), 4.0, 6.0)
+    assert serial.terrain.nav_version > before_nav
+
+    // Each tick refreshes at most 2 stale fields until all cached fields are fresh again.
+    let steps_needed = (cached + 1) / 2
+    for t in 0..steps_needed {
+        serial.step()
+        provide { std.tasks.PoolTasks } { parallel.step_parallel() }
+        assert serial.last_profile.flow_rebuilds <= 2
+        assert serial.state_hash() == parallel.state_hash()
+        if t + 1 < steps_needed {
+            assert serial.last_profile.flow_stale > 0
+        }
+    }
+    assert serial.last_profile.flow_stale == 0
+    assert serial.last_profile.live_units == 10
+}
