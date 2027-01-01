@@ -2,12 +2,13 @@
 // 1. Bright-pass bloom extraction
 // 2. Separable Gaussian blur (horizontal & vertical)
 // 3. Half-resolution horizon-based ambient occlusion from the depth buffer + depth-aware blur
-// 4. FXAA anti-aliasing + AO + ACES filmic tonemapping + bloom composite + radial vignette
+// 4. FXAA anti-aliasing + AO + sharpening of a scaled-up scene + ACES filmic tonemapping + bloom composite + radial vignette
 
 struct PostParams {
   // x: texelW, y: texelH, z: bloomThreshold, w: bloomIntensity
   p0: vec4<f32>,
-  // x: exposure, y: vignetteStrength, zw: blur direction; the composite instead has z: aoStrength
+  // x: exposure, y: vignetteStrength, zw: blur direction; the composite instead has
+  // z: aoStrength, w: render scale (scene pixels per screen pixel along one axis)
   p1: vec4<f32>,
 }
 
@@ -179,6 +180,18 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Contrast Adaptive Sharpening (after AMD FidelityFX) of a pixel and its four neighbours in 0..1. It
+// sharpens less where contrast is already high. Staying within the neighbours' range keeps a scaled-up
+// scene, whose neighbours are more than a screen pixel away, free of halos. `amount` is 0..1.
+fn cas_sharpen(m: vec3<f32>, n: vec3<f32>, s: vec3<f32>, w: vec3<f32>, e: vec3<f32>, amount: f32) -> vec3<f32> {
+  let lo = min(m, min(min(n, s), min(w, e)));
+  let hi = max(m, max(max(n, s), max(w, e)));
+  let headroom = sqrt(clamp(min(lo, vec3<f32>(1.0) - hi) / max(hi, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+  // One weight for all channels, so that edges keep their hue
+  let weight = min(headroom.r, min(headroom.g, headroom.b)) * -0.125 * amount;
+  return clamp(((n + s + w + e) * weight + m) / (weight * 4.0 + 1.0), lo, hi);
+}
+
 fn sample_tonemapped_luma(uv: vec2<f32>, exposure: f32) -> f32 {
   let c = aces_filmic(textureSample(srcTex, linearSampler, uv).rgb * exposure);
   return dot(c, vec3<f32>(0.299, 0.587, 0.114));
@@ -189,6 +202,7 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let texel = post.p0.xy;
   let exposure = post.p1.x;
 
+  // `texel` is one of the scene's, which may be larger than the screen's.
   // FXAA 3.11 edge-directed anti-aliasing + cardinal neighbors for sharper edge detection & local contrast
   let center = textureSample(srcTex, linearSampler, input.uv);
   let hdrM = center.rgb;
@@ -242,12 +256,16 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   var col = aces_filmic((hdr + bloomAdd) * exposure);
 
   // Subtle edge-aware local contrast enhancement (crisp terrain & armor detail without ringing on AA edges)
-  let cardAvg = (
-    aces_filmic((hdrN * ao + bloomAdd) * exposure) +
-    aces_filmic((hdrS * ao + bloomAdd) * exposure) +
-    aces_filmic((hdrW * ao + bloomAdd) * exposure) +
-    aces_filmic((hdrE * ao + bloomAdd) * exposure)
-  ) * 0.25;
+  let colN = aces_filmic((hdrN * ao + bloomAdd) * exposure);
+  let colS = aces_filmic((hdrS * ao + bloomAdd) * exposure);
+  let colW = aces_filmic((hdrW * ao + bloomAdd) * exposure);
+  let colE = aces_filmic((hdrE * ao + bloomAdd) * exposure);
+  let renderScale = post.p1.w;
+  if (renderScale < 0.99) {
+    // Half resolution gets the full amount. Like AMD's, this runs on the antialiased, tonemapped colour
+    col = cas_sharpen(col, colN, colS, colW, colE, clamp((1.0 - renderScale) * 2.0, 0.0, 1.0));
+  }
+  let cardAvg = (colN + colS + colW + colE) * 0.25;
   let contrastWeight = 0.18 * (1.0 - smoothstep(0.10, 0.35, lumaRange));
   col = clamp(col + (col - cardAvg) * contrastWeight, vec3<f32>(0.0), vec3<f32>(1.0));
 

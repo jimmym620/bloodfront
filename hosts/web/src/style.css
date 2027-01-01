@@ -648,11 +648,23 @@ kbd {
   justify-content: center;
 }
 
-.prof-gfx-row {
+.prof-seg-row {
   display: grid;
-  grid-template-columns: auto repeat(3, minmax(0, 1fr));
+  grid-template-columns: 44px;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   align-items: center;
   gap: 5px;
+}
+
+.prof-seg-row > span {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.prof-seg-row .ctrl-btn {
+  padding-inline: 2px;
 }
 
 .prof-desync {

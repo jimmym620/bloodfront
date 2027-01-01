@@ -70,3 +70,117 @@ export function saveGraphicsQuality(quality: GraphicsQuality): void {
     // Storage can be blocked or full; the preset then lasts for this session only.
   }
 }
+
+/** Resolution of the 3D scene relative to the screen's, in percent, or chosen from the GPU's load. */
+export type RenderScaleMode = 'auto' | '100' | '75' | '50';
+
+export const RENDER_SCALE_MODES: readonly RenderScaleMode[] = ['auto', '100', '75', '50'];
+
+export const RENDER_SCALE_LABELS: Readonly<Record<RenderScaleMode, string>> = {
+  auto: 'AUTO',
+  '100': '100%',
+  '75': '75%',
+  '50': '50%',
+};
+
+const FIXED_RENDER_SCALES: Readonly<Record<Exclude<RenderScaleMode, 'auto'>, number>> = { '100': 1, '75': 0.75, '50': 0.5 };
+
+export const DEFAULT_RENDER_SCALE_MODE: RenderScaleMode = 'auto';
+export const RENDER_SCALE_STORAGE_KEY = 'bf_render_scale';
+
+export function isRenderScaleMode(value: unknown): value is RenderScaleMode {
+  return (RENDER_SCALE_MODES as readonly unknown[]).includes(value);
+}
+
+/** The mode in `?scale=` of a page's query string, else the saved one, else `auto`. */
+export function loadRenderScaleMode(search = ''): RenderScaleMode {
+  const requested = new URLSearchParams(search).get('scale');
+  if (isRenderScaleMode(requested)) return requested;
+  try {
+    const saved = globalThis.localStorage.getItem(RENDER_SCALE_STORAGE_KEY);
+    return isRenderScaleMode(saved) ? saved : DEFAULT_RENDER_SCALE_MODE;
+  } catch {
+    return DEFAULT_RENDER_SCALE_MODE;
+  }
+}
+
+export function saveRenderScaleMode(mode: RenderScaleMode): void {
+  try {
+    globalThis.localStorage.setItem(RENDER_SCALE_STORAGE_KEY, mode);
+  } catch {
+    // As for the preset: it then lasts for this session only.
+  }
+}
+
+/** `75%`, or `AUTO 80%` when the scale was chosen automatically. */
+export function formatRenderScale(mode: RenderScaleMode, scale: number): string {
+  return `${mode === 'auto' ? 'AUTO ' : ''}${Math.round(scale * 100)}%`;
+}
+
+/** Pixel size of the 3D scene drawn for a canvas of `width` x `height`. */
+export function scaledSceneSize(width: number, height: number, scale: number): { width: number; height: number } {
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+const AUTO_SCALE_LADDER = [0.5, 0.6, 0.7, 0.8, 0.9, 1] as const;
+const AUTO_STEP_DOWN_MS = 10.5;
+const AUTO_STEP_UP_MS = 6;
+const AUTO_COOLDOWN_MS = 450;
+const AUTO_SMOOTHING = 0.1;
+/** Longer frames count as this, so that a single hitch does not lower the resolution. */
+const AUTO_MAX_SAMPLE_MS = 33;
+
+/**
+ * Chooses the render scale. In `auto` it moves one rung at a time to keep the smoothed GPU time of a
+ * frame between the two thresholds, which are far enough apart that no rung leads straight back.
+ */
+export class DynamicScaleController {
+  private mode: RenderScaleMode;
+  private rung = AUTO_SCALE_LADDER.length - 1;
+  private smoothedMs: number | null = null;
+  /** Start of the cooldown; null until the first sample. */
+  private settledFrom: number | null = null;
+
+  constructor(mode: RenderScaleMode = DEFAULT_RENDER_SCALE_MODE) {
+    this.mode = mode;
+  }
+
+  public getMode(): RenderScaleMode {
+    return this.mode;
+  }
+
+  /** Render scale to draw with, 0.5 to 1. */
+  public getScale(): number {
+    return this.mode === 'auto' ? AUTO_SCALE_LADDER[this.rung]! : FIXED_RENDER_SCALES[this.mode];
+  }
+
+  /** Switches mode. `auto` starts over from full resolution. */
+  public setMode(mode: RenderScaleMode): void {
+    this.mode = mode;
+    this.rung = AUTO_SCALE_LADDER.length - 1;
+    this.restart(null);
+  }
+
+  /** Feeds the GPU time of a frame finished at `nowMs`, and returns the scale for the next one. */
+  public update(gpuMs: number, nowMs: number): number {
+    if (this.mode !== 'auto' || !Number.isFinite(gpuMs) || gpuMs < 0) return this.getScale();
+    const sample = Math.min(gpuMs, AUTO_MAX_SAMPLE_MS);
+    this.smoothedMs = this.smoothedMs === null ? sample : this.smoothedMs + (sample - this.smoothedMs) * AUTO_SMOOTHING;
+    this.settledFrom ??= nowMs;
+    if (nowMs - this.settledFrom < AUTO_COOLDOWN_MS) return this.getScale();
+
+    const step = this.smoothedMs > AUTO_STEP_DOWN_MS ? -1 : this.smoothedMs < AUTO_STEP_UP_MS ? 1 : 0;
+    const next = Math.min(AUTO_SCALE_LADDER.length - 1, Math.max(0, this.rung + step));
+    if (next !== this.rung) {
+      this.rung = next;
+      // Times measured at the old resolution say nothing about the new one
+      this.restart(nowMs);
+    }
+    return this.getScale();
+  }
+
+  private restart(nowMs: number | null): void {
+    this.smoothedMs = null;
+    this.settledFrom = nowMs;
+  }
+}

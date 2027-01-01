@@ -23,7 +23,15 @@ import {
   bytesToBase64,
 } from './net';
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
-import { type GraphicsQuality, loadGraphicsQuality, saveGraphicsQuality } from './quality';
+import {
+  DynamicScaleController,
+  type GraphicsQuality,
+  type RenderScaleMode,
+  loadGraphicsQuality,
+  loadRenderScaleMode,
+  saveGraphicsQuality,
+  saveRenderScaleMode,
+} from './quality';
 import { resolveUnitClip } from './clips';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
 import {
@@ -577,6 +585,10 @@ async function boot(): Promise<void> {
       applyGraphicsQuality(quality);
       saveGraphicsQuality(quality);
     },
+    onSetRenderScale: (mode) => {
+      applyRenderScaleMode(mode);
+      saveRenderScaleMode(mode);
+    },
   });
 
   const applyGraphicsQuality = (quality: GraphicsQuality): void => {
@@ -585,6 +597,14 @@ async function boot(): Promise<void> {
     hud.setGraphicsQuality(quality);
   };
   applyGraphicsQuality(loadGraphicsQuality());
+
+  const renderScale = new DynamicScaleController();
+  const applyRenderScaleMode = (mode: RenderScaleMode): void => {
+    renderScale.setMode(mode);
+    renderer.setRenderScale(renderScale.getScale());
+    hud.setRenderScaleMode(mode);
+  };
+  applyRenderScaleMode(loadRenderScaleMode(window.location.search));
 
   hud.bindKeybindEditor(inputMap);
 
@@ -1141,6 +1161,11 @@ async function boot(): Promise<void> {
     benchModal.setState({ running: benchRunner !== null, busy: benchBusy, hasReport: benchReport !== null });
   };
 
+  const readBenchScale = (): Pick<BenchmarkSystemInfo, 'renderScaleMode' | 'effectiveRenderScale'> => ({
+    renderScaleMode: renderScale.getMode(),
+    effectiveRenderScale: renderer.getRenderResolution().scale,
+  });
+
   const readBenchSystem = async (): Promise<BenchmarkSystemInfo> => ({
     ...(await readMachineInfo()),
     gpu: renderer.getAdapterLabel(),
@@ -1150,6 +1175,7 @@ async function boot(): Promise<void> {
     height: canvas.height,
     dpr: Math.min(window.devicePixelRatio || 1, renderer.getGraphicsProfile().maxDpr),
     gfxQuality: renderer.getGraphicsQuality(),
+    ...readBenchScale(),
   });
 
   /** Runs every stage, then puts the player's battle, view and camera back. */
@@ -1167,7 +1193,7 @@ async function boot(): Promise<void> {
         prepare: prepareBenchmark,
         spawn: (perSide) => sim.spawnStressWave(perSide),
         finalState: () => ({ hash: formatStateHash(sim.stateHash), tick: lastHashTick }),
-        systemInfo: () => ({ ...system, width: canvas.width, height: canvas.height }),
+        systemInfo: () => ({ ...system, width: canvas.width, height: canvas.height, ...readBenchScale() }),
         onProgress: (progress) => benchModal.setProgress(progress),
       });
       benchRunner = runner;
@@ -1922,7 +1948,13 @@ async function boot(): Promise<void> {
     const renderElapsedMs = performance.now() - renderStartMs;
     smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
 
-    if ((profilerVisible || benchRunner) && !gpuTimingInFlight) {
+    // The GPU's own timer, where there is one: the time until the queue drains below also includes
+    // waiting for the browser, which a lower resolution cannot shorten.
+    const measuredGpuMs = renderer.getGpuFrameMs();
+    const needsGpuTiming = renderScale.getMode() === 'auto' && measuredGpuMs === null;
+    if (measuredGpuMs !== null) renderer.setRenderScale(renderScale.update(measuredGpuMs, nowMs));
+
+    if ((profilerVisible || benchRunner || needsGpuTiming) && !gpuTimingInFlight) {
       gpuTimingInFlight = true;
       const gpuStartMs = performance.now();
       void renderer
@@ -1933,6 +1965,7 @@ async function boot(): Promise<void> {
           lastGpuMs = gpuElapsedMs;
           smoothGpuMs = smoothGpuMs === 0 ? gpuElapsedMs : smoothGpuMs * 0.8 + gpuElapsedMs * 0.2;
           gpuTimingInFlight = false;
+          if (renderer.getGpuFrameMs() === null) renderer.setRenderScale(renderScale.update(gpuElapsedMs, performance.now()));
         })
         .catch(() => {
           gpuTimingInFlight = false;
@@ -1984,6 +2017,7 @@ async function boot(): Promise<void> {
           gpuMs: smoothGpuMs > 0 ? smoothGpuMs : smoothRenderMs,
           uncappedFps: Math.round(1000 / frameCostMs),
           renderStats: renderer.getFrameStats(),
+          renderScale: { mode: renderScale.getMode(), ...renderer.getRenderResolution() },
           lockstep: lockstep ? lockstep.getStats() : null,
         });
       }

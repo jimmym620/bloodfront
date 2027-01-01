@@ -16,6 +16,15 @@ import {
 } from './benchmark';
 import { TacticalCamera } from './camera';
 import { POSE_BANKS, resolveCanonicalClipIndices, resolveUnitClip, selectUnitAnimation } from './clips';
+import {
+  INDIRECT_ARGS_WORDS,
+  PACKED_UNIT_BYTES,
+  PACKED_UNIT_WORDS,
+  type PlannedMesh,
+  UnitDrawPlan,
+  UnitPacker,
+  selectShadowLodTier,
+} from './gpu_cull';
 import { createSkinningScratch, evaluateSkinnedVertices, parseGlbPbrAsset, sampleAnimationClip } from './gltf_pbr';
 import {
   formatKeyCode,
@@ -77,15 +86,20 @@ import {
   GRAPHICS_QUALITIES,
   GRAPHICS_QUALITY_PROFILES,
   GRAPHICS_QUALITY_STORAGE_KEY,
+  DynamicScaleController,
+  RENDER_SCALE_MODES,
+  formatRenderScale,
   loadGraphicsQuality,
+  loadRenderScaleMode,
   saveGraphicsQuality,
+  saveRenderScaleMode,
+  scaledSceneSize,
 } from './quality';
 import {
   alignLodToBase,
   bakeMaterialTexels,
   evaluatePoseBanks,
   matchSubmeshes,
-  selectShadowLodTier,
   writeProjectionTerms,
 } from './renderer';
 import { autoRigAsset, exportRiggedGlb, generateRiggedPresetGlb } from './rigging';
@@ -1709,6 +1723,14 @@ describe('hardware benchmark', () => {
     const presets = formatBenchmarkMarkdown(makeReport(2, { gfxQuality: 'low' }), makeReport(2, { gfxQuality: 'medium' }));
     expect(presets).toContain('| Graphics | LOW | MED |');
     expect(presets).toContain('same graphics preset');
+    expect(compared).toContain('| Render scale | n/a | n/a |');
+    expect(compared).not.toContain('render scales');
+    const scaled = formatBenchmarkMarkdown(
+      makeReport(2, { renderScaleMode: 'auto', effectiveRenderScale: 0.8 }),
+      makeReport(2, { renderScaleMode: '100', effectiveRenderScale: 1 }),
+    );
+    expect(scaled).toContain('| Render scale | AUTO 80% | 100% |');
+    expect(scaled).toContain('different render scales');
     const rows = compared.split('\n').filter((line) => /^\| (Stage|---|Baseline|\d,000 Units)/.test(line)).slice(1);
     expect(rows).toHaveLength(6);
     expect(new Set(rows.map((row) => row.split(' | ').length))).toEqual(new Set([13]));
@@ -1721,6 +1743,10 @@ describe('hardware benchmark', () => {
     const preset = makeReport(2, { gfxQuality: 'medium' });
     expect(parseBenchmarkReportJson(JSON.stringify(preset))).toEqual(preset);
     expect(parseBenchmarkReportJson(JSON.stringify(preset).replace('"medium"', '"ultra"'))).toBeNull();
+    const scaled = makeReport(2, { renderScaleMode: '75', effectiveRenderScale: 0.75 });
+    expect(parseBenchmarkReportJson(JSON.stringify(scaled))).toEqual(scaled);
+    expect(parseBenchmarkReportJson(JSON.stringify(scaled).replace('0.75', '1.5'))).toBeNull();
+    expect(parseBenchmarkReportJson(JSON.stringify(scaled).replace('"75"', '"33"'))).toBeNull();
     const { score: _score, ...noScore } = report;
     const bad: unknown[] = [
       null,
@@ -2068,6 +2094,23 @@ describe('graphics quality', () => {
     expect(loadGraphicsQuality()).toBe('high');
   });
 
+  test('the render scale mode round-trips, and ?scale= overrides it without being saved', () => {
+    const saved = new Map<string, string>();
+    setStorage({ getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) });
+    expect(loadRenderScaleMode()).toBe('auto');
+    for (const mode of RENDER_SCALE_MODES) {
+      saveRenderScaleMode(mode);
+      expect(saved.get('bf_render_scale')).toBe(mode);
+      expect(loadRenderScaleMode('?worker=0')).toBe(mode);
+    }
+    expect(loadRenderScaleMode('?scale=75')).toBe('75');
+    expect(loadRenderScaleMode('?scale=33')).toBe('50');
+    expect(saved.get('bf_render_scale')).toBe('50');
+    setStorage({ getItem: () => { throw new Error('blocked'); }, setItem: () => { throw new Error('blocked'); } });
+    expect(() => saveRenderScaleMode('50')).not.toThrow();
+    expect(loadRenderScaleMode()).toBe('auto');
+  });
+
   test('a smaller particle capacity shortens the ring', () => {
     const particles = new VisualParticleSystem();
     particles.setCapacity(64);
@@ -2238,5 +2281,192 @@ describe('projection terms for depth reconstruction', () => {
       const metres = terms[3]! / (clipZ / clipW + terms[2]!);
       expect(Math.abs(metres / clipW - 1)).toBeLessThan(0.002);
     }
+  });
+});
+
+describe('render scale', () => {
+  /** Feeds 60 Hz frames of one GPU cost for `ms`, and returns the time afterwards. */
+  const run = (c: DynamicScaleController, gpuMs: number, from: number, ms: number): number => {
+    let now = from;
+    for (; now < from + ms; now += 1000 / 60) c.update(gpuMs, now);
+    return now;
+  };
+
+  test('fixed modes ignore the load', () => {
+    for (const [mode, scale] of [['100', 1], ['75', 0.75], ['50', 0.5]] as const) {
+      const c = new DynamicScaleController(mode);
+      expect(c.getScale()).toBe(scale);
+      run(c, 30, 0, 3000);
+      expect(c.getScale()).toBe(scale);
+    }
+  });
+
+  test('auto starts at full resolution and moves one rung per cooldown, within its limits', () => {
+    const c = new DynamicScaleController();
+    expect(c.getScale()).toBe(1);
+    let now = run(c, 20, 0, 440);
+    expect(c.getScale()).toBe(1);
+    now = run(c, 20, now, 40);
+    expect(c.getScale()).toBe(0.9);
+    now = run(c, 20, now, 400);
+    expect(c.getScale()).toBe(0.9);
+    now = run(c, 20, now, 5000);
+    expect(c.getScale()).toBe(0.5);
+    now = run(c, 2, now, 500);
+    expect(c.getScale()).toBe(0.6);
+    run(c, 2, now, 5000);
+    expect(c.getScale()).toBe(1);
+  });
+
+  test('auto holds between the thresholds, and settles when the cost follows the pixel count', () => {
+    const c = new DynamicScaleController();
+    let now = run(c, 20, 0, 480);
+    now = run(c, 8, now, 5000);
+    expect(c.getScale()).toBe(0.9);
+
+    for (const fullResMs of [5, 9, 12, 16, 24]) {
+      c.setMode('auto');
+      const seen: number[] = [1];
+      for (let i = 0; i < 1200; i++) {
+        now += 1000 / 60;
+        const scale = c.update(fullResMs * c.getScale() ** 2, now);
+        if (scale !== seen[seen.length - 1]) seen.push(scale);
+      }
+      // Only ever downwards: a rung that helped is never undone
+      expect(seen).toEqual([...seen].sort((a, b) => b - a));
+      expect(fullResMs * c.getScale() ** 2).toBeLessThanOrEqual(10.5);
+    }
+  });
+
+  test('one long hitch or a bad reading changes nothing', () => {
+    const c = new DynamicScaleController();
+    let now = run(c, 7, 0, 1000);
+    for (const bad of [400, Number.NaN, -3, Number.POSITIVE_INFINITY]) c.update(bad, (now += 16));
+    run(c, 7, now, 1000);
+    expect(c.getScale()).toBe(1);
+  });
+
+  test('scene sizes round, never vanish, and are described with their mode', () => {
+    expect(scaledSceneSize(1440, 900, 0.8)).toEqual({ width: 1152, height: 720 });
+    expect(scaledSceneSize(801, 455, 0.5)).toEqual({ width: 401, height: 228 });
+    expect(scaledSceneSize(1, 1, 0.5)).toEqual({ width: 1, height: 1 });
+    expect(formatRenderScale('auto', 0.7)).toBe('AUTO 70%');
+    expect(formatRenderScale('100', 1)).toBe('100%');
+  });
+});
+
+describe('GPU unit packing and draw planning', () => {
+  const allMeshes = new Uint8Array(64).fill(1);
+  const unit = (over: Record<number, number> = {}): number[] => {
+    const u = [
+      1234.567, -3.25, 9876.543, 2.345678, 1.5, 2.25, 3.125, 0.73, 0.1, 0.5, 0.9, 17, 1, 0.25, 0,
+      1 | 8 | 32 | (3 << 6), -2.987654, 0.42, 3, 0.618,
+    ];
+    for (const [i, v] of Object.entries(over)) u[Number(i)] = v;
+    return u;
+  };
+  const byte = (word: number, index: number): number => (word >>> (index * 8)) & 0xff;
+
+  test('a unit takes 48 bytes and keeps its transform exactly and the rest to 8 or 16 bits', () => {
+    expect(PACKED_UNIT_BYTES).toBe(48);
+    const src = new Float32Array([...unit({ 0: 5 }), ...unit()]);
+    const packer = new UnitPacker();
+    packer.pack(src, 2, 20, allMeshes);
+    const f = packer.f32.subarray(PACKED_UNIT_WORDS);
+    const u = packer.u32.subarray(PACKED_UNIT_WORDS);
+    expect(Array.from(f.subarray(0, 8))).toEqual([0, 1, 2, 3, 4, 5, 6, 16].map((i) => src[20 + i]!));
+    const channels: Array<[number, number, number]> = [
+      [8, 0, 8], [8, 1, 9], [8, 2, 10], [8, 3, 7], [9, 0, 12], [9, 1, 13], [9, 2, 14], [9, 3, 17],
+    ];
+    for (const [word, index, column] of channels) {
+      expect(Math.abs(byte(u[word]!, index) / 255 - src[20 + column]!)).toBeLessThanOrEqual(0.5 / 255 + 1e-6);
+    }
+    expect(u[10]! & 0xffff).toBe(17);
+    expect(byte(u[10]!, 2)).toBe(1 | 8 | 32 | (3 << 6));
+    expect(byte(u[10]!, 3)).toBe(3);
+    expect(Math.abs((u[11]! & 0xffff) / 65535 - 0.618)).toBeLessThan(1e-5);
+    expect(packer.meshCounts[17]).toBe(2);
+  });
+
+  test('every flag byte survives, out-of-range values clamp, and unknown meshes become mesh 0', () => {
+    const packer = new UnitPacker();
+    for (let flags = 0; flags < 256; flags++) {
+      packer.pack(new Float32Array(unit({ 15: flags })), 1, 20, allMeshes);
+      expect(byte(packer.u32[10]!, 2)).toBe(flags);
+    }
+    packer.pack(new Float32Array(unit({ 7: 1.7, 8: -2, 17: 4, 18: 999, 19: -1 })), 1, 20, allMeshes);
+    expect([byte(packer.u32[8]!, 3), byte(packer.u32[8]!, 0), byte(packer.u32[9]!, 3), byte(packer.u32[10]!, 3), packer.u32[11]])
+      .toEqual([255, 0, 255, 255, 0]);
+    const hasMesh = new Uint8Array(64);
+    hasMesh[0] = hasMesh[2] = 1;
+    packer.pack(new Float32Array([2, 5, -1, 64, 9999].flatMap((code) => unit({ 11: code }))), 5, 20, hasMesh);
+    expect([packer.meshCounts[0], packer.meshCounts[2]]).toEqual([4, 1]);
+  });
+
+  test('16-float units aim their turret along the hull, and storage is reused until it is outgrown', () => {
+    const packer = new UnitPacker();
+    packer.pack(new Float32Array(unit().slice(0, 16)), 1, 16, allMeshes);
+    expect(packer.f32[7]).toBe(packer.f32[3]!);
+    expect([byte(packer.u32[9]!, 3), byte(packer.u32[10]!, 3), packer.u32[11]]).toEqual([0, 0, 0]);
+    const { buffer } = packer.f32;
+    packer.pack(new Float32Array(256 * 20), 256, 20, allMeshes);
+    expect(packer.f32.buffer).toBe(buffer);
+    packer.pack(new Float32Array(257 * 20), 257, 20, allMeshes);
+    expect(packer.f32.buffer).not.toBe(buffer);
+    expect(packer.f32.length).toBe(514 * PACKED_UNIT_WORDS);
+  });
+
+  test('bucket slices never overlap, and each material of a LOD gets its own draw', () => {
+    const submeshes = [{ firstIndex: 0, indexCount: 6000 }, { firstIndex: 6000, indexCount: 3000 }, { firstIndex: 9000, indexCount: 9 }];
+    const meshes = new Map<number, PlannedMesh>([
+      [0, { lods: [{ indexCount: 300 }, { indexCount: 120 }, { indexCount: 36 }] }],
+      [20, { lods: [{ indexCount: 9009, submeshes }, { indexCount: 900, submeshes: submeshes.slice(0, 2) }, { indexCount: 90 }], hasAuthoredLod2: true }],
+      [21, { lods: [{ indexCount: 3 }, { indexCount: 3 }, { indexCount: 3 }] }],
+    ]);
+    const counts = new Uint32Array(64);
+    counts[0] = 7;
+    counts[20] = 11;
+    const plan = new UnitDrawPlan();
+    plan.build(counts, meshes);
+
+    const { camera, near, far } = plan.buckets;
+    expect(camera.map((b) => [b.meshCode, b.tier, b.drawCount])).toEqual([[0, 0, 1], [0, 1, 1], [0, 2, 1], [20, 0, 3], [20, 1, 2], [20, 2, 1]]);
+    expect(near.map((b) => [b.meshCode, b.tier])).toEqual([[0, 0], [0, 1], [0, 2], [20, 1], [20, 2]]);
+    expect(far.map((b) => [b.meshCode, b.tier])).toEqual([[0, 1], [0, 2], [20, 2]]);
+
+    let slots = 0;
+    for (const b of [...camera, ...near, ...far].sort((a, c) => a.visibleBase - c.visibleBase)) {
+      expect(b.visibleBase).toBe(slots);
+      slots += counts[b.meshCode]!;
+    }
+    expect(plan.visibleSlots).toBe(slots);
+    expect(plan.drawCount).toBe([...camera, ...near, ...far].reduce((n, b) => n + b.drawCount, 0));
+
+    const draw = (i: number): number[] => Array.from(plan.args.subarray(i * INDIRECT_ARGS_WORDS, (i + 1) * INDIRECT_ARGS_WORDS));
+    expect(submeshes.map((_, i) => draw(camera[3]!.firstDraw + i))).toEqual(submeshes.map((m) => [m.indexCount, 0, m.firstIndex, 0, 0]));
+    expect(draw(near[3]!.firstDraw)).toEqual([900, 0, 0, 0, 0]);
+
+    // cull_cs looks a unit up at mesh * 9 + view * 3 + tier: both near LODs of mesh 20 lead to one bucket
+    const entry = (mesh: number, view: number, tier: number): number[] => {
+      const at = (mesh * 9 + view * 3 + tier) * 4;
+      return Array.from(plan.table.subarray(at, at + 3));
+    };
+    expect(entry(20, 0, 0)).toEqual([camera[3]!.visibleBase, camera[3]!.firstDraw, 3]);
+    expect(entry(20, 1, 0)).toEqual([near[3]!.visibleBase, near[3]!.firstDraw, 1]);
+    expect(entry(20, 1, 1)).toEqual(entry(20, 1, 0));
+    expect(plan.tableWords).toBe(21 * 36);
+
+    plan.build(new Uint32Array(64), meshes);
+    expect([plan.drawCount, plan.visibleSlots, plan.tableWords, plan.buckets.camera.length]).toEqual([0, 0, 0, 0]);
+  });
+
+  test('the draw arguments grow past their first allocation', () => {
+    const submeshes = Array.from({ length: 100 }, (_, i) => ({ firstIndex: i * 3, indexCount: 3 }));
+    const counts = new Uint32Array(64);
+    counts[1] = 1;
+    const plan = new UnitDrawPlan();
+    plan.build(counts, new Map([[1, { lods: [{ indexCount: 300, submeshes }, { indexCount: 3 }, { indexCount: 3 }] }]]));
+    expect(plan.drawCount).toBeGreaterThan(100);
+    expect(plan.args[99 * INDIRECT_ARGS_WORDS + 2]).toBe(297);
   });
 });

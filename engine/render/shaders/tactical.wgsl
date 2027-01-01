@@ -47,6 +47,52 @@ struct FrameUniforms {
 // 16 pose banks of 64 joints: (clip idle|walk|fire|die) * 4 + phase bucket (0|25|50|75% of the clip)
 @group(2) @binding(0) var<storage, read> jointMatrices: array<mat4x4<f32>>;
 
+// One unit, 48 bytes. `UnitPacker` in `hosts/web/src/gpu_cull.ts` writes it; cull_compute.wgsl reads it too.
+struct UnitPacked {
+  // xyz: world position, w: hull yaw
+  posYaw: vec4<f32>,
+  // xyz: scale, w: turret yaw (a world azimuth)
+  scaleTurret: vec4<f32>,
+  // x: primary rgb + hp, y: accent rgb + recoil (unorm8x4 each)
+  // z: meshKind (low 16 bits) | flags << 16 | vet << 24, w: suppression (unorm16, upper half unused)
+  bits: vec4<u32>,
+}
+
+@group(3) @binding(0) var<storage, read> units: array<UnitPacked>;
+
+struct UnitState {
+  pos: vec3<f32>,
+  yaw: f32,
+  scale: vec3<f32>,
+  turretYaw: f32,
+  primary: vec3<f32>,
+  hpFrac: f32,
+  accent: vec3<f32>,
+  recoil: f32,
+  flags: u32,
+  vetLevel: f32,
+  suppression: f32,
+}
+
+fn load_unit(index: u32) -> UnitState {
+  let u = units[index];
+  let primaryHp = unpack4x8unorm(u.bits.x);
+  let accentRecoil = unpack4x8unorm(u.bits.y);
+  var out: UnitState;
+  out.pos = u.posYaw.xyz;
+  out.yaw = u.posYaw.w;
+  out.scale = u.scaleTurret.xyz;
+  out.turretYaw = u.scaleTurret.w;
+  out.primary = primaryHp.rgb;
+  out.hpFrac = primaryHp.a;
+  out.accent = accentRecoil.rgb;
+  out.recoil = accentRecoil.a;
+  out.flags = (u.bits.z >> 16u) & 0xffu;
+  out.vetLevel = f32(u.bits.z >> 24u);
+  out.suppression = unpack2x16unorm(u.bits.w).x;
+  return out;
+}
+
 const PI: f32 = 3.14159265;
 const FOG_COLOR: vec3<f32> = vec3<f32>(0.022, 0.042, 0.068);
 const SUN_RADIANCE: vec3<f32> = vec3<f32>(2.45, 2.22, 1.88);
@@ -318,7 +364,7 @@ fn animate_unit_local(
   turretYaw: f32,
   recoil: f32,
   instPos: vec3<f32>,
-  flags: f32,
+  flags: u32,
 ) -> mat2x3<f32> {
   var p = localPos;
   var n = localNormal;
@@ -335,8 +381,7 @@ fn animate_unit_local(
     n = vec3<f32>(n.x * ct + n.z * st, n.y, -n.x * st + n.z * ct);
   }
   // Procedural infantry stride bob/sway (FLAG_ON_FOOT) vs vehicle suspension recoil kickback & idle micro-bob
-  let flagsU = u32(round(flags));
-  if ((flagsU & 8u) != 0u) {
+  if ((flags & 8u) != 0u) {
     let localY = max(p.y, 0.0);
     let phase = frame.fxParams.y * 9.0 + instPos.x * 1.7 + instPos.z * 1.3;
     p.y += sin(phase) * 0.06 * localY;
@@ -368,17 +413,16 @@ fn animate_unit_local(
 
 // First joint matrix of the pose bank a unit is in. `selectUnitAnimation` in `hosts/web/src/clips.ts`
 // makes the same choice for the skeleton gizmos.
-fn anim_bank_offset(flags: f32, hpFrac: f32, recoil: f32) -> u32 {
-  let flagsU = u32(round(flags));
+fn anim_bank_offset(flags: u32, hpFrac: f32, recoil: f32) -> u32 {
   var clipSlot = 0u; // idle
   if (hpFrac <= 0.01) {
     clipSlot = 3u; // die
-  } else if ((flagsU & 16u) != 0u || recoil > 0.15) {
+  } else if ((flags & 16u) != 0u || recoil > 0.15) {
     clipSlot = 2u; // fire
-  } else if ((flagsU & 32u) != 0u) {
+  } else if ((flags & 32u) != 0u) {
     clipSlot = 1u; // walk
   }
-  let phase = (flagsU >> 6u) & 3u;
+  let phase = (flags >> 6u) & 3u;
   return (clipSlot * 4u + phase) * 64u;
 }
 
@@ -421,7 +465,7 @@ fn skin_vertex_local(
 }
 
 // ============================================================================
-// 0. Shadow Map Depth-Only Vertex Entrypoints (uniform-only bind group 0!)
+// 0. Shadow Map Depth-Only Vertex Entrypoints (bind group 0 is uniform-only!)
 // ============================================================================
 
 // Obstacle instances give the centre of their box; the mesh stands on y = 0.
@@ -463,23 +507,21 @@ fn shadow_prop_vs(
 fn shadow_unit_vs(
   @location(0) localPos: vec3<f32>,
   @location(3) partId: f32,
-  @location(4) instPosYaw: vec4<f32>,
-  @location(5) instScaleHp: vec4<f32>,
-  @location(7) instAccentFlags: vec4<f32>,
-  @location(8) instAnimState: vec4<f32>,
+  @location(4) unitIndex: u32,
 ) -> @builtin(position) vec4<f32> {
-  let pos = instPosYaw.xyz;
-  let yaw = instPosYaw.w;
-  let scale = instScaleHp.xyz;
+  let unit = load_unit(unitIndex);
+  let pos = unit.pos;
+  let yaw = unit.yaw;
+  let scale = unit.scale;
   let anim = animate_unit_local(
     localPos,
     vec3<f32>(0.0, 1.0, 0.0),
     partId,
     yaw,
-    instAnimState.x,
-    instAnimState.y,
+    unit.turretYaw,
+    unit.recoil,
     pos,
-    instAccentFlags.w,
+    unit.flags,
   );
   let scaled = anim[0] * scale;
   let c = cos(yaw);
@@ -492,27 +534,25 @@ fn shadow_unit_vs(
 fn shadow_skinned_unit_vs(
   @location(0) localPos: vec3<f32>,
   @location(3) partId: f32,
-  @location(4) instPosYaw: vec4<f32>,
-  @location(5) instScaleHp: vec4<f32>,
-  @location(7) instAccentFlags: vec4<f32>,
-  @location(8) instAnimState: vec4<f32>,
+  @location(4) unitIndex: u32,
   @location(9) joints: vec4<f32>,
   @location(10) weights: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
-  let pos = instPosYaw.xyz;
-  let yaw = instPosYaw.w;
-  let scale = instScaleHp.xyz;
-  let bank = anim_bank_offset(instAccentFlags.w, instScaleHp.w, instAnimState.y);
+  let unit = load_unit(unitIndex);
+  let pos = unit.pos;
+  let yaw = unit.yaw;
+  let scale = unit.scale;
+  let bank = anim_bank_offset(unit.flags, unit.hpFrac, unit.recoil);
   let skinned = skin_vertex_local(localPos, vec3<f32>(0.0, 1.0, 0.0), joints, weights, bank);
   let anim = animate_unit_local(
     skinned[0],
     skinned[1],
     partId,
     yaw,
-    instAnimState.x,
-    instAnimState.y,
+    unit.turretYaw,
+    unit.recoil,
     pos,
-    instAccentFlags.w,
+    unit.flags,
   );
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = anim[0] * uScale;
@@ -764,7 +804,7 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 3. Generic Instanced PBR Unit Pipeline (20-Float Stride + Turret/Recoil Anim + Point Lights + FOW)
+// 3. Generic Instanced PBR Unit Pipeline (GPU-Culled, 48-Byte Units + Turret/Recoil Anim + Point Lights + FOW)
 // ============================================================================
 
 struct UnitVsIn {
@@ -772,12 +812,8 @@ struct UnitVsIn {
   @location(1) localNormal: vec3<f32>,
   @location(2) uv: vec2<f32>,
   @location(3) partId: f32,
-  // Per-instance 20-float stride (5 x vec4<f32> = 80 bytes):
-  @location(4) instPosYaw: vec4<f32>,      // x, y, z, hull_yaw
-  @location(5) instScaleHp: vec4<f32>,     // sx, sy, sz, hp_frac
-  @location(6) instPrimaryMesh: vec4<f32>, // r, g, b, mesh_kind
-  @location(7) instAccentFlags: vec4<f32>, // acc_r, acc_g, acc_b, flags
-  @location(8) instAnimState: vec4<f32>,   // turret_yaw, recoil, vet_level, suppression
+  // Per instance: the unit to draw, from the bucket `cull_compute.wgsl` sorted it into
+  @location(4) unitIndex: u32,
 }
 
 struct UnitVsOut {
@@ -795,21 +831,20 @@ struct UnitVsOut {
 
 @vertex
 fn unit_vs(input: UnitVsIn) -> UnitVsOut {
-  let pos = input.instPosYaw.xyz;
-  let yaw = input.instPosYaw.w;
-  let scale = input.instScaleHp.xyz;
-  let hpFrac = input.instScaleHp.w;
-  let flags = input.instAccentFlags.w;
+  let unit = load_unit(input.unitIndex);
+  let pos = unit.pos;
+  let yaw = unit.yaw;
+  let scale = unit.scale;
 
   let anim = animate_unit_local(
     input.localPos,
     input.localNormal,
     input.partId,
     yaw,
-    input.instAnimState.x,
-    input.instAnimState.y,
+    unit.turretYaw,
+    unit.recoil,
     pos,
-    flags,
+    unit.flags,
   );
   let animPos = anim[0];
   let animNormal = anim[1];
@@ -833,13 +868,13 @@ fn unit_vs(input: UnitVsIn) -> UnitVsOut {
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
   out.worldPos = worldPos;
   out.worldNormal = worldNormal;
-  out.primaryColor = input.instPrimaryMesh.rgb;
-  out.accentColor = input.instAccentFlags.rgb;
+  out.primaryColor = unit.primary;
+  out.accentColor = unit.accent;
   out.uv = input.uv;
   out.partId = input.partId;
   out.localHeight = clamp(input.localPos.y, 0.0, 1.0);
-  out.hpAndFlags = vec2<f32>(hpFrac, flags);
-  out.vetAndSupp = vec2<f32>(input.instAnimState.z, input.instAnimState.w);
+  out.hpAndFlags = vec2<f32>(unit.hpFrac, f32(unit.flags));
+  out.vetAndSupp = vec2<f32>(unit.vetLevel, unit.suppression);
   return out;
 }
 
@@ -848,12 +883,8 @@ struct SkinnedUnitVsIn {
   @location(1) localNormal: vec3<f32>,
   @location(2) uv: vec2<f32>,
   @location(3) partId: f32,
-  // Per-instance 20-float stride (5 x vec4<f32> = 80 bytes):
-  @location(4) instPosYaw: vec4<f32>,      // x, y, z, hull_yaw
-  @location(5) instScaleHp: vec4<f32>,     // sx, sy, sz, hp_frac
-  @location(6) instPrimaryMesh: vec4<f32>, // r, g, b, mesh_kind
-  @location(7) instAccentFlags: vec4<f32>, // acc_r, acc_g, acc_b, flags
-  @location(8) instAnimState: vec4<f32>,   // turret_yaw, recoil, vet_level, suppression
+  // Per instance: the unit to draw, from the bucket `cull_compute.wgsl` sorted it into
+  @location(4) unitIndex: u32,
   // Per-vertex skeletal skinning attributes:
   @location(9) joints: vec4<f32>,
   @location(10) weights: vec4<f32>,
@@ -861,23 +892,22 @@ struct SkinnedUnitVsIn {
 
 @vertex
 fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
-  let pos = input.instPosYaw.xyz;
-  let yaw = input.instPosYaw.w;
-  let scale = input.instScaleHp.xyz;
-  let hpFrac = input.instScaleHp.w;
-  let flags = input.instAccentFlags.w;
+  let unit = load_unit(input.unitIndex);
+  let pos = unit.pos;
+  let yaw = unit.yaw;
+  let scale = unit.scale;
 
-  let bank = anim_bank_offset(flags, hpFrac, input.instAnimState.y);
+  let bank = anim_bank_offset(unit.flags, unit.hpFrac, unit.recoil);
   let skinned = skin_vertex_local(input.localPos, input.localNormal, input.joints, input.weights, bank);
   let anim = animate_unit_local(
     skinned[0],
     skinned[1],
     input.partId,
     yaw,
-    input.instAnimState.x,
-    input.instAnimState.y,
+    unit.turretYaw,
+    unit.recoil,
     pos,
-    flags,
+    unit.flags,
   );
   let animPos = anim[0];
   let animNormal = anim[1];
@@ -901,13 +931,13 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
   out.worldPos = worldPos;
   out.worldNormal = worldNormal;
-  out.primaryColor = input.instPrimaryMesh.rgb;
-  out.accentColor = input.instAccentFlags.rgb;
+  out.primaryColor = unit.primary;
+  out.accentColor = unit.accent;
   out.uv = input.uv;
   out.partId = input.partId;
   out.localHeight = clamp(skinned[0].y, 0.0, 1.0);
-  out.hpAndFlags = vec2<f32>(hpFrac, flags);
-  out.vetAndSupp = vec2<f32>(input.instAnimState.z, input.instAnimState.w);
+  out.hpAndFlags = vec2<f32>(unit.hpFrac, f32(unit.flags));
+  out.vetAndSupp = vec2<f32>(unit.vetLevel, unit.suppression);
   return out;
 }
 
