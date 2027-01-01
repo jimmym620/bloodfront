@@ -15,10 +15,11 @@ struct ParticleParams {
   windTime: vec4<f32>,
   // Ring slots that may hold a live particle; everything past them is unused.
   slotCount: u32,
-  // `slotCount` rounded up to a power of two: what the sort works on.
-  sortCount: u32,
-  pad0: u32,
-  pad1: u32,
+  pad: u32,
+  // Cells of the terrain along x and z; 0 when there is none to collide with.
+  terrainCells: vec2<u32>,
+  // xy: where the terrain starts (x, z), z: its cells per metre
+  terrainOrigin: vec4<f32>,
 }
 
 // 64 bytes, mirrored by `GPU_PARTICLE_FLOATS` in particles.ts and by `GpuParticle` in tactical.wgsl.
@@ -37,10 +38,22 @@ struct GpuParticle {
   color: u32,
   // What `particle_fs` draws.
   kind: f32,
-  // Ground height under the spawn point; only used by particles that bounce.
-  floorY: f32,
-  // Vertical speed kept by a bounce; 0 never collides.
-  restitution: f32,
+  // Row in `styles`
+  style: u32,
+  angle: f32,
+}
+
+// What the particles of one layer share: 400 bytes, packed by particle_styles.ts, also in tactical.wgsl.
+struct ParticleStyle {
+  // wind share, turbulence speed, swirls per metre, collision (0 none, 1 bounce, 2 slide, 3 die)
+  air: vec4<f32>,
+  // bounciness, friction, slowest and fastest spin in radians a second
+  touch: vec4<f32>,
+  look: vec4<f32>,
+  frames: vec4<f32>,
+  light: vec4<f32>,
+  sizes: array<vec4<f32>, 4>,
+  colors: array<vec4<f32>, 16>,
 }
 
 struct DrawArgs {
@@ -52,20 +65,25 @@ struct DrawArgs {
 
 @group(0) @binding(0) var<uniform> params: ParticleParams;
 @group(0) @binding(1) var<storage, read_write> particles: array<GpuParticle>;
-// x: sort key, ascending is far to near; y: ring slot
+// What is in view, from far to near once sorted. x: sort key, 0 for an unused entry; y: ring slot.
+// The host clears it before every frame.
 @group(0) @binding(2) var<storage, read_write> order: array<vec2<u32>>;
-@group(0) @binding(3) var<storage, read_write> drawArgs: DrawArgs;
+@group(0) @binding(3) var<storage, read> styles: array<ParticleStyle>;
+@group(0) @binding(4) var terrain: texture_2d<f32>;
 // Size of the blocks a sort step works on
 @group(1) @binding(0) var<uniform> blockSize: u32;
+@group(2) @binding(0) var<storage, read_write> drawArgs: DrawArgs;
+// Workgroups of the sort steps for blocks of LOCAL, LOCAL * 2, and so on: 3 numbers each
+@group(2) @binding(1) var<storage, read_write> sortArgs: array<u32, 30>;
 
-const BOUNCE_FRICTION: f32 = 0.7;
-const FIRST_PUFF_KIND: f32 = 7.5;
-const NOT_DRAWN: u32 = 0xffffffffu;
+const NOT_DRAWN: u32 = 0u;
+// Slower than this after a bounce, a particle stays where it is.
+const REST_SPEED: f32 = 1.2;
 
 /// Slow swirls in the air. Each axis depends only on the other two, so the flow never bunches up.
-fn swirl(p: vec3<f32>, time: f32) -> vec3<f32> {
-  let a = p * 0.55;
-  let b = p * 1.35;
+fn swirl(p: vec3<f32>, time: f32, perMetre: f32) -> vec3<f32> {
+  let a = p * perMetre;
+  let b = a * 2.45;
   return vec3<f32>(
     sin(a.y + time * 0.9) + cos(a.z - time * 0.6) + 0.5 * sin(b.z + b.y * 0.7 + time * 1.7),
     sin(a.z + time * 0.7) + cos(a.x - time * 0.8) + 0.5 * sin(b.x + b.z * 0.7 - time * 1.5),
@@ -82,6 +100,21 @@ fn in_view(pos: vec3<f32>, radius: f32) -> bool {
   return true;
 }
 
+/// x: height of the terrain at a place, yz: how much it rises per metre along x and z.
+fn ground(at: vec2<f32>) -> vec3<f32> {
+  let cells = vec2<f32>(params.terrainCells);
+  let g = clamp((at - params.terrainOrigin.xy) * params.terrainOrigin.z, vec2<f32>(0.0), cells - 0.001);
+  let c = vec2<i32>(g);
+  let f = g - vec2<f32>(c);
+  let h00 = textureLoad(terrain, c, 0).x;
+  let h10 = textureLoad(terrain, c + vec2<i32>(1, 0), 0).x;
+  let h01 = textureLoad(terrain, c + vec2<i32>(0, 1), 0).x;
+  let h11 = textureLoad(terrain, c + vec2<i32>(1, 1), 0).x;
+  let near = mix(h00, h10, f.x);
+  let far = mix(h01, h11, f.x);
+  return vec3<f32>(mix(near, far, f.y), mix(h10 - h00, h11 - h01, f.y) * params.terrainOrigin.z, (far - near) * params.terrainOrigin.z);
+}
+
 /// Advances the particle in slot `i`; returns its sort key.
 fn advance(i: u32) -> u32 {
   if (i >= min(params.slotCount, arrayLength(&particles))) {
@@ -93,24 +126,57 @@ fn advance(i: u32) -> u32 {
   }
   let dt = params.eyeDt.w;
   p.age += dt;
+  if (p.age < 0.0) {
+    particles[i].age = p.age;
+    return NOT_DRAWN;
+  }
   if (p.age >= p.life) {
     particles[i].life = 0.0;
     return NOT_DRAWN;
   }
 
-  // Smoke, and embers light enough to rise, drift with the wind and the air's swirls.
-  var air = vec3<f32>(0.0);
-  if (p.kind > FIRST_PUFF_KIND || (p.gravity < 0.0 && p.restitution == 0.0 && p.kind > 0.5)) {
-    air = vec3<f32>(params.windTime.x, 0.0, params.windTime.y) + swirl(p.pos, params.windTime.z) * 0.55;
+  let air = styles[p.style].air;
+  let touch = styles[p.style].touch;
+  var flow = vec3<f32>(params.windTime.x, 0.0, params.windTime.y) * air.x;
+  if (air.y > 0.0) {
+    flow += swirl(p.pos, params.windTime.z, air.z) * air.y;
   }
   p.vel.y -= p.gravity * dt;
-  p.vel = air + (p.vel - air) * exp(-p.drag * dt);
+  p.vel = flow + (p.vel - flow) * exp(-p.drag * dt);
   p.pos += p.vel * dt;
+  let seed = fract(f32(i) * 0.61803399 + p.life * 7.31);
+  var spin = mix(touch.z, touch.w, seed);
 
-  if (p.restitution > 0.0 && p.pos.y < p.floorY && p.vel.y < 0.0) {
-    p.pos.y = p.floorY;
-    p.vel = vec3<f32>(p.vel.x * BOUNCE_FRICTION, -p.vel.y * p.restitution, p.vel.z * BOUNCE_FRICTION);
+  if (air.w > 0.5 && params.terrainCells.x > 0u) {
+    let land = ground(p.pos.xz);
+    // Puffs keep some of their width off the ground, and chunks lie on it
+    let lift = mix(p.startSize, p.endSize, p.age / p.life) * 0.5;
+    if (p.pos.y < land.x + lift) {
+      let normal = normalize(vec3<f32>(-land.y, 1.0, -land.z));
+      let into = dot(p.vel, normal);
+      p.pos.y = land.x + lift;
+      if (air.w > 2.5) {
+        particles[i].life = 0.0;
+        return NOT_DRAWN;
+      }
+      if (into < 0.0) {
+        let along = p.vel - normal * into;
+        if (air.w > 1.5) {
+          p.vel = along;
+        } else {
+          p.vel = along * touch.y - normal * into * touch.x;
+          if (length(p.vel) < REST_SPEED) {
+            p.vel = vec3<f32>(0.0);
+          }
+        }
+      }
+    }
+    if (air.w < 1.5) {
+      // Chunks tumble while they fly and lie still on the ground
+      spin *= min(1.0, length(p.vel) * 0.25);
+    }
   }
+  p.angle += spin * dt;
   particles[i] = p;
 
   // Streaks trail behind the particle by a fraction of its speed.
@@ -119,15 +185,29 @@ fn advance(i: u32) -> u32 {
     return NOT_DRAWN;
   }
   // Positive floats order like their bits.
-  return 0x7fffffffu - bitcast<u32>(distance(p.pos, params.eyeDt.xyz));
+  return max(1u, bitcast<u32>(distance(p.pos, params.eyeDt.xyz)));
 }
 
 @compute @workgroup_size(64)
 fn particles_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
   let key = advance(gid.x);
-  order[gid.x] = vec2<u32>(key, gid.x);
   if (key != NOT_DRAWN) {
-    atomicAdd(&drawArgs.instanceCount, 1u);
+    order[atomicAdd(&drawArgs.instanceCount, 1u)] = vec2<u32>(key, gid.x);
+  }
+}
+
+/// Sizes the sort for what is in view: steps for larger blocks than that get no workgroups.
+@compute @workgroup_size(1)
+fn prepare_cs() {
+  let drawn = atomicLoad(&drawArgs.instanceCount);
+  var count = LOCAL;
+  while (count < drawn) {
+    count <<= 1u;
+  }
+  for (var level = 0u; level < 10u; level++) {
+    sortArgs[level * 3u] = select(0u, count / LOCAL, (LOCAL << level) <= count);
+    sortArgs[level * 3u + 1u] = 1u;
+    sortArgs[level * 3u + 2u] = 1u;
   }
 }
 
@@ -141,7 +221,7 @@ const LOCAL: u32 = 256u; // `SORT_LOCAL` in particle_gpu.ts
 var<workgroup> held: array<vec2<u32>, LOCAL>;
 
 fn after(a: vec2<u32>, b: vec2<u32>) -> bool {
-  return a.x > b.x || (a.x == b.x && a.y > b.y);
+  return a.x < b.x || (a.x == b.x && a.y > b.y);
 }
 
 fn swap_held(a: u32, b: u32) {

@@ -23,6 +23,8 @@ import {
   LockstepClient,
   type NetCommand,
 } from './net';
+import { ParticleEditor } from './particle_editor';
+import { topAt } from './props';
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
 import { RuntimeProfiler } from './profiler';
 import {
@@ -224,6 +226,7 @@ async function boot(): Promise<void> {
   const btnRig = requireElement<HTMLButtonElement>('btn-rig');
   const editorPanelEl = requireElement<HTMLElement>('editor-panel');
   const rigPanelEl = requireElement<HTMLElement>('rig-panel');
+  const btnFx = requireElement<HTMLButtonElement>('btn-fx');
   const rigPresetSelect = requireElement<HTMLSelectElement>('rig-preset');
   const rigMeshSlotSelect = requireElement<HTMLSelectElement>('rig-mesh-slot');
   const btnRigGenerate = requireElement<HTMLButtonElement>('btn-rig-generate');
@@ -593,6 +596,28 @@ async function boot(): Promise<void> {
     },
   });
 
+  const fxEditor = new ParticleEditor(requireElement<HTMLElement>('fx-panel'), particles, {
+    getSpot: () => {
+      const { targetX, targetZ } = camera.getPose();
+      // On the roof of a building rather than hidden inside it
+      return [targetX, topAt(sim.obstacles, targetX, targetZ, sampleHeight(targetX, targetZ)) + 0.1, targetZ];
+    },
+    onToast: (msg, ms) => hud.showToast(msg, ms),
+    download: downloadFile,
+    registerTexture: (name, picture) => renderer.registerParticleTexture(name, picture),
+  });
+  const setFxDrawerOpen = (open: boolean): void => {
+    if (open) {
+      if (theater.getMode() !== 'ground') setTheaterMode('ground');
+      if (editor.isActive()) setEditorDrawerOpen(false);
+      if (rigDrawerOpen) setRigDrawerOpen(false);
+      if (profilerVisible) toggleProfiler();
+    }
+    fxEditor.setOpen(open);
+    btnFx.classList.toggle('active', open);
+  };
+  btnFx.addEventListener('click', () => setFxDrawerOpen(!fxEditor.isOpen()));
+
   // Multi-Theater Controller (Ground / Space / 4X Galaxy)
   const setTheaterMode = (mode: TheaterMode): void => {
     interpolator.reset();
@@ -607,6 +632,7 @@ async function boot(): Promise<void> {
       sec.classList.toggle('hidden', !isGround);
     }
     if (!isGround) {
+      setFxDrawerOpen(false);
       if (editor.isActive()) {
         editor.setActive(false);
         btnEditor.classList.remove('active');
@@ -638,6 +664,7 @@ async function boot(): Promise<void> {
     editor.setActive(open);
     btnEditor.classList.toggle('active', open);
     if (open) {
+      setFxDrawerOpen(false);
       rigDrawerOpen = false;
       rigPanelEl.classList.add('hidden');
       btnRig.classList.remove('active');
@@ -655,6 +682,7 @@ async function boot(): Promise<void> {
     rigPanelEl.classList.toggle('hidden', !open);
     btnRig.classList.toggle('active', open);
     if (open) {
+      setFxDrawerOpen(false);
       if (editor.isActive()) {
         editor.setActive(false);
         btnEditor.classList.remove('active');
@@ -1004,6 +1032,7 @@ async function boot(): Promise<void> {
     profilerVisible = !profilerVisible;
     hud.setProfilerVisible(profilerVisible);
     if (profilerVisible) {
+      setFxDrawerOpen(false);
       if (editor.isActive()) {
         editor.setActive(false);
         btnEditor.classList.remove('active');
@@ -1107,6 +1136,7 @@ async function boot(): Promise<void> {
   const prepareBenchmark = async (): Promise<void> => {
     if (editor.isActive()) setEditorDrawerOpen(false);
     if (rigDrawerOpen) setRigDrawerOpen(false);
+    setFxDrawerOpen(false);
     clearArmedModes();
     if (theater.getMode() !== 'ground') setTheaterMode('ground');
     applyView({
@@ -1934,6 +1964,7 @@ async function boot(): Promise<void> {
     combatIntensitySmooth = combatIntensitySmooth * 0.94 + targetIntensity * 0.06;
     audio.setCombatIntensity(combatIntensitySmooth);
 
+    fxEditor.step(dt);
     particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight, camera.eye);
     const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount, unitAlpha);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);

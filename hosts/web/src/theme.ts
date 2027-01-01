@@ -6,7 +6,7 @@
  * Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
  * Bump whenever uniform layouts or bind groups change so downstream games can assert sync parity.
  */
-export const SHADER_ABI_VERSION = 4;
+export const SHADER_ABI_VERSION = 5;
 
 export type Rgb3 = readonly [number, number, number];
 export type BiomeThemeName = 'temperate' | 'arid' | 'arctic' | 'ash';

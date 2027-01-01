@@ -14,11 +14,13 @@ import {
   VFX_DROP_TRAIL,
   VFX_SKY_BEAM,
   VFX_KIND_DECAL,
-  VFX_SMOKE,
+  LOOK_KINDS,
   type ParticleEffect,
   type ParticleEffects,
+  type ParticleLayer,
   type Range,
 } from './particle_effects';
+import { ParticleStyleTable } from './particle_styles';
 import { VFX_STRIDE_FLOATS } from './wasm';
 
 export {
@@ -32,10 +34,12 @@ export {
   VFX_KIND_DECAL,
   VFX_SMOKE,
   VFX_FIRE,
+  VFX_DEBRIS,
+  VFX_SPRITE,
 } from './particle_effects';
 
 /** Slots in the GPU particle ring; once full, new particles replace the oldest. */
-export const GPU_MAX_PARTICLES = 32768;
+export const GPU_MAX_PARTICLES = 131072;
 export const MAX_PARTICLES = GPU_MAX_PARTICLES;
 export const MAX_DECALS = 256;
 
@@ -44,8 +48,9 @@ export const MAX_DECALS = 256;
 // [4..6]: vx, vy, vz       [7]:  life
 // [8]:    startSize        [9]:  endSize
 // [10]:   gravity          [11]: drag
-// [12]:   rgba8unorm color [13]: kind (0 = streak, 1 = spark, 2 = glow, 8 = smoke, 9 = fire)
-// [14]:   floorY           [15]: restitution (0 = no ground collision)
+// [12]:   rgba8unorm color [13]: kind (`LOOK_KINDS`)
+// [14]:   u32 style row    [15]: angle
+// An age below 0 is a particle still waiting to appear.
 export const GPU_PARTICLE_FLOATS = 16;
 
 /** Most particles sim events may spawn per frame, which bounds both CPU time and upload size. */
@@ -56,8 +61,15 @@ const EXPIRY_BINS = 1024;
 const EXPIRY_BINS_PER_SEC = 32;
 const MAX_PARTICLE_LIFE_SEC = 30;
 
-const SPARK_RESTITUTION = 0.35;
-const NO_FLOOR = -1e6;
+/** Most particles emitters and trails may add to that, each frame. */
+const MAX_EMITTER_SPAWNS_PER_FRAME = 8192;
+/** Chunks with a trail that can fly at once. They move on the CPU too, to know where the trail goes. */
+const MAX_CARRIERS = 256;
+const TAU = Math.PI * 2;
+
+/** Layers behind `spawnTracer` and `spawnSmokePuff`, whose callers give the numbers themselves. */
+const PLAIN_TRACER: ParticleLayer = { look: 'streak', count: 1, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 };
+const PLAIN_SMOKE: ParticleLayer = { look: 'smoke', count: 1, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 };
 
 /** An effect has all its particles up to this far from the camera, in metres, and fewer beyond. */
 const FULL_DETAIL_DIST = 70;
@@ -92,6 +104,68 @@ export interface GpuParticleFrame {
   liveCount: number;
   /** Seconds to advance the particles by. */
   dt: number;
+  /** The table of `ParticleStyleTable`; rows `[stylesFrom, stylesTo)` have changed. */
+  styles: Float32Array;
+  stylesFrom: number;
+  stylesTo: number;
+}
+
+export interface EmitOptions {
+  scale?: number;
+  /** Unit direction of the `forward` speeds. Default: up. */
+  dir?: readonly [number, number, number];
+  /** For layers without a colour of their own. */
+  color?: readonly [number, number, number];
+  /** Share of the particles to spawn, 0..1. */
+  detail?: number;
+  /** Share of the lingering smoke and dust, 0..1. */
+  smoke?: number;
+}
+
+/** An effect that keeps going, made by `VisualParticleSystem.play`. Move it freely; it leaves no gaps. */
+export class ParticleEmitter {
+  /** Seconds left; runs until `stop` by default. */
+  public secondsLeft: number;
+  /** Where it was when it last spawned. */
+  public readonly from: [number, number, number];
+  /** Parts of a particle owed by each layer's rate. */
+  public readonly owed: number[];
+
+  constructor(
+    public readonly effect: ParticleEffect,
+    public x: number, public y: number, public z: number,
+    public readonly options: EmitOptions,
+    seconds: number,
+  ) {
+    this.secondsLeft = seconds;
+    this.from = [x, y, z];
+    this.owed = effect.map(() => 0);
+  }
+
+  public moveTo(x: number, y: number, z: number): void {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+  }
+
+  public get playing(): boolean {
+    return this.secondsLeft > 0;
+  }
+
+  /** Spawns no more. What is already in the air lives on. */
+  public stop(): void {
+    this.secondsLeft = 0;
+  }
+}
+
+/** A chunk with a trail, moved like `advance` in particles_compute.wgsl moves it on the GPU. */
+interface Carrier {
+  layer: ParticleLayer;
+  emitter: ParticleEmitter;
+  vx: number;
+  vy: number;
+  vz: number;
+  wait: number;
 }
 
 function packRgba8(r: number, g: number, b: number): number {
@@ -127,9 +201,15 @@ export class VisualParticleSystem {
     capacity: GPU_MAX_PARTICLES,
     liveCount: 0,
     dt: 0,
+    styles: new Float32Array(0),
+    stylesFrom: 0,
+    stylesTo: 0,
   };
+  private readonly styleTable = new ParticleStyleTable();
+  private emitters: ParticleEmitter[] = [];
+  private carriers: Carrier[] = [];
 
-  private readonly effects: ParticleEffects;
+  private effects: ParticleEffects;
   // VFX events in the last frame, by `eventKey`: what is not among them has just happened.
   private knownEvents = new Set<number>();
   private nextEvents = new Set<number>();
@@ -162,6 +242,16 @@ export class VisualParticleSystem {
     this.effects = { ...DEFAULT_PARTICLE_EFFECTS, ...effects };
   }
 
+  /** The effects it plays by itself. */
+  public getEffects(): ParticleEffects {
+    return this.effects;
+  }
+
+  /** Replaces some of them from now on. */
+  public setEffects(effects: Partial<ParticleEffects>): void {
+    this.effects = { ...this.effects, ...effects };
+  }
+
   private nextRand(): number {
     let x = this.rngState | 0;
     x ^= x << 13;
@@ -176,8 +266,8 @@ export class VisualParticleSystem {
     vx: number, vy: number, vz: number,
     r: number, g: number, b: number,
     startSize: number, endSize: number,
-    life: number, gravity: number, kind: number, drag: number,
-    floorY = NO_FLOOR, restitution = 0,
+    life: number, gravity: number, drag: number,
+    layer: ParticleLayer, age = 0,
   ): void {
     const slot = this.cursor;
     this.cursor = (slot + 1) % this.capacity;
@@ -190,7 +280,8 @@ export class VisualParticleSystem {
       this.liveCount--;
     }
     const lifeSec = Math.min(life, MAX_PARTICLE_LIFE_SEC);
-    const expiry = Math.max(this.clockBin + 1, Math.ceil((this.clockSec + lifeSec) * EXPIRY_BINS_PER_SEC));
+    const gone = this.clockSec + Math.min(lifeSec - age, MAX_PARTICLE_LIFE_SEC);
+    const expiry = Math.max(this.clockBin + 1, Math.ceil(gone * EXPIRY_BINS_PER_SEC));
     this.slotExpiry[slot] = expiry;
     this.expiryBins[expiry % EXPIRY_BINS]!++;
     this.liveCount++;
@@ -200,7 +291,7 @@ export class VisualParticleSystem {
     buf[o] = x;
     buf[o + 1] = y;
     buf[o + 2] = z;
-    buf[o + 3] = 0;
+    buf[o + 3] = age;
     buf[o + 4] = vx;
     buf[o + 5] = vy;
     buf[o + 6] = vz;
@@ -210,9 +301,9 @@ export class VisualParticleSystem {
     buf[o + 10] = gravity;
     buf[o + 11] = drag;
     this.ringU32[o + 12] = packRgba8(r, g, b);
-    buf[o + 13] = kind;
-    buf[o + 14] = Math.min(floorY, y);
-    buf[o + 15] = restitution;
+    buf[o + 13] = LOOK_KINDS[layer.look];
+    this.ringU32[o + 14] = this.styleTable.rowOf(layer, gone);
+    buf[o + 15] = this.nextRand() * TAU;
   }
 
   /** Moves the particle clock on and uncounts everything that has expired by then. */
@@ -246,6 +337,8 @@ export class VisualParticleSystem {
     frame.capacity = this.capacity;
     frame.liveCount = this.liveCount;
     frame.dt = this.pendingDt;
+    frame.styles = this.styleTable.data;
+    [frame.stylesFrom, frame.stylesTo] = this.styleTable.takeDirty();
     this.pendingSpawns = 0;
     this.pendingDt = 0;
     return frame;
@@ -291,7 +384,7 @@ export class VisualParticleSystem {
     r = 1.0, g = 0.82, b = 0.35,
     width = 0.14, life = 0.28,
   ): void {
-    this.pushParticle(x, y, z, vx, vy, vz, r, g, b, width, width * 0.4, life, 6.5, 0.0, 0.5);
+    this.pushParticle(x, y, z, vx, vy, vz, r, g, b, width, width * 0.4, life, 6.5, 0.5, PLAIN_TRACER);
   }
 
   /** Spawns an alpha-blended dark battle smoke or dust puff (rendered in the non-additive smoke pass). */
@@ -302,64 +395,187 @@ export class VisualParticleSystem {
     startSize = 1.0, endSize = 3.8,
     life = 1.6, gravity = -0.65, drag = 0.9,
   ): void {
-    this.pushParticle(x, y, z, vx, vy, vz, r, g, b, startSize, endSize, life, gravity, VFX_SMOKE, drag);
+    this.pushParticle(x, y, z, vx, vy, vz, r, g, b, startSize, endSize, life, gravity, drag, PLAIN_SMOKE);
   }
 
   private pick(range: Range | undefined): number {
     return range ? range[0] + (range[1] - range[0]) * this.nextRand() : 0;
   }
 
+  /** Spawns an effect's `count`s at a point, once. For effects that keep going, see `play`. */
+  public emit(effect: ParticleEffect, x: number, y: number, z: number, options: EmitOptions = {}): void {
+    const { scale = 1, detail = 1, smoke = 1 } = options;
+    for (const layer of effect) {
+      const share = detail * (layer.look === 'smoke' ? smoke : 1);
+      this.spawnLayer(layer, Math.min(layer.count * scale, layer.maxCount ?? layer.count) * share, x, y, z, options);
+    }
+  }
+
   /**
-   * Plays an effect at a point. `dir` is the unit direction of its `forward` speeds, `color` is for
-   * layers without one, `groundY` is where particles that bounce do so, and `detail` (0..1) is the
-   * share of the particles to spawn. `smoke` (0..1) is the share of the lingering smoke and dust.
+   * Starts an effect that keeps going: its `count`s at once, then its `rate`s for `seconds` or until
+   * the emitter is stopped. `reactToSimVfx` moves it on, so call that every frame.
    */
-  public emit(
+  public play(
     effect: ParticleEffect,
     x: number, y: number, z: number,
-    options: {
-      scale?: number;
-      dir?: readonly [number, number, number];
-      color?: readonly [number, number, number];
-      groundY?: number;
-      detail?: number;
-      smoke?: number;
-    } = {},
+    options: EmitOptions & { seconds?: number } = {},
+  ): ParticleEmitter {
+    const emitter = new ParticleEmitter(effect, x, y, z, options, options.seconds ?? Infinity);
+    this.emit(effect, x, y, z, options);
+    this.emitters.push(emitter);
+    return emitter;
+  }
+
+  /**
+   * Spawns `wanted` particles of a layer; a share of a particle is a chance of one. With `from` and
+   * `dt` they are spread over the way from there and over that time.
+   */
+  private spawnLayer(
+    layer: ParticleLayer, wanted: number,
+    x: number, y: number, z: number,
+    { scale = 1, dir, color, detail = 1 }: EmitOptions,
+    from?: readonly [number, number, number], dt = 0,
   ): void {
-    const { scale = 1, dir, color, groundY, detail = 1, smoke = 1 } = options;
+    const count = Math.floor(wanted + this.nextRand());
     const slower = Math.sqrt(scale);
-    for (const layer of effect) {
-      const wanted = Math.min(layer.count * scale, layer.maxCount ?? layer.count) * detail * (layer.kind === VFX_SMOKE ? smoke : 1);
-      // A share of a particle is a chance of one
-      const count = Math.floor(wanted + this.nextRand());
-      const tint = layer.color ?? color ?? [1, 1, 1];
-      const puff = layer.kind >= VFX_SMOKE;
-      // Fewer puffs are larger ones, so that a distant cloud is as big as a near one
-      const size = puff ? scale / Math.sqrt(detail) : slower;
-      const isBouncing = layer.bounces === true && groundY !== undefined;
-      for (let i = 0; i < count; i++) {
-        // Around the middle in even steps, so that a few particles do not all go one way
-        const angle = ((i + this.nextRand()) / count) * 6.283185;
-        const cos = Math.cos(angle);
-        const sin = Math.sin(angle);
-        const start = Math.sqrt(this.nextRand()) * (layer.spread ?? 0) * scale;
-        const outward = this.pick(layer.outward) * slower;
-        const forward = this.pick(layer.forward) * slower;
-        const shade = 1 + (this.nextRand() * 2 - 1) * (layer.shade ?? 0);
-        this.pushParticle(
-          x + cos * start, y + this.pick(layer.height) * scale, z + sin * start,
-          cos * outward + (dir?.[0] ?? 0) * forward,
-          this.pick(layer.rise) * slower + (dir?.[1] ?? 0) * forward,
-          sin * outward + (dir?.[2] ?? 0) * forward,
-          tint[0] * shade, tint[1] * shade, tint[2] * shade,
-          layer.size[0] * size, layer.size[1] * size,
-          this.pick(layer.life) * slower,
-          layer.gravity, layer.kind, layer.drag,
-          isBouncing ? groundY + 0.05 : NO_FLOOR,
-          isBouncing ? SPARK_RESTITUTION : 0,
-        );
+    const tint = layer.color ?? color ?? [1, 1, 1];
+    // Fewer puffs are larger ones, so that a distant cloud is as big as a near one
+    const size = layer.look === 'smoke' || layer.look === 'fire' ? scale / Math.sqrt(detail) : slower;
+    const spread = (layer.spread ?? 0) * scale;
+    const turn = this.nextRand();
+    for (let i = 0; i < count; i++) {
+      // Around the middle in even steps, so that a few particles do not all go one way
+      const angle = ((i + this.nextRand()) / count + turn) * TAU;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      let ox = cos * spread;
+      let oy = 0;
+      let oz = sin * spread;
+      if (layer.shape === 'box') {
+        ox = (this.nextRand() * 2 - 1) * spread;
+        oy = (this.nextRand() * 2 - 1) * spread;
+        oz = (this.nextRand() * 2 - 1) * spread;
+      } else if (layer.shape === 'ball') {
+        const up = this.nextRand() * 2 - 1;
+        const out = Math.cbrt(this.nextRand());
+        const flat = Math.sqrt(1 - up * up) * out;
+        ox *= flat;
+        oz *= flat;
+        oy = up * out * spread;
+      } else if (layer.shape !== 'ring') {
+        const out = Math.sqrt(this.nextRand());
+        ox *= out;
+        oz *= out;
+      }
+
+      const outward = this.pick(layer.outward) * slower;
+      const forward = this.pick(layer.forward) * slower;
+      let fx = dir?.[0] ?? 0;
+      let fy = dir?.[1] ?? 1;
+      let fz = dir?.[2] ?? 0;
+      if (layer.cone && forward !== 0) [fx, fy, fz] = this.stray(fx, fy, fz, layer.cone);
+      const vx = cos * outward + fx * forward;
+      const vy = this.pick(layer.rise) * slower + fy * forward;
+      const vz = sin * outward + fz * forward;
+      const shade = 1 + (this.nextRand() * 2 - 1) * (layer.shade ?? 0);
+      const life = this.pick(layer.life) * slower;
+      const wait = this.pick(layer.delay);
+      // How long ago, within this frame, and where it was then
+      const ago = from ? (i + this.nextRand()) / count : 0;
+      const px = x + ox + (from ? (from[0] - x) * ago : 0);
+      const py = y + oy + this.pick(layer.height) * scale + (from ? (from[1] - y) * ago : 0);
+      const pz = z + oz + (from ? (from[2] - z) * ago : 0);
+      const since = ago * dt;
+      this.pushParticle(
+        px + vx * since, py + vy * since, pz + vz * since, vx, vy, vz,
+        tint[0] * shade, tint[1] * shade, tint[2] * shade,
+        layer.size[0] * size, layer.size[1] * size,
+        life, layer.gravity, layer.drag, layer, Math.min(since, life * 0.5) - wait,
+      );
+      if (layer.trail && this.carriers.length < MAX_CARRIERS) {
+        const emitter = new ParticleEmitter(layer.trail, px, py, pz, { scale, detail }, life);
+        this.carriers.push({ layer, emitter, vx, vy, vz, wait });
       }
     }
+  }
+
+  /** A direction up to `degrees` away from a unit one, evenly spread. */
+  private stray(x: number, y: number, z: number, degrees: number): [number, number, number] {
+    const cos = 1 - this.nextRand() * (1 - Math.cos((degrees * Math.PI) / 180));
+    const sin = Math.sqrt(Math.max(0, 1 - cos * cos));
+    const around = this.nextRand() * TAU;
+    // Two directions square to it
+    const isUpright = Math.abs(y) > 0.9;
+    const [hx, hy] = isUpright ? [1, 0] : [0, 1];
+    let ax = -z * hy;
+    let ay = z * hx;
+    let az = x * hy - y * hx;
+    const length = Math.hypot(ax, ay, az);
+    ax /= length;
+    ay /= length;
+    az /= length;
+    const bx = y * az - z * ay;
+    const by = z * ax - x * az;
+    const bz = x * ay - y * ax;
+    const a = Math.cos(around) * sin;
+    const b = Math.sin(around) * sin;
+    return [x * cos + ax * a + bx * b, y * cos + ay * a + by * b, z * cos + az * a + bz * b];
+  }
+
+  /** What an emitter's rates add in `dt` seconds. */
+  private spawnRates(emitter: ParticleEmitter, dt: number, detail: number, limit: number): void {
+    const { effect, owed, options, x, y, z } = emitter;
+    const time = Math.min(dt, emitter.secondsLeft);
+    for (let i = 0; i < effect.length; i++) {
+      const layer = effect[i]!;
+      if (!layer.rate) continue;
+      owed[i]! += layer.rate * time * detail * (options.detail ?? 1);
+      const due = Math.min(Math.floor(owed[i]!), Math.max(0, limit - this.pendingSpawns));
+      // What found no room is lost, or it would all come at once later
+      owed[i] = owed[i]! % 1;
+      if (due > 0) this.spawnLayer(layer, due, x, y, z, { ...options, detail: detail * (options.detail ?? 1) }, emitter.from, time);
+    }
+    emitter.from[0] = x;
+    emitter.from[1] = y;
+    emitter.from[2] = z;
+    emitter.secondsLeft -= dt;
+  }
+
+  private detailAt(x: number, y: number, z: number, viewer: ArrayLike<number> | undefined): number {
+    const dist = viewer ? Math.hypot(x - viewer[0]!, y - viewer[1]!, z - viewer[2]!) : 0;
+    return Math.max(LEAST_DETAIL, Math.min(1, FULL_DETAIL_DIST / Math.max(dist, 1)));
+  }
+
+  private stepEmitters(dt: number, viewer?: ArrayLike<number>, groundAt?: (x: number, z: number) => number): void {
+    const limit = Math.min(this.capacity, this.pendingSpawns + MAX_EMITTER_SPAWNS_PER_FRAME);
+    for (const emitter of this.emitters) {
+      if (emitter.playing) this.spawnRates(emitter, dt, this.detailAt(emitter.x, emitter.y, emitter.z, viewer), limit);
+    }
+    this.emitters = this.emitters.filter((e) => e.playing);
+
+    for (const carrier of this.carriers) {
+      const { layer, emitter } = carrier;
+      if (carrier.wait > 0) {
+        carrier.wait -= dt;
+        continue;
+      }
+      const keep = Math.exp(-layer.drag * dt);
+      carrier.vx *= keep;
+      carrier.vy = (carrier.vy - layer.gravity * dt) * keep;
+      carrier.vz *= keep;
+      emitter.moveTo(emitter.x + carrier.vx * dt, emitter.y + carrier.vy * dt, emitter.z + carrier.vz * dt);
+      const ground = layer.collide && layer.collide !== 'none' ? groundAt?.(emitter.x, emitter.z) : undefined;
+      if (ground !== undefined && emitter.y < ground && carrier.vy < 0) {
+        emitter.y = ground;
+        if (layer.collide === 'die') emitter.stop();
+        const along = layer.friction ?? 0.7;
+        carrier.vx *= along;
+        carrier.vy *= -(layer.collide === 'bounce' ? (layer.bounciness ?? 0.35) : 0);
+        carrier.vz *= along;
+      }
+      if (emitter.playing) this.spawnRates(emitter, dt, 1, limit);
+    }
+    this.carriers = this.carriers.filter((c) => c.emitter.playing);
   }
 
   /** Plays the explosion effect and, near the ground, leaves a scorch mark. */
@@ -374,7 +590,7 @@ export class VisualParticleSystem {
       this.spawnDecal(x, groundY, z, (1.8 + this.nextRand() * 0.9) * scale, 0.040, 0.033, 0.028, 0.85, 28.0 + this.nextRand() * 18.0);
     }
     const smoke = this.smokeShare(x, z, scale);
-    this.emit(this.effects.explosion, x, y, z, { scale, groundY, detail, smoke });
+    this.emit(this.effects.explosion, x, y, z, { scale, detail, smoke });
   }
 
   /** Share of its smoke an explosion may leave here, and counts it for the next ones. */
@@ -405,6 +621,7 @@ export class VisualParticleSystem {
    * Watches Blood's VFX array for fresh muzzle flashes, explosions, shock rings, drop trails & beams,
    * emits their particle bursts, and ages the particle clock & persistent ground decals. Each event
    * plays its effect once, however many frames show it. Effects far from `viewer` have fewer particles.
+   * Also moves on the emitters made by `play`.
    */
   public reactToSimVfx(
     vfxData: Float32Array,
@@ -464,8 +681,7 @@ export class VisualParticleSystem {
       }
 
       const color = [vfxData[b + 6] ?? 1.0, vfxData[b + 7] ?? 0.7, vfxData[b + 8] ?? 0.3] as const;
-      const dist = viewer ? Math.hypot(ax - viewer[0]!, ay - viewer[1]!, az - viewer[2]!) : 0;
-      const detail = Math.max(LEAST_DETAIL, Math.min(1, FULL_DETAIL_DIST / Math.max(dist, 1)));
+      const detail = this.detailAt(ax, ay, az, viewer);
 
       if (kind === VFX_EXPLOSION) {
         const groundY = sampleGroundHeight ? sampleGroundHeight(ax, az) : ay;
@@ -480,9 +696,8 @@ export class VisualParticleSystem {
       } else if (kind === VFX_MUZZLE) {
         const length = Math.hypot(bx - ax, by - ay, bz - az) || 1;
         const dir = [(bx - ax) / length, (by - ay) / length, (bz - az) / length] as const;
-        const groundY = sampleGroundHeight?.(ax, az);
-        this.emit(effects.muzzle, ax, ay, az, { dir, groundY, detail, color });
-        if (radius > 1.0) this.emit(effects.heavyMuzzle, ax, ay, az, { dir, groundY, detail, color });
+        this.emit(effects.muzzle, ax, ay, az, { dir, detail, color });
+        if (radius > 1.0) this.emit(effects.heavyMuzzle, ax, ay, az, { dir, detail, color });
       } else if (kind === VFX_DROP_TRAIL && alpha > 0.25) {
         for (let n = this.times(DROP_TRAIL_RATE, dt); n > 0; n--) {
           const t = this.nextRand() * 0.45;
@@ -501,6 +716,7 @@ export class VisualParticleSystem {
     }
     this.knownEvents = nextEvents;
     this.nextEvents = knownEvents;
+    if (dt > 0) this.stepEmitters(dt, viewer, sampleGroundHeight);
   }
 
   /**
@@ -619,10 +835,14 @@ export class VisualParticleSystem {
     this.expiryBins.fill(0);
     this.slotExpiry.fill(0);
     this.crowd.fill(0);
+    this.styleTable.resetClock();
   }
 
   public clear(): void {
     this.clearParticles();
+    for (const emitter of this.emitters) emitter.stop();
+    this.emitters = [];
+    this.carriers = [];
     this.knownEvents.clear();
     this.dWriteCursor = 0;
     this.dActiveCount = 0;
