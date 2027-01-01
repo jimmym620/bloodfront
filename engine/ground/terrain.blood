@@ -6,6 +6,20 @@ pub struct Obstacle {
     pub bounds: bfcore.Aabb
 }
 
+/// A cell closed by a structure standing on it, and the cost it goes back to.
+@derive(Copy)
+struct BuiltCell {
+    cell: u64
+    cost: u8
+}
+
+/// Round patch of ground a structure stands on.
+@derive(Copy)
+pub struct Footprint {
+    pub center: bfcore.Vec2
+    pub radius: f32
+}
+
 /// Inclusive range of grid cells.
 @derive(Copy, Eq, Show)
 pub struct CellRect {
@@ -37,6 +51,8 @@ pub struct Terrain {
     pub version: u64
     /// Bumped whenever a change can alter a route: flow fields older than this are stale.
     pub nav_version: u64
+    /// Cells `set_footprints` closed.
+    built: Vec<BuiltCell>
     priv dirty: Option<CellRect>
 }
 
@@ -56,6 +72,7 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         max_climb: 1000000.0
         version: 0
         nav_version: 0
+        built: []
         dirty: .None
     }
 }
@@ -194,7 +211,57 @@ pub fn Terrain.cover_at(t: Terrain, p: bfcore.Vec2) -> f32 {
 
 /// Sets the movement cost multiplier of a cell; 0 closes it.
 pub fn Terrain.set_cost(mut t: Terrain, ix: u64, iz: u64, cost: u8) {
-    t.cost[t.index(ix, iz)] = cost
+    t.put_cost(t.index(ix, iz), cost)
+    t.nav_version += 1
+}
+
+/// Sets a cell's own cost. Under a structure that only shows once the structure is gone.
+priv fn Terrain.put_cost(mut t: Terrain, cell: u64, cost: u8) {
+    for k in 0..t.built.len() {
+        if t.built[k].cell == cell {
+            t.built[k].cost = cost
+            return
+        }
+    }
+    t.cost[cell] = cost
+}
+
+/// The cells `f` covers: every sample inside it, and always the one nearest its center.
+priv fn Terrain.footprint_cells(t: Terrain, f: Footprint) -> Vec<u64> {
+    let out: Vec<u64> = [t.index_at(f.center)]
+    let lo = t.cell_at(bfcore.Vec2 { x: f.center.x - f.radius, y: f.center.y - f.radius })
+    let hi = t.cell_at(bfcore.Vec2 { x: f.center.x + f.radius, y: f.center.y + f.radius })
+    for iz in lo.1..=hi.1 {
+        for ix in lo.0..=hi.0 {
+            let cell = t.index(ix, iz)
+            if cell != out[0] && t.cell_center(cell).dist(f.center) <= f.radius { out.push(cell) }
+        }
+    }
+    out
+}
+
+/// Whether every cell under `f` is open.
+pub fn Terrain.footprint_open(t: Terrain, f: Footprint) -> bool {
+    for cell in t.footprint_cells(f) {
+        if t.cost[cell] == 0 { return false }
+    }
+    true
+}
+
+/// Closes the ground under `footprints` and gives back what the previous call closed.
+pub fn Terrain.set_footprints(mut t: Terrain, footprints: Vec<Footprint>) {
+    for b in t.built {
+        t.cost[b.cell] = b.cost
+    }
+    t.built.clear()
+    for f in footprints {
+        for cell in t.footprint_cells(f) {
+            if t.cost[cell] != 0 {
+                t.built.push(BuiltCell { cell, cost: t.cost[cell] })
+                t.cost[cell] = 0
+            }
+        }
+    }
     t.nav_version += 1
 }
 
@@ -206,7 +273,7 @@ pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb) {
         if z >= bounds.min.z && z <= bounds.max.z {
             for ix in 0..t.width {
                 let x = t.world_x(ix)
-                if x >= bounds.min.x && x <= bounds.max.x { t.cost[t.index(ix, iz)] = 0 }
+                if x >= bounds.min.x && x <= bounds.max.x { t.put_cost(t.index(ix, iz), 0) }
             }
         }
     }
@@ -295,6 +362,9 @@ pub fn Terrain.hash(t: Terrain, seed: u64) -> u64 {
     }
     for c in t.cost {
         h = bfcore.mix_u64(h, c.to_u64())
+    }
+    for b in t.built {
+        h = bfcore.mix_u64(bfcore.mix_u64(h, b.cell), b.cost.to_u64())
     }
     bfcore.mix_u64(h, t.obstacles.len())
 }

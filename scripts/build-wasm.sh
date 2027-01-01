@@ -204,6 +204,9 @@ const assert = require("node:assert/strict");
   w.blood_free(hPtr, samples * 4);
   w.blood_free(iPtr, capacity * 8 * 4);
   const hex = BigInt.asUintN(64, hashA).toString(16).padStart(16, "0");
+  // The native build is held to the same hashes by scripts/check-golden.sh.
+  const golden = JSON.parse(fs.readFileSync("scripts/golden-hashes.json", "utf8"))[target];
+  if (golden !== undefined) assert.equal(hex, golden, "WASM replay hash differs from scripts/golden-hashes.json");
   console.log(`wasm smoke ok: ${width}x${depth} field, ${units} -> ${after} units, seed 42, ${ticks} ticks, hash ${hex}`);
   console.log(`wave 3 smoke ok: ${tested.join(", ") || "no Wave 3 exports"}`);
 })().catch((error) => {

@@ -1217,6 +1217,10 @@ kbd {
   user-select: text;
 }
 
+.error-reload {
+  margin-top: 14px;
+}
+
 /* Keybind editor modal */
 .keys-overlay {
   position: fixed;

@@ -310,8 +310,10 @@ pub struct Battle {
     pub events: Vec<Event>
     /// Per slot: the unit is busy shooting until this tick.
     priv engaged_until: Vec<u64>
-    priv flows: Vec<FlowField>
-    priv flow_next: u64
+    flows: Vec<FlowField>
+    flow_next: u64
+    /// Structures ever placed, and how many stand, when the ground under them was last closed.
+    footprints_of: (u64, u64)
     /// Per terrain cell: where in `flows` the field leading there was last put.
     priv flow_at: Vec<u64>
     /// Goal cells of the flow fields `plan_moves` found missing.
@@ -371,6 +373,7 @@ pub fn Battle.new(
         engaged_until: []
         flows: []
         flow_next: 0
+        footprints_of: (0, 0)
         flow_at: []
         flows_wanted: []
         stale_flows: []
@@ -508,7 +511,49 @@ pub fn Battle.refresh_vision(mut b: Battle) {
 pub fn Battle.can_place_structure(b: Battle, faction: u32, def_id: u32, at: bfcore.Vec2) -> bool {
     if !(at.x.is_finite() && at.y.is_finite()) || def_id.to_u64() >= b.rts.structure_defs.len() { return false }
     let def = b.rts.structure_defs[def_id.to_u64()]
-    b.has_prereq(faction, def.prereq_tech) && b.rts.can_afford(faction, def.costs)
+    b.has_prereq(faction, def.prereq_tech) && b.rts.can_afford(faction, def.costs) && b.has_room(def.radius, at)
+}
+
+/// Whether a structure of `radius` fits at `at`: on open ground and clear of standing structures.
+priv fn Battle.has_room(b: Battle, radius: f32, at: bfcore.Vec2) -> bool {
+    let center = b.terrain.clamp(at)
+    for s in b.rts.structures {
+        if s.alive && s.pos.dist(center) < radius + b.rts.structure_defs[s.def.to_u64()].radius { return false }
+    }
+    b.terrain.footprint_open(Footprint { center, radius })
+}
+
+/// Closes the ground under standing structures and reopens it where one fell. Ground units
+/// caught underneath are put beside it.
+priv fn Battle.settle_structures(mut b: Battle) {
+    let standing: Vec<Footprint> = []
+    for s in b.rts.structures {
+        if s.alive { standing.push(Footprint { center: s.pos, radius: b.rts.structure_defs[s.def.to_u64()].radius }) }
+    }
+    let now = (b.rts.structures.len(), standing.len())
+    if now == b.footprints_of { return }
+    b.footprints_of = now
+    b.terrain.set_footprints(standing)
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) && !b.flies(i) {
+            let spot = b.landing_spot(b.world.ground_position(i))
+            b.world.pos_x[i] = spot.x
+            b.world.pos_z[i] = spot.y
+        }
+    }
+}
+
+/// `at`, or the nearest open ground when a structure stands there.
+priv fn Battle.landing_spot(b: Battle, at: bfcore.Vec2) -> bfcore.Vec2 {
+    let cell = b.terrain.index_at(at)
+    for c in b.terrain.built {
+        if c.cell == cell { return b.terrain.nearest_open(at) ?? at }
+    }
+    at
+}
+
+priv fn Battle.flies(b: Battle, i: u64) -> bool {
+    b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air
 }
 
 /// Whether a `QueueTrain` command would be accepted as things stand.
@@ -635,7 +680,7 @@ priv fn Battle.apply_commands(mut b: Battle) {
                 applied
             },
             .PlaceStructure { faction, def_id, at } => {
-                at.x.is_finite() && at.y.is_finite()
+                b.can_place_structure(faction, def_id, at)
                     && b.rts.place_structure(faction, bfsim.StructureDefId { index: def_id }, b.terrain.clamp(at), false).is_some()
             },
             .QueueTrain { faction, structure, recipe } => b.rts.queue_train(faction, structure, recipe),
@@ -686,7 +731,7 @@ priv fn Battle.receive_support(mut b: Battle) {
 priv fn Battle.aim_point(b: Battle, shooter_faction: u32, j: u64, weapon: bfsim.WeaponDef, muzzle: bfcore.Vec3, sight: f32) -> Option<bfcore.Vec3> {
     let target = b.world.position(j)
     let distance = target.ground().dist(muzzle.ground())
-    if distance > weapon.range || distance < weapon.min_range { return .None }
+    if distance > weapon.range || distance < weapon.min_range || b.out_of_reach(j, weapon) { return .None }
     let seen = b.registry.archetype(b.world.archetype[j])
     if weapon.trajectory == bfsim.Trajectory.Arcing {
         if b.config.fog_of_war && shooter_faction.to_u64() < b.registry.factions.len() {
@@ -701,6 +746,11 @@ priv fn Battle.aim_point(b: Battle, shooter_faction: u32, j: u64, weapon: bfsim.
         .Exposed => .Some(raised(target, seen.hull_height)),
         .HullDown => .Some(raised(target, seen.eye_height - 0.15 * (seen.eye_height - seen.hull_height))),
     }
+}
+
+/// Lobbed shells come down on the ground, so they are never aimed at a flyer.
+priv fn Battle.out_of_reach(b: Battle, j: u64, weapon: bfsim.WeaponDef) -> bool {
+    weapon.trajectory == bfsim.Trajectory.Arcing && b.flies(j)
 }
 
 /// Sightlines tried per look for a target, nearest valid-range candidate first.
@@ -750,8 +800,10 @@ priv fn Battle.pick_target(
                     best = c
                 }
             }
-            if b.aim_point(faction, best.slot, weapon, muzzle, def.sight_range) is .Some(aim) { return .Some(aim) }
-            tries += 1
+            if !b.out_of_reach(best.slot, weapon) {
+                if b.aim_point(faction, best.slot, weapon, muzzle, def.sight_range) is .Some(aim) { return .Some(aim) }
+                tries += 1
+            }
             near[at] = near[near.len() - 1]
             near.truncate(near.len() - 1)
         }
@@ -1060,7 +1112,7 @@ priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tas
 
 /// Keeps `field` for reuse, in place of a stale one for the same goal, or of the oldest when
 /// the cache is full.
-priv fn Battle.keep_flow(mut b: Battle, move field: FlowField) {
+fn Battle.keep_flow(mut b: Battle, move field: FlowField) {
     let cell = field.goal
     if b.flow_at.len() < b.terrain.cost.len() { refill(mut b.flow_at, b.terrain.cost.len(), std.u64.MAX) }
     let k = b.flow_at[cell]
@@ -1490,7 +1542,7 @@ priv fn Battle.land_pod(mut b: Battle, faction: u32, archetype: u32, count: u32,
     if archetype.to_u64() >= b.registry.archetypes.len() || faction.to_u64() >= b.registry.factions.len() { return }
     let squad = if count > 1 { b.world.new_squad() } else { bfsim.NO_SQUAD }
     for k in 0u32..count {
-        let spot = at.add(formation_offset(k, count, b.config.formation_spacing))
+        let spot = b.landing_spot(at.add(formation_offset(k, count, b.config.formation_spacing)))
         let _ = b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, spot, 0.0, squad)
     }
     b.stats.pod_units += count.to_u64()
@@ -1706,11 +1758,13 @@ priv fn Battle.finishing_supply(b: Battle) -> Vec<u32> {
     out
 }
 
-/// Capture points and resource nodes, each looking only at the grid cells it covers.
-priv fn step_territory(mut rts: bfsim.RtsState, world: bfsim.World, grid: SpatialGrid) {
+/// Capture points and resource nodes, each looking only at the grid cells it covers. Flyers
+/// neither hold ground nor harvest.
+priv fn step_territory(mut rts: bfsim.RtsState, registry: bfsim.Registry, world: bfsim.World, grid: SpatialGrid) {
     rts.step_territory_and_harvest_with(world, world.dt) { centre, radius =>
         let near: Vec<u64> = []
         grid.query_box(centre, radius, mut near)
+        near.retain() { i => registry.archetype(world.archetype[i]).locomotion != bfsim.Locomotion.Air }
         near
     }
 }
@@ -1802,9 +1856,10 @@ priv fn Battle.begin_step(mut b: Battle) -> bool {
     // Advance generic RTS production queues, research, capture points & resource harvesting.
     let supply = b.finishing_supply()
     let trained = b.rts.step_production()
+    b.settle_structures()
     for k in 0..trained.len() {
         let tr = trained[k]
-        let id = b.spawn(tr.archetype, bfsim.FactionId { index: tr.faction }, tr.at, 0.0, bfsim.NO_SQUAD)
+        let id = b.spawn(tr.archetype, bfsim.FactionId { index: tr.faction }, b.landing_spot(tr.at), 0.0, bfsim.NO_SQUAD)
         b.world.supply_cost[id.index.to_u64()] = supply[k]
         if tr.rally.dist(tr.at) > 1.0 {
             b.command(b.world.tick, .AttackMove { unit: id, to: tr.rally })
@@ -1813,7 +1868,7 @@ priv fn Battle.begin_step(mut b: Battle) -> bool {
     // Nobody moves, arrives or dies between here and fire control, so this one rebuild serves both.
     b.spatial.rebuild(b.world)
     b.rebuild_hostiles()
-    step_territory(mut b.rts, b.world, b.spatial)
+    step_territory(mut b.rts, b.registry, b.world, b.spatial)
     b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0
 }
 
@@ -1914,6 +1969,11 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
     h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.reverse_range), b.config.direct_range)
     h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.max_shot_ticks.to_u64()), b.config.flow_cache)
     h = bfcore.mix_u64(h, if b.config.fog_of_war { 1u64 } else { 0u64 })
+    // Units may still follow a field older than the ground, so which ones are cached matters.
+    h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.flow_refresh_budget), b.flow_next)
+    for f in b.flows {
+        h = bfcore.mix_u64(bfcore.mix_u64(h, f.goal), f.nav_version)
+    }
     h = bfcore.mix_u64(h, b.shots.len())
     for s in b.shots {
         h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, s.pos.x), s.pos.y), s.pos.z)

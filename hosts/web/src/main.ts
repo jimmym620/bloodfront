@@ -235,12 +235,19 @@ async function boot(): Promise<void> {
   );
 
   let renderer: WebGpuRenderer;
+  let deviceLost = false;
   try {
     let gpuErrorShown = false;
     renderer = await WebGpuRenderer.create(canvas, (msg) => {
       if (gpuErrorShown) return;
       gpuErrorShown = true;
       showError('WebGPU Validation Error', 'The WebGPU renderer reported a validation error.', msg);
+    }, (msg) => {
+      deviceLost = true;
+      showError('Graphics Device Lost', 'The browser lost the graphics device. Reload to continue.', msg);
+      const reload = document.getElementById('error-reload');
+      reload?.addEventListener('click', () => window.location.reload());
+      reload?.classList.remove('hidden');
     });
   } catch (err) {
     showError(
@@ -784,6 +791,7 @@ async function boot(): Promise<void> {
   // are drawn from `sim.latestFrame` by the render loop.
   const applyFrameUpdates = (frame: FramePacket): void => {
     unitPacketSeq++;
+    if (frame.deaths) wrecks.noteDeaths(frame.deaths);
     if (frame.audioCueCount > 0) {
       audio.playCues(frame.audioCues, frame.audioCueCount, camera.eye, camera.getRightAxis());
       cuesSinceFrame += frame.audioCueCount;
@@ -1766,6 +1774,7 @@ async function boot(): Promise<void> {
   }
 
   const tickLoop = (nowMs: number): void => {
+    if (deviceLost) return;
     const frameDeltaMs = nowMs - lastFrameMs;
     const dt = advanceClock(nowMs);
 

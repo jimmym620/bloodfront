@@ -9,7 +9,11 @@ namespace bfground
 
 /// First bytes of a snapshot; bump it when the layout changes. "BFS1" saves are refused: they
 /// lack the economy, theater, handle generations and statistics.
-pub const SNAPSHOT_MAGIC: u32 = 0x42465332u32 // "BFS2"
+pub const SNAPSHOT_MAGIC: u32 = 0x42465333u32 // "BFS3"
+
+/// Still loaded. These lack the flow fields, closed ground under structures, and two `Config`
+/// fields, which get their defaults; units may take other routes than in the saved battle.
+const SNAPSHOT_MAGIC_2: u32 = 0x42465332u32 // "BFS2"
 
 @derive(Copy, Eq, Show)
 pub struct BadSnapshot { pub at: u64 }
@@ -117,6 +121,77 @@ priv fn SnapReader.stats(mut r: SnapReader, bytes: [u8]) -> Stats fails { BadSna
     }
 }
 
+/// Writes the costs of a field as differences from cell to cell, which mostly fit one byte or two.
+priv fn push_costs(mut out: std.bytes.Bytes, costs: [u32]) {
+    let last: i64 = 0
+    for c in costs {
+        let v = if c == UNREACHABLE { 0i64 } else { c.to_i64() + 1 }
+        let d = v - last
+        last = v
+        let rest = if d < 0 { (0 - d).to_u64() * 2 - 1 } else { d.to_u64() * 2 }
+        while rest >= 128 {
+            out.push_byte((rest % 128 + 128).to_u8())
+            rest = rest / 128
+        }
+        out.push_byte(rest.to_u8())
+    }
+}
+
+priv fn SnapReader.costs(mut r: SnapReader, bytes: [u8], cells: u64) -> Vec<u32> fails { BadSnapshot } {
+    let out: Vec<u32> = Vec.with_capacity(cells)
+    let last: i64 = 0
+    for _ in 0..cells {
+        let start = r.at
+        let folded: u64 = 0
+        let unit: u64 = 1
+        while true {
+            let b = r.u8(bytes)?.to_u64()
+            folded += (b % 128) * unit
+            if b < 128 { break }
+            unit *= 128
+            // A difference takes at most 33 bits once folded.
+            if r.at - start == 5 { fail BadSnapshot { at: start } }
+        }
+        last += if folded % 2 == 1 { 0 - (folded / 2).to_i64() - 1 } else { (folded / 2).to_i64() }
+        if last < 0 || last > UNREACHABLE.to_i64() { fail BadSnapshot { at: start } }
+        out.push(if last == 0 { UNREACHABLE } else { (last - 1).to_u32() })
+    }
+    out
+}
+
+/// The cached flow fields in order. One built for the present ground is only named, as loading
+/// can build it again; the ground an older one was built for is gone, so it is written out.
+priv fn push_flows(mut out: std.bytes.Bytes, b: Battle) {
+    out.push_u64_le(b.flow_next)
+    out.push_u64_le(b.flows.len())
+    for f in b.flows {
+        out.push_u64_le(f.goal)
+        out.push_u64_le(f.nav_version)
+        if f.nav_version != b.terrain.nav_version { push_costs(mut out, f.cost) }
+    }
+}
+
+priv fn Battle.read_flows(mut b: Battle, mut r: SnapReader, bytes: [u8]) fails { BadSnapshot } {
+    let next = r.u64(bytes)?
+    let cells = b.terrain.cost.len()
+    let n = r.count(bytes, 16)?
+    if n > std.num.max(1u64, b.config.flow_cache) { fail BadSnapshot { at: r.at } }
+    for _ in 0..n {
+        let goal = r.u64(bytes)?
+        let nav_version = r.u64(bytes)?
+        let twice = b.flows.any() { f => f.goal == goal }
+        if twice || goal >= cells || nav_version > b.terrain.nav_version {
+            fail BadSnapshot { at: r.at }
+        }
+        b.keep_flow(if nav_version == b.terrain.nav_version {
+            FlowField.build(b.terrain, b.terrain.cell_center(goal))
+        } else {
+            FlowField { goal, nav_version, cost: r.costs(bytes, cells)? }
+        })
+    }
+    b.flow_next = next
+}
+
 /// Commands of `b.log` already handed out. Ticks alone cannot tell: a unit finishing training
 /// files its rally order for the tick being played, to run on the next.
 priv fn Battle.commands_played(b: Battle) -> u64 {
@@ -144,6 +219,8 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     out.push_u32_le(b.config.max_shot_ticks)
     out.push_u64_le(b.config.flow_cache)
     out.push_byte(if b.config.fog_of_war { 1u8 } else { 0u8 })
+    out.push_u64_le(b.config.flow_refresh_budget)
+    push_f32(mut out, b.config.formation_width_bias)
 
     // Terrain
     out.push_u64_le(b.terrain.width)
@@ -161,6 +238,13 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
         push_v3(mut out, ob.bounds.min)
         push_v3(mut out, ob.bounds.max)
     }
+    out.push_u64_le(b.terrain.built.len())
+    for c in b.terrain.built {
+        out.push_u64_le(c.cell)
+        out.push_byte(c.cost)
+    }
+    out.push_u64_le(b.footprints_of.0)
+    out.push_u64_le(b.footprints_of.1)
 
     // Slot allocator: exact generations and reuse order, so handles stay valid.
     let (generations, live, free) = b.world.slots.export_generations()
@@ -243,6 +327,7 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     push_section(mut out, b.theater.encode_state())
     push_section(mut out, b.log.encode())
     out.push_u64_le(b.commands_played())
+    push_flows(mut out, b)
 
     std.bytes.Bytes.into_vec(move out)
 }
@@ -269,7 +354,9 @@ pub fn Battle.load_snapshot_with_rts(
     move rts_template: bfsim.RtsState,
 ) -> Battle fails { BadSnapshot } {
     let r = SnapReader { at: 0 }
-    if r.u32(bytes)? != SNAPSHOT_MAGIC { fail BadSnapshot { at: 0 } }
+    let magic = r.u32(bytes)?
+    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_2 { fail BadSnapshot { at: 0 } }
+    let full = magic == SNAPSHOT_MAGIC
     let tick = r.u64(bytes)?
     let dt = r.f32(bytes)?
     let rng_state = r.u64(bytes)?
@@ -283,6 +370,10 @@ pub fn Battle.load_snapshot_with_rts(
         max_shot_ticks: r.u32(bytes)?
         flow_cache: r.u64(bytes)?
         fog_of_war: r.u8(bytes)? != 0u8
+    }
+    if full {
+        config.flow_refresh_budget = r.u64(bytes)?
+        config.formation_width_bias = r.f32(bytes)?
     }
 
     let width = r.u64(bytes)?
@@ -306,10 +397,20 @@ pub fn Battle.load_snapshot_with_rts(
         let mx = r.v3(bytes)?
         terrain.obstacles.push(Obstacle { bounds: bfcore.Aabb { min: mn, max: mx } })
     }
+    let footprints_of: (u64, u64) = (0, 0)
+    if full {
+        for _ in 0..r.count(bytes, 9)? {
+            let at = r.u64(bytes)?
+            if at >= cells { fail BadSnapshot { at: r.at - 8 } }
+            terrain.built.push(BuiltCell { cell: at, cost: r.u8(bytes)? })
+        }
+        footprints_of = (r.u64(bytes)?, r.u64(bytes)?)
+    }
     terrain.version = t_ver
     terrain.nav_version = nav_ver
 
     let b = Battle.new(move registry, move terrain, move theater, 0, dt, config)
+    b.footprints_of = footprints_of
     b.world.tick = tick
     b.world.rng = bfcore.Rng.from_raw_state(rng_state)
 
@@ -409,8 +510,10 @@ pub fn Battle.load_snapshot_with_rts(
         fail BadSnapshot { at: r.at }
     }
     let played = r.u64(bytes)?
-    if played > b.log.entries.len() || r.at != bytes.len() { fail BadSnapshot { at: r.at } }
+    if played > b.log.entries.len() { fail BadSnapshot { at: r.at } }
     for _ in 0..played { let _ = b.log.next_due(std.u64.MAX) }
+    if full { b.read_flows(mut r, bytes)? }
+    if r.at != bytes.len() { fail BadSnapshot { at: r.at } }
 
     b
 }

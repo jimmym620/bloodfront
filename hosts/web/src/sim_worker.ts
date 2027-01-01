@@ -53,6 +53,11 @@ export interface FramePacket {
   orderLineCount: number;
   audioCues: Float32Array;
   audioCueCount: number;
+  /**
+   * Slot tags of the units the player saw die since the previous packet; `null` or absent if the
+   * simulation cannot tell.
+   */
+  deaths?: Uint32Array | null;
   terrainVersion: bigint;
   chunks: ChunkPacket[] | null;
   heights: Float32Array | null;
@@ -224,6 +229,7 @@ export class SimHost {
     const vfx = sim.readVfx();
     const orders = req.wantOrders ? sim.readOrderLines() : { data: EMPTY_F32, count: 0 };
     const cues = sim.drainAudioCues();
+    const deaths = typeof sim.drainDeaths === 'function' ? sim.drainDeaths() : null;
     const tickProfile = typeof sim.readTickProfile === 'function' ? sim.readTickProfile() : { ...EMPTY_TICK_PROFILE };
 
     const terrainStartMs = performance.now();
@@ -258,6 +264,7 @@ export class SimHost {
       orderLineCount: orders.count,
       audioCues: copiedCues,
       audioCueCount: cues.count,
+      deaths,
       terrainVersion,
       chunks,
       heights,

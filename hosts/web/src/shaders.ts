@@ -1,0 +1,7 @@
+// The engine's WGSL sources: the only module that knows where they live. A game that vendors the
+// engine elsewhere replaces this file and takes `renderer.ts` unchanged.
+
+export { default as cullCode } from '../../../engine/render/shaders/cull_compute.wgsl?raw';
+export { default as particlesCode } from '../../../engine/render/shaders/particles_compute.wgsl?raw';
+export { default as postfxCode } from '../../../engine/render/shaders/postfx.wgsl?raw';
+export { default as shaderCode } from '../../../engine/render/shaders/tactical.wgsl?raw';
