@@ -19,7 +19,7 @@ const ANIM_PHASE_SHIFT = 6;
 /** Keywords per canonical clip, best match first. */
 const CLIP_KEYWORDS: Record<CanonicalClip, string[]> = {
   idle: ['idle', 'stand', 'breathe', 'breath', 'rest'],
-  walk: ['walk', 'run', 'stride', 'march', 'crawl', 'swim', 'fly', 'move'],
+  walk: ['walk', 'jog', 'run', 'stride', 'march', 'crawl', 'swim', 'fly', 'move'],
   fire: ['fire', 'attack', 'shoot', 'strike', 'slash', 'bite', 'cast', 'ability'],
   die: ['die', 'death', 'dying', 'dead', 'fall', 'collapse', 'defeat', 'ragdoll'],
 };
@@ -47,11 +47,24 @@ export function matchCanonicalClips(clips: readonly Pick<GltfAnimationClip, 'nam
       const rank = patterns.findIndex((p) => words.some((w) => p.test(w)));
       return rank >= 0 ? [{ canonical, rank }] : [];
     });
-    return hits.map((hit) => ({ ...hit, index, exact: clip.name.toLowerCase() === hit.canonical, kinds: hits.length, words: words.length }));
+    return hits.map((hit) => ({
+      ...hit,
+      index,
+      // Prefer mocap `_Loop` / `_Cycle` walk/idle clips (e.g. Bloodlathe `Walk_Loop`, `Jog_Fwd_Loop`)
+      // over bare physics `Walk` clips when both exist, while keeping exact canonical names first otherwise.
+      loopedWalk: hit.canonical === 'walk' && words.some((w) => w === 'loop' || w === 'cycle'),
+      exact: clip.name.toLowerCase() === hit.canonical,
+      kinds: hits.length,
+      words: words.length,
+    }));
   });
-  // Prefer exact names, then names that mean only one thing (`Run` over `Run_Attack`), then plainer ones.
   candidates.sort((a, b) =>
-    Number(b.exact) - Number(a.exact) || a.kinds - b.kinds || a.rank - b.rank || a.words - b.words || a.index - b.index);
+    Number(b.loopedWalk) - Number(a.loopedWalk)
+      || Number(b.exact) - Number(a.exact)
+      || a.kinds - b.kinds
+      || a.rank - b.rank
+      || a.words - b.words
+      || a.index - b.index);
 
   const chosen = new Map<CanonicalClip, number>();
   const used = new Set<number>();

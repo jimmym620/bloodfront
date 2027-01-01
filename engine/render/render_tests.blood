@@ -221,3 +221,29 @@ test "vfx emitter lifetimes always stay finite and bounded under tape-driven eve
     }
     assert rs.emitters.len() == 0
 }
+
+test "ground artillery with large craters draws as vivid tracer while only off-map strikes draw sky beams" {
+    let b = test_battle()
+    let shooter = b.world.id_at(0)
+    // Heavy ground artillery shell with crater_radius >= 5.0 must stay VFX_TRACER with vivid faction RGB.
+    b.shots.push(bfground.Shot {
+        pos: v3(0.0, 12.0, 0.0), vel: v3(20.0, -4.0, 0.0), faction: 0u32
+        damage: 100.0, penetration: 40.0, blast_radius: 8.0, crater_radius: 6.5, crater_depth: 2.0
+        cargo: .Shell, age: 1u16, shooter
+    })
+    // Off-map orbital strike (`NO_SHOOTER`) with crater_radius > 0 draws as VFX_SKY_BEAM.
+    b.shots.push(bfground.Shot {
+        pos: v3(10.0, 90.0, 0.0), vel: v3(0.0, -100.0, 0.0), faction: 0u32
+        damage: 200.0, penetration: 100.0, blast_radius: 10.0, crater_radius: 6.0, crater_depth: 2.5
+        cargo: .Shell, age: 1u16, shooter: bfground.NO_SHOOTER
+    })
+    let vis = VisualRegistry.default_for(b.registry)
+    vis.factions[0] = FactionStyle { primary: Rgb.new(0.1, 0.2, 0.9), secondary: Rgb.new(0.08, 0.14, 0.6), accent: Rgb.new(0.05, 0.15, 1.0) }
+    let rs = RenderState.new(b, move vis)
+    let out: Vec<f32> = Vec.filled(rs.vfx_count(b) * VFX_FLOATS, 0.0)
+    assert rs.write_vfx(b, mut out) == 2
+    // Row 0: heavy artillery -> VFX_TRACER with vivid blue (r stays low, not floored to 0.55!).
+    assert out[11] == VFX_TRACER && out[6] < 0.2 && out[8] > 0.95
+    // Row 1: off-map orbital strike -> VFX_SKY_BEAM.
+    assert out[VFX_FLOATS + 11] == VFX_SKY_BEAM
+}

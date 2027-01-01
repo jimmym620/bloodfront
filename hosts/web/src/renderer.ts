@@ -614,7 +614,7 @@ export function bakeMaterialTexels(mat: PbrMaterialData): { albedo: Texel; mr: T
   const [er, eg, eb] = mat.emissiveFactor;
   return {
     albedo: [srgb8(r), srgb8(g), srgb8(b), 255],
-    mr: [255, unorm8((mat.roughnessFactor / 0.44) * (140 / 255)), unorm8((mat.metallicFactor / 0.42) * (40 / 255)), 255],
+    mr: [255, unorm8(mat.roughnessFactor), unorm8(mat.metallicFactor), 255],
     emissive: er > 0 || eg > 0 || eb > 0 ? [srgb8(er), srgb8(eg), srgb8(eb), 255] : null,
   };
 }
@@ -958,10 +958,10 @@ export class WebGpuRenderer {
     this.postUniformComposite = this.createUniformBuffer('Post Composite UB', POST_UNIFORM_SIZE);
     this.ssaoUniformBuffer = this.createUniformBuffer('SSAO UB', SSAO_UNIFORM_SIZE);
 
-    // 1x1 default PBR fallback textures (white albedo, flat normal, default MR G=rough/B=metal, black emissive)
+    // 1x1 default PBR fallback textures (white albedo, flat normal, A=0 MR sentinel for procedural defaults, black emissive)
     this.whiteTexture = this.createSolid1x1Texture('Default White Albedo', 'rgba8unorm-srgb', [255, 255, 255, 255]);
     this.defaultNormalTexture = this.createSolid1x1Texture('Default Flat Normal', 'rgba8unorm', [128, 128, 255, 255]);
-    this.defaultMrTexture = this.createSolid1x1Texture('Default MetallicRoughness', 'rgba8unorm', [255, 140, 40, 255]);
+    this.defaultMrTexture = this.createSolid1x1Texture('Default MetallicRoughness', 'rgba8unorm', [255, 140, 40, 0]);
     this.defaultEmissiveTexture = this.createSolid1x1Texture('Default Black Emissive', 'rgba8unorm-srgb', [0, 0, 0, 255]);
     this.defaultUnitMatBindGroup = this.createUnitMatBindGroup(
       this.whiteTexture,

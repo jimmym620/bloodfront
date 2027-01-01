@@ -1922,7 +1922,8 @@ async function boot(): Promise<void> {
       const speed = lockstep?.connected ? 1 : SPEED_OPTIONS[speedIdx]!;
       interpolator.ingest(units, unitCount, RENDER_UNIT_STRIDE_FLOATS, sim.tick, nowMs, (SIM_DT * 1000) / speed);
     }
-    const unitInterp = interpolator.packView(interpolator.alpha(nowMs, paused));
+    const unitAlpha = interpolator.alpha(nowMs, paused);
+    const unitInterp = interpolator.packView(unitAlpha);
     const dragOverlay: DragOverlayState = {};
     if (rmbDown && rmbStartWorld && rmbCurrWorld) {
       dragOverlay.facingStart = rmbStartWorld;
@@ -2028,7 +2029,7 @@ async function boot(): Promise<void> {
     audio.setCombatIntensity(combatIntensitySmooth);
 
     particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight);
-    const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount);
+    const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount, unitAlpha);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
     renderer.uploadParticles(particles.takeGpuFrame());
 

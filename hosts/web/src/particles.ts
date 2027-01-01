@@ -540,9 +540,14 @@ export class VisualParticleSystem {
    * contiguous Float32Array (ZERO per-frame allocations). Particles are not included: the GPU
    * draws those from its own buffer (see `takeGpuFrame`).
    */
-  public mergeWithSimVfx(simVfx: Float32Array, simCount: number): { data: Float32Array; count: number } {
+  public mergeWithSimVfx(
+    simVfx: Float32Array,
+    simCount: number,
+    tracerInterpAlpha = 1.0,
+  ): { data: Float32Array; count: number } {
     const total = simCount + this.dActiveCount;
-    if (this.dActiveCount === 0) {
+    const needAdvect = simCount > 0 && tracerInterpAlpha < 0.999;
+    if (this.dActiveCount === 0 && !needAdvect) {
       this.mergedResult.data = simVfx;
       this.mergedResult.count = simCount;
       return this.mergedResult;
@@ -560,6 +565,32 @@ export class VisualParticleSystem {
       const simFloats = simCount * VFX_STRIDE_FLOATS;
       for (let i = 0; i < simFloats; i++) {
         out[i] = simVfx[i]!;
+      }
+      // Sub-tick 144 Hz glide for tracers & drop-pod trails: slide from previous-tick position up to curr.
+      if (needAdvect) {
+        const backFrac = 1.0 - Math.max(0, tracerInterpAlpha);
+        for (let i = 0; i < simCount; i++) {
+          const off = i * VFX_STRIDE_FLOATS;
+          const kind = Math.round(out[off + 11] ?? 0);
+          if (kind !== VFX_TRACER && kind !== VFX_DROP_TRAIL) continue;
+          const dx = out[off + 3]! - out[off]!;
+          const dy = out[off + 4]! - out[off + 1]!;
+          const dz = out[off + 5]! - out[off + 2]!;
+          const len = Math.hypot(dx, dy, dz);
+          if (len > 0.05) {
+            const dist = (kind === VFX_DROP_TRAIL ? 3.8 : 7.8) * backFrac;
+            const scale = dist / len;
+            const sx = dx * scale;
+            const sy = dy * scale;
+            const sz = dz * scale;
+            out[off] = out[off]! - sx;
+            out[off + 1] = out[off + 1]! - sy;
+            out[off + 2] = out[off + 2]! - sz;
+            out[off + 3] = out[off + 3]! - sx;
+            out[off + 4] = out[off + 4]! - sy;
+            out[off + 5] = out[off + 5]! - sz;
+          }
+        }
       }
       cursor = simCount;
     }

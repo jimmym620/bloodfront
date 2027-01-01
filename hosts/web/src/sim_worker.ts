@@ -7,7 +7,7 @@
 // Every message goes through one FIFO channel: a command posted before a tick is always applied
 // before that tick, and replies come back in the order the requests were made.
 
-import { type TickProfileCounters } from './profiler';
+import { EMPTY_TICK_PROFILE, type TickProfileCounters } from './profiler';
 import { type ChunkInfo, type HudSnapshot, WasmSim } from './wasm';
 
 /** One unit of work for the render loop's pipelined tick. `steps: 0` only refreshes the frame. */
@@ -224,7 +224,7 @@ export class SimHost {
     const vfx = sim.readVfx();
     const orders = req.wantOrders ? sim.readOrderLines() : { data: EMPTY_F32, count: 0 };
     const cues = sim.drainAudioCues();
-    const tickProfile = sim.readTickProfile();
+    const tickProfile = typeof sim.readTickProfile === 'function' ? sim.readTickProfile() : { ...EMPTY_TICK_PROFILE };
 
     const terrainStartMs = performance.now();
     const chunks = terrainChanged ? this.takeDirtyChunks() : null;

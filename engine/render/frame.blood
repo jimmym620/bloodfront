@@ -533,7 +533,9 @@ pub fn RenderState.write_vfx(r: RenderState, battle: bfground.Battle, mut out: [
             .Pod { .. } => true,
             .Shell => false,
         }
-        let tail_len = if is_pod { 16.0 } else if s.crater_radius >= 5.0 { 22.0 } else { 5.5 }
+        // Only off-map orbital strikes (`NO_SHOOTER`) draw as vertical sky beams — never ground artillery!
+        let is_orbital_strike = !is_pod && s.shooter.index == bfground.NO_SHOOTER.index && s.crater_radius > 0.0
+        let tail_len = if is_pod { 16.0 } else if is_orbital_strike { 22.0 } else if s.crater_radius > 0.0 { 8.5 } else { 5.5 }
         let dir = s.vel.normalized()
         let tail = s.pos.sub(dir.scale(tail_len))
         let at = written * VFX_FLOATS
@@ -550,7 +552,7 @@ pub fn RenderState.write_vfx(r: RenderState, battle: bfground.Battle, mut out: [
             out[at + 9] = 0.95
             out[at + 10] = 0.95
             out[at + 11] = VFX_DROP_TRAIL
-        } else if s.crater_radius >= 5.0 {
+        } else if is_orbital_strike {
             out[at + 6] = 1.0
             out[at + 7] = 0.82
             out[at + 8] = 0.38
@@ -558,11 +560,12 @@ pub fn RenderState.write_vfx(r: RenderState, battle: bfground.Battle, mut out: [
             out[at + 10] = 1.35
             out[at + 11] = VFX_SKY_BEAM
         } else {
-            out[at + 6] = f_col.r * 0.45 + 0.55
-            out[at + 7] = f_col.g * 0.45 + 0.55
-            out[at + 8] = f_col.b * 0.45 + 0.55
+            // Keep faction blaster/tracer colors vivid under HDR + ACES (shader adds the hot white core).
+            out[at + 6] = f_col.r * 0.92 + 0.08
+            out[at + 7] = f_col.g * 0.92 + 0.08
+            out[at + 8] = f_col.b * 0.92 + 0.08
             out[at + 9] = 0.96
-            out[at + 10] = if s.blast_radius > 0.0 { 0.42 } else { 0.22 }
+            out[at + 10] = if s.crater_radius > 0.0 { 0.56 } else if s.blast_radius > 0.0 { 0.42 } else { 0.22 }
             out[at + 11] = VFX_TRACER
         }
         written += 1
