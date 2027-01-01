@@ -41,16 +41,22 @@ test "which faction an army belongs to changes nothing about how it fights" {
 }
 
 test "equal armies win about equally often from either side and in either spawn order" {
+    // Two points a win and one a draw, which identical units reach by trading their last shots.
     let west: u64 = 0
     let first: u64 = 0
     for seed in 1u64..101 {
         let west_first = seed % 2 == 0
         let r = clash(seed, MIXED, MIXED, 0, west_first)
-        if r.0 > r.1 { west += 1 }
-        if (r.0 > r.1) == west_first { first += 1 }
+        if r.0 == r.1 {
+            west += 1
+            first += 1
+            continue
+        }
+        if r.0 > r.1 { west += 2 }
+        if (r.0 > r.1) == west_first { first += 2 }
     }
     // Three standard deviations of a fair coin either way.
-    assert west >= 35 && west <= 65 && first >= 35 && first <= 65
+    assert west >= 70 && west <= 130 && first >= 70 && first <= 130
 }
 
 /// Fights out of ten that `n` of kind `a` win against `m` of kind `c`, from alternate sides.
