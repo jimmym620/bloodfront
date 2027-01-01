@@ -8,6 +8,7 @@ struct FrameUniforms {
   lightViewProjFar: mat4x4<f32>,
   invViewProj: mat4x4<f32>,
   cameraPos: vec4<f32>,
+  // xyz: direction to the sun, w: shadow filter rotated per pixel (0|1)
   sunDir: vec4<f32>,
   // x: gridMode (0 = contours+grid, 1 = wireframe+contours, 2 = clean)
   // y: cellSize, z: minHeight, w: maxHeight
@@ -18,7 +19,8 @@ struct FrameUniforms {
   fieldBounds: vec4<f32>,
   // x: shadowStrength (0..1), y: shadowBias, z: fogOfWarEnabled (0|1), w: pointLightCount (0..16)
   pbrParams: vec4<f32>,
-  // x: waterLevel (-1.8), y: waterEnabled (0|1), z: unused, w: unused
+  // x: waterLevel (-1.8), y: waterEnabled (0|1)
+  // zw: projection terms P10 and P14, for `linear_depth`
   extraParams: vec4<f32>,
   // Dynamic point lights from active explosions, muzzle flashes & orbital beams:
   // xyz: worldPos, w: radius
@@ -39,12 +41,16 @@ struct FrameUniforms {
 @group(1) @binding(3) var mrTexture: texture_2d<f32>;
 @group(1) @binding(4) var emissiveTexture: texture_2d<f32>;
 
+// Opaque scene depth for the VFX pass, which has no depth attachment of its own.
+@group(1) @binding(0) var sceneDepthTex: texture_depth_2d;
+
 // 16 pose banks of 64 joints: (clip idle|walk|fire|die) * 4 + phase bucket (0|25|50|75% of the clip)
 @group(2) @binding(0) var<storage, read> jointMatrices: array<mat4x4<f32>>;
 
 const PI: f32 = 3.14159265;
 const FOG_COLOR: vec3<f32> = vec3<f32>(0.022, 0.042, 0.068);
 const SUN_RADIANCE: vec3<f32> = vec3<f32>(2.45, 2.22, 1.88);
+const SUN_WARMTH: vec3<f32> = vec3<f32>(0.55, 0.36, 0.22);
 const SKY_ZENITH: vec3<f32> = vec3<f32>(0.024, 0.052, 0.105);
 const SKY_HORIZON: vec3<f32> = vec3<f32>(0.095, 0.155, 0.215);
 const GROUND_BOUNCE: vec3<f32> = vec3<f32>(0.035, 0.042, 0.052);
@@ -78,7 +84,27 @@ fn apply_fog_of_war(color: vec3<f32>, worldPos: vec3<f32>) -> vec3<f32> {
   return mix(midCol, color, visibleT);
 }
 
-fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, tileOffsetX: f32) -> f32 {
+// Nine points spread over the unit disk, no two of them close together
+const POISSON_DISK = array<vec2<f32>, 9>(
+  vec2<f32>(0.0, 0.0),
+  vec2<f32>(-0.326, -0.606),
+  vec2<f32>(-0.840, -0.174),
+  vec2<f32>(-0.596, 0.457),
+  vec2<f32>(0.103, 0.667),
+  vec2<f32>(0.262, -0.895),
+  vec2<f32>(0.507, -0.264),
+  vec2<f32>(0.796, 0.397),
+  vec2<f32>(-0.213, 0.967),
+);
+// Filter radius in shadow-map texels
+const SHADOW_FILTER_TEXELS: f32 = 1.9;
+
+// Jimenez interleaved gradient noise: 0..1 per pixel, evenly spread within any small block of pixels
+fn interleaved_gradient_noise(pixel: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, tileOffsetX: f32, rotation: vec2<f32>) -> f32 {
   // Side-by-side 2-cascade atlas, twice as wide as tall: each tile is UV width 0.5, height 1.0
   let atlasUv = vec2<f32>(tileOffsetX + localUv.x * 0.5, localUv.y);
   let texel = 1.0 / vec2<f32>(textureDimensions(shadowMap));
@@ -88,16 +114,16 @@ fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, tileOffsetX: f32) -> f3
   let clampedDepth = clamp(refDepth, 0.0, 1.0);
 
   var vis = 0.0;
-  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      let sampleUv = clamp(atlasUv + vec2<f32>(f32(dx), f32(dy)) * texel * 1.25, uvMin, uvMax);
-      vis += textureSampleCompare(shadowMap, shadowSampler, sampleUv, clampedDepth);
-    }
+  for (var i: u32 = 0u; i < 9u; i = i + 1u) {
+    let p = POISSON_DISK[i];
+    let rotated = vec2<f32>(p.x * rotation.x - p.y * rotation.y, p.x * rotation.y + p.y * rotation.x);
+    let sampleUv = clamp(atlasUv + rotated * texel * SHADOW_FILTER_TEXELS, uvMin, uvMax);
+    vis += textureSampleCompareLevel(shadowMap, shadowSampler, sampleUv, clampedDepth);
   }
   return vis / 9.0;
 }
 
-fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>) -> f32 {
+fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f32>) -> f32 {
   let sun = normalize(frame.sunDir.xyz);
   let ndl = max(dot(worldNormal, sun), 0.0);
 
@@ -115,9 +141,10 @@ fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>) -> f32 {
   let localUvFar = vec2<f32>(ndcFar.x * 0.5 + 0.5, 0.5 - ndcFar.y * 0.5);
   let refDepthFar = ndcFar.z - frame.pbrParams.y * 1.25;
 
-  // Sample both cascades unconditionally in uniform control flow for WebGPU validation safety
-  let visNear = sample_cascade_pcf(localUvNear, refDepthNear, 0.0);
-  let visFar = sample_cascade_pcf(localUvFar, refDepthFar, 0.5);
+  let angle = interleaved_gradient_noise(pixel) * 2.0 * PI * frame.sunDir.w;
+  let rotation = vec2<f32>(cos(angle), sin(angle));
+  let visNear = sample_cascade_pcf(localUvNear, refDepthNear, 0.0, rotation);
+  let visFar = sample_cascade_pcf(localUvFar, refDepthFar, 0.5, rotation);
 
   let farEdgeDist = min(min(localUvFar.x, 1.0 - localUvFar.x), min(localUvFar.y, 1.0 - localUvFar.y));
   let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, refDepthFar >= 0.0 && refDepthFar <= 1.0);
@@ -148,6 +175,33 @@ fn smith_geometry(ndv: f32, ndl: f32, roughness: f32) -> f32 {
 
 fn fresnel_schlick(cosTheta: f32, f0: vec3<f32>) -> vec3<f32> {
   return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+fn fresnel_schlick_roughness(cosTheta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+  return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// Light arriving from around `dir`, averaged over a lobe that widens with `roughness`: stands in for a
+// prefiltered sky cubemap, and at roughness 1 for its irradiance. `sunVis` shadows the sun's own glow.
+fn eval_sky_ibl(dir: vec3<f32>, roughness: f32, sunVis: f32) -> vec3<f32> {
+  let sun = normalize(frame.sunDir.xyz);
+  let blur = mix(0.05, 0.75, roughness);
+
+  let zenithT = smoothstep(0.0, mix(0.7, 2.2, roughness), dir.y);
+  var sky = mix(SKY_HORIZON * 1.3, SKY_ZENITH * 2.2, zenithT);
+
+  // Warm haze hugs the horizon and is strongest below the sun
+  let flatLen = max(length(dir.xz) * length(sun.xz), 1e-4);
+  let towardSun = 0.5 + 0.5 * dot(dir.xz, sun.xz) / flatLen;
+  let haze = exp(-abs(dir.y) * mix(7.0, 1.6, roughness)) * mix(1.0, 0.45, roughness);
+  sky += SUN_WARMTH * haze * (0.12 + 0.38 * towardSun * towardSun);
+
+  // The same sun energy spread over a wider lobe is dimmer
+  let sunDot = max(dot(dir, sun), 0.0);
+  sky += SUN_WARMTH * (pow(sunDot, mix(24.0, 2.0, roughness)) * mix(0.9, 0.12, roughness) * sunVis);
+  sky += SUN_RADIANCE * (pow(sunDot, mix(420.0, 12.0, roughness)) * mix(1.6, 0.0, sqrt(roughness)) * sunVis);
+
+  return mix(GROUND_BOUNCE, sky, smoothstep(-blur, blur, dir.y));
 }
 
 fn eval_point_lights(
@@ -221,13 +275,12 @@ fn eval_pbr_lighting(
   let kd = (vec3<f32>(1.0) - F) * (1.0 - metallic);
   let direct = (kd * albedo / PI + spec) * SUN_RADIANCE * ndl * shadowVis;
 
-  // Hemisphere IBL diffuse + glossy sky reflection
-  let hemi = n.y * 0.5 + 0.5;
-  let envDiff = mix(GROUND_BOUNCE, SKY_HORIZON * 1.15, hemi);
-  let reflDir = reflect(-viewDir, n);
-  let reflSky = mix(GROUND_BOUNCE, mix(SKY_HORIZON, SKY_ZENITH * 2.2, clamp(reflDir.y, 0.0, 1.0)), smoothstep(-0.15, 0.35, reflDir.y));
-  let envF = fresnel_schlick(ndv, f0);
-  let ibl = (albedo * (1.0 - metallic) * envDiff * 0.9 + envF * reflSky * (1.0 - r * 0.72) * 0.85) * ao;
+  // Sky light: diffuse from around the normal, specular from around the mirror direction
+  let envF = fresnel_schlick_roughness(ndv, f0, r);
+  let envDiff = eval_sky_ibl(n, 1.0, 0.0);
+  let envSpec = eval_sky_ibl(reflect(-viewDir, n), r, shadowVis);
+  let envKd = (vec3<f32>(1.0) - envF) * (1.0 - metallic);
+  let ibl = (envKd * albedo * envDiff * 0.95 + envF * envSpec) * ao;
 
   return direct + ibl;
 }
@@ -371,6 +424,17 @@ fn skin_vertex_local(
 // 0. Shadow Map Depth-Only Vertex Entrypoints (uniform-only bind group 0!)
 // ============================================================================
 
+// Obstacle instances give the centre of their box; the mesh stands on y = 0.
+fn obstacle_world_pos(localPos: vec3<f32>, center: vec3<f32>, size: vec3<f32>) -> vec3<f32> {
+  return center + (localPos - vec3<f32>(0.0, 0.5, 0.0)) * size;
+}
+
+fn rotate_yaw(v: vec3<f32>, yaw: f32) -> vec3<f32> {
+  let c = cos(yaw);
+  let s = sin(yaw);
+  return vec3<f32>(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
 @vertex
 fn shadow_terrain_vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
   return frame.lightViewProj * vec4<f32>(pos, 1.0);
@@ -379,10 +443,19 @@ fn shadow_terrain_vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32
 @vertex
 fn shadow_obstacle_vs(
   @location(0) localPos: vec3<f32>,
-  @location(2) instCenter: vec3<f32>,
-  @location(3) instSize: vec3<f32>,
+  @location(4) instCenter: vec3<f32>,
+  @location(5) instSize: vec3<f32>,
 ) -> @builtin(position) vec4<f32> {
-  let worldPos = instCenter + localPos * instSize;
+  return frame.lightViewProj * vec4<f32>(obstacle_world_pos(localPos, instCenter, instSize), 1.0);
+}
+
+@vertex
+fn shadow_prop_vs(
+  @location(0) localPos: vec3<f32>,
+  @location(4) instPosYaw: vec4<f32>,
+  @location(5) instScaleTint: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+  let worldPos = instPosYaw.xyz + rotate_yaw(localPos * instScaleTint.xyz, instPosYaw.w);
   return frame.lightViewProj * vec4<f32>(worldPos, 1.0);
 }
 
@@ -485,7 +558,7 @@ fn skybox_fs(input: SkyOut) -> @location(0) vec4<f32> {
 
   // Warm atmospheric sun glow & crisp HDR sun disc
   let sunDot = max(dot(dir, sun), 0.0);
-  sky += vec3<f32>(0.55, 0.36, 0.22) * pow(sunDot, 10.0) * 0.45;
+  sky += SUN_WARMTH * pow(sunDot, 10.0) * 0.45;
   sky += vec3<f32>(2.8, 2.2, 1.5) * pow(sunDot, 320.0);
 
   return vec4<f32>(sky, 1.0);
@@ -599,24 +672,46 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   let waterLevel = frame.extraParams.x;
   let waterEnabled = frame.extraParams.y > 0.5;
   let waterDepth = waterLevel - input.worldPos.y;
+  var ao = craterAo;
+  var submerge = 0.0;
   if (waterEnabled && waterDepth > 0.0) {
     let t = frame.fxParams.y;
-    let w1 = sin(input.worldPos.x * 1.35 + t * 1.8) * cos(input.worldPos.z * 1.15 - t * 1.4);
-    let w2 = sin((input.worldPos.x - input.worldPos.z) * 2.2 - t * 2.3);
-    let rippleN = normalize(vec3<f32>((w1 + w2) * 0.045, 1.0, (w1 - w2) * 0.045));
-    let submerge = smoothstep(0.0, 0.55, waterDepth);
-    let shallowCol = vec3<f32>(0.045, 0.145, 0.175);
-    let deepCol = vec3<f32>(0.014, 0.048, 0.088);
-    let waterCol = mix(shallowCol, deepCol, smoothstep(0.0, 2.2, waterDepth));
-    albedo = mix(albedo, waterCol, submerge * 0.92);
+    // Two drifting noise fields crossing at different speeds; regular sine waves would reflect as stripes
+    let swell = input.worldPos.xz * 0.55 + vec2<f32>(t * 0.42, t * 0.17);
+    let chop = input.worldPos.xz * 1.9 - vec2<f32>(t * 0.38, -t * 0.61);
+    let h0 = value_noise(swell) + value_noise(chop) * 0.32;
+    let hx = value_noise(swell + vec2<f32>(0.2, 0.0)) + value_noise(chop + vec2<f32>(0.2, 0.0)) * 0.32 - h0;
+    let hz = value_noise(swell + vec2<f32>(0.0, 0.2)) + value_noise(chop + vec2<f32>(0.0, 0.2)) * 0.32 - h0;
+    let rippleAmp = 0.34 * (1.0 - 0.75 * smoothstep(40.0, 180.0, dist));
+    let rippleN = normalize(vec3<f32>(-hx * rippleAmp, 1.0, -hz * rippleAmp));
+    submerge = smoothstep(0.0, 0.3, waterDepth);
+
+    // Beer-Lambert: red is absorbed first, so the bed fades to teal and then to deep navy
+    let transmit = exp(-waterDepth * vec3<f32>(2.6, 0.95, 0.75));
+    let scatterCol = mix(vec3<f32>(0.030, 0.165, 0.175), vec3<f32>(0.006, 0.024, 0.062), smoothstep(0.2, 2.6, waterDepth));
+    albedo = mix(albedo, mix(scatterCol, albedo, transmit), submerge);
     n = normalize(mix(n, rippleN, submerge));
-    roughness = mix(roughness, 0.10, submerge);
-    metallic = mix(metallic, 0.18, submerge);
+    roughness = mix(roughness, 0.09, submerge);
+    metallic = mix(metallic, 0.0, submerge);
+    ao = mix(ao, 1.0, submerge);
+
+    // Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
+    let shore = 1.0 - smoothstep(0.02, 0.38, waterDepth);
+    let lace = value_noise(input.worldPos.xz * 2.3 + vec2<f32>(t * 0.35, -t * 0.28)) * 0.6
+      + value_noise(input.worldPos.xz * 6.1 - vec2<f32>(t * 0.5, t * 0.3)) * 0.4;
+    let roll = 0.5 + 0.5 * sin(waterDepth * 30.0 + t * 1.9 + lace * 3.0);
+    let foam = smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, waterDepth);
+    albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.86), foam);
+    roughness = mix(roughness, 0.85, foam);
+    submerge *= 1.0 - foam;
   }
 
-  let shadowVis = sample_shadow_pcf(input.worldPos, baseN);
-  var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, craterAo);
+  let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy);
+  var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
+  // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
+  let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
+  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * submerge);
 
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
@@ -908,7 +1003,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let heightAo = mix(0.36, 1.0, smoothstep(0.0, 0.42, input.localHeight));
   let underAo = mix(0.72, 1.0, smoothstep(-0.45, 0.25, baseN.y));
   let groundContact = mix(0.76, 1.0, smoothstep(0.0, 0.16, input.localHeight));
-  let shadowVis = sample_shadow_pcf(input.worldPos, baseN) * groundContact;
+  let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy) * groundContact;
   let baseAo = heightAo * underAo;
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, baseAo);
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
@@ -941,63 +1036,216 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 4. Rigid Obstacle Pipeline (PBR Concrete & Armored Bastions + Point Lights + FOW)
+// 4a. Rigid Obstacle & Structure Pipeline (Armored Concrete Casemates + Point Lights + FOW)
 // ============================================================================
 
 struct ObstacleVsIn {
   @location(0) localPos: vec3<f32>,
   @location(1) localNormal: vec3<f32>,
-  @location(2) instCenter: vec3<f32>,
-  @location(3) instSize: vec3<f32>,
+  @location(3) partId: f32,
+  @location(4) instCenter: vec3<f32>,
+  @location(5) instSize: vec3<f32>,
 }
 
 struct ObstacleVsOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
   @location(1) worldNormal: vec3<f32>,
-  @location(2) localUv: vec2<f32>,
-  @location(3) localHeight: f32,
+  @location(2) localPos: vec3<f32>,
+  // Offset from the box centre in metres, so that panels keep their size on boxes of any shape
+  @location(3) metricPos: vec3<f32>,
+  @location(4) @interpolate(flat) partId: f32,
+  // 0..1, different for every obstacle
+  @location(5) @interpolate(flat) variant: f32,
 }
 
 @vertex
 fn obstacle_vs(input: ObstacleVsIn) -> ObstacleVsOut {
-  let worldPos = input.instCenter + input.localPos * input.instSize;
+  let worldPos = obstacle_world_pos(input.localPos, input.instCenter, input.instSize);
   var out: ObstacleVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
   out.worldPos = worldPos;
-  out.worldNormal = input.localNormal;
-  out.localUv = input.localPos.xz + vec2<f32>(0.5, 0.5);
-  out.localHeight = clamp(input.localPos.y + 0.5, 0.0, 1.0);
+  out.worldNormal = normalize(input.localNormal / max(input.instSize, vec3<f32>(0.01)));
+  out.localPos = input.localPos;
+  out.metricPos = worldPos - input.instCenter;
+  out.partId = input.partId;
+  out.variant = hash21(input.instCenter.xz);
   return out;
+}
+
+// Distance in metres to the nearest line of a grid with cells of `cell` metres
+fn panel_seam_distance(p: vec2<f32>, cell: vec2<f32>) -> f32 {
+  let toLine = (vec2<f32>(0.5) - abs(fract(p / cell) - vec2<f32>(0.5))) * cell;
+  return min(toLine.x, toLine.y);
 }
 
 @fragment
 fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
-  let n = normalize(input.worldNormal);
+  let baseN = normalize(input.worldNormal);
   let viewVec = frame.cameraPos.xyz - input.worldPos;
   let dist = length(viewVec);
   let viewDir = viewVec / max(dist, 1e-4);
 
-  let isRoof = n.y > 0.6;
-  var albedo = select(vec3<f32>(0.095, 0.112, 0.128), vec3<f32>(0.145, 0.165, 0.185), isRoof);
-  let edgeDist = min(min(input.localUv.x, 1.0 - input.localUv.x), min(input.localUv.y, 1.0 - input.localUv.y));
-  if (isRoof && edgeDist < 0.12) {
-    albedo = vec3<f32>(0.24, 0.26, 0.28);
+  // Face-aligned coordinates in metres, from the axis the face points along
+  let absN = abs(baseN);
+  var faceUv = input.metricPos.xy;
+  if (absN.y > 0.6) {
+    faceUv = input.metricPos.xz;
+  } else if (absN.x > absN.z) {
+    faceUv = input.metricPos.zy;
   }
-  let grit = terrain_detail_fbm(input.worldPos.xz * 2.0 + vec2<f32>(input.worldPos.y));
-  albedo *= 0.88 + grit * 0.24;
+  let pixelSize = max(length(fwidth(input.worldPos)), 1e-4);
 
-  // Grounding contact shadow & height ambient occlusion near y = 0 base
-  let heightAo = mix(0.40, 1.0, smoothstep(0.0, 0.36, input.localHeight));
-  let groundContact = mix(0.72, 1.0, smoothstep(0.0, 0.14, input.localHeight));
-  let shadowVis = sample_shadow_pcf(input.worldPos, n) * groundContact;
-  var color = eval_pbr_lighting(albedo, 0.18, 0.72, n, viewDir, shadowVis, heightAo);
-  color += eval_point_lights(input.worldPos, albedo, 0.18, 0.72, n, viewDir);
+  let grit = terrain_detail_fbm(faceUv * 2.0 + vec2<f32>(input.variant * 50.0));
+  let isWall = input.partId > 0.25 && input.partId < 0.75;
+  let isRecess = input.partId > 0.75 && input.partId < 1.5;
+  let isRoof = input.partId > 1.5 && input.partId < 2.5;
+  let isBeacon = input.partId > 2.5;
+
+  // Foundation: rough poured concrete
+  var albedo = vec3<f32>(0.118, 0.116, 0.108);
+  var metallic = 0.02;
+  var roughness = 0.88;
+  var ao = mix(0.5, 1.0, smoothstep(0.0, 0.12, input.localPos.y));
+  var emissive = vec3<f32>(0.0);
+  var panelCell = vec2<f32>(0.0);
+  if (isWall) {
+    albedo = mix(vec3<f32>(0.168, 0.172, 0.168), vec3<f32>(0.200, 0.190, 0.165), input.variant);
+    metallic = 0.08;
+    roughness = 0.74;
+    panelCell = vec2<f32>(1.6, 1.1);
+    ao = mix(0.62, 1.0, smoothstep(0.13, 0.32, input.localPos.y));
+  } else if (isRecess) {
+    albedo = vec3<f32>(0.020, 0.023, 0.028);
+    metallic = 0.45;
+    roughness = 0.5;
+    ao = 0.35;
+  } else if (isRoof) {
+    albedo = mix(vec3<f32>(0.128, 0.146, 0.156), vec3<f32>(0.150, 0.150, 0.138), input.variant);
+    metallic = 0.5;
+    roughness = 0.5;
+    panelCell = vec2<f32>(1.9, 1.9);
+    ao = 1.0;
+  } else if (isBeacon) {
+    let amber = vec3<f32>(2.6, 1.15, 0.22);
+    let cyan = vec3<f32>(0.25, 1.55, 2.1);
+    let pulse = 0.72 + 0.28 * sin(frame.fxParams.y * 2.1 + input.variant * 40.0);
+    albedo = vec3<f32>(0.05);
+    emissive = select(amber, cyan, input.variant > 0.5) * pulse;
+    ao = 1.0;
+  }
+
+  var n = baseN;
+  if (panelCell.x > 0.0) {
+    // Dark grooves between panels with a worn bright lip, fading out once thinner than a pixel
+    let seam = panel_seam_distance(faceUv + vec2<f32>(input.variant * 3.0, 0.0), panelCell);
+    let seamFade = 1.0 - smoothstep(0.05, 0.22, pixelSize);
+    let groove = (1.0 - smoothstep(0.02, 0.03 + pixelSize, seam)) * seamFade;
+    let lip = (1.0 - smoothstep(0.0, 0.035, abs(seam - 0.065))) * seamFade;
+    let panelTone = hash21(floor((faceUv + vec2<f32>(input.variant * 3.0, 0.0)) / panelCell) + vec2<f32>(input.variant * 17.0));
+    albedo *= 0.88 + panelTone * 0.24;
+    albedo = mix(albedo, albedo * 0.3, groove) + albedo * lip * 0.35;
+    roughness = clamp(roughness + (panelTone - 0.5) * 0.14 - lip * 0.12, 0.2, 0.95);
+    ao *= 1.0 - groove * 0.5;
+  }
+  albedo *= 0.80 + grit * 0.40;
+  // Rain streaks and dust: walls darken downward in stripes, upward faces collect pale grime
+  let streak = value_noise(vec2<f32>(faceUv.x * 2.6, faceUv.y * 0.22) + vec2<f32>(input.variant * 31.0));
+  albedo *= 1.0 - (1.0 - absN.y) * smoothstep(0.5, 0.95, streak) * 0.35;
+  // Chamfers face neither straight up nor straight out; their paint is worn to bare, brighter material
+  let bevel = smoothstep(0.25, 0.5, baseN.y) * (1.0 - smoothstep(0.85, 0.97, baseN.y));
+  albedo += albedo * bevel * 0.7;
+
+  let groundContact = mix(0.72, 1.0, smoothstep(0.0, 0.1, input.localPos.y));
+  let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy) * groundContact;
+  var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
+  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
+  color += emissive;
   color = apply_fog_of_war(color, input.worldPos);
 
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
   color = mix(color, FOG_COLOR, fogT * 0.85);
   return vec4<f32>(color, 1.0);
+}
+
+// ============================================================================
+// 4b. Instanced Environment Props (Boulders & Wind-Swaying Foliage)
+// ============================================================================
+
+struct PropVsIn {
+  @location(0) localPos: vec3<f32>,
+  @location(1) localNormal: vec3<f32>,
+  @location(4) instPosYaw: vec4<f32>,
+  // xyz: scale, w: 0..1 blend between the two tones of the material
+  @location(5) instScaleTint: vec4<f32>,
+}
+
+struct PropVsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldPos: vec3<f32>,
+  @location(1) worldNormal: vec3<f32>,
+  @location(2) localHeight: f32,
+  @location(3) @interpolate(flat) tint: f32,
+}
+
+fn place_prop(input: PropVsIn, sway: vec3<f32>) -> PropVsOut {
+  let scale = input.instScaleTint.xyz;
+  let worldPos = input.instPosYaw.xyz + rotate_yaw(input.localPos * scale, input.instPosYaw.w) + sway;
+  var out: PropVsOut;
+  out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
+  out.worldPos = worldPos;
+  out.worldNormal = rotate_yaw(normalize(input.localNormal / max(scale, vec3<f32>(0.01))), input.instPosYaw.w);
+  out.localHeight = input.localPos.y;
+  out.tint = input.instScaleTint.w;
+  return out;
+}
+
+fn shade_prop(input: PropVsOut, albedo: vec3<f32>, roughness: f32, ao: f32) -> vec4<f32> {
+  let n = normalize(input.worldNormal);
+  let viewVec = frame.cameraPos.xyz - input.worldPos;
+  let dist = length(viewVec);
+  let viewDir = viewVec / max(dist, 1e-4);
+  let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy);
+  var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, ao);
+  color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
+  color = apply_fog_of_war(color, input.worldPos);
+  let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
+  return vec4<f32>(mix(color, FOG_COLOR, fogT * 0.92), 1.0);
+}
+
+@vertex
+fn boulder_vs(input: PropVsIn) -> PropVsOut {
+  return place_prop(input, vec3<f32>(0.0));
+}
+
+@fragment
+fn boulder_fs(input: PropVsOut) -> @location(0) vec4<f32> {
+  let grit = terrain_detail_fbm(input.worldPos.xz * 1.7 + vec2<f32>(input.worldPos.y * 1.3));
+  let strata = 0.5 + 0.5 * sin(input.worldPos.y * 9.0 + grit * 5.0);
+  var albedo = mix(vec3<f32>(0.118, 0.124, 0.134), vec3<f32>(0.215, 0.200, 0.168), input.tint);
+  albedo *= 0.68 + grit * 0.5 + strata * 0.14;
+  // Lichen settles on faces that look up
+  let lichen = smoothstep(0.55, 0.9, input.worldNormal.y) * smoothstep(0.45, 0.7, grit);
+  albedo = mix(albedo, vec3<f32>(0.105, 0.130, 0.072), lichen * 0.55);
+  return shade_prop(input, albedo, 0.88, mix(0.45, 1.0, smoothstep(0.1, 0.55, input.localHeight)));
+}
+
+@vertex
+fn foliage_vs(input: PropVsIn) -> PropVsOut {
+  // Wind rolls across the field as a wave; roots stay put and tips travel furthest
+  let base = input.instPosYaw.xyz;
+  let wave = sin(frame.fxParams.y * 2.2 + base.x * 0.35 + base.z * 0.25) * input.localPos.y;
+  let reach = 0.16 * input.instScaleTint.y;
+  return place_prop(input, vec3<f32>(wave * reach, 0.0, wave * reach * 0.6));
+}
+
+@fragment
+fn foliage_fs(input: PropVsOut) -> @location(0) vec4<f32> {
+  let green = vec3<f32>(0.085, 0.150, 0.052);
+  let straw = vec3<f32>(0.215, 0.190, 0.085);
+  var albedo = mix(green, straw, input.tint * 0.8);
+  albedo *= 0.55 + 0.75 * input.localHeight;
+  return shade_prop(input, albedo, 0.82, mix(0.4, 1.0, input.localHeight));
 }
 
 // ============================================================================
@@ -1080,6 +1328,8 @@ struct VfxVsOut {
   @location(0) uv: vec2<f32>,
   @location(1) colorAlpha: vec4<f32>,
   @location(2) kind: f32,
+  // Metres in front of opaque geometry over which the primitive fades in
+  @location(3) @interpolate(flat) softFade: f32,
 }
 
 /// Places one quad corner of a VFX primitive; shared by sim VFX and GPU-simulated particles.
@@ -1126,7 +1376,14 @@ fn vfx_quad(
   out.uv = corner;
   out.colorAlpha = vec4<f32>(col, alpha);
   out.kind = kind;
+  // Camera-facing puffs feather by their size. Tracers, beams and rings lying on the ground stay crisp.
+  out.softFade = select(0.02, clamp(radius * 0.6, 0.04, 2.5), kind > 0.5 && kind < 2.5);
   return out;
+}
+
+/// Distance from the camera plane, in metres, of a depth-buffer value.
+fn linear_depth(depth: f32) -> f32 {
+  return frame.extraParams.w / min(depth + frame.extraParams.z, -1e-7);
 }
 
 @vertex
@@ -1173,6 +1430,13 @@ fn gpu_particle_vs(input: GpuParticleVsIn) -> VfxVsOut {
 
 @fragment
 fn vfx_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
+  // This pass has no depth attachment, so occlusion by the opaque scene is tested here
+  let sceneDepth = textureLoad(sceneDepthTex, vec2<i32>(input.clipPos.xy), 0);
+  let depthDiff = linear_depth(sceneDepth) - linear_depth(input.clipPos.z);
+  if (depthDiff <= 0.0) {
+    discard;
+  }
+
   let r = length(input.uv);
   var a = input.colorAlpha.a;
   // Boost emissive into HDR range [1.5..5.5] so bloom catches lasers, sky beams, and explosions!
@@ -1221,6 +1485,7 @@ fn vfx_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
     a = a * glow * (1.0 - smoothstep(0.85, 1.0, r));
   }
 
+  a *= clamp(depthDiff / input.softFade, 0.0, 1.0);
   if (a < 0.01) {
     discard;
   }

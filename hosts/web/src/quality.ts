@@ -14,6 +14,13 @@ export interface GraphicsQualityProfile {
   lod0Dist: number;
   lod1Dist: number;
   maxParticles: number;
+  /** Half-resolution ambient occlusion computed from the depth buffer. */
+  ssaoEnabled: boolean;
+  /** Rotates the shadow filter per pixel, which trades banding for fine grain. */
+  softShadows: boolean;
+  /** Share of the environment rocks and foliage that is drawn, 0..1. */
+  boulderDensity: number;
+  foliageDensity: number;
 }
 
 export const GRAPHICS_QUALITIES: readonly GraphicsQuality[] = ['low', 'medium', 'high'];
@@ -25,9 +32,18 @@ export const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>> 
 };
 
 export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<GraphicsQualityProfile>>> = {
-  low: { shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096 },
-  medium: { shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384 },
-  high: { shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES },
+  low: {
+    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096,
+    ssaoEnabled: false, softShadows: false, boulderDensity: 80 / 220, foliageDensity: 0,
+  },
+  medium: {
+    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384,
+    ssaoEnabled: true, softShadows: true, boulderDensity: 0.5, foliageDensity: 0.5,
+  },
+  high: {
+    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES,
+    ssaoEnabled: true, softShadows: true, boulderDensity: 1, foliageDensity: 1,
+  },
 };
 
 export const DEFAULT_GRAPHICS_QUALITY: GraphicsQuality = 'high';

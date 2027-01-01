@@ -15,8 +15,10 @@ import {
 import {
   type UnitLodSet,
   type UnitMeshGeometry,
+  buildBoulderMesh,
+  buildFoliageTuftMesh,
+  buildFortificationMesh,
   buildLod2ImpostorMesh,
-  buildUnitCubeMesh,
   buildUnitLodSet,
   UNIT_VERTEX_FLOATS,
 } from './meshes';
@@ -29,6 +31,14 @@ import {
   VFX_MUZZLE,
   VFX_SKY_BEAM,
 } from './particles';
+import {
+  PROP_INSTANCE_FLOATS,
+  type PropField,
+  type PropKind,
+  type PropSet,
+  groundProps,
+  scatterEnvironmentProps,
+} from './props';
 import {
   DEFAULT_GRAPHICS_QUALITY,
   GRAPHICS_QUALITY_PROFILES,
@@ -174,6 +184,13 @@ interface TerrainChunkGpu {
   maxZ: number;
 }
 
+/** Every prop of one kind, drawn with a single instanced call. */
+interface PropBatch {
+  mesh: GpuLodMesh;
+  instanceBuffer: GPUBuffer | null;
+  count: number;
+}
+
 interface UnitBucketDraw {
   meshCode: number;
   lodTier: 0 | 1 | 2;
@@ -187,6 +204,12 @@ const UNIFORM_BUFFER_FLOATS = 220;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
 const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
 const BLOOM_INTENSITY = 0.58;
+const SSAO_UNIFORM_SIZE = 32; // 2 * vec4<f32>
+const SSAO_RADIUS = 1.8;
+const SSAO_POWER = 1.5;
+const SSAO_FADE_START = 160;
+const SSAO_FADE_END = 340;
+const SSAO_STRENGTH = 0.9;
 const SHADOW_NEAR_RADIUS = 38;
 const SHADOW_FAR_RADIUS = 145;
 const OVERLAY_VERTEX_FLOATS = 7;
@@ -255,6 +278,22 @@ function writeNormPlane(out: Float32Array, off: number, a: number, b: number, c:
   out[off + 1] = b * invLen;
   out[off + 2] = c * invLen;
   out[off + 3] = d * invLen;
+}
+
+/**
+ * Recovers `[P00, P11, P10, P14]` of a symmetric `[0, 1]`-depth perspective projection from a combined
+ * view-projection matrix. A depth-buffer value `d` lies `P14 / (d + P10)` in front of the camera.
+ */
+export function writeProjectionTerms(viewProj: Float32Array, out: Float32Array): void {
+  const row = (r: number): [number, number, number, number] =>
+    [viewProj[r]!, viewProj[r + 4]!, viewProj[r + 8]!, viewProj[r + 12]!];
+  const [x, y, z, w] = [row(0), row(1), row(2), row(3)];
+  // The view rotation has unit rows, and row 3 is minus its third
+  out[0] = Math.hypot(x[0], x[1], x[2]);
+  out[1] = Math.hypot(y[0], y[1], y[2]);
+  const depthScale = -(z[0] * w[0] + z[1] * w[1] + z[2] * w[2]) / (w[0] ** 2 + w[1] ** 2 + w[2] ** 2);
+  out[2] = depthScale;
+  out[3] = z[3] + depthScale * w[3];
 }
 
 function isSphereInFrustum(planes: Float32Array, x: number, y: number, z: number, radius: number): boolean {
@@ -648,6 +687,7 @@ export class WebGpuRenderer {
   private readonly shadowObstaclePipeline: GPURenderPipeline;
   private readonly shadowUnitPipeline: GPURenderPipeline;
   private readonly shadowSkinnedUnitPipeline: GPURenderPipeline;
+  private readonly shadowPropPipeline: GPURenderPipeline;
 
   // Main HDR scene pipelines
   private readonly skyboxPipeline: GPURenderPipeline;
@@ -656,11 +696,27 @@ export class WebGpuRenderer {
   private readonly unitPipeline: GPURenderPipeline;
   private readonly skinnedUnitPipeline: GPURenderPipeline;
   private readonly obstaclePipeline: GPURenderPipeline;
+  private readonly propPipelines: Readonly<Record<PropKind, GPURenderPipeline>>;
   private readonly vfxPipeline: GPURenderPipeline;
   private readonly gpuParticlePipeline: GPURenderPipeline;
   private readonly particleComputePipeline: GPUComputePipeline;
   private readonly overlayPipeline: GPURenderPipeline;
   private readonly rigGizmoPipeline: GPURenderPipeline;
+
+  // Scene depth for the soft VFX pass, which reads it instead of attaching it
+  private readonly vfxDepthBindGroupLayout: GPUBindGroupLayout;
+  private vfxDepthBindGroup: GPUBindGroup | null = null;
+
+  // Half-resolution ambient occlusion; the textures exist only while the preset uses them
+  private readonly ssaoBindGroupLayout: GPUBindGroupLayout;
+  private readonly ssaoPipeline: GPURenderPipeline;
+  private readonly ssaoBlurPipeline: GPURenderPipeline;
+  private readonly ssaoUniformBuffer: GPUBuffer;
+  private readonly ssaoUniformData = new Float32Array(SSAO_UNIFORM_SIZE / 4);
+  private ssaoTexture: GPUTexture | null = null;
+  private ssaoBlurTexture: GPUTexture | null = null;
+  private bgSsao: GPUBindGroup | null = null;
+  private bgSsaoBlur: GPUBindGroup | null = null;
 
   // Post-processing (Bloom + FXAA + ACES Filmic Tonemapping)
   private readonly postBindGroupLayout: GPUBindGroupLayout;
@@ -683,9 +739,7 @@ export class WebGpuRenderer {
   public totalChunksRebuilt = 0;
 
   private readonly meshes = new Map<number, UnitMeshEntry>();
-  private readonly cubeVertexBuffer: GPUBuffer;
-  private readonly cubeIndexBuffer: GPUBuffer;
-  private readonly cubeIndexCount: number;
+  private readonly fortificationMesh: GpuLodMesh;
   private readonly vfxQuadBuffer: GPUBuffer;
 
   // Zero-alloc unit upload & LOD bucketing pools
@@ -705,6 +759,15 @@ export class WebGpuRenderer {
   private obstacleInstanceBuffer: GPUBuffer;
   private obstacleCap = 32;
   private obstacleCount = 0;
+  private obstacleBoxes = new Float32Array(0);
+
+  // Environment props. `scatteredProps` are as first placed; the batches hold them fitted to the
+  // current ground and obstacles.
+  private readonly propBatches: Record<PropKind, PropBatch>;
+  private propsEnabled = true;
+  private propField: PropField | null = null;
+  private scatteredProps: PropSet | null = null;
+  private propsDirty = false;
 
   // Zero-alloc VFX + persistent ground decal + dynamic point light scratch buffers
   private vfxInstanceBuffer: GPUBuffer;
@@ -797,6 +860,8 @@ export class WebGpuRenderer {
     skinBindGroupLayout: GPUBindGroupLayout,
     emptyBindGroup: GPUBindGroup,
     postBindGroupLayout: GPUBindGroupLayout,
+    vfxDepthBindGroupLayout: GPUBindGroupLayout,
+    ssaoBindGroupLayout: GPUBindGroupLayout,
     shadowSampler: GPUSampler,
     linearSampler: GPUSampler,
     pipelines: {
@@ -804,12 +869,15 @@ export class WebGpuRenderer {
       shadowObstacle: GPURenderPipeline;
       shadowUnit: GPURenderPipeline;
       shadowSkinnedUnit: GPURenderPipeline;
+      shadowProp: GPURenderPipeline;
       skybox: GPURenderPipeline;
       terrain: GPURenderPipeline;
       decal: GPURenderPipeline;
       unit: GPURenderPipeline;
       skinnedUnit: GPURenderPipeline;
       obstacle: GPURenderPipeline;
+      boulder: GPURenderPipeline;
+      foliage: GPURenderPipeline;
       vfx: GPURenderPipeline;
       gpuParticle: GPURenderPipeline;
       particleCompute: GPUComputePipeline;
@@ -818,6 +886,8 @@ export class WebGpuRenderer {
       bloomExtract: GPURenderPipeline;
       bloomBlur: GPURenderPipeline;
       composite: GPURenderPipeline;
+      ssao: GPURenderPipeline;
+      ssaoBlur: GPURenderPipeline;
     },
   ) {
     this.canvas = canvas;
@@ -833,6 +903,8 @@ export class WebGpuRenderer {
     this.skinBindGroupLayout = skinBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
+    this.vfxDepthBindGroupLayout = vfxDepthBindGroupLayout;
+    this.ssaoBindGroupLayout = ssaoBindGroupLayout;
     this.shadowTexture = this.createShadowAtlas();
     this.shadowSampler = shadowSampler;
     this.linearSampler = linearSampler;
@@ -841,12 +913,14 @@ export class WebGpuRenderer {
     this.shadowObstaclePipeline = pipelines.shadowObstacle;
     this.shadowUnitPipeline = pipelines.shadowUnit;
     this.shadowSkinnedUnitPipeline = pipelines.shadowSkinnedUnit;
+    this.shadowPropPipeline = pipelines.shadowProp;
     this.skyboxPipeline = pipelines.skybox;
     this.terrainPipeline = pipelines.terrain;
     this.decalPipeline = pipelines.decal;
     this.unitPipeline = pipelines.unit;
     this.skinnedUnitPipeline = pipelines.skinnedUnit;
     this.obstaclePipeline = pipelines.obstacle;
+    this.propPipelines = { boulder: pipelines.boulder, foliage: pipelines.foliage };
     this.vfxPipeline = pipelines.vfx;
     this.gpuParticlePipeline = pipelines.gpuParticle;
     this.particleComputePipeline = pipelines.particleCompute;
@@ -855,11 +929,14 @@ export class WebGpuRenderer {
     this.bloomExtractPipeline = pipelines.bloomExtract;
     this.bloomBlurPipeline = pipelines.bloomBlur;
     this.compositePipeline = pipelines.composite;
+    this.ssaoPipeline = pipelines.ssao;
+    this.ssaoBlurPipeline = pipelines.ssaoBlur;
 
     this.postUniformExtract = this.createUniformBuffer('Post Extract UB', POST_UNIFORM_SIZE);
     this.postUniformBlurH = this.createUniformBuffer('Post BlurH UB', POST_UNIFORM_SIZE);
     this.postUniformBlurV = this.createUniformBuffer('Post BlurV UB', POST_UNIFORM_SIZE);
     this.postUniformComposite = this.createUniformBuffer('Post Composite UB', POST_UNIFORM_SIZE);
+    this.ssaoUniformBuffer = this.createUniformBuffer('SSAO UB', SSAO_UNIFORM_SIZE);
 
     // 1x1 default PBR fallback textures (white albedo, flat normal, default MR G=rough/B=metal, black emissive)
     this.whiteTexture = this.createSolid1x1Texture('Default White Albedo', 'rgba8unorm-srgb', [255, 255, 255, 255]);
@@ -884,10 +961,11 @@ export class WebGpuRenderer {
       this.registerUnitLodSet(code, buildUnitLodSet(code));
     }
 
-    const cube = buildUnitCubeMesh();
-    this.cubeVertexBuffer = this.createVertexBuffer('Obstacle Cube VB', cube.vertices);
-    this.cubeIndexBuffer = this.createIndexBuffer16('Obstacle Cube IB', cube.indices);
-    this.cubeIndexCount = cube.indices.length;
+    this.fortificationMesh = this.uploadLodMesh('Obstacle Fortification', buildFortificationMesh());
+    this.propBatches = {
+      boulder: { mesh: this.uploadLodMesh('Prop Boulder', buildBoulderMesh()), instanceBuffer: null, count: 0 },
+      foliage: { mesh: this.uploadLodMesh('Prop Foliage', buildFoliageTuftMesh()), instanceBuffer: null, count: 0 },
+    };
 
     const quadVerts = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
     this.vfxQuadBuffer = this.createVertexBuffer('VFX Quad VB', quadVerts);
@@ -1065,13 +1143,6 @@ export class WebGpuRenderer {
   private createVertexBuffer(label: string, data: Float32Array): GPUBuffer {
     const size = Math.max(4, Math.ceil(data.byteLength / 4) * 4);
     const buf = this.device.createBuffer({ label, size, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-    this.device.queue.writeBuffer(buf, 0, data.buffer, data.byteOffset, data.byteLength);
-    return buf;
-  }
-
-  private createIndexBuffer16(label: string, data: Uint16Array): GPUBuffer {
-    const size = Math.max(4, Math.ceil(data.byteLength / 4) * 4);
-    const buf = this.device.createBuffer({ label, size, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(buf, 0, data.buffer, data.byteOffset, data.byteLength);
     return buf;
   }
@@ -1472,6 +1543,22 @@ export class WebGpuRenderer {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    const vfxDepthBgl = device.createBindGroupLayout({
+      label: 'VFX Scene Depth BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+      ],
+    });
+    const ssaoBgl = device.createBindGroupLayout({
+      label: 'SSAO BGL',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
 
@@ -1492,12 +1579,17 @@ export class WebGpuRenderer {
         }),
       ],
     });
+    const vfxLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxDepthBgl] });
+    const ssaoLayout = device.createPipelineLayout({ bindGroupLayouts: [ssaoBgl] });
     const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl] });
 
     const hdrFormat: GPUTextureFormat = 'rgba16float';
+    // The scene's alpha is the share of a pixel that still shows the opaque scene: what these two draw
+    // over it lowers that share, and the composite applies ambient occlusion to the rest only.
+    const coverOpaque: GPUBlendComponent = { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' };
     const additiveBlend: GPUBlendState = {
       color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: coverOpaque,
     };
     const alphaBlend: GPUBlendState = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
@@ -1505,7 +1597,7 @@ export class WebGpuRenderer {
     };
     const overlayBlend: GPUBlendState = {
       color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: coverOpaque,
     };
 
     const terrainVbLayout: GPUVertexBufferLayout = {
@@ -1551,20 +1643,20 @@ export class WebGpuRenderer {
         { shaderLocation: 8, offset: 64, format: 'float32x4' },
       ],
     };
-    const obstacleCubeVb: GPUVertexBufferLayout = {
-      arrayStride: 6 * 4,
-      stepMode: 'vertex',
-      attributes: [
-        { shaderLocation: 0, offset: 0, format: 'float32x3' },
-        { shaderLocation: 1, offset: 12, format: 'float32x3' },
-      ],
-    };
     const obstacleInstVb: GPUVertexBufferLayout = {
       arrayStride: OBSTACLE_STRIDE_FLOATS * 4,
       stepMode: 'instance',
       attributes: [
-        { shaderLocation: 2, offset: 0, format: 'float32x3' },
-        { shaderLocation: 3, offset: 12, format: 'float32x3' },
+        { shaderLocation: 4, offset: 0, format: 'float32x3' },
+        { shaderLocation: 5, offset: 12, format: 'float32x3' },
+      ],
+    };
+    const propInstVb: GPUVertexBufferLayout = {
+      arrayStride: PROP_INSTANCE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 4, offset: 0, format: 'float32x4' },
+        { shaderLocation: 5, offset: 16, format: 'float32x4' },
       ],
     };
     const vfxBuffers: GPUVertexBufferLayout[] = [
@@ -1609,12 +1701,15 @@ export class WebGpuRenderer {
       shadowObstacle,
       shadowUnit,
       shadowSkinnedUnit,
+      shadowProp,
       skybox,
       terrain,
       decal,
       unit,
       skinnedUnit,
       obstacle,
+      boulder,
+      foliage,
       vfx,
       gpuParticle,
       particleCompute,
@@ -1623,6 +1718,8 @@ export class WebGpuRenderer {
       bloomExtract,
       bloomBlur,
       composite,
+      ssao,
+      ssaoBlur,
     ] = await Promise.all([
       device.createRenderPipelineAsync({
         label: 'Shadow Terrain Pipeline',
@@ -1634,7 +1731,7 @@ export class WebGpuRenderer {
       device.createRenderPipelineAsync({
         label: 'Shadow Obstacle Pipeline',
         layout: shadowLayout,
-        vertex: { module: shaderModule, entryPoint: 'shadow_obstacle_vs', buffers: [obstacleCubeVb, obstacleInstVb] },
+        vertex: { module: shaderModule, entryPoint: 'shadow_obstacle_vs', buffers: [unitMeshVbLayout, obstacleInstVb] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
       }),
@@ -1649,6 +1746,13 @@ export class WebGpuRenderer {
         label: 'Shadow Skinned Unit Pipeline',
         layout: shadowSkinnedLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitInstVbLayout] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Shadow Prop Pipeline',
+        layout: shadowLayout,
+        vertex: { module: shaderModule, entryPoint: 'shadow_prop_vs', buffers: [unitMeshVbLayout, propInstVb] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
       }),
@@ -1695,26 +1799,40 @@ export class WebGpuRenderer {
       device.createRenderPipelineAsync({
         label: 'PBR Obstacle Pipeline',
         layout: sharedLayout,
-        vertex: { module: shaderModule, entryPoint: 'obstacle_vs', buffers: [obstacleCubeVb, obstacleInstVb] },
+        vertex: { module: shaderModule, entryPoint: 'obstacle_vs', buffers: [unitMeshVbLayout, obstacleInstVb] },
         fragment: { module: shaderModule, entryPoint: 'obstacle_fs', targets: [{ format: hdrFormat }] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
         depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
-        label: 'HDR VFX Pipeline',
+        label: 'Boulder Prop Pipeline',
         layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'boulder_vs', buffers: [unitMeshVbLayout, propInstVb] },
+        fragment: { module: shaderModule, entryPoint: 'boulder_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'Foliage Prop Pipeline',
+        layout: sharedLayout,
+        vertex: { module: shaderModule, entryPoint: 'foliage_vs', buffers: [unitMeshVbLayout, propInstVb] },
+        fragment: { module: shaderModule, entryPoint: 'foliage_fs', targets: [{ format: hdrFormat }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'HDR VFX Pipeline',
+        layout: vfxLayout,
         vertex: { module: shaderModule, entryPoint: 'vfx_vs', buffers: vfxBuffers },
         fragment: { module: shaderModule, entryPoint: 'vfx_fs', targets: [{ format: hdrFormat, blend: additiveBlend }] },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'GPU Particle Pipeline',
-        layout: sharedLayout,
+        layout: vfxLayout,
         vertex: { module: shaderModule, entryPoint: 'gpu_particle_vs', buffers: gpuParticleBuffers },
         fragment: { module: shaderModule, entryPoint: 'vfx_fs', targets: [{ format: hdrFormat, blend: additiveBlend }] },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
       }),
       device.createComputePipelineAsync({
         label: 'Particle Compute Pipeline',
@@ -1758,6 +1876,20 @@ export class WebGpuRenderer {
         fragment: { module: postModule, entryPoint: 'composite_fs', targets: [{ format: swapFormat }] },
         primitive: { topology: 'triangle-list' },
       }),
+      device.createRenderPipelineAsync({
+        label: 'SSAO Pipeline',
+        layout: ssaoLayout,
+        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
+        fragment: { module: postModule, entryPoint: 'ssao_fs', targets: [{ format: 'r8unorm' }] },
+        primitive: { topology: 'triangle-list' },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'SSAO Blur Pipeline',
+        layout: ssaoLayout,
+        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
+        fragment: { module: postModule, entryPoint: 'ssao_blur_fs', targets: [{ format: 'r8unorm' }] },
+        primitive: { topology: 'triangle-list' },
+      }),
     ]);
 
     const renderer = new WebGpuRenderer(
@@ -1774,6 +1906,8 @@ export class WebGpuRenderer {
       skinBgl,
       emptyBindGroup,
       postBgl,
+      vfxDepthBgl,
+      ssaoBgl,
       shadowSampler,
       linearSampler,
       {
@@ -1781,12 +1915,15 @@ export class WebGpuRenderer {
         shadowObstacle,
         shadowUnit,
         shadowSkinnedUnit,
+        shadowProp,
         skybox,
         terrain,
         decal,
         unit,
         skinnedUnit,
         obstacle,
+        boulder,
+        foliage,
         vfx,
         gpuParticle,
         particleCompute,
@@ -1795,6 +1932,8 @@ export class WebGpuRenderer {
         bloomExtract,
         bloomBlur,
         composite,
+        ssao,
+        ssaoBlur,
       },
     );
     renderer.adapterLabel = describeAdapter(adapter);
@@ -1806,12 +1945,20 @@ export class WebGpuRenderer {
     this.hdrTexture?.destroy();
     this.bloomTexA?.destroy();
     this.bloomTexB?.destroy();
+    this.ssaoTexture?.destroy();
+    this.ssaoBlurTexture?.destroy();
 
     this.depthTexture = this.device.createTexture({
       label: 'Depth Texture',
       size: { width: w, height: h },
       format: 'depth24plus',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const depthView = this.depthTexture.createView();
+    this.vfxDepthBindGroup = this.device.createBindGroup({
+      label: 'VFX Scene Depth BG',
+      layout: this.vfxDepthBindGroupLayout,
+      entries: [{ binding: 0, resource: depthView }],
     });
     this.hdrTexture = this.device.createTexture({
       label: 'HDR Scene Color',
@@ -1834,7 +1981,36 @@ export class WebGpuRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
 
-    const makePostBg = (ub: GPUBuffer, src: GPUTexture, bloom: GPUTexture): GPUBindGroup =>
+    this.ssaoTexture = null;
+    this.ssaoBlurTexture = null;
+    this.bgSsao = null;
+    this.bgSsaoBlur = null;
+    if (this.profile.ssaoEnabled) {
+      const makeAoTexture = (label: string): GPUTexture =>
+        this.device.createTexture({
+          label,
+          size: { width: bw, height: bh },
+          format: 'r8unorm',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        });
+      const makeSsaoBg = (ao: GPUTexture): GPUBindGroup =>
+        this.device.createBindGroup({
+          label: 'SSAO BG',
+          layout: this.ssaoBindGroupLayout,
+          entries: [
+            { binding: 0, resource: { buffer: this.ssaoUniformBuffer } },
+            { binding: 1, resource: depthView },
+            { binding: 2, resource: ao.createView() },
+          ],
+        });
+      this.ssaoTexture = makeAoTexture('SSAO Raw');
+      this.ssaoBlurTexture = makeAoTexture('SSAO Blurred');
+      // The first pass has no occlusion to read yet, and must not bind the texture it writes
+      this.bgSsao = makeSsaoBg(this.whiteTexture);
+      this.bgSsaoBlur = makeSsaoBg(this.ssaoTexture);
+    }
+
+    const makePostBg = (ub: GPUBuffer, src: GPUTexture, bloom: GPUTexture, ao = this.whiteTexture): GPUBindGroup =>
       this.device.createBindGroup({
         layout: this.postBindGroupLayout,
         entries: [
@@ -1842,13 +2018,14 @@ export class WebGpuRenderer {
           { binding: 1, resource: this.linearSampler },
           { binding: 2, resource: src.createView() },
           { binding: 3, resource: bloom.createView() },
+          { binding: 4, resource: ao.createView() },
         ],
       });
 
     this.bgExtract = makePostBg(this.postUniformExtract, this.hdrTexture, this.bloomTexB);
     this.bgBlurH = makePostBg(this.postUniformBlurH, this.bloomTexA, this.bloomTexA);
     this.bgBlurV = makePostBg(this.postUniformBlurV, this.bloomTexB, this.bloomTexB);
-    this.bgComposite = makePostBg(this.postUniformComposite, this.hdrTexture, this.bloomTexA);
+    this.bgComposite = makePostBg(this.postUniformComposite, this.hdrTexture, this.bloomTexA, this.ssaoBlurTexture ?? this.whiteTexture);
 
     const bloomTexW = 1 / bw;
     const bloomTexH = 1 / bh;
@@ -1861,10 +2038,11 @@ export class WebGpuRenderer {
   private writeCompositeUniform(): void {
     // Composite pass uses full-resolution texel size for crisp FXAA anti-aliasing
     const bloom = this.profile.bloomEnabled ? BLOOM_INTENSITY : 0;
+    const ao = this.profile.ssaoEnabled ? SSAO_STRENGTH : 0;
     this.device.queue.writeBuffer(
       this.postUniformComposite,
       0,
-      new Float32Array([1 / this.width, 1 / this.height, 0.92, bloom, 1.08, 0.24, 0, 0]),
+      new Float32Array([1 / this.width, 1 / this.height, 0.92, bloom, 1.08, 0.24, ao, 0]),
     );
   }
 
@@ -1900,7 +2078,8 @@ export class WebGpuRenderer {
     const nextW = Math.max(1, Math.round(rect.width * dpr));
     const nextH = Math.max(1, Math.round(rect.height * dpr));
 
-    if (nextW !== this.width || nextH !== this.height || !this.depthTexture || !this.hdrTexture) {
+    const ssaoChanged = Boolean(this.ssaoTexture) !== this.profile.ssaoEnabled;
+    if (nextW !== this.width || nextH !== this.height || ssaoChanged || !this.depthTexture || !this.hdrTexture) {
       this.width = nextW;
       this.height = nextH;
       this.canvas.width = nextW;
@@ -1929,6 +2108,68 @@ export class WebGpuRenderer {
   public setWaterEnabled(enabled: boolean, waterLevel = -1.8): void {
     this.waterEnabled = enabled;
     this.waterLevel = waterLevel;
+    if (this.propField) this.propField.waterLevel = this.propWaterLevel();
+    this.propsDirty = true;
+  }
+
+  /** Shows or hides the environment rocks and foliage. */
+  public setEnvironmentPropsEnabled(enabled: boolean): void {
+    this.propsEnabled = enabled;
+  }
+
+  /**
+   * Replaces the scattered props with the caller's own, `[x, y, z, yaw, sx, sy, sz, colorTint]` each.
+   * They stay exactly where they are put until the next `initTerrainChunks`, which scatters again. The
+   * graphics presets draw a share from the start of each list, so put the important ones first.
+   */
+  public uploadCustomProps(boulders: Float32Array, foliage: Float32Array): void {
+    this.scatteredProps = null;
+    this.uploadPropBatch('boulder', boulders);
+    this.uploadPropBatch('foliage', foliage);
+  }
+
+  private propWaterLevel(): number {
+    return this.waterEnabled ? this.waterLevel : Number.NEGATIVE_INFINITY;
+  }
+
+  private uploadPropBatch(kind: PropKind, data: Float32Array): void {
+    const batch = this.propBatches[kind];
+    batch.count = Math.floor(data.length / PROP_INSTANCE_FLOATS);
+    if (batch.count === 0) return;
+    const bytes = batch.count * PROP_INSTANCE_FLOATS * 4;
+    if (!batch.instanceBuffer || batch.instanceBuffer.size < bytes) {
+      batch.instanceBuffer?.destroy();
+      batch.instanceBuffer = this.device.createBuffer({
+        label: `Prop Instances (${kind})`,
+        size: bytes,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(batch.instanceBuffer, 0, data.buffer, data.byteOffset, bytes);
+  }
+
+  /** Refits the scattered props after craters, terrain edits, flooding or construction. */
+  private refreshScatteredProps(): void {
+    if (!this.propsDirty) return;
+    this.propsDirty = false;
+    if (!this.scatteredProps || !this.propField) return;
+    const placed = groundProps(this.scatteredProps, this.propField);
+    this.uploadPropBatch('boulder', placed.boulder);
+    this.uploadPropBatch('foliage', placed.foliage);
+  }
+
+  /** Draws the preset's share of one kind of prop. Returns the draw calls made. */
+  private drawProps(pass: GPURenderPassEncoder, kind: PropKind, pipeline: GPURenderPipeline): number {
+    const { mesh, instanceBuffer, count } = this.propBatches[kind];
+    const density = kind === 'boulder' ? this.profile.boulderDensity : this.profile.foliageDensity;
+    const drawn = Math.round(count * density);
+    if (!this.propsEnabled || !instanceBuffer || drawn === 0) return 0;
+    pass.setPipeline(pipeline);
+    pass.setVertexBuffer(0, mesh.vertexBuffer);
+    pass.setVertexBuffer(1, instanceBuffer);
+    pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
+    pass.drawIndexed(mesh.indexCount, drawn);
+    return 1;
   }
 
   /**
@@ -2109,6 +2350,18 @@ export class WebGpuRenderer {
     }
 
     this.uploadObstacles(sim.readObstacles());
+    this.propField = {
+      heights: initialHeights.slice(),
+      gridWidth: sim.gridWidth,
+      gridDepth: sim.gridDepth,
+      cellSize: this.cellSize,
+      originX: this.originX,
+      originZ: this.originZ,
+      waterLevel: this.propWaterLevel(),
+      obstacles: this.obstacleBoxes,
+    };
+    this.scatteredProps = scatterEnvironmentProps(this.propField);
+    this.propsDirty = true;
     return {
       centerX,
       centerY,
@@ -2141,6 +2394,15 @@ export class WebGpuRenderer {
       if (Number.isFinite(cMinY)) {
         gpuChunk.minY = cMinY - 1.0;
         gpuChunk.maxY = cMaxY + 1.0;
+      }
+      if (this.propField) {
+        const { heights, gridWidth } = this.propField;
+        const width = info.maxX - info.minX + 1;
+        for (let v = 0; v * TERRAIN_VERTEX_FLOATS < verts.length; v++) {
+          const at = (info.minZ + Math.floor(v / width)) * gridWidth + info.minX + (v % width);
+          heights[at] = verts[v * TERRAIN_VERTEX_FLOATS + 1]!;
+        }
+        this.propsDirty = true;
       }
       rebuilt++;
       this.totalChunksRebuilt++;
@@ -2179,6 +2441,9 @@ export class WebGpuRenderer {
   public uploadObstacles(data: Float32Array): void {
     const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
     this.obstacleCount = count;
+    this.obstacleBoxes = data.slice(0, count * OBSTACLE_STRIDE_FLOATS);
+    if (this.propField) this.propField.obstacles = this.obstacleBoxes;
+    this.propsDirty = true;
     if (count <= 0) return;
     if (count > this.obstacleCap) {
       this.obstacleCap = Math.max(count * 2, 32);
@@ -2681,12 +2946,13 @@ export class WebGpuRenderer {
     }
     if (this.obstacleCount > 0) {
       shadowPass.setPipeline(this.shadowObstaclePipeline);
-      shadowPass.setVertexBuffer(0, this.cubeVertexBuffer);
+      shadowPass.setVertexBuffer(0, this.fortificationMesh.vertexBuffer);
       shadowPass.setVertexBuffer(1, this.obstacleInstanceBuffer);
-      shadowPass.setIndexBuffer(this.cubeIndexBuffer, 'uint16');
-      shadowPass.drawIndexed(this.cubeIndexCount, this.obstacleCount);
+      shadowPass.setIndexBuffer(this.fortificationMesh.indexBuffer, 'uint32');
+      shadowPass.drawIndexed(this.fortificationMesh.indexCount, this.obstacleCount);
       calls++;
     }
+    calls += this.drawProps(shadowPass, 'boulder', this.shadowPropPipeline);
     if (this.unitBucketCount > 0) {
       let activeSkinned: boolean | null = null;
       shadowPass.setVertexBuffer(1, this.unitInstanceBuffer);
@@ -2729,7 +2995,7 @@ export class WebGpuRenderer {
     timeSec: number,
   ): void {
     if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
-    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite) return;
+    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.vfxDepthBindGroup) return;
 
     // Cache camera for next frame's unit culling & LOD bucketing, and extract planes for chunk culling
     this.lastViewProj.set(viewProj);
@@ -2742,6 +3008,8 @@ export class WebGpuRenderer {
     // Update texel-snapped shadow frustum & animated glTF meshes
     this.updateShadowFrustum(invViewProj, cameraEye);
     this.updateAnimatedPbrMeshes(timeSec);
+    this.refreshScatteredProps();
+    writeProjectionTerms(viewProj, this.ssaoUniformData);
 
     const u = this.uniformData;
     u.set(viewProj, 0);
@@ -2756,7 +3024,7 @@ export class WebGpuRenderer {
     u[68] = SUN_DIR[0];
     u[69] = SUN_DIR[1];
     u[70] = SUN_DIR[2];
-    u[71] = 0.0;
+    u[71] = this.profile.softShadows ? 1.0 : 0.0;
 
     u[72] = this.gridMode;
     u[73] = this.cellSize;
@@ -2780,8 +3048,8 @@ export class WebGpuRenderer {
 
     u[88] = this.waterLevel;
     u[89] = this.waterEnabled ? 1.0 : 0.0;
-    u[90] = 0.0;
-    u[91] = 0.0;
+    u[90] = this.ssaoUniformData[2]!;
+    u[91] = this.ssaoUniformData[3]!;
 
     u.set(this.pointLightsPosRad, 92);
     u.set(this.pointLightsColInt, 156);
@@ -2852,7 +3120,7 @@ export class WebGpuRenderer {
     }
     this.particlePendingDt = 0;
 
-    // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + LOD Units + Overlays + VFX)
+    // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + Props + LOD Units + Overlays)
     const scenePass = encoder.beginRenderPass({
       label: 'HDR Tactical 3D Pass',
       colorAttachments: [
@@ -2905,12 +3173,16 @@ export class WebGpuRenderer {
     if (this.obstacleCount > 0) {
       scenePass.setPipeline(this.obstaclePipeline);
       scenePass.setBindGroup(0, this.frameBindGroup);
-      scenePass.setVertexBuffer(0, this.cubeVertexBuffer);
+      scenePass.setVertexBuffer(0, this.fortificationMesh.vertexBuffer);
       scenePass.setVertexBuffer(1, this.obstacleInstanceBuffer);
-      scenePass.setIndexBuffer(this.cubeIndexBuffer, 'uint16');
-      scenePass.drawIndexed(this.cubeIndexCount, this.obstacleCount);
+      scenePass.setIndexBuffer(this.fortificationMesh.indexBuffer, 'uint32');
+      scenePass.drawIndexed(this.fortificationMesh.indexCount, this.obstacleCount);
       drawCalls++;
     }
+
+    scenePass.setBindGroup(0, this.frameBindGroup);
+    drawCalls += this.drawProps(scenePass, 'boulder', this.propPipelines.boulder);
+    drawCalls += this.drawProps(scenePass, 'foliage', this.propPipelines.foliage);
 
     if (this.unitBucketCount > 0) {
       let activeSkinned: boolean | null = null;
@@ -2961,27 +3233,54 @@ export class WebGpuRenderer {
       drawCalls++;
     }
 
-    if (this.vfxCount > 0) {
-      scenePass.setPipeline(this.vfxPipeline);
-      scenePass.setBindGroup(0, this.frameBindGroup);
-      scenePass.setVertexBuffer(0, this.vfxQuadBuffer);
-      scenePass.setVertexBuffer(1, this.vfxInstanceBuffer);
-      scenePass.draw(6, this.vfxCount);
-      drawCalls++;
-    }
-
-    if (this.particleSlotCount > 0) {
-      scenePass.setPipeline(this.gpuParticlePipeline);
-      scenePass.setBindGroup(0, this.frameBindGroup);
-      scenePass.setVertexBuffer(0, this.vfxQuadBuffer);
-      scenePass.setVertexBuffer(1, this.gpuParticleBuffer);
-      scenePass.draw(6, this.particleSlotCount);
-      drawCalls++;
-    }
     scenePass.end();
 
+    // PASS 2.5: Soft VFX and particles. They read the scene's depth, so this pass must not attach it.
+    if (this.vfxCount > 0 || this.particleSlotCount > 0) {
+      const vfxPass = encoder.beginRenderPass({
+        label: 'HDR Soft VFX & Compute Particles Pass',
+        colorAttachments: [{ view: this.hdrTexture.createView(), loadOp: 'load', storeOp: 'store' }],
+      });
+      vfxPass.setBindGroup(0, this.frameBindGroup);
+      vfxPass.setBindGroup(1, this.vfxDepthBindGroup);
+      vfxPass.setVertexBuffer(0, this.vfxQuadBuffer);
+      if (this.vfxCount > 0) {
+        vfxPass.setPipeline(this.vfxPipeline);
+        vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
+        vfxPass.draw(6, this.vfxCount);
+        drawCalls++;
+      }
+      if (this.particleSlotCount > 0) {
+        vfxPass.setPipeline(this.gpuParticlePipeline);
+        vfxPass.setVertexBuffer(1, this.gpuParticleBuffer);
+        vfxPass.draw(6, this.particleSlotCount);
+        drawCalls++;
+      }
+      vfxPass.end();
+    }
+
+    // PASS 3: Half-resolution ambient occlusion from the depth buffer, then a depth-aware blur
+    if (this.ssaoTexture && this.ssaoBlurTexture && this.bgSsao && this.bgSsaoBlur) {
+      this.ssaoUniformData.set([SSAO_RADIUS, SSAO_POWER, SSAO_FADE_START, SSAO_FADE_END], 4);
+      this.device.queue.writeBuffer(this.ssaoUniformBuffer, 0, this.ssaoUniformData);
+      for (const [label, target, pipeline, bindGroup] of [
+        ['SSAO', this.ssaoTexture, this.ssaoPipeline, this.bgSsao],
+        ['SSAO Blur', this.ssaoBlurTexture, this.ssaoBlurPipeline, this.bgSsaoBlur],
+      ] as const) {
+        const aoPass = encoder.beginRenderPass({
+          label,
+          colorAttachments: [{ view: target.createView(), clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+        });
+        aoPass.setPipeline(pipeline);
+        aoPass.setBindGroup(0, bindGroup);
+        aoPass.draw(3);
+        aoPass.end();
+        drawCalls++;
+      }
+    }
+
     if (this.profile.bloomEnabled) {
-      // PASS 3: Bloom Bright Extract (HDR -> BloomA)
+      // PASS 4A: Bloom Bright Extract (HDR -> BloomA)
       const extractPass = encoder.beginRenderPass({
         label: 'Bloom Extract',
         colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
@@ -2991,7 +3290,7 @@ export class WebGpuRenderer {
       extractPass.draw(3);
       extractPass.end();
 
-      // PASS 4: Bloom Horizontal Blur (BloomA -> BloomB)
+      // PASS 4B: Bloom Horizontal Blur (BloomA -> BloomB)
       const blurHPass = encoder.beginRenderPass({
         label: 'Bloom Blur H',
         colorAttachments: [{ view: this.bloomTexB.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
@@ -3001,7 +3300,7 @@ export class WebGpuRenderer {
       blurHPass.draw(3);
       blurHPass.end();
 
-      // PASS 5: Bloom Vertical Blur (BloomB -> BloomA)
+      // PASS 4C: Bloom Vertical Blur (BloomB -> BloomA)
       const blurVPass = encoder.beginRenderPass({
         label: 'Bloom Blur V',
         colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
@@ -3013,7 +3312,7 @@ export class WebGpuRenderer {
       drawCalls += 3;
     }
 
-    // PASS 6 (the composite uniform zeroes bloom when passes 3-5 are off): FXAA + ACES Filmic Tonemap + Bloom Composite -> Swapchain
+    // PASS 5 (its uniform zeroes AO and bloom when passes 3 and 4 are off): FXAA + AO + ACES Filmic Tonemap + Bloom Composite -> Swapchain
     const compPass = encoder.beginRenderPass({
       label: 'FXAA + ACES Composite',
       colorAttachments: [
@@ -3045,8 +3344,12 @@ export class WebGpuRenderer {
     for (const entry of this.meshes.values()) {
       this.destroyMeshEntry(entry);
     }
-    this.cubeVertexBuffer.destroy();
-    this.cubeIndexBuffer.destroy();
+    for (const mesh of [this.fortificationMesh, this.propBatches.boulder.mesh, this.propBatches.foliage.mesh]) {
+      mesh.vertexBuffer.destroy();
+      mesh.indexBuffer.destroy();
+    }
+    this.propBatches.boulder.instanceBuffer?.destroy();
+    this.propBatches.foliage.instanceBuffer?.destroy();
     this.vfxQuadBuffer.destroy();
     this.unitInstanceBuffer.destroy();
     this.obstacleInstanceBuffer.destroy();
@@ -3067,6 +3370,9 @@ export class WebGpuRenderer {
     this.bloomTexA?.destroy();
     this.bloomTexB?.destroy();
     this.depthTexture?.destroy();
+    this.ssaoTexture?.destroy();
+    this.ssaoBlurTexture?.destroy();
+    this.ssaoUniformBuffer.destroy();
     this.uniformBuffer.destroy();
     this.shadowFarUniformBuffer.destroy();
     this.postUniformExtract.destroy();

@@ -1,12 +1,13 @@
 // Bloodfront HDR Post-Processing Shaders:
 // 1. Bright-pass bloom extraction
 // 2. Separable Gaussian blur (horizontal & vertical)
-// 3. FXAA anti-aliasing + ACES filmic tonemapping + bloom composite + radial AO vignette
+// 3. Half-resolution horizon-based ambient occlusion from the depth buffer + depth-aware blur
+// 4. FXAA anti-aliasing + AO + ACES filmic tonemapping + bloom composite + radial vignette
 
 struct PostParams {
   // x: texelW, y: texelH, z: bloomThreshold, w: bloomIntensity
   p0: vec4<f32>,
-  // x: exposure, y: vignetteStrength, z: blurDirX, w: blurDirY
+  // x: exposure, y: vignetteStrength, zw: blur direction; the composite instead has z: aoStrength
   p1: vec4<f32>,
 }
 
@@ -14,6 +15,7 @@ struct PostParams {
 @group(0) @binding(1) var linearSampler: sampler;
 @group(0) @binding(2) var srcTex: texture_2d<f32>;
 @group(0) @binding(3) var bloomTex: texture_2d<f32>;
+@group(0) @binding(4) var aoTex: texture_2d<f32>;
 
 struct FullscreenOut {
   @builtin(position) pos: vec4<f32>,
@@ -59,6 +61,115 @@ fn bloom_blur_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   return vec4<f32>(sum, 1.0);
 }
 
+// ============================================================================
+// Ambient occlusion. Reads the depth buffer only, so it runs after every depth write.
+// ============================================================================
+
+struct SsaoUniforms {
+  // Projection terms: x: P00, y: P11, z: P10 (depth scale), w: P14 (depth offset)
+  proj: vec4<f32>,
+  // x: sample radius in metres, y: power, z: metres at which the effect starts to fade, w: and is gone
+  params: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> ssao: SsaoUniforms;
+@group(0) @binding(1) var depthTex: texture_depth_2d;
+@group(0) @binding(2) var rawAoTex: texture_2d<f32>;
+
+const PI: f32 = 3.14159265;
+const AO_DIRECTIONS: u32 = 4u;
+const AO_STEPS: u32 = 2u;
+const AO_FLOOR: f32 = 0.35;
+// Farthest a sample may reach, in full-resolution pixels; keeps close-ups cheap on the texture cache
+const AO_MAX_RADIUS_PX: f32 = 72.0;
+
+fn ao_linear_depth(pixel: vec2<i32>) -> f32 {
+  let size = vec2<i32>(textureDimensions(depthTex));
+  let d = textureLoad(depthTex, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0);
+  return ssao.proj.w / min(d + ssao.proj.z, -1e-7);
+}
+
+// View space: x right, y up, z = distance in front of the camera
+fn ao_view_pos(pixel: vec2<i32>) -> vec3<f32> {
+  let z = ao_linear_depth(pixel);
+  let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(textureDimensions(depthTex));
+  let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  return vec3<f32>(ndc / ssao.proj.xy * z, z);
+}
+
+// The shorter of two differences stays on the surface when the other one crosses a silhouette
+fn ao_shorter(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+  return select(b, a, abs(a.z) < abs(b.z));
+}
+
+@fragment
+fn ssao_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
+  let fullSize = vec2<f32>(textureDimensions(depthTex));
+  let pixel = vec2<i32>(input.uv * fullSize);
+  let p = ao_view_pos(pixel);
+  let fade = 1.0 - smoothstep(ssao.params.z, ssao.params.w, p.z);
+  let radius = ssao.params.x;
+  let radiusPx = min(radius * ssao.proj.y * fullSize.y * 0.5 / p.z, AO_MAX_RADIUS_PX);
+  if (fade <= 0.0 || radiusPx < 2.0) {
+    return vec4<f32>(1.0);
+  }
+
+  let dx = ao_shorter(ao_view_pos(pixel + vec2<i32>(1, 0)) - p, p - ao_view_pos(pixel - vec2<i32>(1, 0)));
+  let dy = ao_shorter(ao_view_pos(pixel + vec2<i32>(0, 1)) - p, p - ao_view_pos(pixel - vec2<i32>(0, 1)));
+  var n = normalize(cross(dx, dy));
+  n = select(n, -n, dot(n, p) > 0.0);
+
+  // Interleaved gradient of five rotations, laid out so that the five taps of `ssao_blur_fs` always cover
+  // each of them once: the blur then averages the pattern away completely on any flat surface
+  let noise = fract(dot(floor(input.pos.xy), vec2<f32>(0.2, 0.6)) + 0.01);
+  // A sample must rise this far above the surface to count, which hides facets of smooth ground
+  let bias = 0.12;
+  var occlusion = 0.0;
+  for (var i: u32 = 0u; i < AO_DIRECTIONS; i = i + 1u) {
+    let angle = (f32(i) + noise) * (2.0 * PI / f32(AO_DIRECTIONS));
+    let dir = vec2<f32>(cos(angle), sin(angle));
+    var horizon = 0.0;
+    for (var s: u32 = 0u; s < AO_STEPS; s = s + 1u) {
+      let reach = (f32(s) + 0.35 + 0.65 * fract(noise * 7.0 + f32(i) * 0.37)) / f32(AO_STEPS);
+      let v = ao_view_pos(pixel + vec2<i32>(round(dir * reach * radiusPx))) - p;
+      let dist = max(length(v), 1e-4);
+      // Anything beyond the radius is a separate object in front, not a crevice
+      let falloff = clamp(1.0 - (dist * dist) / (radius * radius), 0.0, 1.0);
+      horizon = max(horizon, clamp((dot(v, n) / dist - bias) / (1.0 - bias), 0.0, 1.0) * falloff);
+    }
+    occlusion += horizon;
+  }
+  let open = pow(clamp(1.0 - occlusion / f32(AO_DIRECTIONS), 0.0, 1.0), ssao.params.y);
+  return vec4<f32>(vec3<f32>(mix(1.0, max(open, AO_FLOOR), fade)), 1.0);
+}
+
+@fragment
+fn ssao_blur_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
+  let aoSize = vec2<i32>(textureDimensions(rawAoTex));
+  let toFull = vec2<f32>(textureDimensions(depthTex)) / vec2<f32>(aoSize);
+  let center = vec2<i32>(input.pos.xy);
+  let z = ao_linear_depth(vec2<i32>(input.uv * vec2<f32>(textureDimensions(depthTex))));
+  // Centre plus a tilted cross, whose five taps land on five different rows and columns
+  var taps = array<vec2<i32>, 5>(
+    vec2<i32>(0, 0), vec2<i32>(1, 2), vec2<i32>(-2, 1), vec2<i32>(-1, -2), vec2<i32>(2, -1),
+  );
+  var sum = 0.0;
+  var weight = 0.0;
+  for (var i: u32 = 0u; i < 5u; i = i + 1u) {
+    let at = clamp(center + taps[i], vec2<i32>(0), aoSize - vec2<i32>(1));
+    let tapZ = ao_linear_depth(vec2<i32>((vec2<f32>(at) + vec2<f32>(0.5)) * toFull));
+    // Ground seen at a shallow angle changes depth quickly, more so far away
+    let w = exp(-abs(tapZ - z) / (0.25 + z * 0.01));
+    sum += textureLoad(rawAoTex, at, 0).r * w;
+    weight += w;
+  }
+  return vec4<f32>(vec3<f32>(sum / weight), 1.0);
+}
+
+// ============================================================================
+// Composite
+// ============================================================================
+
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
   let a = 2.51;
   let b = 0.03;
@@ -79,7 +190,8 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let exposure = post.p1.x;
 
   // FXAA 3.11 edge-directed anti-aliasing + cardinal neighbors for sharper edge detection & local contrast
-  let hdrM = textureSample(srcTex, linearSampler, input.uv).rgb;
+  let center = textureSample(srcTex, linearSampler, input.uv);
+  let hdrM = center.rgb;
   let hdrN = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(0.0, -texel.y)).rgb;
   let hdrS = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(0.0, texel.y)).rgb;
   let hdrW = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(-texel.x, 0.0)).rgb;
@@ -119,7 +231,10 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   );
   let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let aaHdr = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
-  let hdr = select(hdrM, aaHdr, lumaRange > max(0.025, lumaMax * 0.0625));
+  // Lasers, smoke and overlay lines lower the scene's alpha by their own coverage, so what is drawn over
+  // the opaque scene is not darkened by the crevices behind it
+  let ao = mix(1.0, textureSample(aoTex, linearSampler, input.uv).r, post.p1.z * center.a);
+  let hdr = ao * select(hdrM, aaHdr, lumaRange > max(0.025, lumaMax * 0.0625));
 
   let bloom = textureSample(bloomTex, linearSampler, input.uv).rgb;
   let bloomAdd = bloom * post.p0.w;
@@ -128,10 +243,10 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
 
   // Subtle edge-aware local contrast enhancement (crisp terrain & armor detail without ringing on AA edges)
   let cardAvg = (
-    aces_filmic((hdrN + bloomAdd) * exposure) +
-    aces_filmic((hdrS + bloomAdd) * exposure) +
-    aces_filmic((hdrW + bloomAdd) * exposure) +
-    aces_filmic((hdrE + bloomAdd) * exposure)
+    aces_filmic((hdrN * ao + bloomAdd) * exposure) +
+    aces_filmic((hdrS * ao + bloomAdd) * exposure) +
+    aces_filmic((hdrW * ao + bloomAdd) * exposure) +
+    aces_filmic((hdrE * ao + bloomAdd) * exposure)
   ) * 0.25;
   let contrastWeight = 0.18 * (1.0 - smoothstep(0.10, 0.35, lumaRange));
   col = clamp(col + (col - cardAvg) * contrastWeight, vec3<f32>(0.0), vec3<f32>(1.0));

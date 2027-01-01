@@ -27,6 +27,13 @@ import {
 } from './hud';
 import { InputActionMap } from './input';
 import {
+  UNIT_VERTEX_FLOATS,
+  type UnitMeshGeometry,
+  buildBoulderMesh,
+  buildFoliageTuftMesh,
+  buildFortificationMesh,
+} from './meshes';
+import {
   LockstepClient,
   type CommittedNetCommand,
   base64ToBytes,
@@ -42,6 +49,15 @@ import {
   VFX_SKY_BEAM,
   VisualParticleSystem,
 } from './particles';
+import {
+  PROP_INSTANCE_FLOATS,
+  type PropField,
+  SCATTER_BOULDERS,
+  SCATTER_FOLIAGE,
+  groundProps,
+  sampleFieldHeight,
+  scatterEnvironmentProps,
+} from './props';
 import {
   ByteReader,
   ByteWriter,
@@ -64,7 +80,14 @@ import {
   loadGraphicsQuality,
   saveGraphicsQuality,
 } from './quality';
-import { alignLodToBase, bakeMaterialTexels, evaluatePoseBanks, matchSubmeshes, selectShadowLodTier } from './renderer';
+import {
+  alignLodToBase,
+  bakeMaterialTexels,
+  evaluatePoseBanks,
+  matchSubmeshes,
+  selectShadowLodTier,
+  writeProjectionTerms,
+} from './renderer';
 import { autoRigAsset, exportRiggedGlb, generateRiggedPresetGlb } from './rigging';
 import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import { startUpdater } from './updater';
@@ -2016,12 +2039,13 @@ describe('graphics quality', () => {
   test('presets match the documented budgets', () => {
     const rows = GRAPHICS_QUALITIES.map((q) => {
       const p = GRAPHICS_QUALITY_PROFILES[q];
-      return [q, p.shadowTileSize, p.bloomEnabled, p.maxDpr, p.lod0Dist, p.lod1Dist, p.maxParticles];
+      return [q, p.shadowTileSize, p.bloomEnabled, p.maxDpr, p.lod0Dist, p.lod1Dist, p.maxParticles, p.ssaoEnabled, p.softShadows,
+        Math.round(p.boulderDensity * SCATTER_BOULDERS), Math.round(p.foliageDensity * SCATTER_FOLIAGE)];
     });
     expect(rows).toEqual([
-      ['low', 256, false, 1, 35, 85, 4096],
-      ['medium', 512, true, 1.25, 55, 125, 16384],
-      ['high', 1024, true, 2, 75, 165, 32768],
+      ['low', 256, false, 1, 35, 85, 4096, false, false, 80, 0],
+      ['medium', 512, true, 1.25, 55, 125, 16384, true, true, 110, 275],
+      ['high', 1024, true, 2, 75, 165, 32768, true, true, 220, 550],
     ]);
   });
 
@@ -2052,6 +2076,167 @@ describe('graphics quality', () => {
       const frame = particles.takeGpuFrame();
       expect(frame.capacity).toBe(64);
       expect(Math.max(frame.slotCount, frame.spawnCount, frame.spawnStart + 1, frame.liveCount)).toBeLessThanOrEqual(64);
+    }
+  });
+});
+
+describe('environment meshes', () => {
+  /** Bounds and part ids, after checking that every index, normal and winding is sound. */
+  const inspect = (mesh: UnitMeshGeometry, checkWinding = true) => {
+    const { vertices: v, indices } = mesh;
+    const count = v.length / UNIT_VERTEX_FLOATS;
+    expect(Number.isInteger(count)).toBe(true);
+    expect(indices.length % 3).toBe(0);
+    expect(v.every(Number.isFinite)).toBe(true);
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    const parts = new Set<number>();
+    for (let i = 0; i < v.length; i += UNIT_VERTEX_FLOATS) {
+      for (let k = 0; k < 3; k++) {
+        min[k] = Math.min(min[k]!, v[i + k]!);
+        max[k] = Math.max(max[k]!, v[i + k]!);
+      }
+      expect(Math.hypot(v[i + 3]!, v[i + 4]!, v[i + 5]!)).toBeCloseTo(1, 2);
+      parts.add(v[i + 8]!);
+    }
+    for (let t = 0; t < indices.length; t += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => indices[t + k]! * UNIT_VERTEX_FLOATS) as [number, number, number];
+      expect(Math.max(a, b, c)).toBeLessThan(v.length);
+      const e1 = [0, 1, 2].map((k) => v[b + k]! - v[a + k]!);
+      const e2 = [0, 1, 2].map((k) => v[c + k]! - v[a + k]!);
+      const n = [e1[1]! * e2[2]! - e1[2]! * e2[1]!, e1[2]! * e2[0]! - e1[0]! * e2[2]!, e1[0]! * e2[1]! - e1[1]! * e2[0]!];
+      expect(Math.hypot(...n)).toBeGreaterThan(0);
+      // Pipelines cull clockwise faces, so a face must wind the way its normal points
+      if (checkWinding) expect(n[0]! * v[a + 3]! + n[1]! * v[a + 4]! + n[2]! * v[a + 5]!).toBeGreaterThan(0);
+    }
+    return { min, max, parts, triangles: indices.length / 3 };
+  };
+
+  test('the fortification fills its obstacle box and has all five material parts', () => {
+    const { min, max, parts, triangles } = inspect(buildFortificationMesh());
+    expect(min).toEqual([-0.5, 0, -0.5]);
+    expect(max[0]).toBe(0.5);
+    expect(max[1]).toBeCloseTo(1, 6);
+    expect(max[2]).toBe(0.5);
+    expect([...parts].sort()).toEqual([0, 0.5, 1, 2, 3]);
+    expect(triangles).toBeLessThan(1000);
+  });
+
+  test('the boulder is a faceted rock that fills its unit box', () => {
+    const { min, max, triangles } = inspect(buildBoulderMesh());
+    for (const k of [0, 1, 2]) {
+      expect(min[k]!).toBeCloseTo(k === 1 ? 0 : -0.5, 5);
+      expect(max[k]!).toBeCloseTo(k === 1 ? 1 : 0.5, 5);
+    }
+    expect(triangles).toBeGreaterThan(40);
+    const { vertices } = buildBoulderMesh();
+    for (let i = 0; i < vertices.length; i += UNIT_VERTEX_FLOATS) {
+      const [x, y, z, nx, ny, nz] = vertices.subarray(i, i + 6) as unknown as [number, number, number, number, number, number];
+      expect(x * nx + (y - 0.4) * ny + z * nz).toBeGreaterThan(0);
+    }
+    expect(buildBoulderMesh()).toEqual(buildBoulderMesh());
+  });
+
+  test('foliage blades are rooted at y = 0 and lit from above', () => {
+    const mesh = buildFoliageTuftMesh();
+    const { min, max, triangles } = inspect(mesh, false);
+    expect(min[1]).toBe(0);
+    expect(max[1]).toBe(1);
+    expect(Math.max(-min[0]!, max[0]!, -min[2]!, max[2]!)).toBeLessThanOrEqual(0.5);
+    expect(triangles).toBeLessThan(60);
+    for (let i = 4; i < mesh.vertices.length; i += UNIT_VERTEX_FLOATS) expect(mesh.vertices[i]!).toBeGreaterThan(0.8);
+  });
+});
+
+describe('environment prop scatter', () => {
+  const GRID = 65;
+  /** A flat meadow with a hill in the east and a pond in the west. */
+  const makeField = (overrides: Partial<PropField> = {}): PropField => {
+    const heights = new Float32Array(GRID * GRID);
+    for (let z = 0; z < GRID; z++) {
+      for (let x = 0; x < GRID; x++) {
+        const hill = Math.max(0, 1 - Math.hypot(x - 48, z - 32) / 12);
+        const pond = Math.max(0, 1 - Math.hypot(x - 14, z - 32) / 10);
+        heights[z * GRID + x] = hill * 12 - pond * 6;
+      }
+    }
+    return {
+      heights, gridWidth: GRID, gridDepth: GRID, cellSize: 2, originX: -64, originZ: -64, waterLevel: -1.8,
+      obstacles: new Float32Array([0, 2, 20, 10, 4, 6, 0, 0]),
+      ...overrides,
+    };
+  };
+  const rows = (data: Float32Array): Float32Array[] =>
+    Array.from({ length: data.length / PROP_INSTANCE_FLOATS }, (_, i) =>
+      data.subarray(i * PROP_INSTANCE_FLOATS, (i + 1) * PROP_INSTANCE_FLOATS));
+
+  test('the same field gives the same props, and a different one does not', () => {
+    const first = scatterEnvironmentProps(makeField());
+    expect(scatterEnvironmentProps(makeField())).toEqual(first);
+    const edited = makeField();
+    edited.heights[0] = 0.5;
+    expect(scatterEnvironmentProps(edited).boulder).not.toEqual(first.boulder);
+    expect(rows(first.boulder).length).toBe(SCATTER_BOULDERS);
+    expect(rows(first.foliage).length).toBe(SCATTER_FOLIAGE);
+  });
+
+  test('props stand on dry ground clear of obstacles', () => {
+    const field = makeField();
+    const { boulder, foliage } = scatterEnvironmentProps(field);
+    for (const [kind, list] of [['boulder', rows(boulder)], ['foliage', rows(foliage)]] as const) {
+      for (const [x, y, z, , sx, sy, sz, tint] of list as unknown as number[][]) {
+        const ground = sampleFieldHeight(field, x!, z!);
+        expect(ground).toBeGreaterThan(-1.8);
+        expect(Math.abs(x!) < 5 && Math.abs(z! - 20) < 3).toBe(false);
+        expect(Math.min(sx!, sy!, sz!)).toBeGreaterThan(0);
+        expect(tint! >= 0 && tint! <= 1).toBe(true);
+        if (kind === 'foliage') expect(y!).toBeCloseTo(ground, 4);
+        else expect(y!).toBeLessThan(ground);
+      }
+    }
+    // The hill covers about a tenth of the field but draws far more of the rocks
+    const onHill = rows(boulder).filter((r) => Math.hypot(r[0]! - 32, r[2]!) < 24).length;
+    expect(onHill).toBeGreaterThan(SCATTER_BOULDERS * 0.25);
+  });
+
+  test('flat fields still get rocks, and degenerate ones get nothing', () => {
+    const flat = scatterEnvironmentProps(makeField({ heights: new Float32Array(GRID * GRID), obstacles: new Float32Array(0) }));
+    expect(rows(flat.boulder).length).toBe(SCATTER_BOULDERS);
+    const sunk = scatterEnvironmentProps(makeField({ waterLevel: 100 }));
+    expect([sunk.boulder.length, sunk.foliage.length]).toEqual([0, 0]);
+    expect(scatterEnvironmentProps(makeField({ gridWidth: 1, gridDepth: 1 })).boulder.length).toBe(0);
+  });
+
+  test('props follow terrain edits and make way for new obstacles', () => {
+    const field = makeField();
+    const props = scatterEnvironmentProps(field);
+    const raised = groundProps(props, { ...field, heights: field.heights.map((h) => h + 3) });
+    expect(raised.foliage.length).toBe(props.foliage.length);
+    expect(raised.foliage[1]!).toBeCloseTo(props.foliage[1]! + 3, 4);
+    expect(raised.boulder[1]!).toBeCloseTo(props.boulder[1]! + 3, 4);
+
+    const [x, , z] = props.foliage;
+    const built = groundProps(props, { ...field, obstacles: new Float32Array([x!, 0, z!, 8, 4, 8, 0, 0]) });
+    expect(built.foliage.length).toBeLessThan(props.foliage.length);
+    expect(rows(built.foliage).some((r) => Math.abs(r[0]! - x!) < 4 && Math.abs(r[2]! - z!) < 4)).toBe(false);
+  });
+});
+
+describe('projection terms for depth reconstruction', () => {
+  test('turn depth-buffer values back into metres from the camera', () => {
+    const camera = new TacticalCamera(makeMockCanvas());
+    camera.configureBounds(0, 2, 0, 128, 128);
+    camera.update(0.016, 16 / 9);
+    const m = camera.viewProj;
+    const terms = new Float32Array(4);
+    writeProjectionTerms(m, terms);
+    expect(terms[1]!).toBeCloseTo(1 / Math.tan((21 * Math.PI) / 180), 4);
+    expect(terms[1]! / terms[0]!).toBeCloseTo(16 / 9, 4);
+    for (const [x, y, z] of [[0, 0, 0], [30, 5, -20], [-50, 1, 40]] as const) {
+      const row = (r: number): number => m[r]! * x + m[r + 4]! * y + m[r + 8]! * z + m[r + 12]!;
+      const [clipZ, clipW] = [row(2), row(3)];
+      const metres = terms[3]! / (clipZ / clipW + terms[2]!);
+      expect(Math.abs(metres / clipW - 1)).toBeLessThan(0.002);
     }
   });
 });
