@@ -15,7 +15,8 @@ import {
   summarizeSamples,
 } from './benchmark';
 import { TacticalCamera } from './camera';
-import { evaluateSkinnedVertices, parseGlbPbrAsset, sampleAnimationClip } from './gltf_pbr';
+import { POSE_BANKS, resolveCanonicalClipIndices, resolveUnitClip, selectUnitAnimation } from './clips';
+import { createSkinningScratch, evaluateSkinnedVertices, parseGlbPbrAsset, sampleAnimationClip } from './gltf_pbr';
 import {
   formatKeyCode,
   formatResourceCosts,
@@ -56,7 +57,15 @@ import {
   encodeTick,
   planSteps,
 } from './sim_client';
-import { alignLodToBase, selectShadowLodTier } from './renderer';
+import {
+  GRAPHICS_QUALITIES,
+  GRAPHICS_QUALITY_PROFILES,
+  GRAPHICS_QUALITY_STORAGE_KEY,
+  loadGraphicsQuality,
+  saveGraphicsQuality,
+} from './quality';
+import { alignLodToBase, bakeMaterialTexels, evaluatePoseBanks, matchSubmeshes, selectShadowLodTier } from './renderer';
+import { autoRigAsset, exportRiggedGlb, generateRiggedPresetGlb } from './rigging';
 import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import { startUpdater } from './updater';
 import {
@@ -1672,6 +1681,11 @@ describe('hardware benchmark', () => {
     expect(compared).toContain('(+100% vs baseline 250)');
     expect(compared).toContain('| windows / aarch64 |');
     expect(compared).toContain('different resolutions');
+    expect(compared).toContain('| Graphics | n/a | n/a |');
+    expect(compared).not.toContain('graphics preset');
+    const presets = formatBenchmarkMarkdown(makeReport(2, { gfxQuality: 'low' }), makeReport(2, { gfxQuality: 'medium' }));
+    expect(presets).toContain('| Graphics | LOW | MED |');
+    expect(presets).toContain('same graphics preset');
     const rows = compared.split('\n').filter((line) => /^\| (Stage|---|Baseline|\d,000 Units)/.test(line)).slice(1);
     expect(rows).toHaveLength(6);
     expect(new Set(rows.map((row) => row.split(' | ').length))).toEqual(new Set([13]));
@@ -1681,6 +1695,9 @@ describe('hardware benchmark', () => {
   test('parseBenchmarkReportJson accepts a saved report and nothing else', () => {
     const report = makeReport(2);
     expect(parseBenchmarkReportJson(JSON.stringify(report))).toEqual(report);
+    const preset = makeReport(2, { gfxQuality: 'medium' });
+    expect(parseBenchmarkReportJson(JSON.stringify(preset))).toEqual(preset);
+    expect(parseBenchmarkReportJson(JSON.stringify(preset).replace('"medium"', '"ultra"'))).toBeNull();
     const { score: _score, ...noScore } = report;
     const bad: unknown[] = [
       null,
@@ -1822,6 +1839,219 @@ describe('desktop updater', () => {
       expect(warnings).toHaveLength(1);
     } finally {
       console.warn = warn;
+    }
+  });
+});
+
+/** Four quads whose primitives use the materials `order`, plus the `images` the materials refer to. */
+function buildMaterialGlb(order: Array<number | undefined>, materials: unknown[], images: Uint8Array[] = []): ArrayBuffer {
+  const views: Uint8Array[] = [];
+  const accessors: unknown[] = [];
+  const add = (data: Float32Array | Uint16Array, type: string, count: number): number => {
+    views.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    return accessors.push({ bufferView: views.length - 1, componentType: data instanceof Uint16Array ? 5123 : 5126, count, type }) - 1;
+  };
+  const primitives = order.map((material, i) => ({
+    attributes: {
+      POSITION: add(new Float32Array([i, 0, 0, i + 1, 0, 0, i + 1, 1, 0, i, 1, 0]), 'VEC3', 4),
+      NORMAL: add(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]), 'VEC3', 4),
+    },
+    indices: add(new Uint16Array([0, 1, 2, 0, 2, 3]), 'SCALAR', 6),
+    material,
+  }));
+  const imageDefs = images.map((bytes) => ({ bufferView: views.push(bytes) - 1, mimeType: 'image/png' }));
+  let size = 0;
+  const bufferViews = views.map((v) => {
+    const byteOffset = size;
+    size = pad4(size + v.byteLength);
+    return { buffer: 0, byteOffset, byteLength: v.byteLength };
+  });
+  const json = new TextEncoder().encode(JSON.stringify({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
+    meshes: [{ primitives }], materials, accessors, bufferViews, buffers: [{ byteLength: size }],
+    images: imageDefs, textures: images.map((_, source) => ({ source })),
+  }));
+  const jsonLen = pad4(json.byteLength);
+  const out = new Uint8Array(28 + jsonLen + size).fill(0x20, 20, 20 + jsonLen);
+  const dv = new DataView(out.buffer);
+  [0x46546c67, 2, out.byteLength, jsonLen, 0x4e4f534a].forEach((v, i) => dv.setUint32(i * 4, v, true));
+  out.set(json, 20);
+  dv.setUint32(20 + jsonLen, size, true);
+  dv.setUint32(24 + jsonLen, 0x004e4942, true);
+  views.forEach((v, i) => out.set(v, 28 + jsonLen + bufferViews[i]!.byteOffset));
+  return out.buffer;
+}
+
+describe('multi-material GLB', () => {
+  const IMAGE = new Uint8Array([9, 8, 7, 6]);
+  const MATERIALS = [
+    { pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1], metallicFactor: 0, roughnessFactor: 0.5 } },
+    { pbrMetallicRoughness: { baseColorFactor: [0, 0, 1, 1], metallicFactor: 1, roughnessFactor: 0.25 }, emissiveFactor: [0, 1, 0.5] },
+    { pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, normalTexture: { index: 0 } },
+  ];
+  const parse = () => parseGlbPbrAsset(buildMaterialGlb([0, 1, 0, 2], MATERIALS, [IMAGE]));
+  const roundTrip = (asset: ReturnType<typeof parse>) => parseGlbPbrAsset(Uint8Array.from(exportRiggedGlb(asset)).buffer);
+  /** Left edge of each quad a submesh draws, in source units. */
+  const quads = (asset: ReturnType<typeof parse>, i: number): number[] => {
+    const { firstIndex, indexCount } = asset.submeshes![i]!;
+    const xs = new Set<number>();
+    for (let k = firstIndex; k < firstIndex + indexCount; k += 6) {
+      xs.add(Math.round(asset.vertices[asset.indices[k]! * 9]! * asset.normScale![0] + asset.normOffset![0]));
+    }
+    return [...xs];
+  };
+
+  test('groups primitives into one contiguous index range per material', () => {
+    const asset = parse();
+    const subs = asset.submeshes!;
+    expect(subs.map((s) => [s.materialIndex, s.firstIndex, s.indexCount])).toEqual([[0, 0, 12], [1, 12, 6], [2, 18, 6]]);
+    expect(subs.map((_, i) => quads(asset, i))).toEqual([[0, 2], [1], [3]]);
+    expect(asset.indices).toHaveLength(24);
+    expect(asset.material).toBe(subs[0]!.material);
+
+    expect(subs.map((s) => s.material.baseColorFactor)).toEqual([[1, 0, 0, 1], [0, 0, 1, 1], [1, 1, 1, 1]]);
+    expect(subs.map((s) => s.material.metallicFactor).slice(0, 2)).toEqual([0, 1]);
+    expect(subs[0]!.material.emissiveFactor).toEqual([0, 0, 0]);
+    expect(subs[1]!.material.emissiveFactor).toEqual([0, 1, 0.5]);
+    expect(subs[0]!.material.albedoImageBytes).toBeUndefined();
+    expect(subs[2]!.material.albedoImageBytes).toEqual(IMAGE);
+    expect(subs[2]!.material.normalImageBytes).toEqual(IMAGE);
+  });
+
+  test('exportRiggedGlb and autoRigAsset keep every material', () => {
+    const asset = parse();
+    for (const back of [roundTrip(asset), roundTrip(autoRigAsset(asset, 'humanoid'))]) {
+      expect(back.submeshes!.map(({ indexCount, material }) => ({ indexCount, material })))
+        .toEqual(asset.submeshes!.map(({ indexCount, material }) => ({ indexCount, material })));
+      expect(back.submeshes!.map((_, i) => quads(back, i))).toEqual([[0, 2], [1], [3]]);
+    }
+  });
+
+  test('a single material stays a single draw', () => {
+    const asset = parseGlbPbrAsset(buildMaterialGlb([0, 0], MATERIALS.slice(0, 1)));
+    expect(asset.submeshes?.length ?? 1).toBe(1);
+    expect(roundTrip(asset).material.baseColorFactor).toEqual([1, 0, 0, 1]);
+  });
+
+  test('LODs draw with the base materials, or with one when they do not match', () => {
+    const asset = parse();
+    expect(matchSubmeshes(asset, [2, 0, 1])).toEqual([
+      { firstIndex: 0, indexCount: 12, material: 1 },
+      { firstIndex: 12, indexCount: 6, material: 2 },
+      { firstIndex: 18, indexCount: 6, material: 0 },
+    ]);
+    expect(matchSubmeshes(asset, [0, 1])).toBeNull();
+    expect(matchSubmeshes({ ...asset, submeshes: undefined }, [0, 1])).toBeNull();
+  });
+
+  test('bakes factors into texels', () => {
+    const [red, glowing] = parse().submeshes!.map((s) => bakeMaterialTexels(s.material));
+    expect(red).toEqual({ albedo: [255, 0, 0, 255], mr: [255, 159, 0, 255], emissive: null });
+    expect(glowing).toEqual({ albedo: [0, 0, 255, 255], mr: [255, 80, 95, 255], emissive: [0, 255, 188, 255] });
+  });
+});
+
+describe('per-unit animation', () => {
+  const MOVING = 32;
+  const FIRING = 16;
+  const named = (...names: string[]) => names.map((name) => ({ name }));
+
+  test('maps clip names to idle, walk, fire and die, falling back to the first clip', () => {
+    expect(resolveCanonicalClipIndices(named('die', 'fire', 'walk', 'idle'))).toEqual([3, 2, 1, 0]);
+    expect(resolveCanonicalClipIndices(named('Armature|Idle_Loop', 'Run', 'Death'))).toEqual([0, 1, 0, 2]);
+    expect(resolveCanonicalClipIndices(named('wobble'))).toEqual([0, 0, 0, 0]);
+    expect(resolveCanonicalClipIndices([])).toEqual([0, 0, 0, 0]);
+  });
+
+  test('picks the clip by priority and the phase from the flags', () => {
+    const slot = (flags: number, hp: number, recoil: number) => selectUnitAnimation(flags, hp, recoil).clipSlot;
+    expect([slot(0, 1, 0), slot(MOVING, 1, 0), slot(MOVING | FIRING, 1, 0), slot(MOVING, 1, 0.2)]).toEqual([0, 1, 2, 2]);
+    expect([slot(MOVING | FIRING, 0.01, 1), slot(0, 0.02, 0.15)]).toEqual([3, 0]);
+    expect([0, 1, 2, 3].map((p) => selectUnitAnimation((p << 6) | 63, 1, 0).phase)).toEqual([0, 1, 2, 3]);
+  });
+
+  test('fills 16 pose banks: one per clip and phase, or one pose when a clip is pinned', () => {
+    const asset = parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('humanoid')).buffer);
+    expect(asset.animations.map((a) => a.name)).toEqual(['idle', 'walk', 'fire', 'die']);
+    const slots = resolveCanonicalClipIndices(asset.animations);
+    const scratch = createSkinningScratch(asset);
+    const jointFloats = asset.skins[0]!.joints.length * 16;
+    const evaluate = (time: number, override: number | null) => {
+      const out = new Float32Array(POSE_BANKS * 64 * 16);
+      evaluatePoseBanks(asset, scratch, time, slots, override, out);
+      return Array.from({ length: POSE_BANKS }, (_, b) => out.slice(b * 1024, b * 1024 + jointFloats));
+    };
+    const delta = (a: Float32Array, b: Float32Array) => a.reduce((m, v, i) => Math.max(m, Math.abs(v - b[i]!)), 0);
+
+    const banks = evaluate(0.1, null);
+    expect(banks.every((b) => b.every(Number.isFinite))).toBe(true);
+    for (let clip = 0; clip < 4; clip++) {
+      for (let phase = 0; phase < 4; phase++) {
+        // A phase bucket is the same clip started a quarter of its length later.
+        const pinned = evaluate(0.1 + (phase / 4) * asset.animations[clip]!.duration, clip);
+        expect(delta(banks[clip * 4 + phase]!, pinned[0]!)).toBeLessThan(1e-4);
+        expect(pinned.every((b) => delta(b, pinned[0]!) === 0)).toBe(true);
+      }
+    }
+    expect(delta(banks[4]!, banks[5]!)).toBeGreaterThan(0.01);
+    expect(delta(banks[0]!, banks[4]!)).toBeGreaterThan(0.01);
+
+    const walking = resolveUnitClip(asset.animations, MOVING | (3 << 6), 1, 0)!;
+    expect(walking.clip.name).toBe('walk');
+    expect(walking.timeOffset).toBeCloseTo(walking.clip.duration * 0.75, 6);
+    expect(resolveUnitClip([], 0, 1, 0)).toBeNull();
+  });
+});
+
+describe('graphics quality', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const setStorage = (value: unknown): void => {
+    Object.defineProperty(globalThis, 'localStorage', { value, configurable: true, writable: true });
+  };
+  afterEach(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  });
+
+  test('presets match the documented budgets', () => {
+    const rows = GRAPHICS_QUALITIES.map((q) => {
+      const p = GRAPHICS_QUALITY_PROFILES[q];
+      return [q, p.shadowTileSize, p.bloomEnabled, p.maxDpr, p.lod0Dist, p.lod1Dist, p.maxParticles];
+    });
+    expect(rows).toEqual([
+      ['low', 256, false, 1, 35, 85, 4096],
+      ['medium', 512, true, 1.25, 55, 125, 16384],
+      ['high', 1024, true, 2, 75, 165, 32768],
+    ]);
+  });
+
+  test('round-trips through localStorage and defaults to high', () => {
+    const saved = new Map<string, string>();
+    setStorage({ getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) });
+    expect(loadGraphicsQuality()).toBe('high');
+    for (const quality of GRAPHICS_QUALITIES) {
+      saveGraphicsQuality(quality);
+      expect(saved.get('bloodfront.gfxQuality')).toBe(quality);
+      expect(loadGraphicsQuality()).toBe(quality);
+    }
+    saved.set(GRAPHICS_QUALITY_STORAGE_KEY, 'ultra');
+    expect(loadGraphicsQuality()).toBe('high');
+  });
+
+  test('works without storage', () => {
+    setStorage({ getItem: () => { throw new Error('blocked'); }, setItem: () => { throw new Error('blocked'); } });
+    expect(() => saveGraphicsQuality('low')).not.toThrow();
+    expect(loadGraphicsQuality()).toBe('high');
+  });
+
+  test('a smaller particle capacity shortens the ring', () => {
+    const particles = new VisualParticleSystem();
+    particles.setCapacity(64);
+    for (let i = 0; i < 10; i++) {
+      particles.spawnExplosionBurst(0, 0, 0);
+      const frame = particles.takeGpuFrame();
+      expect(frame.capacity).toBe(64);
+      expect(Math.max(frame.slotCount, frame.spawnCount, frame.spawnStart + 1, frame.liveCount)).toBeLessThanOrEqual(64);
     }
   });
 });

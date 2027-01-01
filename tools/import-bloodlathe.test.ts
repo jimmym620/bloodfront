@@ -184,6 +184,27 @@ describe('decimatePbrAsset', () => {
     });
   }
 
+  test('keeps the materials apart, in the LODs too', () => {
+    const src = highPoly('humanoid');
+    const half = Math.floor(src.indices.length / 6) * 3;
+    const red = { ...src.material, baseColorFactor: [1, 0, 0, 1] as [number, number, number, number] };
+    const lod0: PbrMeshAsset = {
+      ...src,
+      submeshes: [
+        { firstIndex: 0, indexCount: half, material: src.material, materialIndex: 0 },
+        { firstIndex: half, indexCount: src.indices.length - half, material: red, materialIndex: 1 },
+      ],
+    };
+    for (const lod of [decimatePbrAsset(lod0, 600), decimatePbrAsset(lod0, 160, { silhouette: true })]) {
+      const subs = parse(exportRiggedGlb(lod)).submeshes!;
+      expect(subs.map((s) => s.materialIndex)).toEqual([0, 1]);
+      expect(subs[1]!.material.baseColorFactor).toEqual([1, 0, 0, 1]);
+      expect(subs.every((s) => s.indexCount > 0)).toBe(true);
+      expect(subs[0]!.indexCount + subs[1]!.indexCount).toBe(lod.indices.length);
+      expect(subs[1]!.firstIndex).toBe(subs[0]!.indexCount);
+    }
+  });
+
   test('always goes below the source when it is over target, even for a plain box', () => {
     const box = parse(generateRiggedPresetGlb('tank'));
     for (const target of [1, 10, triangleCount(box) - 1]) {

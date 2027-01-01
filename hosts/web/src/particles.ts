@@ -51,6 +51,8 @@ export interface GpuParticleFrame {
   spawnCount: number;
   /** Slots `0..slotCount` may hold live particles; the rest need no compute or drawing. */
   slotCount: number;
+  /** Length of the ring in use, where spawned slots wrap. */
+  capacity: number;
   liveCount: number;
   /** Seconds to advance the particles by. */
   dt: number;
@@ -75,6 +77,8 @@ const D_STRIDE = 12;
 export class VisualParticleSystem {
   private readonly ring = new Float32Array(GPU_MAX_PARTICLES * GPU_PARTICLE_FLOATS);
   private readonly ringU32 = new Uint32Array(this.ring.buffer);
+  /** Slots of the ring in use: fewer on the lower graphics presets. */
+  private capacity = GPU_MAX_PARTICLES;
   private cursor = 0;
   private pendingSpawns = 0;
   private slotCount = 0;
@@ -84,6 +88,7 @@ export class VisualParticleSystem {
     spawnStart: 0,
     spawnCount: 0,
     slotCount: 0,
+    capacity: GPU_MAX_PARTICLES,
     liveCount: 0,
     dt: 0,
   };
@@ -125,9 +130,9 @@ export class VisualParticleSystem {
     floorY = NO_FLOOR, restitution = 0,
   ): void {
     const slot = this.cursor;
-    this.cursor = (slot + 1) % GPU_MAX_PARTICLES;
+    this.cursor = (slot + 1) % this.capacity;
     this.slotCount = Math.max(this.slotCount, slot + 1);
-    this.pendingSpawns = Math.min(this.pendingSpawns + 1, GPU_MAX_PARTICLES);
+    this.pendingSpawns = Math.min(this.pendingSpawns + 1, this.capacity);
 
     const replaced = this.slotExpiry[slot]!;
     if (replaced > this.clockBin) {
@@ -186,8 +191,9 @@ export class VisualParticleSystem {
   public takeGpuFrame(): GpuParticleFrame {
     const frame = this.gpuFrame;
     frame.spawnCount = this.pendingSpawns;
-    frame.spawnStart = (this.cursor - this.pendingSpawns + GPU_MAX_PARTICLES) % GPU_MAX_PARTICLES;
+    frame.spawnStart = (this.cursor - this.pendingSpawns + this.capacity) % this.capacity;
     frame.slotCount = this.slotCount;
+    frame.capacity = this.capacity;
     frame.liveCount = this.liveCount;
     frame.dt = this.pendingDt;
     this.pendingSpawns = 0;
@@ -472,7 +478,7 @@ export class VisualParticleSystem {
     // - VFX_SKY_BEAM (6): rising ion sparks & plasma spires (never decals)
     const nearGroundAt = (y: number, gy: number): boolean =>
       sampleGroundHeight ? Number.isFinite(gy) && Math.abs(y - gy) <= 2.5 : y >= -3.0 && y <= 24.0;
-    const spawnLimit = Math.min(GPU_MAX_PARTICLES, this.pendingSpawns + MAX_EVENT_SPAWNS_PER_FRAME);
+    const spawnLimit = Math.min(this.capacity, this.pendingSpawns + MAX_EVENT_SPAWNS_PER_FRAME);
 
     for (let i = 0; i < vfxCount && this.pendingSpawns < spawnLimit; i++) {
       const b = i * VFX_STRIDE_FLOATS;
@@ -595,7 +601,15 @@ export class VisualParticleSystem {
     return { particles: this.liveCount, decals: this.dActiveCount };
   }
 
-  public clear(): void {
+  /** Limits how many particles can be alive. Changing the limit drops the live ones, not the decals. */
+  public setCapacity(maxParticles: number): void {
+    const capacity = Math.max(1, Math.min(GPU_MAX_PARTICLES, Math.floor(maxParticles)));
+    if (capacity === this.capacity) return;
+    this.capacity = capacity;
+    this.clearParticles();
+  }
+
+  private clearParticles(): void {
     this.cursor = 0;
     this.slotCount = 0;
     this.pendingSpawns = 0;
@@ -605,6 +619,10 @@ export class VisualParticleSystem {
     this.liveCount = 0;
     this.expiryBins.fill(0);
     this.slotExpiry.fill(0);
+  }
+
+  public clear(): void {
+    this.clearParticles();
     this.dWriteCursor = 0;
     this.dActiveCount = 0;
     for (let i = 0; i < MAX_DECALS; i++) {

@@ -19,6 +19,14 @@ pub const FLAG_HOVERED: u32 = 2u32
 pub const FLAG_HULL_DOWN: u32 = 4u32
 pub const FLAG_ON_FOOT: u32 = 8u32
 pub const FLAG_FIRING: u32 = 16u32
+pub const FLAG_MOVING: u32 = 32u32
+/// Bits 6 and 7 hold the unit's animation phase bucket (`0..3`). It comes from the unit's slot, so
+/// it never changes while the unit lives, whoever else dies.
+pub const ANIM_PHASE_SHIFT: u32 = 6u32
+pub const ANIM_PHASE_MASK: u32 = 3u32
+
+/// Squared horizontal speed (m^2/s^2) above which a unit counts as moving.
+const MOVING_SPEED_SQ: f32 = 0.06
 
 /// Floats per rigid obstacle box (32 bytes = 2 x vec4<f32>):
 /// `[cx, cy, cz, sx, sy, sz, 0, 0]`
@@ -60,6 +68,10 @@ pub struct RenderState {
     pub chunks: ChunkGrid
     pub emitters: Vec<VfxEmitter>
     pub max_emitters: u64
+    /// Where each slot stood at `motion_tick`, and whether it was moving then.
+    priv last_ground: Vec<bfcore.Vec2>
+    priv moving: Vec<bool>
+    priv motion_tick: u64
 }
 
 pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) -> RenderState {
@@ -68,7 +80,42 @@ pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) ->
         chunks: ChunkGrid.new(battle.terrain)
         emitters: []
         max_emitters: 512
+        last_ground: ground_positions(battle.world)
+        moving: Vec.filled(battle.world.capacity(), false)
+        motion_tick: battle.world.tick
     }
+}
+
+priv fn ground_positions(world: bfsim.World) -> Vec<bfcore.Vec2> {
+    let out: Vec<bfcore.Vec2> = []
+    for i in 0..world.capacity() {
+        out.push(world.ground_position(i))
+    }
+    out
+}
+
+/// Works out who is moving from how far each unit got since the last call. The simulation keeps no
+/// velocity, and an order alone does not say whether its unit is under way, blocked or shooting.
+priv fn RenderState.track_motion(mut r: RenderState, world: bfsim.World) {
+    if world.tick == r.motion_tick { return }
+    // A restored snapshot can be older than what was drawn last: then there is no distance to use.
+    let comparable = world.tick > r.motion_tick
+    let elapsed = if comparable { (world.tick - r.motion_tick).to_f32() * world.dt } else { 0.0 }
+    let min_dist_sq = MOVING_SPEED_SQ * elapsed * elapsed
+    let known = r.last_ground.len()
+    for i in 0..world.capacity() {
+        let at = world.ground_position(i)
+        if i < known {
+            let dx = at.x - r.last_ground[i].x
+            let dz = at.y - r.last_ground[i].y
+            r.moving[i] = comparable && world.is_live_at(i) && dx * dx + dz * dz > min_dist_sq
+            r.last_ground[i] = at
+        } else {
+            r.moving.push(false)
+            r.last_ground.push(at)
+        }
+    }
+    r.motion_tick = world.tick
 }
 
 priv fn RenderState.push_emitter(mut r: RenderState, e: VfxEmitter) {
@@ -81,6 +128,7 @@ priv fn RenderState.push_emitter(mut r: RenderState, e: VfxEmitter) {
 /// advances active VFX emitter lifetimes by `dt_sec`.
 pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, events: [bfground.Event], dt_sec: f32) {
     let _ = r.chunks.sync_terrain(mut battle.terrain)
+    r.track_motion(battle.world)
 
     // Age and compact existing emitters.
     let kept: u64 = 0
@@ -342,6 +390,8 @@ pub fn RenderState.write_unit_instances_for_faction(
                     }
                 }
             }
+            if i < r.moving.len() && r.moving[i] { flags = flags | FLAG_MOVING }
+            flags = flags | ((i.to_u32() & ANIM_PHASE_MASK) << ANIM_PHASE_SHIFT)
             let hp_frac = std.f32.clamp(battle.world.health[i] / def.max_health, 0.0, 1.0)
             let at = written * UNIT_INSTANCE_FLOATS
             out[at] = battle.world.pos_x[i]

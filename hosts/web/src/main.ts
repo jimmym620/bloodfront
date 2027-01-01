@@ -23,6 +23,8 @@ import {
   bytesToBase64,
 } from './net';
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
+import { type GraphicsQuality, loadGraphicsQuality, saveGraphicsQuality } from './quality';
+import { resolveUnitClip } from './clips';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
 import {
   type RigPreset,
@@ -271,7 +273,8 @@ async function boot(): Promise<void> {
   let rigDrawerOpen = false;
   let showRigBones = false;
   let rigMeshSlot = 0;
-  let activeRigClip = 'idle';
+  /** A clip name, or `auto` to let each unit play what fits it. */
+  let activeRigClip = 'auto';
   let lastDroppedGlbAsset: PbrMeshAsset | null = null;
   const EMPTY_GIZMO_VERTS = new Float32Array(0);
   let currentFaction = 0;
@@ -570,7 +573,18 @@ async function boot(): Promise<void> {
       });
     },
     onRunBenchmark: () => void openBenchmark(),
+    onSetGraphicsQuality: (quality) => {
+      applyGraphicsQuality(quality);
+      saveGraphicsQuality(quality);
+    },
   });
+
+  const applyGraphicsQuality = (quality: GraphicsQuality): void => {
+    renderer.setGraphicsQuality(quality);
+    particles.setCapacity(renderer.getGraphicsProfile().maxParticles);
+    hud.setGraphicsQuality(quality);
+  };
+  applyGraphicsQuality(loadGraphicsQuality());
 
   hud.bindKeybindEditor(inputMap);
 
@@ -1134,7 +1148,8 @@ async function boot(): Promise<void> {
     simThreads: sim.simThreads,
     width: canvas.width,
     height: canvas.height,
-    dpr: window.devicePixelRatio || 1,
+    dpr: Math.min(window.devicePixelRatio || 1, renderer.getGraphicsProfile().maxDpr),
+    gfxQuality: renderer.getGraphicsQuality(),
   });
 
   /** Runs every stage, then puts the player's battle, view and camera back. */
@@ -1843,14 +1858,20 @@ async function boot(): Promise<void> {
           const wz = units[b + 2] ?? 0;
           const yaw = units[b + 3] ?? 0;
           const uScale = Math.max(units[b + 4] ?? 1, units[b + 5] ?? 1, units[b + 6] ?? 1);
-          const part = buildSkeletonGizmoLines(rigAsset, nowMs * 0.001, [wx, wy, wz], uScale, activeRigClip, yaw);
+          // Meshes without a skin share one pose, which `auto` leaves on the first clip.
+          const auto = activeRigClip === 'auto' && rigAsset.skins.length > 0
+            ? resolveUnitClip(rigAsset.animations, units[b + 15] ?? 0, units[b + 7] ?? 1, units[b + 17] ?? 0)
+            : null;
+          const clipTime = nowMs * 0.001 + (auto?.timeOffset ?? 0);
+          const part = buildSkeletonGizmoLines(rigAsset, clipTime, [wx, wy, wz], uScale, auto?.clip.name ?? activeRigClip, yaw);
           chunks.push(part);
           totalFloats += part.length;
         }
         if (chunks.length === 0) {
           const cx = sim.originX + sim.worldWidth * 0.5;
           const cz = sim.originZ + sim.worldDepth * 0.5;
-          const part = buildSkeletonGizmoLines(rigAsset, nowMs * 0.001, [cx, sampleHeight(cx, cz), cz], 4.5, activeRigClip, 0);
+          const clipName = activeRigClip === 'auto' ? 'idle' : activeRigClip;
+          const part = buildSkeletonGizmoLines(rigAsset, nowMs * 0.001, [cx, sampleHeight(cx, cz), cz], 4.5, clipName, 0);
           renderer.uploadRigGizmos(part, Math.floor(part.length / 7));
         } else if (chunks.length === 1) {
           renderer.uploadRigGizmos(chunks[0]!, Math.floor(chunks[0]!.length / 7));

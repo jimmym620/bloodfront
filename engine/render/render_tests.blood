@@ -112,6 +112,52 @@ test "render state packs instances, obstacles, order lines, VFX emitters, and LO
     assert saw_exposed && saw_hidden
 }
 
+/// The flags of every unit drawn, in slot order.
+priv fn drawn_flags(rs: RenderState, b: bfground.Battle) -> Vec<u32> {
+    let inst = Vec.filled(b.world.live_count() * UNIT_INSTANCE_FLOATS, 0.0f32)
+    let out: Vec<u32> = []
+    for row in 0..rs.write_unit_instances(b, [], std.u64.MAX, mut inst) {
+        out.push(inst[row * UNIT_INSTANCE_FLOATS + 15].to_u32())
+    }
+    out
+}
+
+priv fn anim_phase(flags: u32) -> u32 { (flags >> ANIM_PHASE_SHIFT) & ANIM_PHASE_MASK }
+
+test "instance flags mark moving units and keep each unit's animation phase" {
+    let b = test_battle()
+    let mover = bfsim.ArchetypeId { index: 0 }
+    let alpha = bfsim.FactionId { index: 0 }
+    for k in 0..4 {
+        let _ = b.spawn(mover, alpha, v2(-30.0, -20.0 + k.to_f32() * 8.0), 0.0, bfsim.NO_SQUAD)
+    }
+    let rs = RenderState.new(b, VisualRegistry.default_for(b.registry))
+    for f in drawn_flags(rs, b) { assert (f & FLAG_MOVING) == 0 }
+
+    // Slot 0 is under way to its destination, slot 2 has no orders.
+    b.run(20)
+    rs.advance(mut b, [], 20.0 / 30.0)
+    let under_way = drawn_flags(rs, b)
+    assert (under_way[0] & FLAG_MOVING) != 0 && (under_way[2] & FLAG_MOVING) == 0
+    // Ageing the effects without a simulation tick changes nothing.
+    rs.advance(mut b, [], 0.1)
+    assert (drawn_flags(rs, b)[0] & FLAG_MOVING) != 0
+    for slot in 0..6 { assert anim_phase(under_way[slot]) == (slot % 4).to_u32() }
+
+    // Slot 3 dies: everyone after it moves up a row but keeps their phase.
+    assert b.world.despawn(b.world.id_at(3))
+    let after = drawn_flags(rs, b)
+    assert after.len() == 5
+    assert anim_phase(after[2]) == 2 && anim_phase(after[3]) == 0 && anim_phase(after[4]) == 1
+
+    // Once slot 0 has arrived it is no longer moving.
+    b.run(300)
+    rs.advance(mut b, [], 10.0)
+    b.run(5)
+    rs.advance(mut b, [], 5.0 / 30.0)
+    assert (drawn_flags(rs, b)[0] & FLAG_MOVING) == 0
+}
+
 test "vfx emitter lifetimes always stay finite and bounded under tape-driven events" (seed: u64, mut t: std.Tape) {
     let reg = bfsim.Registry.new()
     let _ = reg.add_faction("a", bfsim.FactionDef { alliance: 0 })

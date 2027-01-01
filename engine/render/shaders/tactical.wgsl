@@ -39,6 +39,7 @@ struct FrameUniforms {
 @group(1) @binding(3) var mrTexture: texture_2d<f32>;
 @group(1) @binding(4) var emissiveTexture: texture_2d<f32>;
 
+// 16 pose banks of 64 joints: (clip idle|walk|fire|die) * 4 + phase bucket (0|25|50|75% of the clip)
 @group(2) @binding(0) var<storage, read> jointMatrices: array<mat4x4<f32>>;
 
 const PI: f32 = 3.14159265;
@@ -78,9 +79,9 @@ fn apply_fog_of_war(color: vec3<f32>, worldPos: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, tileOffsetX: f32) -> f32 {
-  // 2048x1024 side-by-side 2-cascade atlas: each tile is 1024x1024 (UV width 0.5, height 1.0)
+  // Side-by-side 2-cascade atlas, twice as wide as tall: each tile is UV width 0.5, height 1.0
   let atlasUv = vec2<f32>(tileOffsetX + localUv.x * 0.5, localUv.y);
-  let texel = vec2<f32>(1.0 / 2048.0, 1.0 / 1024.0);
+  let texel = 1.0 / vec2<f32>(textureDimensions(shadowMap));
   let halfTexel = texel * 0.5;
   let uvMin = vec2<f32>(tileOffsetX + halfTexel.x, halfTexel.y);
   let uvMax = vec2<f32>(tileOffsetX + 0.5 - halfTexel.x, 1.0 - halfTexel.y);
@@ -312,18 +313,37 @@ fn animate_unit_local(
   return mat2x3<f32>(p, n);
 }
 
+// First joint matrix of the pose bank a unit is in. `selectUnitAnimation` in `hosts/web/src/clips.ts`
+// makes the same choice for the skeleton gizmos.
+fn anim_bank_offset(flags: f32, hpFrac: f32, recoil: f32) -> u32 {
+  let flagsU = u32(round(flags));
+  var clipSlot = 0u; // idle
+  if (hpFrac <= 0.01) {
+    clipSlot = 3u; // die
+  } else if ((flagsU & 16u) != 0u || recoil > 0.15) {
+    clipSlot = 2u; // fire
+  } else if ((flagsU & 32u) != 0u) {
+    clipSlot = 1u; // walk
+  }
+  let phase = (flagsU >> 6u) & 3u;
+  return (clipSlot * 4u + phase) * 64u;
+}
+
 // 4-bone linear-blend GPU skeletal skinning in local mesh space
 fn skin_vertex_local(
   localPos: vec3<f32>,
   localNormal: vec3<f32>,
   joints: vec4<f32>,
   weights: vec4<f32>,
+  bankOffset: u32,
 ) -> mat2x3<f32> {
   let maxIdx = max(arrayLength(&jointMatrices), 1u) - 1u;
-  let j0 = min(u32(round(max(joints.x, 0.0))), maxIdx);
-  let j1 = min(u32(round(max(joints.y, 0.0))), maxIdx);
-  let j2 = min(u32(round(max(joints.z, 0.0))), maxIdx);
-  let j3 = min(u32(round(max(joints.w, 0.0))), maxIdx);
+  // Joints past the palette stay inside their own bank instead of reading the next pose
+  let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u));
+  let j0 = min(bankOffset + j.x, maxIdx);
+  let j1 = min(bankOffset + j.y, maxIdx);
+  let j2 = min(bankOffset + j.z, maxIdx);
+  let j3 = min(bankOffset + j.w, maxIdx);
 
   let wSum = weights.x + weights.y + weights.z + weights.w;
   var w = weights;
@@ -409,7 +429,8 @@ fn shadow_skinned_unit_vs(
   let pos = instPosYaw.xyz;
   let yaw = instPosYaw.w;
   let scale = instScaleHp.xyz;
-  let skinned = skin_vertex_local(localPos, vec3<f32>(0.0, 1.0, 0.0), joints, weights);
+  let bank = anim_bank_offset(instAccentFlags.w, instScaleHp.w, instAnimState.y);
+  let skinned = skin_vertex_local(localPos, vec3<f32>(0.0, 1.0, 0.0), joints, weights, bank);
   let anim = animate_unit_local(
     skinned[0],
     skinned[1],
@@ -751,7 +772,8 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   let hpFrac = input.instScaleHp.w;
   let flags = input.instAccentFlags.w;
 
-  let skinned = skin_vertex_local(input.localPos, input.localNormal, input.joints, input.weights);
+  let bank = anim_bank_offset(flags, hpFrac, input.instAnimState.y);
+  let skinned = skin_vertex_local(input.localPos, input.localNormal, input.joints, input.weights, bank);
   let anim = animate_unit_local(
     skinned[0],
     skinned[1],
@@ -840,7 +862,11 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let vetBoost = smoothstep(0.5, 3.0, vetLevel);
   let vetAccent = mix(accLin, vec3<f32>(1.15, 0.88, 0.32), vetBoost * 0.55);
 
-  var albedo = primLin * texSample;
+  // Preserve authored glTF/Bloodlathe PBR colors (skin, cloth, metal) with a subtle faction
+  // tint instead of crushing opposing hues to black, while keeping procedural white meshes 100% faction-colored.
+  let authoredWeight = smoothstep(0.015, 0.06, length(texSample - vec3<f32>(1.0)));
+  let authoredAlbedo = mix(texSample, texSample * (vec3<f32>(0.82) + primLin * 0.36), 0.35);
+  var albedo = mix(primLin * texSample, authoredAlbedo, authoredWeight);
   var metallic = 0.42;
   var roughness = 0.44;
   var emissive = vec3<f32>(0.0);
