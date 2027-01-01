@@ -927,6 +927,7 @@ priv fn HostSession.restore(mut s: HostSession, bytes: [u8], move theater: bforb
         s.battle = move restored
         s.render.chunks = bfrender.ChunkGrid.new(s.battle.terrain)
         s.render.emitters.clear()
+        s.render.reset_deaths(s.battle.world)
         s.selection.clear()
         true
     } else {
@@ -1027,6 +1028,25 @@ pub fn write_audio_sfx(handle: u64, kind: u32, mut out: [f32]) -> u32 {
             },
             .None => 0u32,
         }
+    } ?? 0
+}
+
+/// Deaths waiting to be drained: the room `drain_deaths` needs.
+pub fn death_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.death_count().to_u32() } ?? 0
+}
+
+/// Takes the units that died since the last call, as the slot tag (bits 8 to 23 of the render
+/// flags) of each one the player saw die. A unit merely hidden by the Fog of War is not among them.
+pub fn drain_deaths(handle: u64, mut out: [u32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let tags: Vec<u32> = Vec.filled(s.render.death_count(), 0u32)
+        if out.len() < tags.len() { return 0u32 }
+        let count = s.render.write_deaths(s.battle, s.selection.player_faction, mut tags)
+        for k in 0..count {
+            out[k] = tags[k]
+        }
+        count.to_u32()
     } ?? 0
 }
 

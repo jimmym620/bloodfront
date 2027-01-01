@@ -753,6 +753,12 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     for (let i = 0; i < TICK_PROFILE_U32S; i++) words[i] = r.u32();
     tickProfile = decodeTickProfile(words);
   }
+  // Absent from older native servers.
+  let deaths: Uint32Array | null = null;
+  if (r.remaining() >= 4) {
+    deaths = new Uint32Array(r.u32());
+    for (let i = 0; i < deaths.length; i++) deaths[i] = r.u32();
+  }
   return {
     tick,
     stateHash: tickHashes(req) ? hash : null,
@@ -769,6 +775,7 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     orderLineCount: orderLines.length / OVERLAY_LINE_FLOATS,
     audioCues,
     audioCueCount: audioCues.length / AUDIO_CUE_FLOATS,
+    deaths,
     terrainVersion,
     chunks: terrainVersion !== req.terrainVersionKnown ? chunks : null,
     heights,

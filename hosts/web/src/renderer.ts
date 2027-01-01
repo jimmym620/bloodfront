@@ -360,6 +360,26 @@ export function partitionObstaclesByVariant(
   return { data: sorted, batches };
 }
 
+/**
+ * Drops the structure boxes (`-1 - def` in the variant slot) that `hasMesh` says are drawn as a 3D
+ * mesh. Returns `data` itself when none are.
+ */
+export function withoutMeshedStructures(data: Float32Array, hasMesh: (def: number) => boolean): Float32Array {
+  const stride = OBSTACLE_STRIDE_FLOATS;
+  let out = data;
+  let kept = 0;
+  for (let at = 0; at + stride <= data.length; at += stride) {
+    const variant = Math.round(data[at + 7]!);
+    if (variant < 0 && hasMesh(-1 - variant)) {
+      if (out === data) out = data.slice();
+      continue;
+    }
+    if (out !== data) out.set(data.subarray(at, at + stride), kept);
+    kept += stride;
+  }
+  return out === data ? data : out.subarray(0, kept);
+}
+
 /** Groups static world props by `meshId` and packs them into 64-byte GPU instances. */
 export function packStaticPropInstances(
   props: readonly StaticPropInstance[],
@@ -956,6 +976,9 @@ export class WebGpuRenderer {
   private readonly fortificationMesh: GpuLodMesh;
   private readonly obstacleMeshes = new Map<number, GpuLodMesh>();
   private readonly staticPropMeshes = new Map<number, StaticPropMeshEntry>();
+  /** The latest registration asked for each static prop id; an older one still loading gives way. */
+  private readonly staticPropRequests = new Map<number, number>();
+  private destroyed = false;
   private readonly vfxQuadBuffer: GPUBuffer;
 
   // Units, culled and sorted into LOD buckets on the GPU. The buffers grow with the battle.
@@ -1765,6 +1788,7 @@ export class WebGpuRenderer {
   public static async create(
     canvas: HTMLCanvasElement,
     onGpuError?: (message: string) => void,
+    onDeviceLost?: (message: string) => void,
   ): Promise<WebGpuRenderer> {
     if (!('gpu' in navigator) || !navigator.gpu) {
       throw new Error('WebGPU is not available in this browser (navigator.gpu is undefined).');
@@ -2364,6 +2388,11 @@ export class WebGpuRenderer {
       },
     );
     renderer.adapterLabel = describeAdapter(adapter);
+    void device.lost.then((info) => {
+      if (renderer.destroyed) return;
+      console.error('[WebGPU device lost]', info.message);
+      onDeviceLost?.(info.message);
+    });
     return renderer;
   }
 
@@ -2623,12 +2652,7 @@ export class WebGpuRenderer {
     geometry: UnitMeshGeometry,
     customTex: GPUTexture | null = null,
   ): void {
-    const prev = this.staticPropMeshes.get(meshId);
-    if (prev) {
-      prev.mesh.vertexBuffer.destroy();
-      prev.mesh.indexBuffer.destroy();
-      for (const tex of prev.textures) tex.destroy();
-    }
+    this.claimStaticProp(meshId);
     const mesh = this.uploadLodMesh(`Static Prop ${meshId}`, geometry);
     const bindGroup = customTex
       ? this.createUnitMatBindGroup(
@@ -2638,50 +2662,86 @@ export class WebGpuRenderer {
           this.defaultEmissiveTexture,
         )
       : this.defaultUnitMatBindGroup;
-    this.staticPropMeshes.set(meshId, {
-      mesh,
-      bindGroup,
-      textures: customTex ? [customTex] : [],
-    });
+    this.installStaticProp(meshId, { mesh, bindGroup, textures: customTex ? [customTex] : [] });
   }
 
-  /** Registers a single- or multi-material glTF 2.0 PBR asset as a static world prop or structure mesh. */
+  /**
+   * Registers a single- or multi-material glTF 2.0 PBR asset as a static world prop or structure mesh.
+   * The mesh registered before stays on screen until this one has loaded. Of several registrations of
+   * one id, the latest wins.
+   */
   public async registerStaticPropPbrAsset(meshId: number, asset: PbrMeshAsset): Promise<void> {
-    const prev = this.staticPropMeshes.get(meshId);
-    if (prev) {
-      prev.mesh.vertexBuffer.destroy();
-      prev.mesh.indexBuffer.destroy();
-      for (const tex of prev.textures) tex.destroy();
+    const request = this.claimStaticProp(meshId);
+    const entry = await this.loadStaticPropPbr(meshId, asset);
+    if (this.destroyed || this.staticPropRequests.get(meshId) !== request) {
+      this.destroyStaticProp(entry);
+      return;
     }
+    this.installStaticProp(meshId, entry);
+  }
+
+  private claimStaticProp(meshId: number): number {
+    const request = (this.staticPropRequests.get(meshId) ?? 0) + 1;
+    this.staticPropRequests.set(meshId, request);
+    return request;
+  }
+
+  private installStaticProp(meshId: number, entry: StaticPropMeshEntry): void {
+    const prev = this.staticPropMeshes.get(meshId);
+    this.staticPropMeshes.set(meshId, entry);
+    if (prev) this.destroyStaticProp(prev, entry.textures);
+    this.uploadObstacleInstances();
+  }
+
+  /** Releases an entry's GPU resources, except the textures in `keep`. */
+  private destroyStaticProp(entry: StaticPropMeshEntry, keep: readonly GPUTexture[] = []): void {
+    entry.mesh.vertexBuffer.destroy();
+    entry.mesh.indexBuffer.destroy();
+    for (const tex of entry.textures) {
+      if (!keep.includes(tex)) tex.destroy();
+    }
+  }
+
+  /** Uploads a static prop's mesh and textures without touching the one registered. */
+  private async loadStaticPropPbr(meshId: number, asset: PbrMeshAsset): Promise<StaticPropMeshEntry> {
     const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
     const mesh = this.uploadLodMesh(`Static Prop PBR ${meshId}`, baseGeom);
     const textures: TextureCache = new Map();
-    if (asset.submeshes && asset.submeshes.length > 1) {
-      const materials = await Promise.all(
-        asset.submeshes.map(({ material, materialIndex }) => this.uploadUnitMaterial(material, materialIndex, textures)),
-      );
-      const draws = matchSubmeshes(asset, materials.map((m) => m.materialIndex));
-      if (draws) {
-        mesh.submeshes = draws.map(({ material, ...range }) => ({ ...range, bindGroup: materials[material]!.bindGroup }));
+    try {
+      if (asset.submeshes && asset.submeshes.length > 1) {
+        const materials = await Promise.all(
+          asset.submeshes.map(({ material, materialIndex }) => this.uploadUnitMaterial(material, materialIndex, textures)),
+        );
+        const draws = matchSubmeshes(asset, materials.map((m) => m.materialIndex));
+        if (draws) {
+          mesh.submeshes = draws.map(({ material, ...range }) => ({ ...range, bindGroup: materials[material]!.bindGroup }));
+        }
+        return {
+          mesh,
+          bindGroup: materials[0]?.bindGroup ?? this.defaultUnitMatBindGroup,
+          textures: Array.from(new Set(materials.flatMap((m) => m.textures))),
+        };
       }
-      this.staticPropMeshes.set(meshId, {
-        mesh,
-        bindGroup: materials[0]?.bindGroup ?? this.defaultUnitMatBindGroup,
-        textures: Array.from(new Set(materials.flatMap((m) => m.textures))),
-      });
-      return;
+      const [albedoTex, normalTex, mrTex, emissiveTex] = await this.loadMaterialTextures(asset.material, textures);
+      const owned = [albedoTex, normalTex, mrTex, emissiveTex].filter((t): t is GPUTexture => t !== null);
+      const bindGroup = owned.length > 0
+        ? this.createUnitMatBindGroup(
+            albedoTex ?? this.whiteTexture,
+            normalTex ?? this.defaultNormalTexture,
+            mrTex ?? this.defaultMrTexture,
+            emissiveTex ?? this.defaultEmissiveTexture,
+          )
+        : this.defaultUnitMatBindGroup;
+      return { mesh, bindGroup, textures: owned };
+    } catch (err) {
+      mesh.vertexBuffer.destroy();
+      mesh.indexBuffer.destroy();
+      const loaded = await Promise.allSettled([...textures.values()].flatMap((byFormat) => [...byFormat.values()]));
+      for (const result of loaded) {
+        if (result.status === 'fulfilled') result.value.destroy();
+      }
+      throw err;
     }
-    const [albedoTex, normalTex, mrTex, emissiveTex] = await this.loadMaterialTextures(asset.material, textures);
-    const owned = [albedoTex, normalTex, mrTex, emissiveTex].filter((t): t is GPUTexture => t !== null);
-    const bindGroup = owned.length > 0
-      ? this.createUnitMatBindGroup(
-          albedoTex ?? this.whiteTexture,
-          normalTex ?? this.defaultNormalTexture,
-          mrTex ?? this.defaultMrTexture,
-          emissiveTex ?? this.defaultEmissiveTexture,
-        )
-      : this.defaultUnitMatBindGroup;
-    this.staticPropMeshes.set(meshId, { mesh, bindGroup, textures: owned });
   }
 
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
@@ -2693,6 +2753,7 @@ export class WebGpuRenderer {
   /** Binds `StructureDefId` indices to registered static prop mesh IDs for 3D RTS buildings. */
   public setStructureMeshMap(map: Readonly<Record<number, StructureMeshBinding>>): void {
     this.structureMeshMap = { ...map };
+    this.uploadObstacleInstances();
   }
 
   /** Syncs 3D structure meshes from `HudSnapshot.rts.structures` without touching static landmarks. */
@@ -2724,7 +2785,6 @@ export class WebGpuRenderer {
     const bytes = packed.data.byteLength;
     if (!this.staticPropInstanceBuffer || this.staticPropInstanceBuffer.size < bytes) {
       this.staticPropInstanceBuffer?.destroy();
-    this.wreckInstanceBuffer?.destroy();
       this.staticPropInstanceBuffer = this.device.createBuffer({
         label: 'Static Prop Instance Buffer',
         size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 16),
@@ -3165,13 +3225,26 @@ export class WebGpuRenderer {
 
   public uploadObstacles(data: Float32Array): void {
     const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
-    this.obstacleCount = count;
     this.obstacleBoxes = data.slice(0, count * OBSTACLE_STRIDE_FLOATS);
     if (this.propField) this.propField.obstacles = this.obstacleBoxes;
     this.propsDirty = true;
     this.propsRefreshImmediate = true;
+    this.uploadObstacleInstances();
+  }
+
+  /** Uploads the boxes to draw: all but the structures that have their own 3D mesh. */
+  private uploadObstacleInstances(): void {
     this.farShadowDirty = true;
-    const partitioned = partitionObstaclesByVariant(this.obstacleBoxes);
+    const drawn = withoutMeshedStructures(
+      this.obstacleBoxes,
+      (def) => {
+        const binding = this.structureMeshMap[def];
+        return binding !== undefined && this.staticPropMeshes.has(binding.meshId);
+      },
+    );
+    const count = drawn.length / OBSTACLE_STRIDE_FLOATS;
+    this.obstacleCount = count;
+    const partitioned = partitionObstaclesByVariant(drawn);
     this.obstacleBatches = partitioned.batches;
     if (count <= 0) return;
     if (count > this.obstacleCap) {
@@ -3219,7 +3292,8 @@ export class WebGpuRenderer {
         && unitBufferVersion === this.uploadedUnitsKey
         && unitData === this.uploadedUnitsRef
         && this.unitCount === this.uploadedUnitsCount
-        && hasPrev === this.uploadedHadPrev;
+        // Previous poses already uploaded serve a settled frame too: at alpha 1 they are not seen.
+        && (!hasPrev || this.uploadedHadPrev);
 
       if (!sameTick) {
         const stride = unitStrideFloats
@@ -4099,6 +4173,7 @@ export class WebGpuRenderer {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     for (const chunk of this.terrainChunks) {
       chunk.vertexBuffer.destroy();
       chunk.indexBuffer.destroy();
