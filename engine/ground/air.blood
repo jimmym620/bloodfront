@@ -1,0 +1,29 @@
+namespace bfground
+
+// What sets `bfsim.Locomotion.Air` units apart in space. Altitude is never stored: a unit's
+// position stays the ground point under it, and its archetype says how high above that it is.
+
+/// The half height of the thinnest air unit that can still be hit.
+const MIN_HALF_HEIGHT: f32 = 0.25
+
+pub fn is_air(def: bfsim.ArchetypeDef) -> bool { def.locomotion == bfsim.Locomotion.Air }
+
+/// Where a unit's hit volume begins above the ground, and how tall it is.
+pub fn hit_span(def: bfsim.ArchetypeDef) -> (f32, f32) {
+    if !is_air(def) { return (0.0, def.eye_height) }
+    let half = std.f32.max(def.size.y * 0.5, MIN_HALF_HEIGHT)
+    (def.hull_height - half, half * 2.0)
+}
+
+/// How far above the ground under it a host draws the bottom of a unit's mesh.
+pub fn mesh_lift(def: bfsim.ArchetypeDef) -> f32 {
+    if is_air(def) { def.hull_height - def.size.y * 0.5 } else { 0.0 }
+}
+
+/// Where the segment `a -> b` first strikes a unit of `def` standing (or flying) over `at`, as
+/// a fraction in `[0, 1]`. `pad` widens and `extra` raises the volume, for picking.
+pub fn unit_hit(a: bfcore.Vec3, b: bfcore.Vec3, at: bfcore.Vec3, def: bfsim.ArchetypeDef, pad: f32, extra: f32) -> Option<f32> {
+    let span = hit_span(def)
+    let base = bfcore.Vec3 { x: at.x, y: at.y + span.0, z: at.z }
+    cylinder_hit(a, b, base, def.radius + pad, span.1 + extra)
+}

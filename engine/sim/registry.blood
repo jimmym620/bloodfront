@@ -13,9 +13,15 @@ pub struct ArmorId { pub index: u32 }
 pub struct FactionId { pub index: u32 }
 
 /// How a unit moves: `Foot` turns freely on the spot, `Vehicle` steers along a turn radius
-/// and can reverse.
+/// and can reverse, `Air` flies above the ground, ignoring terrain, obstacles and ground
+/// units, and turns at `turn_rate`.
+///
+/// An `Air` archetype reads `hull_height` as its cruise altitude above the ground (where it is
+/// aimed at) and `eye_height` as the height of its eyes and muzzle above the ground, at least
+/// `hull_height`. It takes no cover, is never hull-down, cannot be targeted by arcing weapons
+/// and cannot capture or harvest. Its hit volume is `size.y` tall, centred on `hull_height`.
 @derive(Copy, Eq, Show)
-pub enum Locomotion { Foot, Vehicle }
+pub enum Locomotion { Foot, Vehicle, Air }
 
 /// `Direct` shells fly the flat solution and need a sightline; `Arcing` shells lob over cover.
 @derive(Copy, Eq, Show)
@@ -63,7 +69,7 @@ pub struct ArchetypeDef {
     pub turn_rate: f32
     /// Collision and hit radius in metres.
     pub radius: f32
-    /// Height of the hull's aim point above the ground.
+    /// Height of the hull's aim point above the ground; the cruise altitude of an `Air` unit.
     pub hull_height: f32
     /// Height of the turret, eyes and muzzle above the ground: what sees and what shows
     /// over a crest when hull-down.

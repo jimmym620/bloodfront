@@ -143,7 +143,7 @@ pub fn SelectionState.select_same_archetype(mut s: SelectionState, world: bfsim.
 }
 
 /// Picks the closest live unit hit by a world ray `(origin, dir)` within `max_dist`,
-/// using a generous hit cylinder (`radius + pad`, `eye_height + 0.4`) for comfortable RTS clicking.
+/// using a generous hit cylinder (`radius + pad`, `eye_height + 0.45`, around the altitude of a flyer) for comfortable RTS clicking.
 /// For a viewer that sees everything; a player's click goes through `pick_unit_ray_for_faction`.
 pub fn pick_unit_ray(
     battle: bfground.Battle,
@@ -170,7 +170,7 @@ pub fn pick_unit_ray_for_faction(
         if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let pad = std.f32.max(0.75, def.radius * 0.45)
-            if bfground.cylinder_hit(origin, end, battle.world.position(i), def.radius + pad, def.eye_height + 0.45) is .Some(t) {
+            if bfground.unit_hit(origin, end, battle.world.position(i), def, pad, 0.45) is .Some(t) {
                 if t < best_t {
                     best_t = t
                     best_id = .Some(battle.world.id_at(i))

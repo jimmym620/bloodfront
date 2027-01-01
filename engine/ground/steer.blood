@@ -57,3 +57,14 @@ pub fn step_vehicle(
         Motion { pos: pos.add(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
     }
 }
+
+/// Air steering: like a vehicle's, without reverse. Within one turn radius of the goal it
+/// glides straight onto it while turning, so a fast flyer cannot circle or overshoot its goal.
+pub fn step_air(pos: bfcore.Vec2, yaw: f32, dir: bfcore.Vec2, goal_distance: f32, def: bfsim.ArchetypeDef, dt: f32) -> Motion {
+    let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
+    if goal_distance * def.turn_rate <= def.speed {
+        return Motion { pos: pos.add(dir.scale(std.f32.min(goal_distance, def.speed * dt))), yaw: new_yaw }
+    }
+    let facing = std.f32.max(0.0, bfcore.wrap_angle(bfcore.yaw_of(dir) - new_yaw).cos())
+    Motion { pos: pos.add(bfcore.forward(new_yaw).scale(def.speed * facing * facing * dt)), yaw: new_yaw }
+}

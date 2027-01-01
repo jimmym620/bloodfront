@@ -159,7 +159,7 @@ pub fn build_catalog(query: str) -> EngineCatalog {
     ]
 
     let all_schemas: Vec<CatalogEntry> = [
-        CatalogEntry { kind: "schema", name: "ArchetypeDef", summary: "locomotion, max_health, speed, reverse_speed, turn_rate, radius, hull_height, eye_height, size, sight_range, armor, weapon" }
+        CatalogEntry { kind: "schema", name: "ArchetypeDef", summary: "locomotion (foot | vehicle | air; air flies at hull_height), max_health, speed, reverse_speed, turn_rate, radius, hull_height, eye_height, size, sight_range, armor, weapon" }
         CatalogEntry { kind: "schema", name: "WeaponDef", summary: "trajectory (Direct|Arcing), range, min_range, muzzle_speed, cooldown_ticks, damage, penetration, blast_radius, crater_radius, crater_depth, dispersion, orbit_damage" }
         CatalogEntry { kind: "schema", name: "ArmorDef", summary: "front, side, rear, top armor plate thickness values" }
         CatalogEntry { kind: "schema", name: "SupportDef", summary: "payload (Strike|DropPod), delay_ticks, cooldown_ticks, min_dominance" }

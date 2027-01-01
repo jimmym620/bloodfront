@@ -8,7 +8,7 @@ namespace bfsim
 //     "weapons":    [{ "name", "trajectory": "direct" | "arcing", "range", "muzzle_speed",
 //                      "cooldown_ticks", "damage", "penetration", and optionally "min_range",
 //                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage" }],
-//     "archetypes": [{ "name", "locomotion": "foot" | "vehicle", "max_health", "speed", "turn_rate",
+//     "archetypes": [{ "name", "locomotion": "foot" | "vehicle" | "air", "max_health", "speed", "turn_rate",
 //                      "radius", "hull_height", "eye_height", "size": [width, height, length],
 //                      "sight_range", "armor": name, and optionally "reverse_speed", "weapon": name }],
 //     "factions":   [{ "name", "alliance" }],
@@ -189,7 +189,8 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         locomotion: match text_of(n, "locomotion", path)? {
             "foot" => Locomotion.Foot,
             "vehicle" => Locomotion.Vehicle,
-            _ => fail bad_choice(path, "locomotion", "\"foot\" or \"vehicle\""),
+            "air" => Locomotion.Air,
+            _ => fail bad_choice(path, "locomotion", "\"foot\", \"vehicle\" or \"air\""),
         }
         max_health: number(n, "max_health", path)?
         speed: number(n, "speed", path)?

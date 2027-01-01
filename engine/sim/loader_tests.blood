@@ -289,3 +289,12 @@ test "a world takes over restored slots and squad numbering" {
     assert b.capacity() == 2 && b.live_count() == 2 && b.archetype.len() == 2 && b.leash_anchor.len() == 2
     assert b.id_at(0) == a.id_at(0) && b.new_squad() == 1 && a.spawn(r, spawn) == b.spawn(r, spawn)
 }
+
+test "an air archetype loads from JSON" {
+    let r = load_registry_json("""
+{ "armors": [{ "name": "skin", "front": 1, "side": 1, "rear": 1, "top": 1 }],
+  "archetypes": [{ "name": "kite", "locomotion": "air", "max_health": 40, "speed": 20, "turn_rate": 2, "radius": 1,
+                   "hull_height": 15, "eye_height": 15.5, "size": [2, 1, 2], "sight_range": 60, "armor": "skin" }] }
+""")?
+    assert r.archetypes[0].locomotion == Locomotion.Air && r.archetypes[0].hull_height == 15.0
+}

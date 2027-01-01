@@ -1,0 +1,130 @@
+namespace bfground
+
+// Air units: flight over the ground, fire to and from altitude, and what passes them by.
+
+priv fn air_v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn air_v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+/// Archetypes `0` flyer, `1` infantry, `2` flat-shooting gun, `3` mortar; factions `0` and `1`.
+priv fn air_registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let plate = r.add_armor("plate", bfsim.ArmorDef { front: 10.0, side: 10.0, rear: 10.0, top: 10.0 })
+    let flat = r.add_weapon("flat", bfsim.WeaponDef {
+        trajectory: .Direct, range: 80.0, min_range: 0.0, muzzle_speed: 120.0, cooldown_ticks: 15, damage: 10.0
+        penetration: 20.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0, dispersion: 0.0, orbit_damage: 0.0
+    })
+    let lob = r.add_weapon("lob", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 80.0, min_range: 5.0, muzzle_speed: 40.0, cooldown_ticks: 30, damage: 20.0
+        penetration: 20.0, blast_radius: 4.0, crater_radius: 0.0, crater_depth: 0.0, dispersion: 0.0, orbit_damage: 0.0
+    })
+    let _ = r.add_archetype("flyer", bfsim.ArchetypeDef {
+        locomotion: .Air, max_health: 200.0, speed: 12.0, reverse_speed: 0.0, turn_rate: 2.0, radius: 1.5
+        hull_height: 18.0, eye_height: 18.5, size: air_v3(3.0, 1.5, 3.0), sight_range: 80.0, armor: plate, weapon: .None
+    })
+    let _ = r.add_archetype("rifle", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 100.0, speed: 3.0, reverse_speed: 0.0, turn_rate: 6.0, radius: 0.5
+        hull_height: 0.9, eye_height: 1.7, size: air_v3(0.8, 1.8, 0.8), sight_range: 80.0, armor: plate, weapon: .None
+    })
+    let _ = r.add_archetype("gun", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 100.0, speed: 0.0, reverse_speed: 0.0, turn_rate: 2.0, radius: 1.5
+        hull_height: 1.0, eye_height: 2.0, size: air_v3(3.0, 2.0, 3.0), sight_range: 80.0, armor: plate, weapon: .Some(flat)
+    })
+    let _ = r.add_archetype("mortar", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 100.0, speed: 0.0, reverse_speed: 0.0, turn_rate: 2.0, radius: 1.5
+        hull_height: 1.0, eye_height: 2.0, size: air_v3(3.0, 2.0, 3.0), sight_range: 80.0, armor: plate, weapon: .Some(lob)
+    })
+    let _ = r.add_faction("a", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("b", bfsim.FactionDef { alliance: 1 })
+    r
+}
+
+/// 120 x 120 m with a 6 m wall across the whole of `x = 0`.
+priv fn air_field() -> Terrain {
+    let t = Terrain.flat(61, 61, 2.0, air_v2(-60.0, -60.0), 0.0)
+    t.add_obstacle(bfcore.Aabb { min: air_v3(-1.0, 0.0, -60.0), max: air_v3(1.0, 6.0, 60.0) })
+    t
+}
+
+priv fn air_battle() -> Battle {
+    Battle.new(air_registry(), air_field(), bforbital.OrbitalTheater.new(), 7, 1.0 / 30.0, Config.default())
+}
+
+priv fn air_put(mut b: Battle, archetype: u32, faction: u32, x: f32, z: f32) -> bfcore.EntityId {
+    b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, air_v2(x, z), 0.0, bfsim.NO_SQUAD)
+}
+
+test "a flyer goes straight over a wall no ground unit can pass, and builds no flow field" (seed: u64) {
+    let b = air_battle()
+    let flyer = air_put(mut b, 0, 0, -30.0, 10.0)
+    b.command(0, .AttackMove { unit: flyer, to: air_v2(30.0, 10.0) })
+    b.run(300)
+    let i = flyer.index.to_u64()
+    assert b.world.ground_position(i).dist(air_v2(30.0, 10.0)) <= 0.75
+    assert b.world.order[i] == bfsim.Order.Idle
+    assert b.flow_count() == 0
+    assert b.world.pos_y[i] == 0.0
+}
+
+test "direct fire hits a flyer at altitude, over a wall it can see past" (seed: u64) {
+    let b = air_battle()
+    let flyer = air_put(mut b, 0, 0, 10.0, 0.0)
+    let gun = air_put(mut b, 2, 1, -30.0, 0.0)
+    // The wall hides the ground behind it, but not what flies 18 m up.
+    assert b.exposure(gun, flyer) == Option.Some(Exposure.Exposed)
+    b.run(90)
+    assert b.stats.hits > 0
+    assert b.world.health[flyer.index.to_u64()] < 200.0
+}
+
+test "cover gives a flyer nothing" (seed: u64) {
+    let b = air_battle()
+    let flyer = air_put(mut b, 0, 0, 10.0, 0.0)
+    let c = b.terrain.cell_at(air_v2(10.0, 0.0))
+    b.terrain.set_cover(c.0, c.1, 90)
+    let _ = air_put(mut b, 2, 1, 40.0, 0.0)
+    b.run(30)
+    assert b.stats.hits > 0
+    assert b.world.health[flyer.index.to_u64()] <= 200.0 - 10.0
+}
+
+test "lobbed fire never takes a flyer, not even on a focus order" (seed: u64) {
+    let b = air_battle()
+    let flyer = air_put(mut b, 0, 0, 20.0, 0.0)
+    let mortar = air_put(mut b, 3, 1, 50.0, 0.0)
+    b.run(60)
+    assert b.stats.shots == 0
+    b.command(b.world.tick, .FocusTarget { unit: mortar, target: flyer })
+    b.run(30)
+    assert b.stats.shots == 0
+    assert b.world.order[mortar.index.to_u64()] == bfsim.Order.Idle
+}
+
+test "flyers push flyers apart, and ground units are left alone" (seed: u64) {
+    let b = air_battle()
+    let infantry = air_put(mut b, 1, 0, 20.0, 20.0)
+    let first = air_put(mut b, 0, 0, 20.0, 20.0)
+    b.step()
+    // Stacked one above the other, neither moves.
+    assert b.world.ground_position(infantry.index.to_u64()) == air_v2(20.0, 20.0)
+    assert b.world.ground_position(first.index.to_u64()) == air_v2(20.0, 20.0)
+    let second = air_put(mut b, 0, 0, 20.0, 20.0)
+    b.run(20)
+    let apart = b.world.ground_position(first.index.to_u64()).dist(b.world.ground_position(second.index.to_u64()))
+    assert apart > 2.5
+    assert b.world.ground_position(infantry.index.to_u64()) == air_v2(20.0, 20.0)
+}
+
+test "a flyer captures nothing" (seed: u64) {
+    let b = air_battle()
+    let resource = b.rts.add_resource("ore", 0.0, 1000.0)
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: air_v2(20.0, 0.0), radius: 8.0, owner: .None, progress: 0.0, capturing_faction: .None
+        capture_rate_per_sec: 1.0, resource: resource.index, income_per_sec: 1.0, vp_per_sec: 0.0
+    })
+    let _ = air_put(mut b, 0, 0, 20.0, 0.0)
+    b.run(60)
+    assert b.rts.capture_points[0].owner.is_none()
+    let _ = air_put(mut b, 1, 0, 20.0, 0.0)
+    b.run(60)
+    assert b.rts.capture_points[0].owner == Option.Some(0u32)
+}

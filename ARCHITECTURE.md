@@ -63,6 +63,7 @@ Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfspace`, `bfg
 - **Defilade & Line-of-Sight**: 2D DDA walk over the grid lines a sightline crosses + obstacle box tests. `Exposure` separates **hull height** from **turret/eye height**: a `HullDown` target shows only its top, so most shells aimed at it strike the crest or sail over.
 - **Craters**: Explosive impacts deform heightfield samples in place, bump `version`, record a dirty rectangle for render hosts, and bump `nav_version` only when the dig opens or closes a route (so flow fields are rebuilt only when needed).
 - **Movement**: Dijkstra flow fields shared by everything heading for the same cell, a straight-line shortcut near the goal, pairwise separation, squad formation slots, foot steering and turn-radius vehicle steering with reverse-to-cover.
+- **Air Units**: `Locomotion.Air` archetypes cruise `hull_height` above the ground under them (altitude is derived, never stored). They ignore flow fields, obstacles and slopes, separate only from each other, take no cover, cannot be hit by arcing weapons and hold no territory.
 - **Ballistics & Armor**: Shells integrate under gravity each tick (flat direct fire, lobbed indirect fire, vertical orbital payloads) and are resolved against terrain, obstacles and unit hit cylinders; hits land on a directional armor arc (`front`, `side`, `rear`, `top`) and blast damage fades with distance.
 - **Battle**: `Battle.step()` is the fixed-tick loop: due commands, orbital releases, fire control, movement, shells in flight.
 

@@ -404,7 +404,7 @@ pub fn RenderState.write_unit_instances_for_faction(
             let hp_frac = std.f32.clamp(battle.world.health[i] / def.max_health, 0.0, 1.0)
             let at = written * UNIT_INSTANCE_FLOATS
             out[at] = battle.world.pos_x[i]
-            out[at + 1] = battle.world.pos_y[i]
+            out[at + 1] = battle.world.pos_y[i] + bfground.mesh_lift(def)
             out[at + 2] = battle.world.pos_z[i]
             out[at + 3] = battle.world.yaw[i]
             out[at + 4] = def.size.x * a_style.scale_bias.x
@@ -665,7 +665,8 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
     for i in 0..battle.world.capacity() {
         if written >= max_lines { break }
         if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
-            let start = bfcore.Vec3 { x: battle.world.pos_x[i], y: battle.world.pos_y[i] + 0.5, z: battle.world.pos_z[i] }
+            let lift = bfground.mesh_lift(battle.registry.archetype(battle.world.archetype[i]))
+            let start = bfcore.Vec3 { x: battle.world.pos_x[i], y: battle.world.pos_y[i] + lift + 0.5, z: battle.world.pos_z[i] }
             match battle.world.order[i] {
                 .Idle => (),
                 .Move { to } => {
@@ -687,7 +688,8 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
                 .Focus { target } => {
                     if battle.world.index_of(target) is .Some(j) {
                         if !battle.sees(player_faction, battle.world.faction[j], battle.world.ground_position(j)) { continue }
-                        let end = bfcore.Vec3 { x: battle.world.pos_x[j], y: battle.world.pos_y[j] + 1.2, z: battle.world.pos_z[j] }
+                        let up = bfground.mesh_lift(battle.registry.archetype(battle.world.archetype[j]))
+                        let end = bfcore.Vec3 { x: battle.world.pos_x[j], y: battle.world.pos_y[j] + up + 1.2, z: battle.world.pos_z[j] }
                         let at = written * OVERLAY_LINE_FLOATS
                         out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
                         out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z

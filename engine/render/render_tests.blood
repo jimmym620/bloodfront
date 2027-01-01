@@ -247,3 +247,22 @@ test "ground artillery with large craters draws as vivid tracer while only off-m
     // Row 1: off-map orbital strike -> VFX_SKY_BEAM.
     assert out[VFX_FLOATS + 11] == VFX_SKY_BEAM
 }
+
+test "a flyer is drawn at its altitude through the unit buffer" {
+    let b = test_battle()
+    let kite = b.registry.add_archetype("kite", bfsim.ArchetypeDef {
+        locomotion: .Air, max_health: 40.0, speed: 12.0, reverse_speed: 0.0, turn_rate: 2.0, radius: 1.0
+        hull_height: 20.0, eye_height: 20.5, size: v3(2.0, 1.0, 2.0), sight_range: 60.0
+        armor: bfsim.ArmorId { index: 0 }, weapon: .None
+    })
+    let id = b.spawn(kite, bfsim.FactionId { index: 0 }, v2(-20.0, 10.0), 0.0, bfsim.NO_SQUAD)
+    let vis = VisualRegistry.default_for(b.registry)
+    assert vis.archetype_style(kite.index).mesh == MeshKind.ScoutVehicle
+    let rs = RenderState.new(b, move vis)
+    let out = Vec.filled(b.world.live_count() * UNIT_INSTANCE_FLOATS, 0.0f32)
+    let written = rs.write_unit_instances(b, [], std.u64.MAX, mut out)
+    assert written == 3
+    let at = id.index.to_u64() * UNIT_INSTANCE_FLOATS
+    // The mesh, 1 m tall, is centred on the 20 m cruise altitude.
+    assert out[at + 1] == 19.5
+}

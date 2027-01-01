@@ -536,11 +536,21 @@ pub fn Battle.exposure(b: Battle, viewer: bfcore.EntityId, target: bfcore.Entity
     let j = b.world.index_of(target)?
     let eye = raised(b.world.position(i), b.registry.archetype(b.world.archetype[i]).eye_height)
     let seen = b.registry.archetype(b.world.archetype[j])
+    if is_air(seen) {
+        let hull = raised(b.world.position(j), seen.hull_height)
+        return .Some(if b.terrain.sight_clear(eye, hull) { Exposure.Exposed } else { Exposure.Hidden })
+    }
     .Some(b.terrain.exposure(eye, b.world.position(j), seen.hull_height, seen.eye_height))
 }
 
 priv fn march(to: bfcore.Vec2, attack: bool) -> bfsim.Order {
     if attack { bfsim.Order.AttackMove { to } } else { bfsim.Order.Move { to } }
+}
+
+/// Where a unit of `def` sent to `to` can go: anywhere on the map for one that flies, else the
+/// nearest open cell.
+priv fn Battle.reachable_spot(b: Battle, def: u32, to: bfcore.Vec2) -> Option<bfcore.Vec2> {
+    if is_air(b.registry.archetype(def)) { .Some(b.terrain.clamp(to)) } else { b.terrain.nearest_open(to) }
 }
 
 /// Orders a unit to a point. A unit in a squad takes its whole squad along: each member
@@ -559,7 +569,7 @@ priv fn Battle.order_group(
         if !y.is_finite() { return false }
     }
     let .Some(i) = b.world.index_of(unit) else { return false }
-    let goal = b.terrain.nearest_open(to) ?? b.terrain.clamp(to)
+    let goal = b.reachable_spot(b.world.archetype[i], to) ?? b.terrain.clamp(to)
     let wrapped_facing: Option<f32> = match facing_override {
         .Some(y) => .Some(bfcore.wrap_angle(y)),
         .None => .None,
@@ -581,7 +591,7 @@ priv fn Battle.order_group(
     for m in members {
         let offset = formation_offset(b.world.squad_slot[m], slots, b.config.formation_spacing).rotated(heading)
         let raw_spot = b.terrain.clamp(goal.add(offset))
-        let spot = b.terrain.nearest_open(raw_spot) ?? goal
+        let spot = b.reachable_spot(b.world.archetype[m], raw_spot) ?? goal
         b.world.order[m] = march(spot, attack)
         b.world.arrive_facing[m] = wrapped_facing
     }
@@ -664,6 +674,14 @@ priv fn Battle.aim_point(b: Battle, shooter_faction: u32, j: u64, weapon: bfsim.
     let distance = target.ground().dist(muzzle.ground())
     if distance > weapon.range || distance < weapon.min_range { return .None }
     let seen = b.registry.archetype(b.world.archetype[j])
+    if is_air(seen) {
+        // Nothing lobbed catches a flyer, and a flat shot needs the sightline and the reach.
+        if weapon.trajectory == bfsim.Trajectory.Arcing || distance > sight { return .None }
+        let at = raised(target, seen.hull_height)
+        if !b.terrain.sight_clear(muzzle, at) { return .None }
+        let _ = launch_velocity(muzzle, at, weapon.muzzle_speed, b.config.gravity, false)?
+        return .Some(at)
+    }
     if weapon.trajectory == bfsim.Trajectory.Arcing {
         if b.config.fog_of_war && shooter_faction.to_u64() < b.registry.factions.len() {
             let alliance = b.registry.factions[shooter_faction.to_u64()].alliance
@@ -1070,6 +1088,13 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
     let distance = pos.dist(goal)
     if distance <= arrive { return Stride { pos, yaw, state: .Arrived } }
     if def.speed <= 0.0 { return Stride { pos, yaw, state: .Blocked } }
+    // A flyer heads straight there: nothing on the ground is in its way.
+    if is_air(def) {
+        let pace = b.rts.modifiers(b.world.faction[i]).speed_mult
+        let paced = bfsim.ArchetypeDef { speed: def.speed * pace, ..def }
+        let moved = step_air(pos, yaw, goal.sub(pos).normalized(), distance, paced, b.world.dt)
+        return Stride { pos: b.terrain.clamp(moved.pos), yaw: moved.yaw, state: .Moving }
+    }
     let here = b.terrain.index_at(pos)
     // If a crater closed the goal cell after the order was issued, snap to the nearest open cell.
     let eff_goal = if b.terrain.cost[b.terrain.index_at(goal)] != 0 {
@@ -1290,7 +1315,7 @@ priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
             }
         },
         .Focus { target } => {
-            if b.world.index_of(target) is .Some(j) {
+            if b.world.index_of(target) is .Some(j) && !b.out_of_arms(def, j) {
                 // Close in until the target can be engaged, then hold and fire.
                 if free {
                     let reach = def.radius + b.registry.archetype(b.world.archetype[j]).radius + 1.0
@@ -1303,12 +1328,19 @@ priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
     }
 }
 
+/// Whether a unit of `def` has only a weapon that can never be brought to bear on unit `j`.
+priv fn Battle.out_of_arms(b: Battle, def: bfsim.ArchetypeDef, j: u64) -> bool {
+    let .Some(id) = def.weapon else { return false }
+    b.registry.weapon(id).trajectory == bfsim.Trajectory.Arcing && is_air(b.registry.archetype(b.world.archetype[j]))
+}
+
 /// Where unit `i` ends up when shoved by `push`: never inside a closed obstacle cell, unless it
 /// is in one already.
 priv fn Battle.nudged(b: Battle, i: u64, push: bfcore.Vec2) -> bfcore.Vec2 {
     let pos = b.world.ground_position(i)
     if push.x == 0.0 && push.y == 0.0 { return pos }
     let cand = b.terrain.clamp(pos.add(push))
+    if is_air(b.registry.archetype(b.world.archetype[i])) { return cand }
     if b.terrain.cost[b.terrain.index_at(cand)] != 0 || b.terrain.cost[b.terrain.index_at(pos)] == 0 { cand } else { pos }
 }
 
@@ -1331,7 +1363,12 @@ priv fn Battle.note_spots(mut b: Battle) {
     for k in 0..b.spatial.entries.len() {
         let slot = b.spatial.entries[k]
         let m = b.mark(slot)
-        widest = std.f32.max(widest, m.radius)
+        if is_air(b.registry.archetypes[b.world.archetype[slot].to_u64()]) {
+            // Out of reach of everything on the ground; flyers find each other in `air_separation`.
+            m.x = std.f32.INFINITY
+        } else {
+            widest = std.f32.max(widest, m.radius)
+        }
         spots.put(k, m)
     }
     b.spots = move spots
@@ -1339,7 +1376,7 @@ priv fn Battle.note_spots(mut b: Battle) {
     // far as the fastest unit gets in one.
     let pace: f32 = 0.0
     for a in b.registry.archetypes {
-        pace = std.f32.max(pace, std.f32.max(a.speed, a.reverse_speed))
+        if !is_air(a) { pace = std.f32.max(pace, std.f32.max(a.speed, a.reverse_speed)) }
     }
     let boost: f32 = 1.0
     for f in 0..b.registry.factions.len() {
@@ -1354,6 +1391,7 @@ priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let total = bfcore.Vec2 { x: 0.0, y: 0.0 }
     let a = b.registry.archetype(b.world.archetype[i])
     if a.speed <= 0.0 { return total }
+    if is_air(a) { return b.air_separation(i, a) }
     let here = b.world.ground_position(i)
     let margin = a.radius + b.spot_reach
     let reach = bfcore.Vec2 { x: margin, y: margin }
@@ -1361,6 +1399,35 @@ priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     for cz in c.min_z..(c.max_z + 1) {
         let row = cz * b.spatial.cols
         total = b.spots.push(b.spatial.offsets[row + c.min_x], b.spatial.offsets[row + c.max_x + 1], i, here, a.radius, total)
+    }
+    total
+}
+
+/// `separation` among flyers, which push only each other. The grid dates from the start of the
+/// tick, so it is searched as far as a flyer can have drifted since.
+priv fn Battle.air_separation(b: Battle, i: u64, a: bfsim.ArchetypeDef) -> bfcore.Vec2 {
+    let widest: f32 = 0.0
+    let pace: f32 = 0.0
+    for other in b.registry.archetypes {
+        if is_air(other) {
+            widest = std.f32.max(widest, other.radius)
+            pace = std.f32.max(pace, other.speed)
+        }
+    }
+    let here = b.world.ground_position(i)
+    let boost = std.f32.max(1.0, b.rts.modifiers(b.world.faction[i]).speed_mult)
+    let margin = a.radius + widest + pace * boost * b.world.dt * 2.0 + 0.01
+    let reach = bfcore.Vec2 { x: margin, y: margin }
+    let c = cell_box(b.spatial, here.sub(reach), here.add(reach))
+    let total = bfcore.Vec2 { x: 0.0, y: 0.0 }
+    for cz in c.min_z..(c.max_z + 1) {
+        let row = cz * b.spatial.cols
+        for k in b.spatial.offsets[row + c.min_x]..b.spatial.offsets[row + c.max_x + 1] {
+            let j = b.spatial.entries[k]
+            if j == i { continue }
+            let other = b.registry.archetype(b.world.archetype[j])
+            if is_air(other) { total = total.add(shove(i, j, here.sub(b.world.ground_position(j)), a.radius + other.radius)) }
+        }
     }
     total
 }
@@ -1401,13 +1468,13 @@ priv fn Battle.damage(
     b.world.suppression[j] = std.f32.min(1.0, b.world.suppression[j] + suppression * open)
     b.award_xp(shooter, XP_HIT)
     if b.world.health[j] <= 0.0 {
-        let pos = b.world.position(j)
+        let pos = raised(b.world.position(j), if is_air(def) { def.hull_height } else { 0.0 })
         let supply = b.world.supply_cost[j]
         if b.world.despawn(b.world.id_at(j)) {
             b.stats.kills += 1
             b.rts.reclaim_supply(owner, supply)
             b.award_xp(shooter, XP_KILL)
-            b.emit(.Killed { at: pos, faction: owner, vehicle: def.locomotion == bfsim.Locomotion.Vehicle })
+            b.emit(.Killed { at: pos, faction: owner, vehicle: def.locomotion != bfsim.Locomotion.Foot })
         }
     }
     (facing, deflected)
@@ -1591,7 +1658,7 @@ priv fn Battle.nearest_struck(b: Battle, shot: Shot, to: bfcore.Vec3, limit: f32
                 // Someone this tick's earlier shots killed, or a newcomer in their slot.
                 if !b.world.is_live_at(j) || !b.registry.hostile(shot.faction, b.world.faction[j]) { continue }
                 let def = b.registry.archetype(b.world.archetype[j])
-                if cylinder_hit(shot.pos, to, b.world.position(j), def.radius, def.eye_height) is .Some(at) {
+                if unit_hit(shot.pos, to, b.world.position(j), def, 0.0, 0.0) is .Some(at) {
                     let best = first ?? (limit, 0u64)
                     if at < best.0 || (at == best.0 && j < best.1) { first = .Some((at, j)) }
                 }
@@ -1656,10 +1723,19 @@ priv fn Battle.finishing_supply(b: Battle) -> Vec<u32> {
 }
 
 /// Capture points and resource nodes, each looking only at the grid cells it covers.
-priv fn step_territory(mut rts: bfsim.RtsState, world: bfsim.World, grid: SpatialGrid) {
+priv fn step_territory(mut rts: bfsim.RtsState, registry: bfsim.Registry, world: bfsim.World, grid: SpatialGrid) {
     rts.step_territory_and_harvest_with(world, world.dt) { centre, radius =>
         let near: Vec<u64> = []
         grid.query_box(centre, radius, mut near)
+        // Only units on the ground capture and harvest.
+        let kept: u64 = 0
+        for q in 0..near.len() {
+            if !is_air(registry.archetype(world.archetype[near[q]])) {
+                near[kept] = near[q]
+                kept += 1
+            }
+        }
+        near.truncate(kept)
         near
     }
 }
@@ -1762,7 +1838,7 @@ priv fn Battle.begin_step(mut b: Battle) -> bool {
     // Nobody moves, arrives or dies between here and fire control, so this one rebuild serves both.
     b.spatial.rebuild(b.world)
     b.rebuild_hostiles()
-    step_territory(mut b.rts, b.world, b.spatial)
+    step_territory(mut b.rts, b.registry, b.world, b.spatial)
     b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0
 }
 
