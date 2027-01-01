@@ -51,13 +51,15 @@ pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
             for n in 0u64..8 {
                 // Units travel from the neighbour into this cell.
                 if t.beside(x, z, n) is .Some(from) {
-                    if t.step_over(from.cell, cell, from.diagonal, from.beside_from, from.beside_to) is .Some(step) {
-                        let total = here + step
-                        if total < cost[from.cell] {
-                            cost[from.cell] = total
-                            buckets[total.to_u64() % ring].push(from.cell)
-                            pending += 1
-                        }
+                    // Most neighbours are already as cheap as a step from here could make them,
+                    // which is quicker to see than whether the step is open.
+                    let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                    if total < cost[from.cell]
+                        && t.step_over(from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
+                    {
+                        cost[from.cell] = total
+                        buckets[total.to_u64() % ring].push(from.cell)
+                        pending += 1
                     }
                 }
             }
