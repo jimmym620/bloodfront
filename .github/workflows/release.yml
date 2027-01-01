@@ -1,0 +1,331 @@
+# Builds the Windows and macOS installers and publishes them as a GitHub Release.
+#
+# Push a tag (`git tag v0.1.0 && git push origin v0.1.0`), or use "Run workflow" on GitHub.
+# Assets go to a draft release, which is published only once both platforms have built.
+#
+# In-app updates need a signing key. Until both of these are set, the installers are built without
+# updater support:
+#   secret   TAURI_SIGNING_PRIVATE_KEY   from `bun x @tauri-apps/cli@2 signer generate`
+#            (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, if the key has one)
+#   variable TAURI_UPDATER_PUBKEY        the matching public key
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version to release, e.g. v0.1.0. Empty: the next patch version.'
+        required: false
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
+  BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
+
+jobs:
+  prepare:
+    name: Draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      ref: ${{ steps.release.outputs.ref }}
+      release_id: ${{ steps.release.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Choose the version and draft its release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          tag_exists() { git ls-remote --exit-code origin "refs/tags/$1" >/dev/null; }
+          next_patch() { echo "${1%.*}.$((${1##*.} + 1))"; }
+
+          if [ -n "$TAG" ]; then
+            tag="v${TAG#v}"
+          else
+            latest="$(gh release list --json tagName,isLatest --jq 'map(select(.isLatest))[0].tagName // ""')"
+            if [ -n "$latest" ]; then
+              tag="$(next_patch "$latest")"
+            else
+              tag="v$(jq -r .version hosts/desktop/src-tauri/tauri.conf.json)"
+            fi
+            while tag_exists "$tag"; do tag="$(next_patch "$tag")"; done
+          fi
+          # Windows .msi versions are three plain numbers.
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$tag is not a version like v0.1.0"
+            exit 1
+          fi
+
+          # An existing tag is built as tagged. Otherwise publishing creates the tag on this commit.
+          ref="$GITHUB_SHA"
+          if tag_exists "$tag"; then ref="refs/tags/$tag"; fi
+
+          # Reuse the release of an earlier, failed run.
+          if id="$(gh release view "$tag" --json databaseId --jq .databaseId 2>/dev/null)"; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f target_commitish="$GITHUB_SHA" --silent
+          else
+            id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq .id \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Bloodfront $tag" \
+              -F draft=true -F generate_release_notes=true)"
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "ref=$ref"
+            echo "release_id=$id"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build-wasm:
+    name: WebAssembly simulation
+    needs: prepare
+    runs-on: [self-hosted, linux, x64, advin]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Read pinned Blood version
+        id: blood
+        run: echo "version=$(tr -d '[:space:]' < scripts/BLOOD_VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood archive
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blood-dist
+          key: blood-${{ steps.blood.outputs.version }}-linux-x86_64
+
+      - name: Download Blood
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          mkdir -p ~/blood-dist
+          cd ~/blood-dist
+          curl -fsSL --retry 3 -O "$BLOOD_REPO_URL/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -O "$BLOOD_REPO_URL/v$VERSION/SHA256SUMS.txt"
+          curl -fsSL --retry 3 -o install.sh "$BLOOD_INSTALLER_URL/v$VERSION/tools/install/install.sh"
+
+      # The installer checks the archive against SHA256SUMS.txt before unpacking it.
+      - name: Install Blood
+        env:
+          VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          sh ~/blood-dist/install.sh --version "$VERSION" \
+            --archive ~/blood-dist/blood-"$VERSION"-linux-x86_64.tar.gz \
+            --checksums ~/blood-dist/SHA256SUMS.txt
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache lightweight clang + wasm-ld (Zig + WASI-SDK lld)
+        uses: actions/cache@v4
+        with:
+          path: ~/bf-tools
+          key: bf-tools-zig0.13-wasi25-linux-x86_64-v1
+
+      - name: Ensure clang and wasm-ld (portable, no sudo)
+        run: |
+          mkdir -p "$HOME/bf-tools/bin"
+          clang="$(command -v clang || command -v clang-19 || command -v clang-18 || true)"
+          if [ -z "$clang" ]; then
+            if [ ! -x "$HOME/bf-tools/zig/zig" ]; then
+              mkdir -p "$HOME/bf-tools/zig"
+              curl -fsSL --retry 3 "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz" \
+                | tar -xJ --strip-components=1 -C "$HOME/bf-tools/zig"
+            fi
+            clang="$HOME/bf-tools/bin/clang"
+            printf '#!/usr/bin/env bash\nexec "$HOME/bf-tools/zig/zig" cc "$@"\n' > "$clang"
+            chmod +x "$clang"
+          fi
+          wasm_ld="$(command -v wasm-ld || command -v wasm-ld-19 || command -v wasm-ld-18 || true)"
+          if [ -z "$wasm_ld" ]; then
+            wasm_ld="$HOME/bf-tools/bin/wasm-ld"
+            if [ ! -x "$wasm_ld" ]; then
+              curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz" \
+                | tar -xz --strip-components=1 -C "$HOME/bf-tools" --wildcards '*/bin/lld' '*/bin/wasm-ld'
+            fi
+          fi
+          echo "BLOOD_CC=$clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=$wasm_ld" >> "$GITHUB_ENV"
+
+      - name: Build and smoke-test
+        run: ./scripts/build-wasm.sh examples/skirmish_demo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodfront-sim-wasm
+          path: hosts/web/public/bloodfront_sim.wasm
+          if-no-files-found: error
+
+  build-desktop:
+    name: Installers (${{ matrix.os }})
+    needs: [prepare, build-wasm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Each platform adds itself to the release's latest.json; at once, one could undo the other.
+      max-parallel: 1
+      matrix:
+        include:
+          - os: macos-latest
+            bundles: app,dmg
+          - os: windows-latest
+            bundles: nsis,msi
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep Unix line endings on Windows
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bloodfront-sim-wasm
+          path: hosts/web/public
+
+      - name: Install Blood (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          version="$(tr -d '[:space:]' < scripts/BLOOD_VERSION)"
+          dist="$RUNNER_TEMP/blood-dist"
+          archive="blood-$version-macos-arm64.tar.gz"
+          mkdir -p "$dist"
+          curl -fsSL --retry 3 -o "$dist/$archive" "$BLOOD_REPO_URL/v$version/$archive"
+          curl -fsSL --retry 3 -o "$dist/SHA256SUMS.txt" "$BLOOD_REPO_URL/v$version/SHA256SUMS.txt"
+          curl -fsSL --retry 3 -o "$dist/install.sh" "$BLOOD_INSTALLER_URL/v$version/tools/install/install.sh"
+          # Checks the archive against SHA256SUMS.txt before unpacking it.
+          sh "$dist/install.sh" --version "$version" --archive "$dist/$archive" --checksums "$dist/SHA256SUMS.txt"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # Blood on Windows is experimental. Without it the app runs the WebAssembly simulation.
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content scripts/BLOOD_VERSION -Raw).Trim()
+          $dist = Join-Path $env:RUNNER_TEMP 'blood-dist'
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          $archive = "blood-$version-windows-x86_64.zip"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          $get = @{ MaximumRetryCount = 3; RetryIntervalSec = 2 }
+          Invoke-WebRequest @get "$env:BLOOD_REPO_URL/v$version/$archive" -OutFile "$dist/$archive"
+          Invoke-WebRequest @get "$env:BLOOD_REPO_URL/v$version/SHA256SUMS.txt" -OutFile "$dist/SHA256SUMS.txt"
+          Invoke-WebRequest @get "$env:BLOOD_INSTALLER_URL/v$version/tools/install/install.ps1" -OutFile "$dist/install.ps1"
+          # Checks the archive against SHA256SUMS.txt before unpacking it.
+          pwsh -File "$dist/install.ps1" -Version $version -ArchivePath "$dist/$archive" `
+            -ChecksumsPath "$dist/SHA256SUMS.txt" -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "the Blood installer failed with exit code $LASTEXITCODE" }
+          "$root\bin" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Build the native simulation
+        run: |
+          sim="hosts/desktop/src-tauri/resources/skirmish_demo"
+          limit=()
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            sim="$sim.exe"
+            limit=(timeout 300)
+          fi
+          mkdir -p "$(dirname "$sim")"
+          # The second command starts it as the app does, and sends it a "quit" message.
+          if "${limit[@]}" blood build skirmish_demo.main --release --opt 3 -o "$sim" &&
+            printf '\001\000\000\000\005' | "${limit[@]}" "$sim" serve-native >/dev/null; then
+            ls -l "$sim"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            rm -f "$sim"
+            echo "::warning title=No native simulation::Blood could not build a working skirmish_demo.exe. This installer runs the slower WebAssembly simulation."
+          else
+            exit 1
+          fi
+
+      - name: Build hosts/web
+        working-directory: hosts/web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          test -s dist/bloodfront_sim.wasm
+
+      - name: Set the version and updater key
+        id: config
+        working-directory: hosts/desktop/src-tauri
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
+          PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          cat > "$RUNNER_TEMP/configure.cjs" <<'JS'
+          const fs = require("node:fs");
+          const { VERSION, PUBKEY, PRIVATE_KEY, GITHUB_OUTPUT } = process.env;
+          const edit = (file, pattern, text) => {
+            const before = fs.readFileSync(file, "utf8");
+            if (!pattern.test(before)) throw new Error(`no version in ${file}`);
+            fs.writeFileSync(file, before.replace(pattern, text));
+          };
+          edit("tauri.conf.json", /"version": "[^"]*"/, `"version": "${VERSION}"`);
+          edit("Cargo.toml", /^version = "[^"]*"/m, `version = "${VERSION}"`);
+
+          if (PUBKEY && PRIVATE_KEY) {
+            const config = { bundle: { createUpdaterArtifacts: true }, plugins: { updater: { pubkey: PUBKEY.trim() } } };
+            fs.writeFileSync("tauri.updater.conf.json", JSON.stringify(config));
+            fs.appendFileSync(GITHUB_OUTPUT, "signed=true\nargs=--config src-tauri/tauri.updater.conf.json\n");
+          } else {
+            console.log("::warning title=No in-app updates::TAURI_SIGNING_PRIVATE_KEY and TAURI_UPDATER_PUBKEY are not both set, so this build cannot update itself.");
+          }
+          JS
+          bun "$RUNNER_TEMP/configure.cjs"
+
+      - name: Build and upload the installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.config.outputs.signed && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.config.outputs.signed && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        with:
+          projectPath: hosts/desktop
+          tauriScript: bun x @tauri-apps/cli@2.13.1
+          args: --bundles ${{ matrix.bundles }} ${{ steps.config.outputs.args }}
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          releaseBody: 'https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.tag }}'
+          updaterJsonPreferNsis: true
+
+  publish:
+    name: Publish release
+    needs: [prepare, build-desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url

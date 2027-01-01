@@ -34,6 +34,7 @@ import {
 import { SimClient, planSteps, tauriInvoke } from './sim_client';
 import { type FramePacket } from './sim_worker';
 import { TheaterController, type TheaterMode } from './theaters';
+import { startUpdater } from './updater';
 import {
   type AbilitySlotHud,
   type HudSnapshot,
@@ -769,6 +770,7 @@ async function boot(): Promise<void> {
     if (benchModal.isOpen()) benchModal.setStatus(message);
   };
   saveDownloadsNatively(notify);
+  void startUpdater({ onToast: notify });
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);

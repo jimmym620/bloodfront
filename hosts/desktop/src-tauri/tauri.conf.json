@@ -25,7 +25,21 @@
     "security": { "csp": null }
   },
   "bundle": {
-    "active": false,
-    "icon": ["icons/icon.png", "icons/icon.ico"]
+    "active": true,
+    "targets": ["dmg", "app", "nsis", "msi"],
+    "createUpdaterArtifacts": false,
+    "category": "StrategyGame",
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "resources": { "resources/": "./" },
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "signingIdentity": "-"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": ["https://github.com/jimmym620/bloodfront/releases/latest/download/latest.json"]
+    }
   }
 }
