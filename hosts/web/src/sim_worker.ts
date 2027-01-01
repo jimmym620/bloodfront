@@ -387,6 +387,10 @@ export const SIM_API = {
   orderFocusUnits: (h: SimHost, ids: bigint[], target: bigint) => h.sim.orderFocusUnits(ids, target),
   orderFacingUnits: (h: SimHost, ids: bigint[], yaw: number) => h.sim.orderFacingUnits(ids, yaw),
   orderStopUnits: (h: SimHost, ids: bigint[]) => h.sim.orderStopUnits(ids),
+  orderFocusUnitsFor: (h: SimHost, faction: number, ids: bigint[], target: bigint) =>
+    h.sim.orderFocusUnitsFor(faction, ids, target),
+  orderFacingUnitsFor: (h: SimHost, faction: number, ids: bigint[], yaw: number) =>
+    h.sim.orderFacingUnitsFor(faction, ids, yaw),
   setStance: (h: SimHost, stance: number) => h.sim.setStance(stance),
   setStanceUnits: (h: SimHost, ids: bigint[], stance: number) => h.sim.setStanceUnits(ids, stance),
   orderMoveUnitsFor: (

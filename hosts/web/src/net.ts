@@ -48,13 +48,28 @@ export interface LockstepStats {
 }
 
 export interface LockstepHandlers {
-  onJoined: (player: number, seed: number) => void;
+  onJoined: (player: number, seed: number, inProgress: boolean) => void;
   onTurnCommit: (turn: number, commands: CommittedNetCommand[]) => void;
   onDesync: (turn: number, hashes: Record<string, string>) => void;
   onToast: (msg: string) => void;
   onSnapshotRequested?: (targetPlayer: number) => void;
   onSnapshotSync?: (turn: number, stateHash: string, snapshotBase64: string) => void;
+  /** The connection dropped; `poll` reconnects, and `onJoined` follows. */
+  onDisconnected?: () => void;
+  /** The relay will not take this client; no further attempts are made. */
+  onRefused?: (reason: string) => void;
 }
+
+export type LockstepSocket = Pick<WebSocket, 'send' | 'close' | 'readyState' | 'addEventListener'>;
+
+export interface LockstepOptions {
+  createSocket?: (url: string) => LockstepSocket;
+  now?: () => number;
+}
+
+const SOCKET_OPEN = 1;
+const RETRY_MS = 500;
+const MAX_RETRY_MS = 8000;
 
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -76,42 +91,98 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 export class LockstepClient {
-  private ws: WebSocket | null = null;
+  private ws: LockstepSocket | null = null;
   private readonly handlers: LockstepHandlers;
+  private readonly url: string;
+  private readonly room: string;
+  private readonly seed: number;
+  private readonly createSocket: (url: string) => LockstepSocket;
+  private readonly now: () => number;
   private readonly outgoing: NetCommand[] = [];
   private readonly committedQueue: CommittedTurn[] = [];
   private readonly turnSentAt = new Map<number, number>();
   private rttMs = 0;
   private desynced = false;
+  /** Proves to the relay that a reconnect is the same player. */
+  private token: string | undefined;
+  private retryMs = RETRY_MS;
+  private retryAt: number | null = null;
+  private destroyed = false;
 
   public player = -1;
   public connected = false;
   public currentTurn = 0;
 
-  constructor(url: string, room: string, seed: number, handlers: LockstepHandlers) {
+  constructor(
+    url: string,
+    room: string,
+    seed: number,
+    handlers: LockstepHandlers,
+    options: LockstepOptions = {},
+  ) {
+    this.url = url;
+    this.room = room;
+    this.seed = seed;
     this.handlers = handlers;
+    this.createSocket = options.createSocket ?? ((to) => new WebSocket(to));
+    this.now = options.now ?? (() => performance.now());
+    this.connect();
+  }
+
+  /**
+   * Reconnects when a retry is due. Driven by the caller's clock rather than a timer, which a
+   * hidden page would throttle.
+   */
+  public poll(): void {
+    if (this.retryAt !== null && this.now() >= this.retryAt) this.connect();
+  }
+
+  private connect(): void {
+    this.retryAt = null;
+    if (this.destroyed) return;
+    let ws: LockstepSocket;
     try {
-      const ws = new WebSocket(url);
-      this.ws = ws;
-      ws.addEventListener('open', () => {
-        this.connected = true;
-        ws.send(JSON.stringify({ type: 'join', room, seed }));
-      });
-      ws.addEventListener('message', (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          this.handleMessage(msg);
-        } catch {
-          // ignore malformed messages
-        }
-      });
-      ws.addEventListener('close', () => {
-        this.connected = false;
-        this.handlers.onToast('LOCKSTEP DISCONNECTED');
-      });
+      ws = this.createSocket(this.url);
     } catch {
-      this.ws = null;
+      this.scheduleRetry();
+      return;
     }
+    this.ws = ws;
+    ws.addEventListener('open', () => {
+      if (ws !== this.ws) return;
+      this.connected = true;
+      ws.send(JSON.stringify({ type: 'join', room: this.room, seed: this.seed, token: this.token }));
+    });
+    ws.addEventListener('message', (ev) => {
+      if (ws !== this.ws) return;
+      try {
+        this.handleMessage(JSON.parse(String((ev as MessageEvent).data)) as Record<string, unknown>);
+      } catch {
+        // ignore malformed messages
+      }
+    });
+    ws.addEventListener('close', () => {
+      if (ws !== this.ws) return;
+      const wasConnected = this.connected;
+      this.ws = null;
+      this.connected = false;
+      this.clearSession();
+      this.scheduleRetry();
+      if (wasConnected) this.handlers.onDisconnected?.();
+    });
+  }
+
+  private scheduleRetry(): void {
+    if (this.destroyed) return;
+    this.retryAt = this.now() + this.retryMs;
+    this.retryMs = Math.min(this.retryMs * 2, MAX_RETRY_MS);
+  }
+
+  /** Forgets everything tied to one connection. */
+  private clearSession(): void {
+    this.outgoing.length = 0;
+    this.committedQueue.length = 0;
+    this.turnSentAt.clear();
   }
 
   public static maybeConnect(seed: number, handlers: LockstepHandlers): LockstepClient | null {
@@ -127,7 +198,7 @@ export class LockstepClient {
   }
 
   public submitTurn(turn: number, stateHash: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== SOCKET_OPEN) return;
     const commands = this.outgoing.splice(0, this.outgoing.length);
     this.turnSentAt.set(turn, performance.now());
     this.ws.send(JSON.stringify({ type: 'turn_cmds', turn, commands, stateHash }));
@@ -135,7 +206,7 @@ export class LockstepClient {
 
   /** Requests a mid-match binary snapshot from the host/authoritative peer for catch-up. */
   public requestSnapshot(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== SOCKET_OPEN) return;
     this.ws.send(JSON.stringify({ type: 'request_snapshot' }));
   }
 
@@ -146,7 +217,7 @@ export class LockstepClient {
     stateHash: string,
     snapshotBase64: string,
   ): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== SOCKET_OPEN) return;
     this.ws.send(
       JSON.stringify({
         type: 'snapshot_sync',
@@ -192,14 +263,18 @@ export class LockstepClient {
     if (type === 'joined') {
       this.player = Number(msg.player ?? 0);
       this.desynced = false;
-      this.committedQueue.length = 0;
-      this.turnSentAt.clear();
+      this.retryMs = RETRY_MS;
+      this.token = typeof msg.token === 'string' ? msg.token : undefined;
+      this.clearSession();
+      this.currentTurn = Number(msg.currentTurn ?? 0);
+      const inProgress = this.currentTurn > 0 || msg.inProgress === true;
       const seed = Number(msg.seed ?? 1);
       this.handlers.onToast(`LOCKSTEP ROOM ${String(msg.room)} // P${this.player}`);
-      this.handlers.onJoined(this.player, seed);
-      if ((typeof msg.currentTurn === 'number' && msg.currentTurn > 0) || msg.inProgress === true) {
-        this.requestSnapshot();
-      }
+      this.handlers.onJoined(this.player, seed, inProgress);
+      if (inProgress) this.requestSnapshot();
+    } else if (type === 'join_rejected') {
+      this.destroy();
+      this.handlers.onRefused?.(String(msg.reason ?? 'unknown'));
     } else if (type === 'turn_commit') {
       const turn = Number(msg.turn ?? 0);
       const sentAt = this.turnSentAt.get(turn);
@@ -212,6 +287,8 @@ export class LockstepClient {
       const cmds = Array.isArray(msg.commands)
         ? (msg.commands as CommittedNetCommand[])
         : [];
+      // A resync may resend a commit that is already queued.
+      if (this.committedQueue.some((c) => c.turn === turn)) return;
       this.committedQueue.push({ turn, commands: cmds });
       this.handlers.onTurnCommit(turn, cmds);
     } else if (type === 'desync') {
@@ -230,7 +307,9 @@ export class LockstepClient {
       const stateHash = String(msg.stateHash ?? '');
       const snapshotBase64 = String(msg.snapshotBase64 ?? msg.snapshot ?? '');
       this.currentTurn = Math.max(this.currentTurn, turn);
-      this.committedQueue.length = 0;
+      // Commits from the snapshot's turn on are still to be run on top of it.
+      const later = this.committedQueue.filter((c) => c.turn >= turn);
+      this.committedQueue.splice(0, this.committedQueue.length, ...later);
       this.turnSentAt.clear();
       this.desynced = false;
       this.handlers.onSnapshotSync?.(turn, stateHash, snapshotBase64);
@@ -238,10 +317,12 @@ export class LockstepClient {
   }
 
   public destroy(): void {
-    this.ws?.close();
+    this.destroyed = true;
+    this.retryAt = null;
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
     this.connected = false;
-    this.committedQueue.length = 0;
-    this.turnSentAt.clear();
+    this.clearSession();
   }
 }

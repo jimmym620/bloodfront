@@ -822,16 +822,26 @@ priv fn HostSession.move_units_for(mut s: HostSession, faction: u32, units: [u64
 }
 
 pub fn order_focus_units(handle: u64, units: [u64], target_raw: u64) -> u32 {
+    order_focus_units_for(handle, bfui.SPECTATOR, units, target_raw)
+}
+
+/// `order_focus_units` for only those of `units` that `faction` owns.
+pub fn order_focus_units_for(handle: u64, faction: u32, units: [u64], target_raw: u64) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(bfui.SPECTATOR, units)
+        let chosen = s.explicit_units(faction, units)
         let cmds = chosen.build_focus_commands(s.battle, bfcore.EntityId.from_raw(target_raw))
         s.order_all(cmds, .UiOrder, 0.65, s.hears_any(chosen))
     } ?? 0
 }
 
 pub fn order_facing_units(handle: u64, units: [u64], yaw: f32) -> u32 {
+    order_facing_units_for(handle, bfui.SPECTATOR, units, yaw)
+}
+
+/// `order_facing_units` for only those of `units` that `faction` owns.
+pub fn order_facing_units_for(handle: u64, faction: u32, units: [u64], yaw: f32) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let chosen = s.explicit_units(bfui.SPECTATOR, units)
+        let chosen = s.explicit_units(faction, units)
         let cmds = chosen.build_facing_commands(s.battle, yaw)
         s.order_all(cmds, .UiOrder, 0.58, s.hears_any(chosen))
     } ?? 0

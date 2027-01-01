@@ -87,6 +87,20 @@ export interface BloodWasmExports {
     hasFacing: number,
     yaw: number,
   ) => number;
+  bf_order_focus_units_for?: (
+    handle: bigint,
+    faction: number,
+    ptr: number,
+    len: number,
+    targetRaw: bigint,
+  ) => number;
+  bf_order_facing_units_for?: (
+    handle: bigint,
+    faction: number,
+    ptr: number,
+    len: number,
+    yaw: number,
+  ) => number;
   bf_order_stop_units_for?: (handle: bigint, faction: number, ptr: number, len: number) => number;
   bf_set_stance_units_for?: (
     handle: bigint,
@@ -1017,6 +1031,24 @@ export class WasmSim {
       hasFacing ? 1 : 0,
       hasFacing ? facingYaw! : 0,
     );
+  }
+
+  public orderFocusUnitsFor(faction: number, ids: readonly bigint[], targetRaw: bigint): number {
+    if (typeof this.exports.bf_order_focus_units_for !== 'function') {
+      return this.orderFocusUnits(ids, targetRaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_focus_units_for(this.handle, faction >>> 0, ptr, len, targetRaw);
+  }
+
+  public orderFacingUnitsFor(faction: number, ids: readonly bigint[], yaw: number): number {
+    if (typeof this.exports.bf_order_facing_units_for !== 'function') {
+      return this.orderFacingUnits(ids, yaw);
+    }
+    if (ids.length === 0) return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_order_facing_units_for(this.handle, faction >>> 0, ptr, len, yaw);
   }
 
   public orderStopUnitsFor(faction: number, ids: readonly bigint[]): number {

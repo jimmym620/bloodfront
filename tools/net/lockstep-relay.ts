@@ -15,7 +15,11 @@
  *   other player) as `snapshot_requested`, and its `snapshot_sync` reply goes to that peer only.
  *   `snapshot_sync.turn` is the next turn the snapshot's state has yet to execute.
  *
- * Usage: bun tools/net/lockstep-relay.ts [--host 127.0.0.1] [--port 7447]
+ * - Holds a room to `maxPlayers`, and gives a returning player their slot back by the token
+ *   `joined` carried. A peer that keeps the others waiting past the stall timeout is dropped.
+ *
+ * Usage: bun tools/net/lockstep-relay.ts [--host 127.0.0.1] [--port 7447] [--max-players 2]
+ *        [--stall-timeout 15] [--allow-origin http://localhost:5173]...
  */
 
 export interface TurnCommand {
@@ -53,14 +57,35 @@ interface TurnCommit {
 
 interface PeerSocket {
   send: (data: string) => void;
+  close: (code?: number, reason?: string) => void;
   data: { room: string; player: number };
 }
+
+export interface RelayOptions {
+  maxPlayers?: number;
+  /** How long a turn may wait for a silent peer before it is dropped; 0 waits forever. */
+  stallTimeoutMs?: number;
+  /** How far past the first uncommitted turn a submission may be. */
+  maxTurnsAhead?: number;
+  /** Origins whose pages may connect; empty allows any client. */
+  allowedOrigins?: readonly string[];
+}
+
+type Limits = Required<Omit<RelayOptions, 'allowedOrigins'>>;
+
+const KIB = 1024;
+/** Largest accepted message by type, in characters; other types get `CONTROL_LIMIT`. */
+const CONTROL_LIMIT = 4 * KIB;
+const TURN_LIMIT = 1024 * KIB;
+const SNAPSHOT_LIMIT = 32 * KIB * KIB;
 
 interface RoomState {
   id: string;
   seed: number;
   peers: Map<number, PeerSocket>;
-  nextPlayer: number;
+  /** Tokens by slot; kept after a player leaves so that they can come back. */
+  tokens: Map<number, string>;
+  stallTimer?: ReturnType<typeof setTimeout>;
   turnSubmissions: Map<number, Map<number, { commands: TurnCommand[]; stateHash?: string }>>;
   /** First turn not committed yet; submissions for earlier turns are stale. */
   nextTurn: number;
@@ -75,24 +100,17 @@ interface RoomState {
   pendingSnapshots: Map<number, number>;
 }
 
-const rooms = new Map<string, RoomState>();
-
-function getOrCreateRoom(roomId: string, seed: number): RoomState {
-  let r = rooms.get(roomId);
-  if (!r) {
-    r = {
-      id: roomId,
-      seed,
-      peers: new Map(),
-      nextPlayer: 0,
-      turnSubmissions: new Map(),
-      nextTurn: 0,
-      joinedAtTurn: new Map(),
-      pendingSnapshots: new Map(),
-    };
-    rooms.set(roomId, r);
-  }
-  return r;
+function newRoom(roomId: string, seed: number): RoomState {
+  return {
+    id: roomId,
+    seed,
+    peers: new Map(),
+    tokens: new Map(),
+    turnSubmissions: new Map(),
+    nextTurn: 0,
+    joinedAtTurn: new Map(),
+    pendingSnapshots: new Map(),
+  };
 }
 
 function activePlayers(room: RoomState): number[] {
@@ -141,12 +159,15 @@ function tryCommit(room: RoomState, turn: number): void {
   room.lastCommit = { type: 'turn_commit', turn, commands };
   room.nextTurn = turn + 1;
   room.turnSubmissions.delete(turn);
+  clearTimeout(room.stallTimer);
+  room.stallTimer = undefined;
   broadcast(room, room.lastCommit);
 }
 
 /** Asks the room host for a snapshot on behalf of `requester`; nobody to ask means no reply. */
 function requestSnapshot(room: RoomState, requester: number): void {
-  const host = activePlayers(room).find((p) => p !== requester);
+  // A peer still waiting for its own snapshot has nothing to give.
+  const host = activePlayers(room).find((p) => p !== requester && !room.pendingSnapshots.has(p));
   if (host === undefined) {
     room.pendingSnapshots.delete(requester);
     return;
@@ -171,76 +192,140 @@ function relaySnapshot(room: RoomState, sender: number, msg: Record<string, unkn
   }
 }
 
-export function startLockstepServer(host = '127.0.0.1', port = 7447) {
-  return Bun.serve<{ room: string; player: number }>({
+export function startLockstepServer(host = '127.0.0.1', port = 7447, options: RelayOptions = {}) {
+  const { allowedOrigins = [], ...given } = options;
+  const limits: Limits = { maxPlayers: 2, stallTimeoutMs: 15_000, maxTurnsAhead: 8, ...given };
+  const rooms = new Map<string, RoomState>();
+
+  /** Starts the stall clock while the next turn has some submissions but not all. */
+  function watchStall(room: RoomState): void {
+    if (room.stallTimer !== undefined || limits.stallTimeoutMs <= 0) return;
+    if (!room.turnSubmissions.get(room.nextTurn)?.size) return;
+    room.stallTimer = setTimeout(() => {
+      room.stallTimer = undefined;
+      const subs = room.turnSubmissions.get(room.nextTurn);
+      if (!subs?.size) return;
+      for (const player of activePlayers(room)) {
+        const peer = room.peers.get(player);
+        if (!peer || subs.has(player)) continue;
+        leave(room, player);
+        peer.close(4001, 'stalled');
+      }
+    }, limits.stallTimeoutMs);
+  }
+
+  /** Takes `player` out of the room and lets the others go on. */
+  function leave(room: RoomState, player: number): void {
+    room.peers.delete(player);
+    room.joinedAtTurn.delete(player);
+    room.pendingSnapshots.delete(player);
+    for (const subs of room.turnSubmissions.values()) subs.delete(player);
+    if (room.peers.size === 0) {
+      clearTimeout(room.stallTimer);
+      rooms.delete(room.id);
+      return;
+    }
+    broadcast(room, { type: 'peer_left', player, players: activePlayers(room) });
+    for (const [requester, askedHost] of [...room.pendingSnapshots]) {
+      if (askedHost === player) requestSnapshot(room, requester);
+    }
+    // The rest may have been waiting only for the peer that left.
+    for (const turn of [...room.turnSubmissions.keys()].sort((a, b) => a - b)) tryCommit(room, turn);
+    watchStall(room);
+  }
+
+  /** The slot `token` owns, else the lowest free one, preferring those nobody can come back to. */
+  function pickSlot(room: RoomState, token: unknown): number | undefined {
+    for (const [player, owned] of room.tokens) if (owned === token) return player;
+    const free: number[] = [];
+    for (let p = 0; p < limits.maxPlayers; p++) if (!room.peers.has(p)) free.push(p);
+    return free.find((p) => !room.tokens.has(p)) ?? free[0];
+  }
+
+  function join(ws: PeerSocket, msg: Record<string, unknown>): void {
+    const refuse = (reason: string) => ws.send(JSON.stringify({ type: 'join_rejected', reason }));
+    // A second slot for one socket would never be given up, stalling the room.
+    if (ws.data.room) return void refuse('already_joined');
+    const roomId = String(msg.room ?? 'default') || 'default';
+    const seed = Number.isFinite(Number(msg.seed)) ? Number(msg.seed) : 1;
+    const room = rooms.get(roomId) ?? newRoom(roomId, seed);
+    const player = pickSlot(room, msg.token);
+    if (player === undefined) return void refuse('room_full');
+    rooms.set(roomId, room);
+
+    // The same player on a new connection, before the old one was seen to be dead.
+    const stale = room.peers.get(player);
+    if (stale) {
+      stale.data.room = '';
+      for (const subs of room.turnSubmissions.values()) subs.delete(player);
+      room.pendingSnapshots.delete(player);
+      stale.close(4000, 'replaced');
+    }
+
+    const token = crypto.randomUUID();
+    ws.data = { room: roomId, player };
+    room.peers.set(player, ws);
+    room.tokens.set(player, token);
+    room.joinedAtTurn.set(player, room.nextTurn);
+    // The newcomer gets the whole timeout to load and submit.
+    clearTimeout(room.stallTimer);
+    room.stallTimer = undefined;
+    watchStall(room);
+    ws.send(
+      JSON.stringify({
+        type: 'joined',
+        room: roomId,
+        player,
+        token,
+        seed: room.seed,
+        currentTurn: room.nextTurn,
+        inProgress: room.nextTurn > 0,
+        players: activePlayers(room),
+      }),
+    );
+    broadcast(room, { type: 'roster', room: roomId, seed: room.seed, players: activePlayers(room) });
+  }
+
+  const server = Bun.serve<{ room: string; player: number }>({
     hostname: host,
     port,
     fetch(req, server) {
+      if (allowedOrigins.length > 0 && !allowedOrigins.includes(req.headers.get('origin') ?? '')) {
+        return new Response('Origin not allowed\n', { status: 403 });
+      }
       if (server.upgrade(req, { data: { room: '', player: -1 } })) return;
       return new Response('Bloodfront Deterministic Lockstep Relay\n', { status: 200 });
     },
     websocket: {
       // Snapshots are large; the default 1 MiB limit would drop the commits queued behind one.
       backpressureLimit: 64 * 1024 * 1024,
-      maxPayloadLength: 32 * 1024 * 1024,
+      maxPayloadLength: SNAPSHOT_LIMIT,
       open(_ws) {
         // peer identifies with `join` message
       },
       close(ws) {
         const { room: roomId, player } = ws.data;
-        if (!roomId) return;
         const room = rooms.get(roomId);
-        if (!room) return;
-        room.peers.delete(player);
-        room.joinedAtTurn.delete(player);
-        room.pendingSnapshots.delete(player);
-        if (room.peers.size === 0) {
-          rooms.delete(roomId);
-          return;
-        }
-        broadcast(room, { type: 'peer_left', player, players: activePlayers(room) });
-        for (const [requester, askedHost] of [...room.pendingSnapshots]) {
-          if (askedHost === player) requestSnapshot(room, requester);
-        }
-        // The rest may have been waiting only for the peer that left.
-        for (const turn of [...room.turnSubmissions.keys()].sort((a, b) => a - b)) tryCommit(room, turn);
+        if (room && room.peers.get(player) === ws) leave(room, player);
       },
       message(ws, raw) {
+        const text = String(raw);
+        // Only a host that was asked for a snapshot may make the relay parse a large message.
+        if (text.length > TURN_LIMIT) {
+          const asked = rooms.get(ws.data.room)?.pendingSnapshots.values();
+          if (!asked || !new Set(asked).has(ws.data.player)) return void ws.close(1009, 'message too large');
+        }
         let msg: Record<string, unknown>;
         try {
-          msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          msg = JSON.parse(text) as Record<string, unknown>;
         } catch {
           return;
         }
 
-        const type = String(msg.type ?? '');
-        if (type === 'join') {
-          const roomId = String(msg.room ?? 'default');
-          const seed = Number.isFinite(Number(msg.seed)) ? Number(msg.seed) : 1;
-          const room = getOrCreateRoom(roomId, seed);
-          const player = room.nextPlayer++;
-          ws.data = { room: roomId, player };
-          room.peers.set(player, ws);
-          room.joinedAtTurn.set(player, room.nextTurn);
-          ws.send(
-            JSON.stringify({
-              type: 'joined',
-              room: roomId,
-              player,
-              seed: room.seed,
-              currentTurn: room.nextTurn,
-              inProgress: room.nextTurn > 0,
-              players: activePlayers(room),
-            }),
-          );
-          broadcast(room, {
-            type: 'roster',
-            room: roomId,
-            seed: room.seed,
-            players: activePlayers(room),
-          });
-          return;
-        }
+        const type = String(msg?.type ?? '');
+        const limit = type === 'snapshot_sync' ? SNAPSHOT_LIMIT : type === 'turn_cmds' ? TURN_LIMIT : CONTROL_LIMIT;
+        if (text.length > limit) return void ws.close(1009, 'message too large');
+        if (type === 'join') return join(ws, msg);
 
         const room = rooms.get(ws.data.room);
         if (!room) return;
@@ -248,6 +333,10 @@ export function startLockstepServer(host = '127.0.0.1', port = 7447) {
         if (type === 'turn_cmds') {
           const turn = Math.max(0, Math.floor(Number(msg.turn ?? 0)));
           if (turn < room.nextTurn) return;
+          if (!(turn <= room.nextTurn + limits.maxTurnsAhead)) {
+            ws.send(JSON.stringify({ type: 'turn_rejected', reason: 'too_far_ahead', turn }));
+            return;
+          }
           const commands = ownCommands(ws, turn, msg.commands);
           const stateHash = typeof msg.stateHash === 'string' ? msg.stateHash : undefined;
 
@@ -258,6 +347,7 @@ export function startLockstepServer(host = '127.0.0.1', port = 7447) {
           }
           subs.set(ws.data.player, { commands, stateHash });
           tryCommit(room, turn);
+          watchStall(room);
         } else if (type === 'request_snapshot') {
           requestSnapshot(room, ws.data.player);
         } else if (type === 'snapshot_sync') {
@@ -266,16 +356,26 @@ export function startLockstepServer(host = '127.0.0.1', port = 7447) {
       },
     },
   });
+  return server;
 }
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   let host = '127.0.0.1';
   let port = 7447;
+  const options: RelayOptions = {};
+  const origins: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--host' && i + 1 < argv.length) host = argv[++i]!;
-    else if (argv[i] === '--port' && i + 1 < argv.length) port = Number(argv[++i]!);
+    const value = argv[i + 1];
+    if (value === undefined) break;
+    if (argv[i] === '--host') host = value;
+    else if (argv[i] === '--port') port = Number(value);
+    else if (argv[i] === '--max-players') options.maxPlayers = Number(value);
+    else if (argv[i] === '--stall-timeout') options.stallTimeoutMs = Number(value) * 1000;
+    else if (argv[i] === '--allow-origin') origins.push(value);
+    else continue;
+    i++;
   }
-  const server = startLockstepServer(host, port);
+  const server = startLockstepServer(host, port, { ...options, allowedOrigins: origins });
   console.log(`[bloodfront-net] lockstep relay listening on ws://${server.hostname}:${server.port}`);
 }

@@ -1,10 +1,13 @@
 // Optional live WebSocket dev bridge for agent-driven iteration (`tools/mcp`).
 // Activated when `?ws=ws://127.0.0.1:7337` is passed in the URL (zero overhead otherwise).
 
+import type { MatchGuard } from './match_guard';
 import { type WasmSim, formatStateHash } from './wasm';
 
 export interface BridgeHandlers {
   sim: () => WasmSim;
+  /** The bridge drives the sim directly, so it asks before changing the battle. */
+  guard: Pick<MatchGuard, 'allow'>;
   onToast: (msg: string) => void;
   onReloadRequested: () => void;
 }
@@ -58,6 +61,11 @@ export class DevBridgeClient {
     const sim = this.handlers.sim();
     const type = String(msg.type ?? '');
     const reqId = msg.requestId;
+
+    if ((type === 'set_param' || type === 'send_command') && !this.handlers.guard.allow('THE DEV BRIDGE')) {
+      this.reply(reqId, { ok: false, error: 'lockstep match' });
+      return;
+    }
 
     if (type === 'set_param') {
       const key = String(msg.key ?? '');

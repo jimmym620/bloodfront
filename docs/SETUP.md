@@ -26,6 +26,18 @@ Run the live WebGPU browser viewport:
 # Open http://localhost:5173/ in Chrome, Arc, Edge, or Safari Technology Preview
 ```
 
+### Two-player lockstep
+
+```bash
+bun tools/net/lockstep-relay.ts   # ws://127.0.0.1:7447, this machine only
+(cd hosts/web && bun run dev)
+# Both players open http://localhost:5173/?net=ws://127.0.0.1:7447&room=skirmish
+```
+
+The first to join commands faction 0, the second faction 1. Relay flags: `--host` (`0.0.0.0` to play over a LAN), `--port`, `--max-players 2`, `--stall-timeout 15` (seconds before a silent peer is dropped; `0` never) and `--allow-origin http://localhost:5173` (repeatable; only pages from these origins may connect).
+
+During a match only committed turns change the battle: pause, step, reset, fog, snapshot loading, the map editor and the space theater are off. A dropped client reconnects to its slot, and one whose state differs from the host's resyncs from the host.
+
 ## 2. Linux (x86_64 & arm64)
 
 ```bash

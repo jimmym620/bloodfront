@@ -459,6 +459,11 @@ test "a faction's unit orders leave out units it does not own" {
     assert order_move_units_for(handle, 9, units, 0.0, 0.0, 0, 0, 0.0) == 0
     assert step(handle, 5) == step(idle, 5)
 
+    assert order_facing_units_for(handle, 0, enemy, 1.0) == 0 && order_focus_units_for(handle, 0, enemy, units[0]) == 0
+    assert step(handle, 1) == step(idle, 1)
+    assert order_facing_units_for(handle, 0, units, 1.0) == 1 && order_focus_units_for(handle, 1, units, units[0]) == 2
+    assert step(handle, 0) == step(idle, 0)
+
     // A mixed list keeps only the sender's own.
     assert set_stance_units_for(handle, 0, units, 2) == 1 && order_stop_units_for(handle, 1, units) == 2
     assert order_move_units_for(handle, 0, units, -20.0, 0.0, 0, 0, 0.0) == 1

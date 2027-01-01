@@ -10,6 +10,7 @@
 //   - Everything in `SIM_API` is an async method (`await sim.pickUnit(...)`). Calls and ticks are
 //     executed in the order they were issued.
 
+import { type MatchGuard, SHARED_STATE_CALLS } from './match_guard';
 import { EMPTY_TICK_PROFILE, TICK_PROFILE_U32S, decodeTickProfile } from './profiler';
 import {
   type BootPacket,
@@ -157,6 +158,8 @@ export class SimClient {
   public hudSnapshot: HudSnapshot | null;
   /** True when a call since the last tick request may have changed what the frame shows. */
   public frameStale = false;
+  /** Set by a lockstep match: refuses every change to the battle but its committed turns. */
+  public guard: MatchGuard | null = null;
 
   private readonly worker: SimWorkerLike | null;
   private readonly host: SimHost | null;
@@ -310,6 +313,7 @@ export class SimClient {
    */
   public requestTick(request: FrameRequest): boolean {
     if (this.tickInFlight || this.dead) return false;
+    if (request.steps > 0 && this.guard && !this.guard.allow('SINGLE STEP')) return false;
     this.tickInFlight = true;
     this.frameStale = false;
     const req: TickRequest = {
@@ -345,7 +349,8 @@ export class SimClient {
 
   /** Restarts the battle; `seed` defaults to the current one. */
   public async reset(seed?: bigint, playerFaction?: number, fogOfWar?: boolean): Promise<WorldPacket> {
-    const world = (await this.call('reset', [seed, playerFaction, fogOfWar])) as WorldPacket;
+    const world = (await this.call('reset', [seed, playerFaction, fogOfWar])) as WorldPacket | null;
+    if (!world) throw new Error('Reset refused during a lockstep match.');
     this.replaceWorld(world);
     return world;
   }
@@ -405,6 +410,11 @@ export class SimClient {
 
   private call(method: SimMethod, args: unknown[]): Promise<unknown> {
     if (this.dead) return Promise.reject(new Error('The simulation has stopped.'));
+    const guarded = SHARED_STATE_CALLS[method];
+    if (guarded && this.guard && !this.guard.allow(guarded)) {
+      // A refused order changed nothing. A refused reset or restore leaves no new world.
+      return Promise.resolve(method === 'reset' || method === 'loadSnapshot' ? null : method === 'spawnUnit' ? 0n : 0);
+    }
     this.frameStale = true;
     if (!this.host) return this.post((id) => ({ type: 'call', id, method, args }));
     try {
@@ -504,8 +514,8 @@ export const NATIVE_CMD = {
   startResearch: 12,
   setStance: 13,
   orderMoveUnitsFor: 14,
-  orderFocusUnits: 15,
-  orderFacingUnits: 16,
+  orderFocusUnitsFor: 15,
+  orderFacingUnitsFor: 16,
   orderStopUnitsFor: 17,
   setStanceUnitsFor: 18,
   callSupportFor: 19,
@@ -940,15 +950,17 @@ class NativeSim {
       this.api.orderMoveUnitsFor(SPECTATOR_FACTION, ids, x, z, attack, yaw),
     orderStopUnits: (ids) => this.api.orderStopUnitsFor(SPECTATOR_FACTION, ids),
     setStanceUnits: (ids, stance) => this.api.setStanceUnitsFor(SPECTATOR_FACTION, ids, stance),
-    orderFocusUnits: async (ids, target) =>
-      ids.length === 0 ? 0 : this.count('orderFocusUnits', (w) => w.ids(ids).u64(target)),
-    orderFacingUnits: async (ids, yaw) =>
-      ids.length === 0 ? 0 : this.count('orderFacingUnits', (w) => w.ids(ids).f32(yaw)),
+    orderFocusUnits: (ids, target) => this.api.orderFocusUnitsFor(SPECTATOR_FACTION, ids, target),
+    orderFacingUnits: (ids, yaw) => this.api.orderFacingUnitsFor(SPECTATOR_FACTION, ids, yaw),
     setStance: (stance) => this.count('setStance', (w) => w.u32(stance)),
     orderMoveUnitsFor: async (faction, ids, x, z, attack, yaw) =>
       ids.length === 0
         ? 0
         : this.count('orderMoveUnitsFor', (w) => w.u32(faction).ids(ids).f32(x, z).u8(attack).facing(yaw)),
+    orderFocusUnitsFor: async (faction, ids, target) =>
+      ids.length === 0 ? 0 : this.count('orderFocusUnitsFor', (w) => w.u32(faction).ids(ids).u64(target)),
+    orderFacingUnitsFor: async (faction, ids, yaw) =>
+      ids.length === 0 ? 0 : this.count('orderFacingUnitsFor', (w) => w.u32(faction).ids(ids).f32(yaw)),
     orderStopUnitsFor: async (faction, ids) =>
       ids.length === 0 ? 0 : this.count('orderStopUnitsFor', (w) => w.u32(faction).ids(ids)),
     setStanceUnitsFor: async (faction, ids, stance) =>
