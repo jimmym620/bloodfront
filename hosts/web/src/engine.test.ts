@@ -58,6 +58,7 @@ import {
 } from './sim_client';
 import { alignLodToBase, selectShadowLodTier } from './renderer';
 import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
+import { startUpdater } from './updater';
 import {
   type HudSnapshot,
   RENDER_UNIT_STRIDE_FLOATS,
@@ -1735,5 +1736,92 @@ describe('hardware benchmark', () => {
     second.runner.cancel();
     expect(await cancelled).toBeNull();
     expect(second.calls).toEqual(['prepare']);
+  });
+});
+
+describe('desktop updater', () => {
+  const available = { status: 'available', current_version: '0.1.0', latest_version: '0.2.0', notes: 'Fixes' };
+
+  /** Runs the check against a fake shell, recording its calls and the banner's states. */
+  const run = async (invoke: (command: string) => Promise<unknown>) => {
+    const log: string[] = [];
+    const toasts: string[] = [];
+    let install: (() => void) | null = null;
+    await startUpdater({
+      delayMs: 0,
+      onToast: (message) => toasts.push(message),
+      invoke: (command) => {
+        log.push(command);
+        return invoke(command);
+      },
+      showBanner: (version, notes, onInstall) => {
+        log.push(`banner ${version} ${notes}`);
+        install = onInstall;
+        return {
+          setDownloading: (on) => log.push(on ? 'downloading' : 'idle'),
+          remove: () => log.push('removed'),
+        };
+      },
+    });
+    return { log, toasts, install: () => install!() };
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  test('does nothing in a browser', async () => {
+    let shown = false;
+    await startUpdater({
+      delayMs: 0,
+      onToast: () => {},
+      showBanner: () => {
+        shown = true;
+        return { setDownloading: () => {}, remove: () => {} };
+      },
+    });
+    expect(shown).toBe(false);
+  });
+
+  test('stays silent when up to date or unconfigured', async () => {
+    for (const status of ['up_to_date', 'unconfigured']) {
+      const { log, toasts } = await run(async () => ({ status, current_version: '0.1.0', latest_version: null, notes: null }));
+      expect(log).toEqual(['check_app_update']);
+      expect(toasts).toEqual([]);
+    }
+  });
+
+  test('installs an available update once, when asked', async () => {
+    const { log, toasts, install } = await run(async (command) => (command === 'check_app_update' ? available : null));
+    expect(log).toEqual(['check_app_update', 'banner 0.2.0 Fixes']);
+    install();
+    install();
+    await settle();
+    expect(log.slice(2)).toEqual(['downloading', 'install_app_update', 'removed']);
+    expect(toasts).toEqual([]);
+  });
+
+  test('reports a failed install and allows another try', async () => {
+    // Tauri rejects with a plain string.
+    const { log, toasts, install } = await run((command) =>
+      command === 'check_app_update' ? Promise.resolve(available) : Promise.reject('no network'),
+    );
+    install();
+    await settle();
+    expect(toasts).toEqual(['UPDATE FAILED: no network']);
+    install();
+    await settle();
+    expect(log.slice(2)).toEqual(['downloading', 'install_app_update', 'idle', 'downloading', 'install_app_update', 'idle']);
+  });
+
+  test('a failed check is only logged', async () => {
+    const warn = console.warn;
+    const warnings: unknown[] = [];
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    try {
+      const { log, toasts } = await run(() => Promise.reject('offline'));
+      expect(log).toEqual(['check_app_update']);
+      expect(toasts).toEqual([]);
+      expect(warnings).toHaveLength(1);
+    } finally {
+      console.warn = warn;
+    }
   });
 });

@@ -1,3 +1,5 @@
 # The root .gitignore drops every *.png as a QA capture; the app icon is source.
 !src-tauri/icons/*.png
 src-tauri/gen/
+# The native simulation, put here by release builds for the installers to bundle.
+src-tauri/resources/

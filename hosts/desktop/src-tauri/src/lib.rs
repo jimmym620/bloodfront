@@ -10,18 +10,23 @@ use std::fs::OpenOptions;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri_plugin_updater::UpdaterExt;
 
 const OP_QUIT: u8 = 5;
 /// Largest response accepted. Anything longer means the stream is out of step.
 const MAX_RESPONSE_BYTES: usize = 1 << 30;
 /// How long closing the app waits, first for a running request and then for the child to quit.
 const QUIT_GRACE: Duration = Duration::from_millis(500);
+/// How long installing an update waits for a running request. Longer than on exit, because Windows
+/// cannot replace the simulation's program file while it runs.
+const UPDATE_GRACE: Duration = Duration::from_secs(10);
 const MAX_NAME_ATTEMPTS: u32 = 1000;
 
 /// Writes one length-prefixed message and flushes it.
@@ -113,22 +118,34 @@ impl Drop for NativeSimChild {
 /// The simulation process, started by the first `sim_rpc`. The lock is held for a whole round
 /// trip, so that a request always reads its own response.
 #[derive(Clone, Default)]
-struct NativeSimState(Arc<Mutex<Option<NativeSimChild>>>);
+struct NativeSimState {
+    child: Arc<Mutex<Option<NativeSimChild>>>,
+    /// Set while an update installs: requests wait, so that none restarts the process.
+    updating: Arc<AtomicBool>,
+}
 
 impl NativeSimState {
     fn lock(&self) -> MutexGuard<'_, Option<NativeSimChild>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn call(&self, request: &[u8]) -> Result<Vec<u8>, String> {
-        let mut slot = self.lock();
+    /// `resource_dir` is where the installer put the simulation; see `find_sim_bin`.
+    fn call(&self, request: &[u8], resource_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+        let mut slot = loop {
+            let slot = self.lock();
+            if !self.updating.load(Ordering::SeqCst) {
+                break slot;
+            }
+            drop(slot);
+            std::thread::sleep(Duration::from_millis(50));
+        };
         if slot.as_mut().is_some_and(NativeSimChild::has_exited) {
             *slot = None;
         }
         let sim = match slot.as_mut() {
             Some(sim) => sim,
             None => {
-                let bin = find_sim_bin().ok_or(
+                let bin = find_sim_bin(resource_dir).ok_or(
                     "native simulation binary not found; run scripts/run-desktop.sh or set BLOODFRONT_SIM_BIN",
                 )?;
                 slot.insert(NativeSimChild::spawn(&bin)?)
@@ -141,10 +158,11 @@ impl NativeSimState {
         })
     }
 
-    fn shut_down(&self) {
-        let deadline = Instant::now() + QUIT_GRACE;
+    /// Stops the process, waiting up to `grace` for a running request. Returns whether it stopped.
+    fn shut_down(&self, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
         loop {
-            let mut slot = match self.0.try_lock() {
+            let mut slot = match self.child.try_lock() {
                 Ok(slot) => slot,
                 Err(TryLockError::Poisoned(err)) => err.into_inner(),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
@@ -152,29 +170,32 @@ impl NativeSimState {
                     continue;
                 }
                 // Still simulating: it exits by itself when our end of its stdin closes.
-                Err(TryLockError::WouldBlock) => return,
+                Err(TryLockError::WouldBlock) => return false,
             };
             if let Some(sim) = slot.take() {
                 sim.quit();
             }
-            return;
+            return true;
         }
     }
 }
 
-/// `BLOODFRONT_SIM_BIN`, else the copy bundled next to this program, else the workspace build.
-fn find_sim_bin() -> Option<PathBuf> {
+/// `BLOODFRONT_SIM_BIN`, else the copy next to this program, else the one in the installed app's
+/// resources (`Contents/Resources` on macOS, the program's own folder on Windows), else the
+/// workspace build.
+fn find_sim_bin(resource_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(bin) = std::env::var_os("BLOODFRONT_SIM_BIN").map(PathBuf::from) {
         if bin.is_file() {
             return Some(bin);
         }
     }
     let name = format!("skirmish_demo{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe() {
-        let bundled = exe.with_file_name(&name);
-        if bundled.is_file() {
-            return Some(bundled);
-        }
+    let bundled = [
+        std::env::current_exe().ok().map(|exe| exe.with_file_name(&name)),
+        resource_dir.map(|dir| dir.join(&name)),
+    ];
+    if let Some(bin) = bundled.into_iter().flatten().find(|bin| bin.is_file()) {
+        return Some(bin);
     }
     let built = Path::new("target/bloodfront").join(name);
     let starts = [
@@ -191,13 +212,17 @@ fn find_sim_bin() -> Option<PathBuf> {
 
 /// One raw request to the simulation, answered with its raw response (an `ArrayBuffer` in JS).
 #[tauri::command]
-async fn sim_rpc(request: Request<'_>, state: State<'_, NativeSimState>) -> Result<Response, String> {
+async fn sim_rpc(
+    app: AppHandle,
+    request: Request<'_>,
+    state: State<'_, NativeSimState>,
+) -> Result<Response, String> {
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("sim_rpc takes a binary payload".into());
     };
     let bytes = bytes.clone();
     let sim = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || sim.call(&bytes))
+    tauri::async_runtime::spawn_blocking(move || sim.call(&bytes, app.path().resource_dir().ok().as_deref()))
         .await
         .map_err(|err| err.to_string())?
         .map(Response::new)
@@ -212,12 +237,12 @@ struct DesktopInfo {
 }
 
 #[tauri::command]
-fn desktop_info() -> DesktopInfo {
+fn desktop_info(app: AppHandle) -> DesktopInfo {
     DesktopInfo {
         threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
-        sim_bin: find_sim_bin().map(|bin| bin.display().to_string()),
+        sim_bin: find_sim_bin(app.path().resource_dir().ok().as_deref()).map(|bin| bin.display().to_string()),
     }
 }
 
@@ -285,15 +310,101 @@ async fn save_desktop_file(app: AppHandle, request: Request<'_>) -> Result<Strin
     Err(format!("could not save {name}: {failure}"))
 }
 
+/// The answer to `check_app_update`, read by `hosts/web/src/updater.ts`.
+#[derive(Serialize)]
+struct UpdateCheckResult {
+    /// `unconfigured`, `up_to_date` or `available`.
+    status: &'static str,
+    current_version: String,
+    latest_version: Option<String>,
+    notes: Option<String>,
+}
+
+/// Whether this build carries the public key that updates are verified with. Only release builds
+/// made with a signing key do; see `.github/workflows/release.yml`.
+fn has_updater_pubkey(config: &tauri::Config) -> bool {
+    config
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|updater| updater.get("pubkey"))
+        .and_then(|pubkey| pubkey.as_str())
+        .is_some_and(|pubkey| !pubkey.trim().is_empty())
+}
+
+#[tauri::command]
+async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    if !has_updater_pubkey(app.config()) {
+        return Ok(UpdateCheckResult {
+            status: "unconfigured",
+            current_version,
+            latest_version: None,
+            notes: None,
+        });
+    }
+    let updater = app.updater().map_err(|err| err.to_string())?;
+    let update = updater.check().await.map_err(|err| err.to_string())?;
+    Ok(UpdateCheckResult {
+        status: if update.is_some() { "available" } else { "up_to_date" },
+        current_version,
+        latest_version: update.as_ref().map(|update| update.version.clone()),
+        notes: update.and_then(|update| update.body),
+    })
+}
+
+/// Downloads and verifies the newest release, then stops the simulation, installs and restarts.
+/// The battle keeps running until the download is complete, and survives a failed one.
+#[tauri::command]
+async fn install_app_update(app: AppHandle) -> Result<(), String> {
+    if !has_updater_pubkey(app.config()) {
+        return Err("this build cannot update itself".into());
+    }
+    let updater = app.updater().map_err(|err| err.to_string())?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("there is no update to install")?;
+    let package = update.download(|_, _| {}, || {}).await.map_err(|err| err.to_string())?;
+
+    let sim = app.state::<NativeSimState>().inner().clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        sim.updating.store(true, Ordering::SeqCst);
+        let result = if sim.shut_down(UPDATE_GRACE) {
+            // On Windows this starts the installer, which reopens the app, and exits.
+            update
+                .install(package)
+                .map_err(|err| format!("{err}. Restart Bloodfront to keep playing"))
+        } else {
+            Err("the simulation is busy; try again".to_string())
+        };
+        if result.is_err() {
+            sim.updating.store(false, Ordering::SeqCst);
+        }
+        result
+    });
+    installed.await.map_err(|err| err.to_string())??;
+    app.restart()
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(NativeSimState::default())
-        .invoke_handler(tauri::generate_handler![sim_rpc, desktop_info, save_desktop_file])
+        .invoke_handler(tauri::generate_handler![
+            sim_rpc,
+            desktop_info,
+            save_desktop_file,
+            check_app_update,
+            install_app_update
+        ])
         .build(tauri::generate_context!())
         .expect("could not start the Bloodfront window")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                app.state::<NativeSimState>().shut_down();
+                app.state::<NativeSimState>().shut_down(QUIT_GRACE);
             }
         });
 }
@@ -310,6 +421,50 @@ mod tests {
         assert_eq!(read_frame(&mut wire.as_slice()).unwrap(), [2, 0, 255]);
         assert!(read_frame(&mut &wire[..5]).is_err());
         assert!(read_frame(&mut &[255u8; 8][..]).is_err());
+    }
+
+    #[test]
+    fn finds_the_simulation_in_the_installed_resources() {
+        let dir = std::env::temp_dir().join(format!("bloodfront-resources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(format!("skirmish_demo{}", std::env::consts::EXE_SUFFIX));
+        assert_ne!(find_sim_bin(Some(&dir)).as_ref(), Some(&bin));
+        std::fs::write(&bin, b"").unwrap();
+        assert_eq!(find_sim_bin(Some(&dir)), Some(bin));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn updates_need_a_public_key() {
+        let mut config: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert!(!has_updater_pubkey(&config), "never commit a key: CI supplies it");
+        config.plugins.0.get_mut("updater").unwrap()["pubkey"] = "key".into();
+        assert!(has_updater_pubkey(&config));
+        config.plugins.0.remove("updater");
+        assert!(!has_updater_pubkey(&config));
+    }
+
+    #[test]
+    fn requests_wait_while_an_update_installs() {
+        let sim = NativeSimState::default();
+        assert!(sim.shut_down(Duration::ZERO), "nothing was running");
+        let busy = sim.lock();
+        assert!(!sim.shut_down(Duration::ZERO), "a request was running");
+        drop(busy);
+
+        sim.updating.store(true, Ordering::SeqCst);
+        let caller = sim.clone();
+        let request = std::thread::spawn(move || {
+            // Any answer will do; what matters is when it comes.
+            let _ = caller.call(&[OP_QUIT], None);
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!request.is_finished());
+        assert!(sim.lock().is_none(), "the process must not restart");
+        sim.updating.store(false, Ordering::SeqCst);
+        request.join().unwrap();
+        sim.shut_down(QUIT_GRACE);
     }
 
     #[test]
