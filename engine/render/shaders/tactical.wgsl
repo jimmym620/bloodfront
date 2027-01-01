@@ -1389,6 +1389,9 @@ fn decal_vs(input: DecalVsIn) -> DecalVsOut {
 @fragment
 fn decal_fs(input: DecalVsOut) -> @location(0) vec4<f32> {
   let r = length(input.uv);
+  if (r > 1.1) {
+    discard;
+  }
   let n = value_noise(input.uv * 4.5 + vec2<f32>(input.heatAndSeed.y * 3.1, input.heatAndSeed.y * 1.7));
   let perturbedR = r + (n - 0.5) * 0.24;
   let disc = 1.0 - smoothstep(0.32, 0.96, perturbedR);
@@ -1397,10 +1400,11 @@ fn decal_fs(input: DecalVsOut) -> @location(0) vec4<f32> {
   var col = input.colorAlpha.rgb * (0.45 + 0.55 * n);
   // Fresh craters glow in thin cracks that go out one after another
   let heat = input.heatAndSeed.x;
-  let fine = value_noise(input.uv * 13.0 + vec2<f32>(input.heatAndSeed.y * 5.3, input.heatAndSeed.y * 2.9));
-  let crack = smoothstep(1.02 - 0.24 * heat, 1.06, 1.0 - abs(fine * 2.0 - 1.0) * 0.5);
-  let ember = vec3<f32>(3.2, 0.72, 0.10) * (crack * disc * heat * smoothstep(0.35, 0.7, n));
-  col += ember;
+  if (heat > 0.0) {
+    let fine = value_noise(input.uv * 13.0 + vec2<f32>(input.heatAndSeed.y * 5.3, input.heatAndSeed.y * 2.9));
+    let crack = smoothstep(1.02 - 0.24 * heat, 1.06, 1.0 - abs(fine * 2.0 - 1.0) * 0.5);
+    col += vec3<f32>(3.2, 0.72, 0.10) * (crack * disc * heat * smoothstep(0.35, 0.7, n));
+  }
   col = apply_fog_of_war(col, input.worldPos);
 
   let a = input.colorAlpha.a * clamp(disc * 0.88 + ring * 0.35, 0.0, 1.0);
@@ -1443,6 +1447,14 @@ fn vfx_quad(
   kind: f32,
 ) -> VfxVsOut {
   var worldPos = a;
+  // Flashes and rings as large as they can be seen: `vfx_fs` drops what is fainter than 0.01
+  var seen = 1.0;
+  if (kind > 0.5 && kind < 2.5) {
+    let peak = alpha * select(1.0, alpha * alpha * alpha * alpha, kind > 1.5);
+    seen = sqrt(clamp(log(max(peak, 0.01) * 100.0) / 3.2, 0.0, 1.0));
+  } else if (kind > 2.5 && kind < 3.5) {
+    seen = select(0.0, 1.0, alpha * alpha * 0.42 >= 0.01);
+  }
 
   // Kind 0: Tracer ribbon | Kind 5: Drop-pod plasma streak | Kind 6: Orbital sky beam column
   if (kind < 0.5 || (kind > 4.5 && kind < 6.5)) {
@@ -1468,12 +1480,16 @@ fn vfx_quad(
     let toCam = normalize(frame.cameraPos.xyz - a);
     let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), toCam));
     let up = cross(toCam, right);
-    worldPos = a + (right * corner.x + up * corner.y) * radius;
+    worldPos = a + (right * corner.x + up * corner.y) * (radius * seen);
   }
 
   var out: VfxVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
-  out.uv = corner;
+  if (kind > 2.5 && kind < 3.5) {
+    // Rings are painted onto the scene: no depth test, except where particles in front are solid
+    out.clipPos.z = out.clipPos.w * 1e-6;
+  }
+  out.uv = corner * seen;
   out.colorAlpha = vec4<f32>(col, alpha);
   out.kind = kind;
   // Camera-facing puffs feather by their size. Tracers, beams and rings lying on the ground stay crisp.
@@ -1576,7 +1592,7 @@ fn vfx_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 6b. GPU Particles: Smoke, Fire, Sparks (one far-to-near draw, premultiplied)
+// 6b. GPU Particles: Smoke, Fire, Sparks (near to far, premultiplied, each under what is already there)
 // ============================================================================
 
 // 64 bytes, as in particles_compute.wgsl, which moves these and puts them in order.
@@ -1620,14 +1636,15 @@ struct ParticleStyle {
 // The particles' own render target, for `particle_layer_fs`
 @group(2) @binding(0) var particleLayer: texture_2d<f32>;
 
-// Particles are drawn at half the scene's resolution, as they cover each other many times over.
-// `PARTICLE_LAYER_SCALE` in particle_gpu.ts.
-const LAYER_SCALE: i32 = 2;
+/// Scene pixels to one of the particle layer, each way: `particleLayerScale` in particle_gpu.ts.
+fn layer_scale() -> f32 {
+  return round(f32(textureDimensions(sceneDepthTex).x) / f32(textureDimensions(particleLayer).x));
+}
 
 /// Scene depth, as the particle layer's pixel sees it.
 fn layer_scene_depth(pixel: vec2<i32>) -> f32 {
   let last = vec2<i32>(textureDimensions(sceneDepthTex)) - 1;
-  return linear_depth(textureLoad(sceneDepthTex, min(pixel * LAYER_SCALE, last), 0));
+  return linear_depth(textureLoad(sceneDepthTex, min(pixel * i32(layer_scale()), last), 0));
 }
 
 const PUFF_COLUMNS: f32 = 4.0;
@@ -1716,7 +1733,8 @@ fn tumble(seed: f32, angle: f32) -> mat3x3<f32> {
 }
 
 @vertex
-fn particle_vs(@location(0) corner: vec2<f32>, @location(1) slot: u32) -> ParticleVsOut {
+fn particle_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> ParticleVsOut {
+  let corner = vec2<f32>(f32(vid & 1u), f32(vid >> 1u)) * 2.0 - 1.0;
   let p = particles[slot];
   let t = clamp(p.age / max(p.life, 1e-3), 0.0, 1.0);
   // A number of its own for each particle, the same for as long as it lives
@@ -1738,7 +1756,7 @@ fn particle_vs(@location(0) corner: vec2<f32>, @location(1) slot: u32) -> Partic
   let up = cross(toCam, right);
   // Size of a pixel in metres at this distance
   let focal = length(vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y));
-  let pixel = 2.0 * dist * f32(LAYER_SCALE) / (focal * f32(textureDimensions(sceneDepthTex).y));
+  let pixel = 2.0 * dist / (focal * f32(textureDimensions(sceneDepthTex).y));
   // Anything about to fill the view would only blind the player, and is the dearest to draw
   let close = 1.0 - smoothstep(0.55, 1.0, size * focal / dist);
 
@@ -1797,7 +1815,8 @@ fn particle_vs(@location(0) corner: vec2<f32>, @location(1) slot: u32) -> Partic
     out.blastColor = blast.color;
     out.blastDir = blast.dir * axes;
     out.colorAlpha = vec4<f32>(pow(color, vec3<f32>(2.2)) * curve.rgb, curve.a * min(1.0, size / half));
-    out.traits = vec4<f32>(p.kind, t, 0.04, 0.0);
+    // w: a pixel, in the chunk's own measure, over which its outline fades
+    out.traits = vec4<f32>(p.kind, t, 0.04, pixel / half * 1.5);
   } else {
     // Glows and sprites: flat, and drawn out along the flight if asked to
     let trail = p.vel * look.y;
@@ -1849,6 +1868,12 @@ fn fire_color(heat: f32) -> vec3<f32> {
   return vec3<f32>(1.0, 0.05 + 0.62 * h * h, 0.01 + 0.34 * h * h * h * h) * (h * h * 9.0);
 }
 
+/// Close to `sin`, for a fraction of its cost.
+fn wave(x: vec4<f32>) -> vec4<f32> {
+  let w = fract(x * 0.15915494) * 2.0 - 1.0;
+  return -4.0 * w * (1.0 - abs(w));
+}
+
 /// Light coming out of the puff for a light in direction `d` along its own axes.
 fn six_way(d: vec3<f32>, plus: vec3<f32>, minus: vec3<f32>) -> f32 {
   return dot(select(minus, plus, d > vec3<f32>(0.0)), d * d);
@@ -1864,7 +1889,9 @@ fn debris_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
   let enter = middle - reach;
   let nearest = max(enter.x, max(enter.y, enter.z));
   let leave = middle + reach;
-  if (nearest > min(leave.x, min(leave.y, leave.z))) {
+  // How far the line of sight runs through the box, which is nothing at its outline
+  let inside = min(leave.x, min(leave.y, leave.z)) - nearest;
+  if (inside <= 0.0) {
     discard;
   }
   let normal = -sign(dir) * step(vec3<f32>(nearest), enter);
@@ -1876,7 +1903,7 @@ fn debris_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
   let grain = 0.65 + 0.7 * value_noise(place.xy * 3.1 + place.z * 2.3 + seed * 50.0);
   let cooling = input.extra.y * (1.0 - input.traits.y * 2.2) * (0.55 + 0.45 * grain);
   let color = mix(input.colorAlpha.rgb * light * grain, frame.fogColor.rgb, input.extra.x) + fire_color(cooling * 0.75);
-  let cover = input.colorAlpha.a * soft;
+  let cover = input.colorAlpha.a * soft * min(1.0, inside / input.traits.w);
   return vec4<f32>(color * cover, cover);
 }
 
@@ -1906,11 +1933,11 @@ fn sprite_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
 /// Premultiplied: smoke covers what is behind it, sparks and fire add their light.
 @fragment
 fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
-  // This pass has no depth attachment, so occlusion by the opaque scene is tested here
-  let inFront = layer_scene_depth(vec2<i32>(input.clipPos.xy)) - linear_depth(input.clipPos.z);
+  // The depth test has dropped what the scene hides. `sceneDepthTex` is the layer's own here.
+  let inFront = linear_depth(textureLoad(sceneDepthTex, vec2<i32>(input.clipPos.xy), 0)) - linear_depth(input.clipPos.z);
   let r2 = dot(input.uv, input.uv);
   let kind = input.traits.x;
-  if (inFront <= 0.0 || (r2 >= 1.0 && kind > 1.5 && kind < 9.5)) {
+  if (r2 >= 1.0 && kind > 1.5 && kind < 9.5) {
     discard;
   }
   let soft = clamp(inFront / input.traits.z, 0.0, 1.0);
@@ -1929,7 +1956,8 @@ fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
   if (kind > 7.5) {
     // The cloud churns as it ages: its shape is bent a little more, and elsewhere, all the time
     let bend = input.uv * 3.4 + input.extra.z * 40.0;
-    let churn = vec2<f32>(sin(bend.y + t * 3.1) + 0.5 * sin(bend.y * 2.3 - t * 4.7), cos(bend.x - t * 2.7) + 0.5 * cos(bend.x * 2.1 + t * 5.3));
+    let waves = wave(vec4<f32>(bend.y + t * 3.1, bend.x - t * 2.7 + 1.571, bend.y * 2.3 - t * 4.7, bend.x * 2.1 + t * 5.3 + 1.571));
+    let churn = waves.xy + 0.5 * waves.zw;
     let cellUv = input.cellUv + churn * (1.0 - r2) * (0.02 + 0.03 * t) / vec2<f32>(PUFF_COLUMNS, PUFF_ROWS);
     let a = textureSampleLevel(puffLightA, puffSampler, cellUv, input.traits.w);
     // Thin parts go first, so that an old puff breaks up instead of fading evenly
@@ -1975,13 +2003,32 @@ fn particle_layer_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4
   return vec4<f32>(f32(vid & 1u) * 4.0 - 1.0, f32(vid >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }
 
+/// The scene's depth at the layer's resolution.
+@fragment
+fn layer_depth_fs(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+  let last = vec2<i32>(textureDimensions(sceneDepthTex)) - 1;
+  return textureLoad(sceneDepthTex, min(vec2<i32>(pos.xy) * i32(layer_scale()), last), 0);
+}
+
+// Share of what lies behind that no longer shows through
+const SOLID: f32 = 0.985;
+
+/// Moves the layer's depth to the camera where the particles drawn so far are solid, so that the depth
+/// test drops all those behind them.
+@fragment
+fn layer_solid_fs(@builtin(position) pos: vec4<f32>) {
+  if (textureLoad(particleLayer, vec2<i32>(pos.xy), 0).a < SOLID) {
+    discard;
+  }
+}
+
 /// Lays the particles over the scene. Of the four nearest pixels of the layer, those that saw the
 /// scene at another depth count for little, so smoke behind a unit does not bleed over its edge.
 @fragment
 fn particle_layer_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let depth = linear_depth(textureLoad(sceneDepthTex, vec2<i32>(pos.xy), 0));
   let last = vec2<i32>(textureDimensions(particleLayer)) - 1;
-  let at = pos.xy / f32(LAYER_SCALE) - 0.5;
+  let at = pos.xy / layer_scale() - 0.5;
   let base = floor(at);
   let part = at - base;
   var sum = vec4<f32>(0.0);

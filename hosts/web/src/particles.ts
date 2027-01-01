@@ -65,6 +65,8 @@ const MAX_PARTICLE_LIFE_SEC = 30;
 const MAX_EMITTER_SPAWNS_PER_FRAME = 8192;
 /** Chunks with a trail that can fly at once. They move on the CPU too, to know where the trail goes. */
 const MAX_CARRIERS = 256;
+/** A new scorch mark this close to an older one, as a share of that one's radius, renews it instead. */
+const DECAL_RENEW_SHARE = 0.7;
 const TAU = Math.PI * 2;
 
 /** Layers behind `spawnTracer` and `spawnSmokePuff`, whose callers give the numbers themselves. */
@@ -344,7 +346,10 @@ export class VisualParticleSystem {
     return frame;
   }
 
-  /** Spawns a persistent ground scorch/crater decal into the 256-slot ring buffer. */
+  /**
+   * Leaves a scorch mark that lasts. Where one is already, that one is renewed: marks piled on each
+   * other look no different, but each costs as much to draw. At most `MAX_DECALS`; the oldest goes first.
+   */
   public spawnDecal(
     x: number,
     y: number,
@@ -356,10 +361,22 @@ export class VisualParticleSystem {
     alpha = 0.85,
     life = 36.0,
   ): void {
+    const buf = this.dBuf;
+    for (let i = 0; i < MAX_DECALS; i++) {
+      const at = i * D_STRIDE;
+      if (buf[at + 11] === 0) continue;
+      const reach = buf[at + 3]! * DECAL_RENEW_SHARE;
+      const dx = buf[at]! - x;
+      const dz = buf[at + 2]! - z;
+      if (dx * dx + dz * dz > reach * reach) continue;
+      buf[at + 3] = Math.max(buf[at + 3]!, radius);
+      buf[at + 8] = 0;
+      buf[at + 9] = Math.max(buf[at + 9]!, life);
+      return;
+    }
     const slot = this.dWriteCursor;
     this.dWriteCursor = (slot + 1) % MAX_DECALS;
     const o = slot * D_STRIDE;
-    const buf = this.dBuf;
     if (buf[o + 11] === 0) {
       this.dActiveCount++;
     }
