@@ -52,6 +52,27 @@ export interface LockstepHandlers {
   onTurnCommit: (turn: number, commands: CommittedNetCommand[]) => void;
   onDesync: (turn: number, hashes: Record<string, string>) => void;
   onToast: (msg: string) => void;
+  onSnapshotRequested?: (targetPlayer: number) => void;
+  onSnapshotSync?: (turn: number, stateHash: string, snapshotBase64: string) => void;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
 }
 
 export class LockstepClient {
@@ -112,6 +133,31 @@ export class LockstepClient {
     this.ws.send(JSON.stringify({ type: 'turn_cmds', turn, commands, stateHash }));
   }
 
+  /** Requests a mid-match binary snapshot from the host/authoritative peer for catch-up. */
+  public requestSnapshot(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: 'request_snapshot' }));
+  }
+
+  /** Sends a base64-encoded binary battle snapshot to a late-joining or desynced peer. */
+  public sendSnapshot(
+    targetPlayer: number,
+    turn: number,
+    stateHash: string,
+    snapshotBase64: string,
+  ): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(
+      JSON.stringify({
+        type: 'snapshot_sync',
+        targetPlayer,
+        turn,
+        stateHash,
+        snapshotBase64,
+      }),
+    );
+  }
+
   /** Returns true when at least one synchronized `turn_commit` is buffered and ready to execute. */
   public readyForNextTurn(): boolean {
     return this.committedQueue.length > 0;
@@ -151,6 +197,9 @@ export class LockstepClient {
       const seed = Number(msg.seed ?? 1);
       this.handlers.onToast(`LOCKSTEP ROOM ${String(msg.room)} // P${this.player}`);
       this.handlers.onJoined(this.player, seed);
+      if ((typeof msg.currentTurn === 'number' && msg.currentTurn > 0) || msg.inProgress === true) {
+        this.requestSnapshot();
+      }
     } else if (type === 'turn_commit') {
       const turn = Number(msg.turn ?? 0);
       const sentAt = this.turnSentAt.get(turn);
@@ -171,6 +220,20 @@ export class LockstepClient {
       this.desynced = true;
       this.handlers.onToast(`LOCKSTEP DESYNC AT TURN ${turn}`);
       this.handlers.onDesync(turn, hashes);
+    } else if (type === 'snapshot_requested') {
+      const targetPlayer = Number(
+        msg.targetPlayer ?? msg.requesterPlayer ?? msg.player ?? msg.fromPlayer ?? -1,
+      );
+      this.handlers.onSnapshotRequested?.(targetPlayer);
+    } else if (type === 'snapshot_sync') {
+      const turn = Number(msg.turn ?? 0);
+      const stateHash = String(msg.stateHash ?? '');
+      const snapshotBase64 = String(msg.snapshotBase64 ?? msg.snapshot ?? '');
+      this.currentTurn = Math.max(this.currentTurn, turn);
+      this.committedQueue.length = 0;
+      this.turnSentAt.clear();
+      this.desynced = false;
+      this.handlers.onSnapshotSync?.(turn, stateHash, snapshotBase64);
     }
   }
 

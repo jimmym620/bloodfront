@@ -86,6 +86,52 @@ test "hud snapshot serializes selection card, minimap blips, and orbital abiliti
     assert json.contains("\"selected_count\":1") && json.contains("\"ORBITAL STRIKE\"")
 }
 
+test "hud snapshot lists the build palette with named recipes" {
+    let b = ui_battle()
+    assert hud_snapshot_json(b, SelectionState.new(0), []).contains("\"structure_defs\":[]")
+
+    let ore = b.rts.add_resource("ore", 500.0, 0.0).index
+    let gas = b.rts.add_resource("gas", 100.0, 0.0).index
+    let trooper = b.world.archetype[2]
+    let _ = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "Depot \"A\"", max_health: 400.0, build_ticks: 60, radius: 3.0, supply_grant: 8
+        costs: [bfsim.ResourceCost { resource: ore, amount: 75.0 }], recipes: [], prereq_tech: .None
+    })
+    let _ = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "Works", max_health: 900.0, build_ticks: 120, radius: 4.0, supply_grant: 0, costs: [], prereq_tech: .None
+        recipes: [
+            bfsim.TrainRecipe {
+                archetype: bfsim.ArchetypeId { index: trooper }, costs: [], train_ticks: 45, supply_cost: 1, prereq_tech: .None
+            }
+            bfsim.TrainRecipe {
+                archetype: bfsim.ArchetypeId { index: b.world.archetype[0] }, train_ticks: 200, supply_cost: 3, prereq_tech: .None
+                costs: [bfsim.ResourceCost { resource: ore, amount: 120.5 }, bfsim.ResourceCost { resource: gas, amount: 25.0 }]
+            }
+        ]
+    })
+
+    let defs = build_hud_snapshot(b, SelectionState.new(0), []).rts.structure_defs
+    assert defs.len() == 2 && defs[0].recipes.len() == 0 && defs[1].recipes.len() == 2
+    assert defs[1].recipes[0].name == "trooper" && defs[1].recipes[1].name == "armor"
+    let json = hud_snapshot_json(b, SelectionState.new(0), [])
+    // The exact wire shape hosts parse: key names, order of entries, and escaping.
+    assert json.contains("{\"index\":0,\"name\":\"Depot \\\"A\\\"\",\"supply_grant\":8,\"build_ticks\":60,\"costs\":[{\"resource\":0,\"amount\":75")
+    assert json.contains("{\"index\":1,\"archetype\":0,\"name\":\"armor\",\"supply_cost\":3,\"train_ticks\":200,\"costs\":[{\"resource\":0,\"amount\":120.5},{\"resource\":1,\"amount\":25")
+}
+
+test "hud selection card follows the live stance of the primary unit" {
+    let b = ui_battle()
+    let sel = SelectionState.new(0)
+    assert !hud_snapshot_json(b, sel, []).contains("\"stance\"")
+    sel.select_unit(b.world, b.world.id_at(1), .Replace, true)
+    assert hud_snapshot_json(b, sel, []).contains("\"stance\":\"Aggressive\"")
+    b.world.stance[1] = bfsim.Stance.Defensive
+    assert hud_snapshot_json(b, sel, []).contains("\"stance\":\"Defensive\"")
+    b.command(b.world.tick, .SetStance { unit: b.world.id_at(1), stance: .HoldFire })
+    b.step()
+    assert hud_snapshot_json(b, sel, []).contains("\"stance\":\"HoldFire\"")
+}
+
 test "selection pruning never leaves stale handles for any tape-chosen sequence" (seed: u64, mut t: std.Tape) {
     let b = ui_battle()
     let sel = SelectionState.new(0)

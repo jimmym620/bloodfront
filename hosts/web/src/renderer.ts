@@ -112,11 +112,15 @@ interface UnitBucketDraw {
 }
 
 // FrameUniforms layout (std140):
-// 3 mat4 (48) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) = 204 floats = 816 bytes
-const UNIFORM_BUFFER_FLOATS = 204;
+// 4 mat4 (64) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) = 220 floats = 880 bytes
+const UNIFORM_BUFFER_FLOATS = 220;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
 const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
-const SHADOW_MAP_SIZE = 2048;
+const SHADOW_TILE_SIZE = 1024;
+const SHADOW_ATLAS_WIDTH = SHADOW_TILE_SIZE * 2;
+const SHADOW_ATLAS_HEIGHT = SHADOW_TILE_SIZE;
+const SHADOW_NEAR_RADIUS = 38;
+const SHADOW_FAR_RADIUS = 145;
 const OVERLAY_VERTEX_FLOATS = 7;
 const MAX_POINT_LIGHTS = 16;
 const MAX_MESH_SLOTS = 64;
@@ -236,8 +240,8 @@ function writeTexelSnappedLightViewProj(
   const yy = zz * xx - zx * xz;
   const yz = zx * xy - zy * xx;
 
-  // Project target into light space and snap to shadow-map texel grid
-  const texelWorld = (radius * 2) / SHADOW_MAP_SIZE;
+  // Project target into light space and snap to shadow-map cascade tile texel grid
+  const texelWorld = (radius * 2) / SHADOW_TILE_SIZE;
   const lx = Math.round((xx * centerX + xy * centerY + xz * centerZ) / texelWorld) * texelWorld;
   const ly = Math.round((yx * centerX + yy * centerY + yz * centerZ) / texelWorld) * texelWorld;
   const lz = zx * centerX + zy * centerY + zz * centerZ;
@@ -290,8 +294,11 @@ export class WebGpuRenderer {
   private readonly device: GPUDevice;
 
   private readonly uniformBuffer: GPUBuffer;
+  private readonly shadowFarUniformBuffer: GPUBuffer;
   private readonly uniformData = new Float32Array(UNIFORM_BUFFER_FLOATS);
+  private readonly shadowFarUniformData = new Float32Array(UNIFORM_BUFFER_FLOATS);
   private readonly shadowFrameBindGroup: GPUBindGroup;
+  private readonly shadowFarBindGroup: GPUBindGroup;
   private readonly frameBgl: GPUBindGroupLayout;
   private frameBindGroup: GPUBindGroup;
 
@@ -307,6 +314,7 @@ export class WebGpuRenderer {
 
   private readonly shadowTexture: GPUTexture;
   private readonly lightViewProj = new Float32Array(16);
+  private readonly lightViewProjFar = new Float32Array(16);
   private readonly lightViewScratch = new Float32Array(16);
   private readonly lightOrthoScratch = new Float32Array(16);
 
@@ -442,7 +450,9 @@ export class WebGpuRenderer {
     context: GPUCanvasContext,
     device: GPUDevice,
     uniformBuffer: GPUBuffer,
+    shadowFarUniformBuffer: GPUBuffer,
     shadowFrameBindGroup: GPUBindGroup,
+    shadowFarBindGroup: GPUBindGroup,
     frameBgl: GPUBindGroupLayout,
     auxBindGroupLayout: GPUBindGroupLayout,
     unitMatBindGroupLayout: GPUBindGroupLayout,
@@ -470,7 +480,9 @@ export class WebGpuRenderer {
     this.context = context;
     this.device = device;
     this.uniformBuffer = uniformBuffer;
+    this.shadowFarUniformBuffer = shadowFarUniformBuffer;
     this.shadowFrameBindGroup = shadowFrameBindGroup;
+    this.shadowFarBindGroup = shadowFarBindGroup;
     this.frameBgl = frameBgl;
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
@@ -559,7 +571,13 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      0, 4, 0, 96, SUN_DIR,
+      0, 4, 0, SHADOW_NEAR_RADIUS, SUN_DIR,
+    );
+    writeTexelSnappedLightViewProj(
+      this.lightViewProjFar,
+      this.lightViewScratch,
+      this.lightOrthoScratch,
+      0, 4, 0, SHADOW_FAR_RADIUS, SUN_DIR,
     );
     this.resize();
   }
@@ -839,14 +857,19 @@ export class WebGpuRenderer {
     }
 
     const uniformBuffer = device.createBuffer({
-      label: 'Frame Uniforms',
+      label: 'Frame Uniforms (Main + Shadow Near)',
+      size: UNIFORM_BUFFER_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const shadowFarUniformBuffer = device.createBuffer({
+      label: 'Shadow Far Cascade Uniforms',
       size: UNIFORM_BUFFER_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     const shadowTexture = device.createTexture({
-      label: 'Directional Shadow Map',
-      size: { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE },
+      label: '2-Cascade Directional Shadow Atlas (2048x1024)',
+      size: { width: SHADOW_ATLAS_WIDTH, height: SHADOW_ATLAS_HEIGHT },
       format: 'depth32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -863,7 +886,7 @@ export class WebGpuRenderer {
       addressModeV: 'clamp-to-edge',
     });
 
-    // CRITICAL WebGPU rule: shadow pass bind group is strictly uniform-only (no shadowMap texture!)
+    // CRITICAL WebGPU rule: shadow pass bind groups are strictly uniform-only (no shadowMap texture!)
     const shadowFrameBgl = device.createBindGroupLayout({
       label: 'Shadow Uniform-Only BGL',
       entries: [
@@ -871,10 +894,17 @@ export class WebGpuRenderer {
       ],
     });
     const shadowFrameBindGroup = device.createBindGroup({
-      label: 'Shadow Uniform-Only BG',
+      label: 'Shadow Near Cascade Uniform-Only BG',
       layout: shadowFrameBgl,
       entries: [
         { binding: 0, resource: { buffer: uniformBuffer } },
+      ],
+    });
+    const shadowFarBindGroup = device.createBindGroup({
+      label: 'Shadow Far Cascade Uniform-Only BG',
+      layout: shadowFrameBgl,
+      entries: [
+        { binding: 0, resource: { buffer: shadowFarUniformBuffer } },
       ],
     });
 
@@ -1131,7 +1161,9 @@ export class WebGpuRenderer {
       context,
       device,
       uniformBuffer,
+      shadowFarUniformBuffer,
       shadowFrameBindGroup,
+      shadowFarBindGroup,
       frameBgl,
       auxBgl,
       unitMatBgl,
@@ -1310,7 +1342,13 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      centerX, centerY, centerZ, maxSpan * 0.72, SUN_DIR,
+      centerX, centerY, centerZ, SHADOW_NEAR_RADIUS, SUN_DIR,
+    );
+    writeTexelSnappedLightViewProj(
+      this.lightViewProjFar,
+      this.lightViewScratch,
+      this.lightOrthoScratch,
+      centerX, centerY, centerZ, Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65), SUN_DIR,
     );
 
     if (this.losWidth !== sim.gridWidth || this.losHeight !== sim.gridDepth) {
@@ -1828,7 +1866,7 @@ export class WebGpuRenderer {
     }
   }
 
-  /** Updates texel-snapped directional shadow frustum around the camera's ground target. */
+  /** Updates texel-snapped 2-cascade directional shadow frustums around the camera's ground target. */
   private updateShadowFrustum(invViewProj: Float32Array, cameraEye: Float32Array): void {
     const camX = cameraEye[0] ?? 0;
     const camY = cameraEye[1] ?? 40;
@@ -1848,8 +1886,10 @@ export class WebGpuRenderer {
     const dy = farY - camY;
     const dz = farZ - camZ;
 
-    let targetX = this.originX + this.fieldWidthWorld * 0.5;
-    let targetZ = this.originZ + this.fieldDepthWorld * 0.5;
+    const fieldCenterX = this.originX + this.fieldWidthWorld * 0.5;
+    const fieldCenterZ = this.originZ + this.fieldDepthWorld * 0.5;
+    let targetX = fieldCenterX;
+    let targetZ = fieldCenterZ;
     if (Math.abs(dy) > 1e-4) {
       const t = (midY - camY) / dy;
       if (t > 0 && t < 1200) {
@@ -1858,16 +1898,60 @@ export class WebGpuRenderer {
       }
     }
 
-    const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
-    const camDist = Math.hypot(targetX - camX, midY - camY, targetZ - camZ);
-    const shadowRadius = Math.min(maxSpan * 0.72, Math.max(44, camDist * 0.88));
-
+    // Cascade 0 (Near): tight texel-snapped 38m radius around camera focus point
     writeTexelSnappedLightViewProj(
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      targetX, midY, targetZ, shadowRadius, SUN_DIR,
+      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, SUN_DIR,
     );
+
+    // Cascade 1 (Far): texel-snapped 145m radius covering the full battlefield
+    const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
+    const farRadius = Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65);
+    writeTexelSnappedLightViewProj(
+      this.lightViewProjFar,
+      this.lightViewScratch,
+      this.lightOrthoScratch,
+      fieldCenterX, midY, fieldCenterZ, farRadius, SUN_DIR,
+    );
+  }
+
+  private drawShadowCasters(shadowPass: GPURenderPassEncoder): number {
+    let calls = 0;
+    if (this.terrainChunks.length > 0) {
+      shadowPass.setPipeline(this.shadowTerrainPipeline);
+      for (let i = 0; i < this.terrainChunks.length; i++) {
+        const chunk = this.terrainChunks[i]!;
+        shadowPass.setVertexBuffer(0, chunk.vertexBuffer);
+        shadowPass.setIndexBuffer(chunk.indexBuffer, 'uint32');
+        shadowPass.drawIndexed(chunk.indexCount);
+        calls++;
+      }
+    }
+    if (this.obstacleCount > 0) {
+      shadowPass.setPipeline(this.shadowObstaclePipeline);
+      shadowPass.setVertexBuffer(0, this.cubeVertexBuffer);
+      shadowPass.setVertexBuffer(1, this.obstacleInstanceBuffer);
+      shadowPass.setIndexBuffer(this.cubeIndexBuffer, 'uint16');
+      shadowPass.drawIndexed(this.cubeIndexCount, this.obstacleCount);
+      calls++;
+    }
+    if (this.unitBucketCount > 0) {
+      shadowPass.setPipeline(this.shadowUnitPipeline);
+      shadowPass.setVertexBuffer(1, this.unitInstanceBuffer);
+      for (let i = 0; i < this.unitBucketCount; i++) {
+        const bucket = this.unitBuckets[i]!;
+        const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
+        if (!entry) continue;
+        const lodMesh = entry.lods[bucket.lodTier];
+        shadowPass.setVertexBuffer(0, lodMesh.vertexBuffer);
+        shadowPass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
+        shadowPass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
+        calls++;
+      }
+    }
+    return calls;
   }
 
   public render(
@@ -1894,97 +1978,97 @@ export class WebGpuRenderer {
     const u = this.uniformData;
     u.set(viewProj, 0);
     u.set(this.lightViewProj, 16);
-    u.set(invViewProj, 32);
-    u[48] = this.lastCameraEye[0]!;
-    u[49] = this.lastCameraEye[1]!;
-    u[50] = this.lastCameraEye[2]!;
-    u[51] = 1.0;
+    u.set(this.lightViewProjFar, 32);
+    u.set(invViewProj, 48);
+    u[64] = this.lastCameraEye[0]!;
+    u[65] = this.lastCameraEye[1]!;
+    u[66] = this.lastCameraEye[2]!;
+    u[67] = 1.0;
 
-    u[52] = SUN_DIR[0];
-    u[53] = SUN_DIR[1];
-    u[54] = SUN_DIR[2];
-    u[55] = 0.0;
+    u[68] = SUN_DIR[0];
+    u[69] = SUN_DIR[1];
+    u[70] = SUN_DIR[2];
+    u[71] = 0.0;
 
-    u[56] = this.gridMode;
-    u[57] = this.cellSize;
-    u[58] = this.minHeight;
-    u[59] = this.maxHeight;
+    u[72] = this.gridMode;
+    u[73] = this.cellSize;
+    u[74] = this.minHeight;
+    u[75] = this.maxHeight;
 
-    u[60] = this.losOverlayEnabled ? 1.0 : 0.0;
-    u[61] = timeSec;
-    u[62] = this.fogStart;
-    u[63] = this.fogEnd;
+    u[76] = this.losOverlayEnabled ? 1.0 : 0.0;
+    u[77] = timeSec;
+    u[78] = this.fogStart;
+    u[79] = this.fogEnd;
 
-    u[64] = this.originX;
-    u[65] = this.originZ;
-    u[66] = this.fieldWidthWorld;
-    u[67] = this.fieldDepthWorld;
+    u[80] = this.originX;
+    u[81] = this.originZ;
+    u[82] = this.fieldWidthWorld;
+    u[83] = this.fieldDepthWorld;
 
-    u[68] = 0.85; // shadowStrength
-    u[69] = 0.0011; // shadowBias
-    u[70] = this.fogOfWarEnabled ? 1.0 : 0.0;
-    u[71] = this.pointLightCount;
+    u[84] = 0.85; // shadowStrength
+    u[85] = 0.0011; // shadowBias
+    u[86] = this.fogOfWarEnabled ? 1.0 : 0.0;
+    u[87] = this.pointLightCount;
 
-    u[72] = this.waterLevel;
-    u[73] = this.waterEnabled ? 1.0 : 0.0;
-    u[74] = 0.0;
-    u[75] = 0.0;
+    u[88] = this.waterLevel;
+    u[89] = this.waterEnabled ? 1.0 : 0.0;
+    u[90] = 0.0;
+    u[91] = 0.0;
 
-    u.set(this.pointLightsPosRad, 76);
-    u.set(this.pointLightsColInt, 140);
+    u.set(this.pointLightsPosRad, 92);
+    u.set(this.pointLightsColInt, 156);
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
+
+    // Shadow Far Cascade uniform buffer: identical layout with lightViewProj slot [16..31] set to Cascade 1
+    this.shadowFarUniformData.set(u);
+    this.shadowFarUniformData.set(this.lightViewProjFar, 16);
+    this.device.queue.writeBuffer(
+      this.shadowFarUniformBuffer,
+      0,
+      this.shadowFarUniformData.buffer,
+      this.shadowFarUniformData.byteOffset,
+      this.shadowFarUniformData.byteLength,
+    );
 
     let drawCalls = 0;
     let visibleChunks = 0;
 
-    const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + Shadow + Bloom + FXAA Frame' });
+    const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + 2-CSM + Bloom + FXAA Frame' });
+    const shadowView = this.shadowTexture.createView();
 
-    // PASS 1: 2048x2048 Texel-Snapped Directional Shadow Map (uniform-only bind group 0!)
-    const shadowPass = encoder.beginRenderPass({
-      label: 'Directional Shadow Pass',
+    // PASS 1A: Cascade 0 (Near, 38m radius) -> Left 1024x1024 tile (uniform-only bind group 0!)
+    const shadowNearPass = encoder.beginRenderPass({
+      label: 'Directional Shadow Pass (Cascade 0 Near)',
       colorAttachments: [],
       depthStencilAttachment: {
-        view: this.shadowTexture.createView(),
+        view: shadowView,
         depthClearValue: 1.0,
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
       },
     });
-    shadowPass.setBindGroup(0, this.shadowFrameBindGroup);
-    if (this.terrainChunks.length > 0) {
-      shadowPass.setPipeline(this.shadowTerrainPipeline);
-      for (let i = 0; i < this.terrainChunks.length; i++) {
-        const chunk = this.terrainChunks[i]!;
-        shadowPass.setVertexBuffer(0, chunk.vertexBuffer);
-        shadowPass.setIndexBuffer(chunk.indexBuffer, 'uint32');
-        shadowPass.drawIndexed(chunk.indexCount);
-        drawCalls++;
-      }
-    }
-    if (this.obstacleCount > 0) {
-      shadowPass.setPipeline(this.shadowObstaclePipeline);
-      shadowPass.setVertexBuffer(0, this.cubeVertexBuffer);
-      shadowPass.setVertexBuffer(1, this.obstacleInstanceBuffer);
-      shadowPass.setIndexBuffer(this.cubeIndexBuffer, 'uint16');
-      shadowPass.drawIndexed(this.cubeIndexCount, this.obstacleCount);
-      drawCalls++;
-    }
-    if (this.unitBucketCount > 0) {
-      shadowPass.setPipeline(this.shadowUnitPipeline);
-      shadowPass.setVertexBuffer(1, this.unitInstanceBuffer);
-      for (let i = 0; i < this.unitBucketCount; i++) {
-        const bucket = this.unitBuckets[i]!;
-        const entry = this.meshes.get(bucket.meshCode) ?? this.meshes.get(0);
-        if (!entry) continue;
-        const lodMesh = entry.lods[bucket.lodTier];
-        shadowPass.setVertexBuffer(0, lodMesh.vertexBuffer);
-        shadowPass.setIndexBuffer(lodMesh.indexBuffer, 'uint32');
-        shadowPass.drawIndexed(lodMesh.indexCount, bucket.instanceCount, 0, 0, bucket.firstInstance);
-        drawCalls++;
-      }
-    }
-    shadowPass.end();
+    shadowNearPass.setViewport(0, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE, 0, 1);
+    shadowNearPass.setScissorRect(0, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+    shadowNearPass.setBindGroup(0, this.shadowFrameBindGroup);
+    drawCalls += this.drawShadowCasters(shadowNearPass);
+    shadowNearPass.end();
+
+    // PASS 1B: Cascade 1 (Far, 145m radius) -> Right 1024x1024 tile (uniform-only bind group 0!)
+    const shadowFarPass = encoder.beginRenderPass({
+      label: 'Directional Shadow Pass (Cascade 1 Far)',
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: shadowView,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      },
+    });
+    shadowFarPass.setViewport(SHADOW_TILE_SIZE, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE, 0, 1);
+    shadowFarPass.setScissorRect(SHADOW_TILE_SIZE, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+    shadowFarPass.setBindGroup(0, this.shadowFarBindGroup);
+    drawCalls += this.drawShadowCasters(shadowFarPass);
+    shadowFarPass.end();
 
     // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + LOD Units + Overlays + VFX)
     const scenePass = encoder.beginRenderPass({
@@ -2163,6 +2247,7 @@ export class WebGpuRenderer {
     this.bloomTexB?.destroy();
     this.depthTexture?.destroy();
     this.uniformBuffer.destroy();
+    this.shadowFarUniformBuffer.destroy();
     this.postUniformExtract.destroy();
     this.postUniformBlurH.destroy();
     this.postUniformBlurV.destroy();

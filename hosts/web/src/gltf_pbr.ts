@@ -752,6 +752,142 @@ export function sampleAnimationClip(
   return out;
 }
 
+/**
+ * Smoothly cross-fades between two sampled TRS animation poses (`poseA` at `alpha = 0`,
+ * `poseB` at `alpha = 1`) using linear interpolation for translation/scale and shortest-arc
+ * quaternion slerp for rotation. Zero-alloc when `out` is reused across frames.
+ */
+export function blendAnimationPoses(
+  poseA: Map<number, NodeTrsTransform>,
+  poseB: Map<number, NodeTrsTransform>,
+  alpha: number,
+  out: Map<number, NodeTrsTransform> = new Map(),
+): Map<number, NodeTrsTransform> {
+  const t = Math.max(0, Math.min(1, alpha));
+  const invT = 1 - t;
+
+  // Remove stale keys from reused `out` that are in neither source pose
+  for (const key of out.keys()) {
+    if (!poseA.has(key) && !poseB.has(key)) {
+      out.delete(key);
+    }
+  }
+
+  const blendNode = (
+    nodeIndex: number,
+    a: NodeTrsTransform | undefined,
+    b: NodeTrsTransform | undefined,
+  ): void => {
+    let dst = out.get(nodeIndex);
+    if (!dst) {
+      dst = {
+        translation: [0, 0, 0],
+        rotation: [0, 0, 0, 1],
+        scale: [1, 1, 1],
+        matrix: mat4Identity(),
+        hasTranslation: false,
+        hasRotation: false,
+        hasScale: false,
+      };
+      out.set(nodeIndex, dst);
+    }
+
+    const aHasT = a ? a.hasTranslation !== false : false;
+    const bHasT = b ? b.hasTranslation !== false : false;
+    const aHasR = a ? a.hasRotation !== false : false;
+    const bHasR = b ? b.hasRotation !== false : false;
+    const aHasS = a ? a.hasScale !== false : false;
+    const bHasS = b ? b.hasScale !== false : false;
+
+    // Translation
+    if (a && b && aHasT && bHasT) {
+      const ax = a.translation[0], ay = a.translation[1], az = a.translation[2];
+      dst.translation[0] = ax + (b.translation[0] - ax) * t;
+      dst.translation[1] = ay + (b.translation[1] - ay) * t;
+      dst.translation[2] = az + (b.translation[2] - az) * t;
+      dst.hasTranslation = true;
+    } else if (a && aHasT) {
+      dst.translation[0] = a.translation[0] * invT;
+      dst.translation[1] = a.translation[1] * invT;
+      dst.translation[2] = a.translation[2] * invT;
+      dst.hasTranslation = true;
+    } else if (b && bHasT) {
+      dst.translation[0] = b.translation[0] * t;
+      dst.translation[1] = b.translation[1] * t;
+      dst.translation[2] = b.translation[2] * t;
+      dst.hasTranslation = true;
+    } else {
+      dst.translation[0] = 0; dst.translation[1] = 0; dst.translation[2] = 0;
+      dst.hasTranslation = false;
+    }
+
+    // Rotation (shortest-arc quaternion slerp)
+    if (a && b && aHasR && bHasR) {
+      slerpQuat(
+        dst.rotation,
+        a.rotation[0], a.rotation[1], a.rotation[2], a.rotation[3],
+        b.rotation[0], b.rotation[1], b.rotation[2], b.rotation[3],
+        t,
+      );
+      dst.hasRotation = true;
+    } else if (a && aHasR) {
+      slerpQuat(
+        dst.rotation,
+        a.rotation[0], a.rotation[1], a.rotation[2], a.rotation[3],
+        0, 0, 0, 1,
+        t,
+      );
+      dst.hasRotation = true;
+    } else if (b && bHasR) {
+      slerpQuat(
+        dst.rotation,
+        0, 0, 0, 1,
+        b.rotation[0], b.rotation[1], b.rotation[2], b.rotation[3],
+        t,
+      );
+      dst.hasRotation = true;
+    } else {
+      dst.rotation[0] = 0; dst.rotation[1] = 0; dst.rotation[2] = 0; dst.rotation[3] = 1;
+      dst.hasRotation = false;
+    }
+
+    // Scale
+    if (a && b && aHasS && bHasS) {
+      const ax = a.scale[0], ay = a.scale[1], az = a.scale[2];
+      dst.scale[0] = ax + (b.scale[0] - ax) * t;
+      dst.scale[1] = ay + (b.scale[1] - ay) * t;
+      dst.scale[2] = az + (b.scale[2] - az) * t;
+      dst.hasScale = true;
+    } else if (a && aHasS) {
+      dst.scale[0] = a.scale[0] + (1 - a.scale[0]) * t;
+      dst.scale[1] = a.scale[1] + (1 - a.scale[1]) * t;
+      dst.scale[2] = a.scale[2] + (1 - a.scale[2]) * t;
+      dst.hasScale = true;
+    } else if (b && bHasS) {
+      dst.scale[0] = 1 + (b.scale[0] - 1) * t;
+      dst.scale[1] = 1 + (b.scale[1] - 1) * t;
+      dst.scale[2] = 1 + (b.scale[2] - 1) * t;
+      dst.hasScale = true;
+    } else {
+      dst.scale[0] = 1; dst.scale[1] = 1; dst.scale[2] = 1;
+      dst.hasScale = false;
+    }
+
+    writeMat4FromTrs(dst.matrix, dst.translation, dst.rotation, dst.scale);
+  };
+
+  for (const [nodeIndex, a] of poseA) {
+    blendNode(nodeIndex, a, poseB.get(nodeIndex));
+  }
+  for (const [nodeIndex, b] of poseB) {
+    if (!poseA.has(nodeIndex)) {
+      blendNode(nodeIndex, undefined, b);
+    }
+  }
+
+  return out;
+}
+
 const SCRATCH_LOCAL_MAT = new Float32Array(16);
 const SCRATCH_T: [number, number, number] = [0, 0, 0];
 const SCRATCH_R: [number, number, number, number] = [0, 0, 0, 1];

@@ -26,6 +26,8 @@ pub struct SelectedUnitCard {
     pub cooldown_remaining: u32
     pub cooldown_total: u32
     pub order: str
+    /// "Aggressive", "Defensive" or "HoldFire".
+    pub stance: str
     pub cover_pct: u32
     pub on_foot: bool
 }
@@ -115,6 +117,36 @@ pub struct TechHud {
     pub research_ticks: u32
 }
 
+@derive(Copy, std.Json)
+pub struct CostHud {
+    pub resource: u32
+    pub amount: f64
+}
+
+@derive(std.Json)
+pub struct RecipeHud {
+    /// What `QueueTrain` calls this recipe.
+    pub index: u32
+    pub archetype: u32
+    /// Name of the trained archetype.
+    pub name: str
+    pub supply_cost: u32
+    pub train_ticks: u32
+    pub costs: Vec<CostHud>
+}
+
+/// One entry of the build palette, with everything it can train once built.
+@derive(std.Json)
+pub struct StructureDefHud {
+    /// What `PlaceStructure` and `StructureHud.def` call this blueprint.
+    pub index: u32
+    pub name: str
+    pub supply_grant: u32
+    pub build_ticks: u32
+    pub costs: Vec<CostHud>
+    pub recipes: Vec<RecipeHud>
+}
+
 /// Economy, territory and tech as the player's faction (faction 0 for a spectator) knows them.
 @derive(std.Json)
 pub struct RtsHud {
@@ -125,6 +157,7 @@ pub struct RtsHud {
     /// 0 when victory points do not decide the match.
     pub vp_target: f64
     pub structures: Vec<StructureHud>
+    pub structure_defs: Vec<StructureDefHud>
     pub capture_points: Vec<CapturePointHud>
     pub techs: Vec<TechHud>
     pub fog_of_war: bool
@@ -151,6 +184,51 @@ priv fn order_label(o: bfsim.Order) -> str {
         .Focus { .. } => "ENGAGE",
         .Face { .. } => "FACE",
     }
+}
+
+priv fn stance_label(s: bfsim.Stance) -> str {
+    match s {
+        .Aggressive => "Aggressive",
+        .Defensive => "Defensive",
+        .HoldFire => "HoldFire",
+    }
+}
+
+priv fn cost_huds(costs: [bfsim.ResourceCost]) -> Vec<CostHud> {
+    let out: Vec<CostHud> = []
+    for c in costs {
+        out.push(CostHud { resource: c.resource, amount: c.amount.to_f64() })
+    }
+    out
+}
+
+/// The build palette: every structure blueprint and its training recipes.
+priv fn structure_def_huds(battle: bfground.Battle) -> Vec<StructureDefHud> {
+    let out: Vec<StructureDefHud> = []
+    for d in 0..battle.rts.structure_defs.len() {
+        let def = battle.rts.structure_defs[d]
+        let recipes: Vec<RecipeHud> = []
+        for k in 0..def.recipes.len() {
+            let recipe = def.recipes[k]
+            recipes.push(RecipeHud {
+                index: k.to_u32()
+                archetype: recipe.archetype.index
+                name: battle.registry.archetype_names[recipe.archetype.index.to_u64()].clone()
+                supply_cost: recipe.supply_cost
+                train_ticks: recipe.train_ticks
+                costs: cost_huds(recipe.costs)
+            })
+        }
+        out.push(StructureDefHud {
+            index: d.to_u32()
+            name: def.name.clone()
+            supply_grant: def.supply_grant
+            build_ticks: def.build_ticks
+            costs: cost_huds(def.costs)
+            recipes
+        })
+    }
+    out
 }
 
 priv fn find_meta(metas: [AbilityMeta], asset: u32, slot: u32) -> Option<u64> {
@@ -241,6 +319,7 @@ priv fn build_rts_hud(battle: bfground.Battle, viewer: u32, faction: u32) -> Rts
         victory_points: if known { rts.economies[fi].victory_points.to_f64() } else { 0.0 }
         vp_target: rts.vp_target.to_f64()
         structures
+        structure_defs: structure_def_huds(battle)
         capture_points
         techs
         fog_of_war: battle.config.fog_of_war
@@ -289,6 +368,7 @@ pub fn build_hud_snapshot(
             cooldown_remaining: battle.world.cooldown[i]
             cooldown_total: cd_total
             order: order_label(battle.world.order[i])
+            stance: stance_label(battle.world.stance[i])
             cover_pct
             on_foot: def.locomotion == bfsim.Locomotion.Foot
         })

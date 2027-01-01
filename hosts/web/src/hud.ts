@@ -5,13 +5,21 @@
 // - RTS Economy & Production Panel (auto-shown when `snap.rts` has resources, structures, techs, or VP)
 // - Performance Profiler Overlay (FPS, sim ms, render ms, draw calls, culled units, chunks, VFX, lockstep RTT)
 
+import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
 import { type FrameRenderStats } from './renderer';
 import {
   type AbilitySlotHud,
   type HudSnapshot,
   OBSTACLE_STRIDE_FLOATS,
+  type ResourceCostHud,
+  type ResourceHud,
+  type RtsHud,
   SPECTATOR_FACTION,
+  type StructureDefHud,
+  type StructureHud,
+  type TrainRecipeHud,
+  type UnitStanceName,
 } from './wasm';
 
 export interface HudCallbacks {
@@ -38,6 +46,110 @@ export interface ProfilerSnapshot {
 
 const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
 
+export const KEYBIND_ACTION_LABELS: Readonly<Record<InputAction, string>> = {
+  panUp: 'Pan Up',
+  panDown: 'Pan Down',
+  panLeft: 'Pan Left',
+  panRight: 'Pan Right',
+  orbitLeft: 'Orbit Left',
+  orbitRight: 'Orbit Right',
+  pause: 'Play / Pause',
+  step: 'Step +1 Tick',
+  attackMove: 'Attack-Move',
+  stop: 'Stop Units',
+  focus: 'Focus Selection',
+  toggleLos: 'LOS Overlay',
+  toggleOrders: 'Order Lines',
+  toggleFog: 'Fog of War',
+  toggleProfiler: 'Profiler',
+  toggleMute: 'Audio Mute',
+  saveSnapshot: 'Save Snapshot',
+  resetSim: 'Reset Cam / Sim',
+  ability1: 'Orbital Slot 1',
+  ability2: 'Orbital Slot 2',
+  ability3: 'Orbital Slot 3',
+  ability4: 'Orbital Slot 4',
+};
+
+const ALL_INPUT_ACTIONS = Object.keys(DEFAULT_INPUT_BINDINGS) as InputAction[];
+
+const MODIFIER_CODES = new Set([
+  'ShiftLeft',
+  'ShiftRight',
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight',
+]);
+
+export function formatKeyCode(code: string): string {
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  if (code === 'ArrowUp') return '↑';
+  if (code === 'ArrowDown') return '↓';
+  if (code === 'ArrowLeft') return '←';
+  if (code === 'ArrowRight') return '→';
+  if (code === 'Backquote') return '`';
+  if (code === 'Period') return '.';
+  if (code === 'Space') return 'Space';
+  return code;
+}
+
+export function stanceNameToCode(stance?: UnitStanceName | string): (0 | 1 | 2) | null {
+  if (stance === 'Aggressive') return 0;
+  if (stance === 'Defensive') return 1;
+  if (stance === 'HoldFire') return 2;
+  return null;
+}
+
+export function resolveHudStance(snap: HudSnapshot, fallback: 0 | 1 | 2): 0 | 1 | 2 {
+  const fromSelection = stanceNameToCode(snap.selection?.stance);
+  if (fromSelection !== null) return fromSelection;
+  const fromPrimary = stanceNameToCode(snap.primary?.stance);
+  if (fromPrimary !== null) return fromPrimary;
+  return fallback;
+}
+
+export function formatResourceCosts(
+  costs: readonly ResourceCostHud[],
+  resources: readonly ResourceHud[],
+): string {
+  if (!costs || costs.length === 0) return '';
+  return costs
+    .map((c) => {
+      const res = resources.find((r) => r.index === c.resource);
+      const label = res ? res.name.slice(0, 3).toUpperCase() : `R${c.resource}`;
+      return `${Math.round(c.amount)} ${label}`;
+    })
+    .join(' · ');
+}
+
+const FALLBACK_STRUCTURE_DEFS: StructureDefHud[] = [
+  {
+    index: 0,
+    name: 'Factory',
+    supply_grant: 0,
+    build_ticks: 0,
+    costs: [],
+    recipes: [],
+  },
+];
+
+export function resolveBuildDefs(rts: RtsHud): StructureDefHud[] {
+  if (rts.structure_defs && rts.structure_defs.length > 0) {
+    return rts.structure_defs;
+  }
+  return FALLBACK_STRUCTURE_DEFS;
+}
+
+export function resolveStructureRecipes(structure: StructureHud, rts: RtsHud): TrainRecipeHud[] {
+  if (!rts.structure_defs || rts.structure_defs.length === 0) return [];
+  const def = rts.structure_defs.find((d) => d.index === structure.def);
+  return def?.recipes ?? [];
+}
+
 export class TacticalHud {
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
@@ -54,8 +166,15 @@ export class TacticalHud {
   private readonly orbitalStatusEl: HTMLElement;
   private readonly modeBannerEl: HTMLElement;
   private readonly toastEl: HTMLElement;
+  private readonly keysModalEl: HTMLElement | null;
+  private readonly keysListEl: HTMLElement | null;
+  private readonly btnKeysResetEl: HTMLButtonElement | null;
+  private readonly btnKeysCloseEl: HTMLButtonElement | null;
 
   private readonly callbacks: HudCallbacks;
+  private inputMap: InputActionMap | null = null;
+  private keysModalOpen = false;
+  private listeningAction: InputAction | null = null;
 
   private originX = 0;
   private originZ = 0;
@@ -80,8 +199,113 @@ export class TacticalHud {
     this.orbitalStatusEl = document.getElementById('orbital-status')!;
     this.modeBannerEl = document.getElementById('mode-banner')!;
     this.toastEl = document.getElementById('toast-banner')!;
+    this.keysModalEl = document.getElementById('keys-modal');
+    this.keysListEl = document.getElementById('keys-list');
+    this.btnKeysResetEl = document.getElementById('btn-keys-reset') as HTMLButtonElement | null;
+    this.btnKeysCloseEl = document.getElementById('btn-keys-close') as HTMLButtonElement | null;
 
     this.bindMinimapEvents();
+  }
+
+  public bindKeybindEditor(inputMap: InputActionMap): void {
+    this.inputMap = inputMap;
+    this.btnKeysResetEl?.addEventListener('click', () => {
+      if (!this.inputMap) return;
+      this.listeningAction = null;
+      this.inputMap.resetDefaults();
+      this.renderKeybindList();
+      this.showToast('KEYBINDS RESET TO DEFAULTS');
+    });
+    this.btnKeysCloseEl?.addEventListener('click', () => {
+      this.closeKeybindModal();
+    });
+    this.keysModalEl?.addEventListener('click', (e) => {
+      if (e.target === this.keysModalEl) {
+        this.closeKeybindModal();
+      }
+    });
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!this.keysModalOpen || !this.inputMap) return;
+        if (this.listeningAction) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.code === 'Escape') {
+            this.listeningAction = null;
+            this.renderKeybindList();
+            return;
+          }
+          if (MODIFIER_CODES.has(e.code)) return;
+          const action = this.listeningAction;
+          this.listeningAction = null;
+          this.inputMap.rebind(action, e.code);
+          this.renderKeybindList();
+          this.showToast(`BOUND ${KEYBIND_ACTION_LABELS[action].toUpperCase()} → ${formatKeyCode(e.code)}`);
+          return;
+        }
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeKeybindModal();
+          return;
+        }
+        e.stopPropagation();
+      },
+      { capture: true },
+    );
+  }
+
+  public isKeybindModalOpen(): boolean {
+    return this.keysModalOpen;
+  }
+
+  public openKeybindModal(): void {
+    if (!this.keysModalEl || !this.inputMap) return;
+    this.keysModalOpen = true;
+    this.listeningAction = null;
+    this.renderKeybindList();
+    this.keysModalEl.classList.remove('hidden');
+  }
+
+  public closeKeybindModal(): void {
+    this.keysModalOpen = false;
+    this.listeningAction = null;
+    this.keysModalEl?.classList.add('hidden');
+  }
+
+  public toggleKeybindModal(): void {
+    if (this.keysModalOpen) this.closeKeybindModal();
+    else this.openKeybindModal();
+  }
+
+  private renderKeybindList(): void {
+    if (!this.keysListEl || !this.inputMap) return;
+    const map = this.inputMap;
+    this.keysListEl.innerHTML = ALL_INPUT_ACTIONS.map((action) => {
+      const listening = this.listeningAction === action;
+      const codes = map.getBindings(action);
+      const badgeText = listening
+        ? 'PRESS ANY KEY...'
+        : codes.map(formatKeyCode).join(' / ') || 'UNBOUND';
+      return `
+        <div class="keys-row">
+          <span class="keys-action-label">${KEYBIND_ACTION_LABELS[action]}</span>
+          <button class="keys-bind-btn ${listening ? 'listening' : ''}" data-keybind-action="${action}" type="button">
+            ${badgeText}
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    this.keysListEl.querySelectorAll<HTMLButtonElement>('[data-keybind-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.keybindAction as InputAction | undefined;
+        if (!action) return;
+        this.listeningAction = this.listeningAction === action ? null : action;
+        this.renderKeybindList();
+      });
+    });
   }
 
   public setActiveStance(stance: 0 | 1 | 2): void {
@@ -222,11 +446,11 @@ export class TacticalHud {
     visionBytes: Uint8Array | null = null,
     visionW = 0,
     visionH = 0,
-    buildStructureArmed = false,
+    armedBuildDefId: number | null = null,
   ): void {
     this.renderMinimap(snap, frustumCorners, visionBytes, visionW, visionH);
     this.renderFactions(snap);
-    this.renderRtsPanel(snap, buildStructureArmed);
+    this.renderRtsPanel(snap, armedBuildDefId);
     this.renderSelectionCard(snap, attackMoveArmed);
     this.renderAbilityBar(snap, armedAbility);
   }
@@ -431,12 +655,13 @@ export class TacticalHud {
     }
   }
 
-  private renderRtsPanel(snap: HudSnapshot, buildStructureArmed: boolean): void {
+  private renderRtsPanel(snap: HudSnapshot, armedBuildDefId: number | null): void {
     const rts = snap.rts;
     const hasRtsContent =
       Boolean(rts) &&
       (rts!.resources.length > 0 ||
         rts!.structures.length > 0 ||
+        (rts!.structure_defs?.length ?? 0) > 0 ||
         rts!.techs.length > 0 ||
         rts!.vp_target > 0 ||
         rts!.supply_cap > 0);
@@ -450,15 +675,17 @@ export class TacticalHud {
     this.rtsPanelEl.classList.remove('hidden');
     const activeFaction = snap.player_faction === SPECTATOR_FACTION ? 0 : snap.player_faction;
     const ownedStructures = rts.structures.filter((s) => s.faction === activeFaction);
+    const buildDefs = resolveBuildDefs(rts);
 
     const key = [
       rts.supply_used,
       rts.supply_cap,
       Math.floor(rts.victory_points),
       rts.vp_target,
-      buildStructureArmed ? 1 : 0,
+      armedBuildDefId === null ? -1 : armedBuildDefId,
+      buildDefs.map((d) => `${d.index}:${d.name}:${d.recipes.length}`).join(','),
       rts.resources.map((r) => `${r.index}:${Math.floor(r.amount)}`).join(','),
-      ownedStructures.map((s) => `${s.index}:${s.build_remaining}:${s.queue_len}:${s.train_remaining}`).join(','),
+      ownedStructures.map((s) => `${s.index}:${s.def}:${s.build_remaining}:${s.queue_len}:${s.train_remaining}`).join(','),
       rts.techs.map((t) => `${t.index}:${t.done ? 1 : 0}:${t.active ? 1 : 0}:${t.available ? 1 : 0}:${t.remaining_ticks}`).join(','),
     ].join('|');
 
@@ -503,14 +730,42 @@ export class TacticalHud {
                  building && s.build_total > 0
                    ? Math.round((1 - s.build_remaining / s.build_total) * 100)
                    : 100;
-               const meta = building
-                 ? `BUILD ${pct}%`
-                 : s.queue_len > 0
+               if (building) {
+                 return `<button class="rts-item-btn" type="button" disabled>
+                   <span>${s.name.toUpperCase()}</span>
+                   <span class="rts-item-meta">BUILD ${pct}%</span>
+                 </button>`;
+               }
+               const recipes = resolveStructureRecipes(s, rts);
+               const queueMeta =
+                 s.queue_len > 0
                    ? `Q:${s.queue_len} (${Math.ceil(s.train_remaining / 30)}s)`
-                   : 'TRAIN';
-               return `<button class="rts-item-btn" data-train-struct="${s.index}" type="button" ${building ? 'disabled' : ''}>
+                   : 'READY';
+               if (recipes.length > 0) {
+                 const recipeBtns = recipes
+                   .map((rec) => {
+                     const costStr = formatResourceCosts(rec.costs, rts.resources);
+                     const metaParts: string[] = [];
+                     if (costStr) metaParts.push(costStr);
+                     if (rec.supply_cost > 0) metaParts.push(`${rec.supply_cost} SUP`);
+                     const meta = metaParts.length > 0 ? metaParts.join(' · ') : 'TRAIN';
+                     return `<button class="rts-item-btn rts-recipe-btn" data-train-struct="${s.index}" data-train-recipe="${rec.index}" type="button">
+                       <span>${rec.name.toUpperCase()}</span>
+                       <span class="rts-item-meta">${meta}</span>
+                     </button>`;
+                   })
+                   .join('');
+                 return `<div class="rts-struct-card">
+                   <div class="rts-struct-header">
+                     <span>${s.name.toUpperCase()}</span>
+                     <span class="rts-item-meta">${queueMeta}</span>
+                   </div>
+                   <div class="rts-recipe-list">${recipeBtns}</div>
+                 </div>`;
+               }
+               return `<button class="rts-item-btn" data-train-struct="${s.index}" data-train-recipe="0" type="button">
                  <span>${s.name.toUpperCase()}</span>
-                 <span class="rts-item-meta">${meta}</span>
+                 <span class="rts-item-meta">${s.queue_len > 0 ? queueMeta : 'TRAIN'}</span>
                </button>`;
              })
              .join('')}</div>`
@@ -538,13 +793,29 @@ export class TacticalHud {
              .join('')}</div>`
         : '';
 
+    const buildButtonsHtml = buildDefs
+      .map((def) => {
+        const isArmed = armedBuildDefId === def.index;
+        const costStr = formatResourceCosts(def.costs, rts.resources);
+        const metaParts: string[] = [];
+        if (isArmed) {
+          metaParts.push('CLICK MAP');
+        } else {
+          if (costStr) metaParts.push(costStr);
+          if (def.supply_grant > 0) metaParts.push(`+${def.supply_grant} SUP`);
+          if (metaParts.length === 0) metaParts.push('PLACE');
+        }
+        return `<button class="rts-item-btn rts-build-btn ${isArmed ? 'armed' : ''}" data-build-struct="${def.index}" type="button">
+          <span>BUILD ${def.name.toUpperCase()}</span>
+          <span class="rts-item-meta">${metaParts.join(' · ')}</span>
+        </button>`;
+      })
+      .join('');
+
     const buildHtml = `
       <div class="rts-section-label">CONSTRUCTION</div>
       <div class="rts-list">
-        <button class="rts-item-btn rts-build-btn ${buildStructureArmed ? 'armed' : ''}" data-build-struct="0" type="button">
-          <span>BUILD FACTORY</span>
-          <span class="rts-item-meta">${buildStructureArmed ? 'CLICK MAP' : 'PLACE'}</span>
-        </button>
+        ${buildButtonsHtml}
       </div>
     `;
 
@@ -567,7 +838,7 @@ export class TacticalHud {
     });
     this.rtsPanelEl.querySelectorAll<HTMLButtonElement>('[data-train-struct]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.callbacks.onQueueTrain(Number(btn.dataset.trainStruct), 0);
+        this.callbacks.onQueueTrain(Number(btn.dataset.trainStruct), Number(btn.dataset.trainRecipe ?? 0));
       });
     });
     this.rtsPanelEl.querySelectorAll<HTMLButtonElement>('[data-research-tech]').forEach((btn) => {
@@ -600,8 +871,10 @@ export class TacticalHud {
     const fCol = FACTION_HEX[p.faction_index % FACTION_HEX.length]!;
     const countBadge = snap.selected_count > 1 ? `<span class="sel-count">×${snap.selected_count}</span>` : '';
     const coverText = p.cover_pct > 0 ? `COVER ${p.cover_pct}%` : 'OPEN';
+    const liveStance = resolveHudStance(snap, this.activeStance);
+    this.activeStance = liveStance;
 
-    const key = `${p.entity_raw}:${snap.selected_count}:${hpPct}:${cdPct}:${p.order}:${p.cover_pct}:${attackMoveArmed}:${this.activeStance}`;
+    const key = `${p.entity_raw}:${snap.selected_count}:${hpPct}:${cdPct}:${p.order}:${p.cover_pct}:${attackMoveArmed}:${liveStance}`;
     if (this.selectionCardEl.dataset.key === key) return;
     this.selectionCardEl.dataset.key = key;
 

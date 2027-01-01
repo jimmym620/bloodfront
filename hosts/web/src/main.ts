@@ -5,7 +5,13 @@ import { TacticalCamera } from './camera';
 import { parseGlbPbrAsset } from './gltf_pbr';
 import { TacticalHud } from './hud';
 import { type InputAction, InputActionMap } from './input';
-import { type CommittedNetCommand, LockstepClient, type NetCommand } from './net';
+import {
+  type CommittedNetCommand,
+  LockstepClient,
+  type NetCommand,
+  base64ToBytes,
+  bytesToBase64,
+} from './net';
 import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
 import {
@@ -83,6 +89,7 @@ async function boot(): Promise<void> {
   const inputLoadSnap = requireElement<HTMLInputElement>('input-load-snap');
   const btnAudio = requireElement<HTMLButtonElement>('btn-audio');
   const btnAudioLabel = requireElement<HTMLElement>('btn-audio-label');
+  const btnKeys = requireElement<HTMLButtonElement>('btn-keys');
 
   let renderer: WebGpuRenderer;
   try {
@@ -352,7 +359,9 @@ async function boot(): Promise<void> {
       attackMoveArmed = false;
       armedAbility = null;
       armedBuildDefId = defId;
-      hud.setModeBanner('BUILD FACTORY ARMED — LMB ON TERRAIN TO PLACE · RMB/ESC CANCEL');
+      const defName =
+        lastHud?.rts?.structure_defs?.find((d) => d.index === defId)?.name ?? 'FACTORY';
+      hud.setModeBanner(`BUILD ${defName.toUpperCase()} ARMED — LMB ON TERRAIN TO PLACE · RMB/ESC CANCEL`);
       hudDirty = true;
     },
     onQueueTrain: (structureIndex, recipeIndex) => {
@@ -372,6 +381,8 @@ async function boot(): Promise<void> {
       clearArmedModes();
     },
   });
+
+  hud.bindKeybindEditor(inputMap);
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
     cachedHeights = sim.readHeights();
@@ -413,6 +424,35 @@ async function boot(): Promise<void> {
       console.error('[Bloodfront Lockstep Desync]', turn, hashes);
     },
     onToast: (msg) => hud.showToast(msg),
+    onSnapshotRequested: (targetPlayer) => {
+      if (!lockstep) return;
+      const bytes = sim.saveSnapshot();
+      if (!bytes) return;
+      const snapshotBase64 = bytesToBase64(bytes);
+      lockstep.sendSnapshot(
+        targetPlayer,
+        lockstep.pendingCommittedTurn()?.turn ?? lockstep.currentTurn,
+        formatStateHash(sim.stateHash()),
+        snapshotBase64,
+      );
+      hud.showToast(`SENT SNAPSHOT TO P${targetPlayer}`);
+    },
+    onSnapshotSync: (turn, _stateHash, snapshotBase64) => {
+      if (!snapshotBase64) return;
+      try {
+        const bytes = base64ToBytes(snapshotBase64);
+        const ok = restoreSnapshotBytes(bytes, 'LOCKSTEP SYNCED');
+        if (ok && lockstep) {
+          lockstepNeedsInitialSubmit = false;
+          lockstep.submitTurn(turn, formatStateHash(lastHash));
+        }
+      } catch (err) {
+        hud.showToast(
+          `LOCKSTEP SYNC ERROR: ${err instanceof Error ? err.message : String(err)}`,
+          4000,
+        );
+      }
+    },
   });
 
   const syncHudControls = (): void => {
@@ -548,11 +588,11 @@ async function boot(): Promise<void> {
     hud.showToast(`SAVED SNAPSHOT (${kb} KB)`);
   };
 
-  const restoreSnapshotBytes = (bytes: Uint8Array): void => {
+  const restoreSnapshotBytes = (bytes: Uint8Array, toastMsg = 'SNAPSHOT RESTORED'): boolean => {
     const ok = sim.loadSnapshot(bytes);
     if (!ok) {
       hud.showToast('INVALID OR INCOMPATIBLE SNAPSHOT');
-      return;
+      return false;
     }
     particles.clear();
     clearArmedModes();
@@ -568,7 +608,8 @@ async function boot(): Promise<void> {
     losDirty = true;
     hudDirty = true;
     syncTelemetry(sim.unitCount());
-    hud.showToast('SNAPSHOT RESTORED');
+    hud.showToast(toastMsg);
+    return true;
   };
 
   const toggleAudio = (): void => {
@@ -603,6 +644,10 @@ async function boot(): Promise<void> {
     }
   });
   btnAudio.addEventListener('click', toggleAudio);
+  btnKeys.addEventListener('click', () => {
+    audio.unlock(sim);
+    hud.toggleKeybindModal();
+  });
 
   // ============================================================================
   // Interactive RTS Pointer Controls (Click/Box Select, Right-Click Orders, Drag-Facing)
@@ -632,13 +677,15 @@ async function boot(): Promise<void> {
 
       if (armedBuildDefId !== null) {
         if (ground) {
+          const defName =
+            lastHud?.rts?.structure_defs?.find((d) => d.index === armedBuildDefId)?.name ?? 'FACTORY';
           dispatchCommand({
             kind: 'PlaceStructure',
             structureKind: armedBuildDefId,
             x: ground[0],
             z: ground[2],
           });
-          hud.showToast('FACTORY PLACED');
+          hud.showToast(`${defName.toUpperCase()} PLACED`);
         }
         clearArmedModes();
         return;
@@ -848,6 +895,7 @@ async function boot(): Promise<void> {
   };
 
   window.addEventListener('keydown', (e) => {
+    if (hud.isKeybindModalOpen()) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     audio.unlock(sim);
 
@@ -1193,7 +1241,7 @@ async function boot(): Promise<void> {
           fowEnabled ? cachedVisionBytes : null,
           sim.gridWidth,
           sim.gridDepth,
-          armedBuildDefId !== null,
+          armedBuildDefId,
         );
       }
       if (profilerVisible) {

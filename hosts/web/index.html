@@ -103,6 +103,9 @@
           <span id="btn-audio-label">AUDIO</span>
           <kbd>M</kbd>
         </button>
+        <button id="btn-keys" class="ctrl-btn" type="button" title="Configure Keybindings">
+          <span>KEYS</span>
+        </button>
       </section>
 
       <!-- Top-right (below controls): Toggleable Performance Profiler Overlay -->
@@ -144,6 +147,26 @@
         <span class="hint-sep">·</span>
         <span>Drop <kbd>.glb</kbd> / <kbd>.bfsnap</kbd></span>
       </footer>
+    </div>
+
+    <div id="keys-modal" class="keys-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="keys-modal-title">
+      <div class="keys-card panel">
+        <header class="keys-header">
+          <div class="title-badge">
+            <span class="title-accent"></span>
+            <h2 id="keys-modal-title" class="keys-title">KEYBINDINGS</h2>
+          </div>
+          <div class="keys-header-actions">
+            <button id="btn-keys-reset" class="ctrl-btn" type="button">RESET DEFAULTS</button>
+            <button id="btn-keys-close" class="ctrl-btn ctrl-btn-primary" type="button">
+              <span>CLOSE</span>
+              <kbd>Esc</kbd>
+            </button>
+          </div>
+        </header>
+        <p class="keys-subtitle">Click any action badge to rebind. Changes persist immediately.</p>
+        <div id="keys-list" class="keys-list"></div>
+      </div>
     </div>
 
     <div id="error-banner" class="error-overlay hidden" role="alert">

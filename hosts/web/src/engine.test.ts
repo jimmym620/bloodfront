@@ -3,8 +3,20 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { AssetManager } from './assets';
 import { TacticalCamera } from './camera';
 import { evaluateSkinnedVertices, parseGlbPbrAsset, sampleAnimationClip } from './gltf_pbr';
+import {
+  formatKeyCode,
+  formatResourceCosts,
+  resolveBuildDefs,
+  resolveHudStance,
+  resolveStructureRecipes,
+} from './hud';
 import { InputActionMap } from './input';
-import { LockstepClient, type CommittedNetCommand } from './net';
+import {
+  LockstepClient,
+  type CommittedNetCommand,
+  base64ToBytes,
+  bytesToBase64,
+} from './net';
 import {
   MAX_DECALS,
   MAX_PARTICLES,
@@ -13,7 +25,7 @@ import {
   VFX_SKY_BEAM,
   VisualParticleSystem,
 } from './particles';
-import { VFX_STRIDE_FLOATS } from './wasm';
+import { type HudSnapshot, type RtsHud, VFX_STRIDE_FLOATS } from './wasm';
 
 function pad4(n: number): number {
   return (n + 3) & ~3;
@@ -596,5 +608,232 @@ describe('6. LockstepClient: explicit entityIds/faction, turn pacing & desync ha
     expect(client.getStats().desynced).toBe(true);
 
     client.destroy();
+  });
+});
+
+describe('7. LockstepClient mid-match snapshot catch-up & base64 helpers', () => {
+  test('round-trips binary snapshots through base64 and handles requestSnapshot / snapshot_requested / snapshot_sync', () => {
+    const rawBytes = new Uint8Array([0x42, 0x46, 0x53, 0x32, 0x00, 0xff, 0x7f, 0x10, 0xab, 0xcd]);
+    const encoded = bytesToBase64(rawBytes);
+    const decoded = base64ToBytes(encoded);
+    expect(Array.from(decoded)).toEqual(Array.from(rawBytes));
+
+    const sent: Array<Record<string, unknown>> = [];
+    const listeners: Record<string, Array<(ev: { data?: string }) => void>> = {};
+
+    class MockWebSocket {
+      public static readonly OPEN = 1;
+      public readyState = MockWebSocket.OPEN;
+      constructor(_url: string) {}
+      addEventListener(type: string, fn: (ev: { data?: string }) => void): void {
+        (listeners[type] ??= []).push(fn);
+      }
+      send(payload: string): void {
+        sent.push(JSON.parse(payload) as Record<string, unknown>);
+      }
+      close(): void {
+        this.readyState = 3;
+      }
+    }
+
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    let requestedForPlayer = -1;
+    let syncedPayload: { turn: number; stateHash: string; snapshotBase64: string } | null = null;
+
+    const client = new LockstepClient('ws://127.0.0.1:7447', 'catchup-room', 7, {
+      onJoined: () => {},
+      onTurnCommit: () => {},
+      onDesync: () => {},
+      onToast: () => {},
+      onSnapshotRequested: (targetPlayer) => {
+        requestedForPlayer = targetPlayer;
+      },
+      onSnapshotSync: (turn, stateHash, snapshotBase64) => {
+        syncedPayload = { turn, stateHash, snapshotBase64 };
+      },
+    });
+
+    for (const fn of listeners.open ?? []) fn({});
+    client.requestSnapshot();
+    expect(sent.some((m) => m.type === 'request_snapshot')).toBe(true);
+
+    // Host receives snapshot_requested from relay and sends snapshot_sync
+    for (const fn of listeners.message ?? []) {
+      fn({ data: JSON.stringify({ type: 'snapshot_requested', targetPlayer: 2 }) });
+    }
+    expect(requestedForPlayer).toBe(2);
+
+    client.sendSnapshot(2, 18, 'CAFEBABE12345678', encoded);
+    const snapMsg = sent.find((m) => m.type === 'snapshot_sync');
+    expect(snapMsg).toBeDefined();
+    expect(snapMsg?.targetPlayer).toBe(2);
+    expect(snapMsg?.turn).toBe(18);
+    expect(snapMsg?.stateHash).toBe('CAFEBABE12345678');
+    expect(snapMsg?.snapshotBase64).toBe(encoded);
+
+    // Simulate desynced late peer receiving snapshot_sync -> clears desync & updates turn
+    for (const fn of listeners.message ?? []) {
+      fn({ data: JSON.stringify({ type: 'desync', turn: 5, hashes: { '0': 'A', '1': 'B' } }) });
+    }
+    expect(client.getStats().desynced).toBe(true);
+
+    for (const fn of listeners.message ?? []) {
+      fn({
+        data: JSON.stringify({
+          type: 'snapshot_sync',
+          turn: 18,
+          stateHash: 'CAFEBABE12345678',
+          snapshotBase64: encoded,
+        }),
+      });
+    }
+    expect(client.getStats().desynced).toBe(false);
+    expect(client.currentTurn).toBe(18);
+    expect(syncedPayload).toEqual({
+      turn: 18,
+      stateHash: 'CAFEBABE12345678',
+      snapshotBase64: encoded,
+    });
+
+    client.destroy();
+  });
+});
+
+describe('8. InputActionMap live rebind & resetDefaults() round-trip', () => {
+  test('rebinds actions live and cleanly restores defaults via resetDefaults()', () => {
+    const map = new InputActionMap({ storageKey: null });
+
+    map.rebind('panUp', 'KeyI');
+    map.rebind('attackMove', 'KeyZ');
+    map.rebind('toggleFog', 'KeyV');
+    map.rebind('ability1', 'KeyU');
+
+    expect(map.matches('panUp', { code: 'KeyI' })).toBe(true);
+    expect(map.matches('panUp', { code: 'KeyW' })).toBe(false);
+    expect(map.findAction({ code: 'KeyZ' })).toBe('attackMove');
+    expect(map.findAction({ code: 'KeyV' })).toBe('toggleFog');
+    expect(map.findAction({ code: 'KeyU' })).toBe('ability1');
+    expect(formatKeyCode('KeyI')).toBe('I');
+    expect(formatKeyCode('ArrowUp')).toBe('↑');
+
+    map.resetDefaults();
+
+    expect(map.matches('panUp', { code: 'KeyW' })).toBe(true);
+    expect(map.matches('panUp', { code: 'KeyI' })).toBe(false);
+    expect(map.matches('attackMove', { code: 'KeyX' })).toBe(true);
+    expect(map.matches('toggleFog', { code: 'KeyG' })).toBe(true);
+    expect(map.matches('ability1', { code: 'Digit1' })).toBe(true);
+  });
+});
+
+describe('9. HUD dynamic RTS structure_defs, recipes & live stance sync', () => {
+  test('parses dynamic structure_defs & recipes with fallback and resolves live stance', () => {
+    const rtsWithDefs: RtsHud = {
+      resources: [
+        { index: 0, name: 'Alloy', amount: 450, max_storage: 1000 },
+        { index: 1, name: 'Fuel', amount: 120, max_storage: 500 },
+      ],
+      supply_used: 6,
+      supply_cap: 20,
+      victory_points: 100,
+      vp_target: 500,
+      structures: [
+        {
+          index: 0,
+          def: 1,
+          name: 'Heavy Motor Pool',
+          faction: 0,
+          nx: 0.25,
+          nz: 0.5,
+          health: 400,
+          max_health: 400,
+          build_remaining: 0,
+          build_total: 120,
+          queue_len: 0,
+          train_remaining: 0,
+        },
+      ],
+      structure_defs: [
+        {
+          index: 0,
+          name: 'Supply Depot',
+          supply_grant: 10,
+          build_ticks: 90,
+          costs: [{ resource: 0, amount: 80 }],
+          recipes: [],
+        },
+        {
+          index: 1,
+          name: 'Heavy Motor Pool',
+          supply_grant: 0,
+          build_ticks: 120,
+          costs: [
+            { resource: 0, amount: 150 },
+            { resource: 1, amount: 40 },
+          ],
+          recipes: [
+            {
+              index: 0,
+              archetype: 0,
+              name: 'Scout Car',
+              supply_cost: 2,
+              train_ticks: 90,
+              costs: [{ resource: 0, amount: 75 }],
+            },
+            {
+              index: 1,
+              archetype: 1,
+              name: 'Main Battle Tank',
+              supply_cost: 4,
+              train_ticks: 180,
+              costs: [
+                { resource: 0, amount: 180 },
+                { resource: 1, amount: 50 },
+              ],
+            },
+          ],
+        },
+      ],
+      capture_points: [],
+      techs: [],
+      fog_of_war: false,
+    };
+
+    const defs = resolveBuildDefs(rtsWithDefs);
+    expect(defs.length).toBe(2);
+    expect(defs[0]?.name).toBe('Supply Depot');
+    expect(defs[1]?.name).toBe('Heavy Motor Pool');
+    expect(formatResourceCosts(defs[1]!.costs, rtsWithDefs.resources)).toBe('150 ALL · 40 FUE');
+
+    const recipes = resolveStructureRecipes(rtsWithDefs.structures[0]!, rtsWithDefs);
+    expect(recipes.length).toBe(2);
+    expect(recipes[0]?.name).toBe('Scout Car');
+    expect(recipes[1]?.name).toBe('Main Battle Tank');
+    expect(recipes[1]?.supply_cost).toBe(4);
+
+    // Fallback when structure_defs is absent on older WASMs
+    const legacyRts: RtsHud = { ...rtsWithDefs, structure_defs: undefined };
+    const fallbackDefs = resolveBuildDefs(legacyRts);
+    expect(fallbackDefs.length).toBe(1);
+    expect(fallbackDefs[0]?.index).toBe(0);
+    expect(fallbackDefs[0]?.name).toBe('Factory');
+    expect(resolveStructureRecipes(legacyRts.structures[0]!, legacyRts)).toEqual([]);
+
+    // Live stance sync from snap.selection.stance
+    const baseSnap: HudSnapshot = {
+      tick: 10,
+      player_faction: 0,
+      selected_count: 1,
+      primary: null,
+      factions: [],
+      abilities: [],
+      blips: [],
+      control_groups: [],
+    };
+    expect(resolveHudStance({ ...baseSnap, selection: { stance: 'Aggressive' } }, 2)).toBe(0);
+    expect(resolveHudStance({ ...baseSnap, selection: { stance: 'Defensive' } }, 0)).toBe(1);
+    expect(resolveHudStance({ ...baseSnap, selection: { stance: 'HoldFire' } }, 0)).toBe(2);
+    expect(resolveHudStance(baseSnap, 1)).toBe(1);
   });
 });

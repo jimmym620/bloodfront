@@ -78,16 +78,27 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let texel = post.p0.xy;
   let exposure = post.p1.x;
 
-  // FXAA 3.11 edge-directed anti-aliasing on full-res HDR scene
+  // FXAA 3.11 edge-directed anti-aliasing + cardinal neighbors for sharper edge detection & local contrast
   let hdrM = textureSample(srcTex, linearSampler, input.uv).rgb;
+  let hdrN = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(0.0, -texel.y)).rgb;
+  let hdrS = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(0.0, texel.y)).rgb;
+  let hdrW = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(-texel.x, 0.0)).rgb;
+  let hdrE = textureSample(srcTex, linearSampler, input.uv + vec2<f32>(texel.x, 0.0)).rgb;
+
   let lumaM = dot(aces_filmic(hdrM * exposure), vec3<f32>(0.299, 0.587, 0.114));
+  let lumaN = dot(aces_filmic(hdrN * exposure), vec3<f32>(0.299, 0.587, 0.114));
+  let lumaS = dot(aces_filmic(hdrS * exposure), vec3<f32>(0.299, 0.587, 0.114));
+  let lumaW = dot(aces_filmic(hdrW * exposure), vec3<f32>(0.299, 0.587, 0.114));
+  let lumaE = dot(aces_filmic(hdrE * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let lumaNW = sample_tonemapped_luma(input.uv + vec2<f32>(-texel.x, -texel.y), exposure);
   let lumaNE = sample_tonemapped_luma(input.uv + vec2<f32>(texel.x, -texel.y), exposure);
   let lumaSW = sample_tonemapped_luma(input.uv + vec2<f32>(-texel.x, texel.y), exposure);
   let lumaSE = sample_tonemapped_luma(input.uv + vec2<f32>(texel.x, texel.y), exposure);
 
-  let lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-  let lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+  let lumaMinCard = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+  let lumaMaxCard = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+  let lumaMin = min(lumaMinCard, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+  let lumaMax = max(lumaMaxCard, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
   let lumaRange = lumaMax - lumaMin;
 
   var dir = vec2<f32>(
@@ -96,7 +107,7 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   );
   let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
   let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-  dir = clamp(dir * rcpDirMin, vec2<f32>(-6.0), vec2<f32>(6.0)) * texel;
+  dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
 
   let rgbA = 0.5 * (
     textureSample(srcTex, linearSampler, input.uv + dir * (1.0 / 3.0 - 0.5)).rgb +
@@ -108,12 +119,22 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   );
   let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
   let aaHdr = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
-  let hdr = select(hdrM, aaHdr, lumaRange > max(0.0312, lumaMax * 0.0833));
+  let hdr = select(hdrM, aaHdr, lumaRange > max(0.025, lumaMax * 0.0625));
 
   let bloom = textureSample(bloomTex, linearSampler, input.uv).rgb;
+  let bloomAdd = bloom * post.p0.w;
 
-  var col = (hdr + bloom * post.p0.w) * exposure;
-  col = aces_filmic(col);
+  var col = aces_filmic((hdr + bloomAdd) * exposure);
+
+  // Subtle edge-aware local contrast enhancement (crisp terrain & armor detail without ringing on AA edges)
+  let cardAvg = (
+    aces_filmic((hdrN + bloomAdd) * exposure) +
+    aces_filmic((hdrS + bloomAdd) * exposure) +
+    aces_filmic((hdrW + bloomAdd) * exposure) +
+    aces_filmic((hdrE + bloomAdd) * exposure)
+  ) * 0.25;
+  let contrastWeight = 0.18 * (1.0 - smoothstep(0.10, 0.35, lumaRange));
+  col = clamp(col + (col - cardAvg) * contrastWeight, vec3<f32>(0.0), vec3<f32>(1.0));
 
   // Subtle radial ambient-occlusion vignette (darkens screen corners gently without crushing center)
   let centered = (input.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.15, 1.0);

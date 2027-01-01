@@ -149,6 +149,12 @@ export interface ChunkInfo {
   indexCount: number;
 }
 
+export type UnitStanceName = 'Aggressive' | 'Defensive' | 'HoldFire';
+
+export interface SelectionHud {
+  stance?: UnitStanceName;
+}
+
 export interface SelectedUnitCard {
   entity_raw: number;
   archetype: string;
@@ -166,6 +172,7 @@ export interface SelectedUnitCard {
   order: string;
   cover_pct: number;
   on_foot: boolean;
+  stance?: UnitStanceName;
 }
 
 export interface AbilitySlotHud {
@@ -242,6 +249,29 @@ export interface TechHud {
   research_ticks: number;
 }
 
+export interface ResourceCostHud {
+  resource: number;
+  amount: number;
+}
+
+export interface TrainRecipeHud {
+  index: number;
+  archetype: number;
+  name: string;
+  supply_cost: number;
+  train_ticks: number;
+  costs: ResourceCostHud[];
+}
+
+export interface StructureDefHud {
+  index: number;
+  name: string;
+  supply_grant: number;
+  build_ticks: number;
+  costs: ResourceCostHud[];
+  recipes: TrainRecipeHud[];
+}
+
 export interface RtsHud {
   resources: ResourceHud[];
   supply_used: number;
@@ -249,6 +279,7 @@ export interface RtsHud {
   victory_points: number;
   vp_target: number;
   structures: StructureHud[];
+  structure_defs?: StructureDefHud[];
   capture_points: CapturePointHud[];
   techs: TechHud[];
   fog_of_war: boolean;
@@ -259,6 +290,7 @@ export interface HudSnapshot {
   player_faction: number;
   selected_count: number;
   primary: SelectedUnitCard | null;
+  selection?: SelectionHud;
   factions: FactionHud[];
   abilities: AbilitySlotHud[];
   blips: MinimapBlip[];

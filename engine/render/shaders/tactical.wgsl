@@ -5,6 +5,7 @@
 struct FrameUniforms {
   viewProj: mat4x4<f32>,
   lightViewProj: mat4x4<f32>,
+  lightViewProjFar: mat4x4<f32>,
   invViewProj: mat4x4<f32>,
   cameraPos: vec4<f32>,
   sunDir: vec4<f32>,
@@ -74,29 +75,57 @@ fn apply_fog_of_war(color: vec3<f32>, worldPos: vec3<f32>) -> vec3<f32> {
   return mix(midCol, color, visibleT);
 }
 
-fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>) -> f32 {
-  let sun = normalize(frame.sunDir.xyz);
-  let ndl = max(dot(worldNormal, sun), 0.0);
-  // Normal-offset bias eliminates shadow acne on sloped ridges & armor plates
-  let offsetPos = worldPos + worldNormal * (0.16 + (1.0 - ndl) * 0.42);
-  let lightClip = frame.lightViewProj * vec4<f32>(offsetPos, 1.0);
-  let ndc = lightClip.xyz / max(lightClip.w, 1e-4);
-  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  let refDepth = ndc.z - frame.pbrParams.y;
+fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, tileOffsetX: f32) -> f32 {
+  // 2048x1024 side-by-side 2-cascade atlas: each tile is 1024x1024 (UV width 0.5, height 1.0)
+  let atlasUv = vec2<f32>(tileOffsetX + localUv.x * 0.5, localUv.y);
+  let texel = vec2<f32>(1.0 / 2048.0, 1.0 / 1024.0);
+  let halfTexel = texel * 0.5;
+  let uvMin = vec2<f32>(tileOffsetX + halfTexel.x, halfTexel.y);
+  let uvMax = vec2<f32>(tileOffsetX + 0.5 - halfTexel.x, 1.0 - halfTexel.y);
+  let clampedDepth = clamp(refDepth, 0.0, 1.0);
 
-  let edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-  let borderFade = smoothstep(0.0, 0.055, edgeDist) * select(0.0, 1.0, refDepth >= 0.0 && refDepth <= 1.0);
-
-  let texel = 1.0 / 2048.0;
   var vis = 0.0;
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      let sampleUv = clamp(uv + vec2<f32>(f32(dx), f32(dy)) * texel * 1.35, vec2<f32>(0.0), vec2<f32>(1.0));
-      vis += textureSampleCompare(shadowMap, shadowSampler, sampleUv, clamp(refDepth, 0.0, 1.0));
+      let sampleUv = clamp(atlasUv + vec2<f32>(f32(dx), f32(dy)) * texel * 1.25, uvMin, uvMax);
+      vis += textureSampleCompare(shadowMap, shadowSampler, sampleUv, clampedDepth);
     }
   }
-  vis = vis / 9.0;
-  let shadowFactor = mix(1.0, vis, borderFade);
+  return vis / 9.0;
+}
+
+fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>) -> f32 {
+  let sun = normalize(frame.sunDir.xyz);
+  let ndl = max(dot(worldNormal, sun), 0.0);
+
+  // Cascade 0 (Near, 38m radius, left tile [0.0..0.5]): tight normal-offset bias for crisp unit/turret shadows
+  let offsetNear = worldPos + worldNormal * (0.08 + (1.0 - ndl) * 0.22);
+  let lightClipNear = frame.lightViewProj * vec4<f32>(offsetNear, 1.0);
+  let ndcNear = lightClipNear.xyz / max(lightClipNear.w, 1e-4);
+  let localUvNear = vec2<f32>(ndcNear.x * 0.5 + 0.5, 0.5 - ndcNear.y * 0.5);
+  let refDepthNear = ndcNear.z - frame.pbrParams.y * 0.75;
+
+  // Cascade 1 (Far, 145m radius, right tile [0.5..1.0]): wider normal-offset bias for distant ridges
+  let offsetFar = worldPos + worldNormal * (0.22 + (1.0 - ndl) * 0.52);
+  let lightClipFar = frame.lightViewProjFar * vec4<f32>(offsetFar, 1.0);
+  let ndcFar = lightClipFar.xyz / max(lightClipFar.w, 1e-4);
+  let localUvFar = vec2<f32>(ndcFar.x * 0.5 + 0.5, 0.5 - ndcFar.y * 0.5);
+  let refDepthFar = ndcFar.z - frame.pbrParams.y * 1.25;
+
+  // Sample both cascades unconditionally in uniform control flow for WebGPU validation safety
+  let visNear = sample_cascade_pcf(localUvNear, refDepthNear, 0.0);
+  let visFar = sample_cascade_pcf(localUvFar, refDepthFar, 0.5);
+
+  let farEdgeDist = min(min(localUvFar.x, 1.0 - localUvFar.x), min(localUvFar.y, 1.0 - localUvFar.y));
+  let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, refDepthFar >= 0.0 && refDepthFar <= 1.0);
+  let visFarFaded = mix(1.0, visFar, farBorderFade);
+
+  // Smooth cascade transition near Cascade 0 edge ([0.80..0.95] NDC)
+  let nearMaxNdc = max(abs(ndcNear.x), abs(ndcNear.y));
+  let inNearDepth = select(0.0, 1.0, refDepthNear >= 0.0 && refDepthNear <= 1.0);
+  let nearWeight = (1.0 - smoothstep(0.80, 0.95, nearMaxNdc)) * inNearDepth;
+
+  let shadowFactor = mix(visFarFaded, visNear, nearWeight);
   return mix(1.0, shadowFactor, frame.pbrParams.x);
 }
 
@@ -242,20 +271,41 @@ fn animate_unit_local(
     p.z -= recoil * 0.45;
   }
   // Turret & barrel vertices (partId >= 1.5): rotate locally by (turret_yaw - hull_yaw) around Y
+  let relYaw = turretYaw - hullYaw;
+  let ct = cos(relYaw);
+  let st = sin(relYaw);
   if (partId >= 1.5) {
-    let relYaw = turretYaw - hullYaw;
-    let ct = cos(relYaw);
-    let st = sin(relYaw);
     p = vec3<f32>(p.x * ct + p.z * st, p.y, -p.x * st + p.z * ct);
     n = vec3<f32>(n.x * ct + n.z * st, n.y, -n.x * st + n.z * ct);
   }
-  // Procedural infantry stride bob & subtle sway when FLAG_ON_FOOT (bit 8u) is set
+  // Procedural infantry stride bob/sway (FLAG_ON_FOOT) vs vehicle suspension recoil kickback & idle micro-bob
   let flagsU = u32(round(flags));
   if ((flagsU & 8u) != 0u) {
     let localY = max(p.y, 0.0);
     let phase = frame.fxParams.y * 9.0 + instPos.x * 1.7 + instPos.z * 1.3;
     p.y += sin(phase) * 0.06 * localY;
     p.x += cos(phase * 0.5) * 0.035 * localY;
+  } else if (partId < 0.5 || partId >= 1.15) {
+    // Sprung vehicle mass (chassis, glacis, turret, barrel — keeping tracks partId=1.0 planted on terrain)
+    let idlePhase = frame.fxParams.y * 5.2 + instPos.x * 0.9 + instPos.z * 1.1;
+    p.y += sin(idlePhase) * 0.008;
+    if (recoil > 0.01) {
+      // Crisp hull recoil kickback pitch along the turret's firing axis around suspension pivot y=0.18
+      let pitch = clamp(recoil, 0.0, 1.2) * 0.11;
+      let cp = cos(pitch);
+      let sp = sin(pitch);
+      let pivotY = 0.18;
+      let dy = p.y - pivotY;
+      let along = p.x * st + p.z * ct;
+      let alongNew = along * cp - dy * sp;
+      let pDelta = alongNew - along;
+      p = vec3<f32>(p.x + pDelta * st, pivotY + along * sp + dy * cp, p.z + pDelta * ct);
+
+      let nAlong = n.x * st + n.z * ct;
+      let nAlongNew = nAlong * cp - n.y * sp;
+      let nDelta = nAlongNew - nAlong;
+      n = normalize(vec3<f32>(n.x + nDelta * st, nAlong * sp + n.y * cp, n.z + nDelta * ct));
+    }
   }
   return mat2x3<f32>(p, n);
 }
@@ -452,7 +502,7 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   var albedo = splat.rgb;
   var metallic = 0.04;
   var roughness = splat.w;
-  let craterAo = 1.0 - input.scorch * 0.42;
+  let craterAo = (1.0 - input.scorch * 0.42) * mix(1.0, 0.84, smoothstep(0.22, 0.72, slope) * (1.0 - hNorm));
 
   // Optional animated water surface in deep low basins (y < waterLevel, default -1.8)
   let waterLevel = frame.extraParams.x;
@@ -692,8 +742,11 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Combat wear / battle-damage darkening
   albedo = mix(vec3<f32>(0.06, 0.05, 0.045), albedo, 0.45 + 0.55 * hpFrac);
 
-  let shadowVis = sample_shadow_pcf(input.worldPos, baseN);
-  let baseAo = mix(0.55, 1.0, smoothstep(0.0, 0.38, input.localHeight));
+  let heightAo = mix(0.36, 1.0, smoothstep(0.0, 0.42, input.localHeight));
+  let underAo = mix(0.72, 1.0, smoothstep(-0.45, 0.25, baseN.y));
+  let groundContact = mix(0.76, 1.0, smoothstep(0.0, 0.16, input.localHeight));
+  let shadowVis = sample_shadow_pcf(input.worldPos, baseN) * groundContact;
+  let baseAo = heightAo * underAo;
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, baseAo);
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
 
@@ -740,6 +793,7 @@ struct ObstacleVsOut {
   @location(0) worldPos: vec3<f32>,
   @location(1) worldNormal: vec3<f32>,
   @location(2) localUv: vec2<f32>,
+  @location(3) localHeight: f32,
 }
 
 @vertex
@@ -750,6 +804,7 @@ fn obstacle_vs(input: ObstacleVsIn) -> ObstacleVsOut {
   out.worldPos = worldPos;
   out.worldNormal = input.localNormal;
   out.localUv = input.localPos.xz + vec2<f32>(0.5, 0.5);
+  out.localHeight = clamp(input.localPos.y + 0.5, 0.0, 1.0);
   return out;
 }
 
@@ -769,8 +824,11 @@ fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
   let grit = terrain_detail_fbm(input.worldPos.xz * 2.0 + vec2<f32>(input.worldPos.y));
   albedo *= 0.88 + grit * 0.24;
 
-  let shadowVis = sample_shadow_pcf(input.worldPos, n);
-  var color = eval_pbr_lighting(albedo, 0.18, 0.72, n, viewDir, shadowVis, 1.0);
+  // Grounding contact shadow & height ambient occlusion near y = 0 base
+  let heightAo = mix(0.40, 1.0, smoothstep(0.0, 0.36, input.localHeight));
+  let groundContact = mix(0.72, 1.0, smoothstep(0.0, 0.14, input.localHeight));
+  let shadowVis = sample_shadow_pcf(input.worldPos, n) * groundContact;
+  var color = eval_pbr_lighting(albedo, 0.18, 0.72, n, viewDir, shadowVis, heightAo);
   color += eval_point_lights(input.worldPos, albedo, 0.18, 0.72, n, viewDir);
   color = apply_fog_of_war(color, input.worldPos);
 
