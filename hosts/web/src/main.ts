@@ -1934,7 +1934,7 @@ async function boot(): Promise<void> {
     combatIntensitySmooth = combatIntensitySmooth * 0.94 + targetIntensity * 0.06;
     audio.setCombatIntensity(combatIntensitySmooth);
 
-    particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight);
+    particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight, camera.eye);
     const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount, unitAlpha);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
     renderer.uploadParticles(particles.takeGpuFrame());

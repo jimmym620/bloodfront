@@ -7,22 +7,23 @@ Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). D
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 3
+import { SHADER_ABI_VERSION } from './sdk'; // currently 4
 ```
 
-- Whenever Bloodfront changes WGSL uniform layouts or bind groups (`tactical.wgsl`, `cull_compute.wgsl`, or `postfx.wgsl`), `SHADER_ABI_VERSION` is incremented.
+- Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 3` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 4` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 3`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 4`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
-  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) on units/static props, OR `sceneDepthTex` on VFX/smoke passes.
-  - `@group(2)`: `jointMatrices` storage buffer (16 pose banks × 64 joints) on skinned units.
+  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB` and `particles` (bindings 0..4, made by `createVfxBindGroupLayout`).
+  - `@group(2)`: `jointMatrices` storage buffer (16 pose banks × 64 joints) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
+- `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves and sorts the particles. Both belong to `hosts/web/src/particle_gpu.ts` alone.
 - `postfx.wgsl`:
   - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4).
 
@@ -54,9 +55,14 @@ Never shoehorn buildings or landmarks into live unit slots:
 - Structures whose def has a mapped, registered mesh are no longer also drawn as a fortification box. `bf_write_obstacles` marks structure boxes with `-1 - defId` in slot `7`; rebuild your WASM to get the marker.
 - **Per-obstacle meshes & rotation:** Pack yaw into float slot `6` and variant ID into slot `7` of the 8-float obstacle buffer, and call `renderer.registerObstacleMesh(variant, geom)`.
 
-## 4. Native Alpha-Blended Dark Smoke & Fading Wrecks
+## 4. Particles, Smoke & Fading Wrecks
 
-- Emit non-additive lit dark smoke/dust via `particles.spawnSmokePuff(...)` (`VFX_SMOKE = 8`), rendered in Pass 2.5 ahead of additive fire and tracers.
+- **Call it as before:** `particles.reactToSimVfx(vfx, count, dt, sampleGroundHeight, camera.eye)` once a frame. The last argument is new and optional; with it, distant effects use fewer, larger puffs. Each event plays its effect once, at any frame rate.
+- **Your own look:** effects are data (`hosts/web/src/particle_effects.ts`). `new VisualParticleSystem({ explosion: [...] })` replaces the ones you name and keeps the rest of `DEFAULT_PARTICLE_EFFECTS`.
+- **Your own effects:** `particles.emit(effect, x, y, z, { scale, dir, color, groundY, detail, smoke })` plays any list of `ParticleLayer`s. `VFX_SMOKE = 8` is smoke or dust lit by the sun and by explosions, and `VFX_FIRE = 9` is fire that cools into smoke of its own colour. Sizes, speeds and lifetimes are per layer.
+- **Smoke in crowded fights:** explosions close together leave less smoke each, so that units stay in view. This applies to the built-in explosion; pass `smoke` to `emit` for your own.
+- `particles.spawnSmokePuff(...)` still spawns a single puff. `renderer.setWind(x, z)` sets the wind that carries smoke and embers, in m/s.
+- Particles are drawn at half resolution, sorted from far to near. The simulation's flashes and shock rings lie under them; its tracers, beams and trails go on top.
 - Attach `new WreckManager()` to turn fallen infantry into fading corpses and destroyed vehicles/aircraft into charred burning wrecks (`wrecks.noteDeaths(frame.deaths)` per packet → `wrecks.ingestUnits(tick, units, count)` → `wrecks.step(dt, particles)` → `renderer.setWrecks(wrecks.instances)`).
 - A unit leaves the render stream when the Fog of War hides it as well as when it dies. `noteDeaths` takes the slot tags of the units the player saw die (`FramePacket.deaths`, `WasmSim.drainDeaths()`, or the `bf_death_count` / `bf_drain_deaths` exports), and once it has been called only listed units leave wrecks. A host that never calls it keeps the old behaviour, a wreck for every unit that vanishes, so call it to stop false wrecks. Add the two exports to your game's `web.blood` (see `tools/scaffold.ts`); a WASM without them is tolerated.
 

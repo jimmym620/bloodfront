@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // Renders the web host's real renderer headlessly on Dawn and fails on any WebGPU validation error.
 // Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
-// and GPU culling of up to 10,000 units, whose counts it checks against a CPU reference.
+// GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
+// which the GPU draws particles.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -368,6 +369,32 @@ assert(none.visibleUnits === 0 && none.culledUnits === 0, 'no units: counters re
 crowd = makeCrowd(1, 1, [20]);
 renderFrames(2);
 await check('a single unit after none');
+
+// ---------------------------------------------------------------------------------------------------
+// Particle order
+// ---------------------------------------------------------------------------------------------------
+camera.focusWorld(stats.centerX, stats.centerY, stats.centerZ, 60);
+renderFrames(40);
+for (const bursts of [0, 2, 40, 400]) {
+  particles.clear();
+  for (let i = 0; i < bursts; i++) {
+    particles.spawnExplosionBurst(stats.centerX + Math.sin(i) * 60, stats.centerY, stats.centerZ + Math.cos(i * 1.7) * 60, 1, false);
+  }
+  renderFrames(1);
+  const { order, drawArgs, ring } = (renderer as unknown as { particleGpu: { order: GPUBuffer; drawArgs: GPUBuffer; ring: GPUBuffer } }).particleGpu;
+  const drawn = (await readU32(drawArgs, 16))[1]!;
+  const entries = await readU32(order, Math.max(1, drawn) * 8);
+  const slots = new Float32Array((await readU32(ring, ring.size)).buffer);
+  const distances = Array.from({ length: drawn }, (_, i) => {
+    const at = entries[i * 2 + 1]! * 16;
+    return Math.hypot(slots[at]! - camera.eye[0]!, slots[at + 1]! - camera.eye[1]!, slots[at + 2]! - camera.eye[2]!);
+  });
+  const farToNear = distances.every((d, i) => i === 0 || d <= distances[i - 1]! + 1e-3);
+  const unique = new Set(Array.from({ length: drawn }, (_, i) => entries[i * 2 + 1]!)).size === drawn;
+  const alive = particles.getCounts().particles;
+  assert(farToNear && unique && drawn <= alive && (bursts === 0 || drawn > 0), `${alive} particles: ${drawn} in view, each drawn once from far to near`);
+}
+await check('particles');
 
 // ---------------------------------------------------------------------------------------------------
 // Backend facts behind the design: what `firstInstance` of an indirect draw does

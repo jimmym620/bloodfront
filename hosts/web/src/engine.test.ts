@@ -57,11 +57,16 @@ import {
   MAX_EVENT_SPAWNS_PER_FRAME,
   MAX_PARTICLES,
   VFX_DROP_TRAIL,
+  VFX_FIRE,
   VFX_KIND_DECAL,
+  VFX_MUZZLE,
   VFX_SKY_BEAM,
   VFX_SMOKE,
+  VFX_TRACER,
   VisualParticleSystem,
 } from './particles';
+import { DEFAULT_PARTICLE_EFFECTS } from './particle_effects';
+import { SORT_LOCAL, sortSize, sortSteps } from './particle_gpu';
 import {
   EMPTY_TICK_PROFILE,
   RuntimeProfiler,
@@ -459,7 +464,7 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     const vfx = new Float32Array(count * VFX_STRIDE_FLOATS);
     for (let i = 0; i < count; i++) {
       const o = i * VFX_STRIDE_FLOATS;
-      vfx[o + 3] = 1;
+      vfx[o] = vfx[o + 3] = i * 20; // apart, or they would be one explosion and crowd each other
       vfx[o + 9] = 0.95;
       vfx[o + 10] = 3;
       vfx[o + 11] = 2; // VFX_EXPLOSION
@@ -468,6 +473,121 @@ describe('1. VFX constants parity & VisualParticleSystem', () => {
     const { spawnCount } = ps.takeGpuFrame();
     expect(spawnCount).toBeGreaterThanOrEqual(MAX_EVENT_SPAWNS_PER_FRAME);
     expect(spawnCount).toBeLessThan(MAX_EVENT_SPAWNS_PER_FRAME + 64); // at most one burst over
+    // The ones that found no room play in the next frame
+    ps.reactToSimVfx(vfx, count, 0.016);
+    expect(ps.takeGpuFrame().spawnCount).toBeGreaterThanOrEqual(MAX_EVENT_SPAWNS_PER_FRAME);
+  });
+
+  /** An explosion of 3.5 m, or another kind, at `x`. */
+  const vfxAt = (x: number, kind = 2): Float32Array =>
+    new Float32Array([x, 1, 0, x, 3, 0, 1, 0.6, 0.2, 0.95, 1.225, kind]);
+  const spawnedKinds = (ps: VisualParticleSystem): number[] => {
+    const frame = ps.takeGpuFrame();
+    return Array.from({ length: frame.spawnCount }, (_, i) => frame.data[((frame.spawnStart + i) % frame.capacity) * 16 + 13]!);
+  };
+
+  test('plays an explosion once, whatever the frame rate', () => {
+    for (const fps of [20, 60, 240]) {
+      const ps = new VisualParticleSystem();
+      const vfx = vfxAt(5);
+      let spawned = 0;
+      for (let i = 0; i < fps * 0.3; i++) {
+        vfx[1] = 1 + i / fps; // the blast rises while it lasts
+        ps.reactToSimVfx(vfx, 1, 1 / fps);
+        spawned += ps.takeGpuFrame().spawnCount;
+      }
+      const inOneFrame = DEFAULT_PARTICLE_EFFECTS.explosion.reduce((n, layer) => n + layer.count, 0);
+      expect(spawned).toBe(inOneFrame);
+      // Gone and back again is another explosion
+      ps.reactToSimVfx(vfx, 0, 1 / fps);
+      ps.reactToSimVfx(vfx, 1, 1 / fps);
+      expect(ps.takeGpuFrame().spawnCount).toBeGreaterThan(0);
+    }
+  });
+
+  test('sheds trails by time, not by frame', () => {
+    const perSecond = (fps: number): number => {
+      const ps = new VisualParticleSystem();
+      let spawned = 0;
+      for (let i = 0; i < fps * 4; i++) {
+        ps.reactToSimVfx(vfxAt(0, VFX_SKY_BEAM), 1, 1 / fps);
+        spawned += ps.takeGpuFrame().spawnCount;
+      }
+      return spawned / 4;
+    };
+    expect(Math.abs(perSecond(30) / perSecond(240) - 1)).toBeLessThan(0.15);
+  });
+
+  test('a game replaces the effects it wants to, and keeps the others', () => {
+    const ps = new VisualParticleSystem({
+      explosion: [{ kind: VFX_TRACER, count: 3, size: [1, 1], life: [1, 1], gravity: 0, drag: 0 }],
+    });
+    ps.reactToSimVfx(vfxAt(0), 1, 0.016);
+    expect(spawnedKinds(ps)).toEqual([VFX_TRACER, VFX_TRACER, VFX_TRACER]);
+    ps.reactToSimVfx(vfxAt(0, VFX_MUZZLE), 1, 0.016);
+    expect(spawnedKinds(ps).length).toBeGreaterThan(0);
+  });
+
+  test('spends fewer, larger puffs on distant explosions', () => {
+    const burst = (viewerX: number): { puffs: number; size: number } => {
+      const ps = new VisualParticleSystem();
+      ps.reactToSimVfx(vfxAt(0), 1, 0.016, undefined, [viewerX, 0, 0]);
+      const { data, spawnCount } = ps.takeGpuFrame();
+      const sizes = Array.from({ length: spawnCount }, (_, i) => data.subarray(i * 16, i * 16 + 16))
+        .filter((p) => p[13] === VFX_FIRE)
+        .map((p) => p[9]!);
+      return { puffs: sizes.length, size: sizes[0]! };
+    };
+    const near = burst(40);
+    const far = burst(280);
+    expect(far.puffs).toBeLessThan(near.puffs / 2);
+    expect(far.size).toBeGreaterThan(near.size * 1.5);
+  });
+
+  test('explosions crowded together leave less smoke each, until the place has cleared', () => {
+    const ps = new VisualParticleSystem();
+    const smoke = (x: number): number => {
+      let n = 0;
+      for (let i = 0; i < 8; i++) {
+        ps.spawnExplosionBurst(x, 0, 0, 1, false);
+        n += spawnedKinds(ps).filter((kind) => kind === VFX_SMOKE).length;
+      }
+      return n;
+    };
+    const first = smoke(0);
+    expect(smoke(0)).toBeLessThan(first * 0.7);
+    expect(Math.abs(smoke(500) - first)).toBeLessThan(first * 0.25); // elsewhere there is none yet
+    ps.reactToSimVfx(new Float32Array(0), 0, 10);
+    expect(Math.abs(smoke(0) - first)).toBeLessThan(first * 0.25);
+  });
+
+  test('the GPU sort puts any number of particles in order', () => {
+    expect([sortSize(1), sortSize(256), sortSize(257), sortSize(GPU_MAX_PARTICLES)]).toEqual([256, 256, 512, GPU_MAX_PARTICLES]);
+    for (const count of [256, 512, 4096]) {
+      const keys = Array.from({ length: count }, (_, i) => Math.imul(i + 1, 0x9e3779b1) >>> 20);
+      const sorted = [...keys].sort((a, b) => a - b);
+      const swap = (a: number, b: number): void => {
+        if (keys[a]! > keys[b]!) [keys[a], keys[b]] = [keys[b]!, keys[a]!];
+      };
+      // The same pairs as in particles_compute.wgsl; a whole block is sorted within one workgroup
+      for (const step of sortSteps(count)) {
+        if (!('size' in step)) {
+          for (let at = 0; at < count; at += SORT_LOCAL) {
+            const block = keys.slice(at, at + SORT_LOCAL).sort((a, b) => a - b);
+            keys.splice(at, SORT_LOCAL, ...block);
+          }
+          continue;
+        }
+        const half = step.size / 2;
+        for (let n = 0; n < count / 2; n++) {
+          const start = Math.floor(n / half) * step.size;
+          const i = n % half;
+          if (step.kind === 'mirrored') swap(start + i, start + step.size - 1 - i);
+          else swap(start + i, start + i + half);
+        }
+      }
+      expect(keys).toEqual(sorted);
+    }
   });
 });
 
@@ -2823,7 +2943,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(3);
+    expect(SHADER_ABI_VERSION).toBe(4);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3030,7 +3150,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(3);
+    expect(sdk.SHADER_ABI_VERSION).toBe(4);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

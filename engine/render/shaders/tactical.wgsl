@@ -1395,9 +1395,11 @@ fn decal_fs(input: DecalVsOut) -> @location(0) vec4<f32> {
   let ring = exp(-pow((perturbedR - 0.62) * 5.2, 2.0));
 
   var col = input.colorAlpha.rgb * (0.45 + 0.55 * n);
-  // Fresh blast craters glow with hot orange-red ember cracks along the rim
+  // Fresh craters glow in thin cracks that go out one after another
   let heat = input.heatAndSeed.x;
-  let ember = vec3<f32>(2.4, 0.72, 0.14) * (ring * heat * (0.5 + 0.8 * n));
+  let fine = value_noise(input.uv * 13.0 + vec2<f32>(input.heatAndSeed.y * 5.3, input.heatAndSeed.y * 2.9));
+  let crack = smoothstep(1.02 - 0.24 * heat, 1.06, 1.0 - abs(fine * 2.0 - 1.0) * 0.5);
+  let ember = vec3<f32>(3.2, 0.72, 0.10) * (crack * disc * heat * smoothstep(0.35, 0.7, n));
   col += ember;
   col = apply_fog_of_war(col, input.worldPos);
 
@@ -1426,9 +1428,11 @@ struct VfxVsOut {
   @location(2) kind: f32,
   // Metres in front of opaque geometry over which the primitive fades in
   @location(3) @interpolate(flat) softFade: f32,
+  // Shock rings: xyz: center, w: radius
+  @location(4) @interpolate(flat) ring: vec4<f32>,
 }
 
-/// Places one quad corner of a VFX primitive; shared by sim VFX and GPU-simulated particles.
+/// Places one quad corner of a VFX primitive.
 fn vfx_quad(
   corner: vec2<f32>,
   a: vec3<f32>,
@@ -1458,7 +1462,7 @@ fn vfx_quad(
     // Drop-pod re-entry streak widens slightly toward the leading pod end (`a`)
     let widthScale = select(1.0, mix(1.25, 0.55, alongT), kind > 4.5 && kind < 5.5);
     worldPos = along + side * (corner.x * radius * widthScale);
-  } else if (kind > 2.5 && kind < 4.5) {
+  } else if (kind > 3.5 && kind < 4.5) {
     worldPos = a + vec3<f32>(corner.x * radius, 0.0, corner.y * radius);
   } else {
     let toCam = normalize(frame.cameraPos.xyz - a);
@@ -1474,7 +1478,15 @@ fn vfx_quad(
   out.kind = kind;
   // Camera-facing puffs feather by their size. Tracers, beams and rings lying on the ground stay crisp.
   out.softFade = select(0.02, clamp(radius * 0.6, 0.04, 2.5), kind > 0.5 && kind < 2.5);
+  out.ring = vec4<f32>(a, radius);
   return out;
+}
+
+/// Where the opaque scene stands behind a pixel.
+fn scene_position(pixel: vec2<f32>, depth: f32) -> vec3<f32> {
+  let uv = pixel / vec2<f32>(textureDimensions(sceneDepthTex));
+  let world = frame.invViewProj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+  return world.xyz / world.w;
 }
 
 /// Distance from the camera plane, in metres, of a depth-buffer value.
@@ -1490,99 +1502,13 @@ fn vfx_vs(input: VfxVsIn) -> VfxVsOut {
   return vfx_quad(input.corner, a, b, col, input.v2.y, input.v2.z, input.v2.w);
 }
 
-// One instance per ring slot of the buffer `particles_compute.wgsl` integrates.
-struct GpuParticleVsIn {
-  @location(0) corner: vec2<f32>,
-  @location(1) posAge: vec4<f32>,
-  @location(2) velLife: vec4<f32>,
-  // x: startSize, y: endSize
-  @location(3) sizes: vec2<f32>,
-  @location(4) color: vec4<f32>,
-  @location(5) kind: f32,
-}
-
-// Seconds of travel a tracer-ribbon particle's tail trails behind it.
-const PARTICLE_RIBBON_SEC: f32 = 0.045;
-
-@vertex
-fn gpu_particle_vs(input: GpuParticleVsIn) -> VfxVsOut {
-  let age = input.posAge.w;
-  let life = input.velLife.w;
-  // Dead slot or alpha-blended smoke (`kind == 8`, drawn by `gpu_smoke_vs`): park outside clip volume.
-  if (life <= 0.0 || age >= life || input.kind > 7.5) {
-    var dead: VfxVsOut;
-    dead.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    return dead;
-  }
-
-  let t = age / life;
-  let fade = (1.0 - t) * (1.0 - t);
-  let alpha = fade * select(0.92, 0.36, input.kind > 1.5);
-  let radius = mix(input.sizes.x, input.sizes.y, t);
-  let pos = input.posAge.xyz;
-  let tail = select(pos, pos - input.velLife.xyz * PARTICLE_RIBBON_SEC, input.kind < 0.5);
-  return vfx_quad(input.corner, pos, tail, input.color.rgb, alpha, radius, input.kind);
-}
-
-@vertex
-fn gpu_smoke_vs(input: GpuParticleVsIn) -> VfxVsOut {
-  let age = input.posAge.w;
-  let life = input.velLife.w;
-  if (life <= 0.0 || age >= life || input.kind < 7.5) {
-    var dead: VfxVsOut;
-    dead.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    return dead;
-  }
-
-  let t = clamp(age / life, 0.0, 1.0);
-  let fadeIn = smoothstep(0.0, 0.14, t);
-  let fadeOut = pow(1.0 - t, 1.35);
-  let alpha = fadeIn * fadeOut * 0.72;
-  let radius = mix(input.sizes.x, input.sizes.y, sqrt(t));
-  var out = vfx_quad(input.corner, input.posAge.xyz, input.posAge.xyz, input.color.rgb, alpha, radius, 2.0);
-  out.kind = t;
-  out.softFade = clamp(radius * 0.75, 0.25, 3.2);
-  return out;
-}
-
-@fragment
-fn smoke_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
-  let sceneDepth = textureLoad(sceneDepthTex, vec2<i32>(input.clipPos.xy), 0);
-  let depthDiff = linear_depth(sceneDepth) - linear_depth(input.clipPos.z);
-  if (depthDiff <= 0.0) {
-    discard;
-  }
-
-  let r = length(input.uv);
-  if (r >= 1.0) {
-    discard;
-  }
-  let ageT = clamp(input.kind, 0.0, 1.0);
-  let n1 = value_noise(input.uv * 2.6 + vec2<f32>(ageT * 1.4, -ageT * 1.1));
-  let n2 = value_noise(input.uv * 5.4 - vec2<f32>(ageT * 2.1, ageT * 1.7));
-  let puff = n1 * 0.65 + n2 * 0.35;
-  let radial = 1.0 - smoothstep(0.18, 0.96, r + (0.5 - puff) * 0.42);
-  let soft = clamp(depthDiff / max(input.softFade, 0.05), 0.0, 1.0);
-  let a = input.colorAlpha.a * radial * soft;
-  if (a < 0.01) {
-    discard;
-  }
-
-  // Lit dark battle smoke / dust (directional sun + sky hemisphere, never an additive white orb)
-  let topLight = clamp(0.55 + input.uv.y * 0.35 + (puff - 0.5) * 0.35, 0.18, 1.0);
-  let albedo = pow(max(input.colorAlpha.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-  let ambient = mix(frame.groundBounce.rgb, frame.skyHorizon.rgb, topLight) * 1.6;
-  let sunFill = frame.sunRadiance.rgb * (0.28 * topLight);
-  let lit = albedo * (ambient + sunFill);
-  return vec4<f32>(lit, a);
-}
-
 @fragment
 fn vfx_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
   // This pass has no depth attachment, so occlusion by the opaque scene is tested here
   let sceneDepth = textureLoad(sceneDepthTex, vec2<i32>(input.clipPos.xy), 0);
   let depthDiff = linear_depth(sceneDepth) - linear_depth(input.clipPos.z);
-  if (depthDiff <= 0.0) {
+  let isShockRing = input.kind > 2.5 && input.kind < 3.5;
+  if (depthDiff <= 0.0 && !isShockRing) {
     discard;
   }
 
@@ -1625,20 +1551,290 @@ fn vfx_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
     let fill = (1.0 - smoothstep(0.0, 0.95, r)) * 0.18;
     a = a * clamp(ring1 + ring2 + fill, 0.0, 1.0);
   } else if (input.kind > 2.5 && input.kind < 3.5) {
-    let ring = 1.0 - smoothstep(0.0, 0.22, abs(r - 0.78));
-    a = a * ring;
+    // VFX_SHOCK_RING (3): painted onto whatever stands there, so it follows slopes. A thin front, fading behind.
+    let offset = (scene_position(input.clipPos.xy, sceneDepth) - input.ring.xyz) / input.ring.w;
+    let away = length(offset.xz);
+    let front = smoothstep(0.72, 0.95, away) * (1.0 - smoothstep(0.95, 1.0, away));
+    let level = 1.0 - smoothstep(0.3, 0.7, abs(offset.y));
+    a = a * a * front * level * 0.42;
   } else {
+    // A flash that is over before the fire and smoke of the particles take its place
     let glow = exp(-r * r * 3.2);
     let hot = exp(-r * r * 9.0);
     col = mix(col, vec3<f32>(3.8, 3.3, 2.2), hot * 0.75);
-    a = a * glow * (1.0 - smoothstep(0.85, 1.0, r));
+    let flash = select(1.0, a * a * a * a, input.kind > 1.5);
+    a = a * flash * glow * (1.0 - smoothstep(0.85, 1.0, r));
   }
 
-  a *= clamp(depthDiff / input.softFade, 0.0, 1.0);
+  if (!isShockRing) {
+    a *= clamp(depthDiff / input.softFade, 0.0, 1.0);
+  }
   if (a < 0.01) {
     discard;
   }
   return vec4<f32>(col * a, a);
+}
+
+// ============================================================================
+// 6b. GPU Particles: Smoke, Fire, Sparks (one far-to-near draw, premultiplied)
+// ============================================================================
+
+// 64 bytes, as in particles_compute.wgsl, which moves these and puts them in order.
+struct GpuParticle {
+  pos: vec3<f32>,
+  age: f32,
+  vel: vec3<f32>,
+  life: f32,
+  startSize: f32,
+  endSize: f32,
+  gravity: f32,
+  drag: f32,
+  color: u32,
+  kind: f32,
+  floorY: f32,
+  restitution: f32,
+}
+
+@group(1) @binding(1) var puffSampler: sampler;
+// Smoke and fire shapes lit from six sides, baked by particles_bake.wgsl
+@group(1) @binding(2) var puffLightA: texture_2d<f32>;
+@group(1) @binding(3) var puffLightB: texture_2d<f32>;
+@group(1) @binding(4) var<storage, read> particles: array<GpuParticle>;
+// The particles' own render target, for `particle_layer_fs`
+@group(2) @binding(0) var particleLayer: texture_2d<f32>;
+
+// Particles are drawn at half the scene's resolution, as they cover each other many times over.
+// `PARTICLE_LAYER_SCALE` in particle_gpu.ts.
+const LAYER_SCALE: i32 = 2;
+
+/// Scene depth, as the particle layer's pixel sees it.
+fn layer_scene_depth(pixel: vec2<i32>) -> f32 {
+  let last = vec2<i32>(textureDimensions(sceneDepthTex)) - 1;
+  return linear_depth(textureLoad(sceneDepthTex, min(pixel * LAYER_SCALE, last), 0));
+}
+
+const PUFF_COLUMNS: f32 = 4.0;
+const PUFF_ROWS: f32 = 2.0;
+const PUFF_CELL: f32 = 128.0;
+const PUFF_LAST_MIP: f32 = 4.0;
+
+struct ParticleVsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  // xy: place in the puff atlas
+  @location(1) cellUv: vec2<f32>,
+  @location(2) @interpolate(flat) colorAlpha: vec4<f32>,
+  // x: kind, y: share of its life, z: soft fade in metres, w: atlas mip level
+  @location(3) @interpolate(flat) traits: vec4<f32>,
+  // xyz: direction to the sun along the quad's own axes, w: sunlight reaching it
+  @location(4) @interpolate(flat) sun: vec4<f32>,
+  // Light of nearby explosions, and where most of it comes from
+  @location(5) @interpolate(flat) blastColor: vec3<f32>,
+  @location(6) @interpolate(flat) blastDir: vec3<f32>,
+  @location(7) @interpolate(flat) fog: f32,
+}
+
+/// Share of the sun that reaches a cloud of `radius` around `pos`.
+fn puff_sun_visibility(pos: vec3<f32>, radius: f32) -> f32 {
+  let near = (frame.lightViewProj * vec4<f32>(pos, 1.0)).xyz;
+  let useNear = max(abs(near.x), abs(near.y)) < 0.92 && near.z > 0.0 && near.z < 1.0;
+  let far = (frame.lightViewProjFar * vec4<f32>(pos, 1.0)).xyz;
+  if (!useNear && (max(abs(far.x), abs(far.y)) > 0.98 || far.z < 0.0 || far.z > 1.0)) {
+    return 1.0;
+  }
+  let ndc = select(far, near, useNear);
+  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  let farScale = length(vec3<f32>(frame.lightViewProjFar[0].x, frame.lightViewProjFar[1].x, frame.lightViewProjFar[2].x));
+  let nearScale = length(vec3<f32>(frame.lightViewProj[0].x, frame.lightViewProj[1].x, frame.lightViewProj[2].x));
+  let spread = radius * 0.25 * select(farScale, nearScale, useNear);
+  let layer = select(1u, 0u, useNear);
+  var lit = 0.0;
+  for (var k = 0u; k < 4u; k++) {
+    let corner = vec2<f32>(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0;
+    lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + corner * spread, layer, ndc.z - frame.pbrParams.y);
+  }
+  return mix(1.0, lit * 0.25, frame.pbrParams.x);
+}
+
+@vertex
+fn particle_vs(@location(0) corner: vec2<f32>, @location(1) slot: u32) -> ParticleVsOut {
+  let p = particles[slot];
+  let t = clamp(p.age / max(p.life, 1e-3), 0.0, 1.0);
+  let color = unpack4x8unorm(p.color).rgb;
+  // A number of its own for each particle, the same for as long as it lives
+  let seed = fract(f32(slot) * 0.61803399 + p.life * 7.31);
+
+  let toEye = frame.cameraPos.xyz - p.pos;
+  let dist = max(length(toEye), 0.1);
+  let toCam = toEye / dist;
+  let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), toCam));
+  let up = cross(toCam, right);
+  // Size of a pixel in metres at this distance
+  let focal = length(vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y));
+  let pixel = 2.0 * dist * f32(LAYER_SCALE) / (focal * f32(textureDimensions(sceneDepthTex).y));
+
+  var out: ParticleVsOut;
+  out.uv = corner;
+  out.fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9;
+  var world: vec3<f32>;
+
+  if (p.kind > 7.5) {
+    // Smoke and fire swell fast, then slowly
+    let growth = 1.0 - pow(1.0 - t, 2.6);
+    let radius = mix(p.startSize, p.endSize, growth);
+    let angle = (seed + (seed - 0.5) * 0.5 * t) * TWO_PI;
+    let mirror = select(1.0, -1.0, fract(seed * 17.0) > 0.5);
+    let axisX = right * cos(angle) + up * sin(angle);
+    let axisY = up * cos(angle) - right * sin(angle);
+    world = p.pos + (axisX * corner.x + axisY * corner.y) * radius;
+
+    let variant = floor(fract(seed * 5.77) * PUFF_COLUMNS * PUFF_ROWS);
+    let cell = vec2<f32>(variant % PUFF_COLUMNS, floor(variant / PUFF_COLUMNS));
+    let inset = vec2<f32>(corner.x * mirror, -corner.y) * 0.5 + 0.5;
+    out.cellUv = (cell + inset) / vec2<f32>(PUFF_COLUMNS, PUFF_ROWS);
+    let mip = clamp(log2(PUFF_CELL * 0.5 * pixel / max(radius, 1e-3)), 0.0, PUFF_LAST_MIP);
+
+    let fadeIn = smoothstep(0.0, select(0.10, 0.015, p.kind > 8.5), t);
+    let fadeOut = 1.0 - smoothstep(0.3, 1.0, t);
+    // A puff about to fill the view would only blind the player, and is the dearest one to draw
+    let close = 1.0 - smoothstep(0.55, 1.0, radius * focal / dist);
+    let alpha = fadeIn * fadeOut * close * 0.9;
+    if (alpha < 0.01) {
+      world = p.pos;
+    }
+    out.colorAlpha = vec4<f32>(pow(color, vec3<f32>(2.2)), alpha);
+    out.traits = vec4<f32>(p.kind, t, clamp(radius * 0.7, 0.2, 3.0), mip);
+
+    let local = vec3<f32>(axisX.x * mirror, axisX.y * mirror, axisX.z * mirror);
+    let sun = normalize(frame.sunDir.xyz);
+    out.sun = vec4<f32>(dot(sun, local), dot(sun, axisY), dot(sun, toCam), puff_sun_visibility(p.pos, radius));
+
+    var blast = vec3<f32>(0.0);
+    var source = vec3<f32>(0.0, 1e-4, 0.0);
+    for (var i = 0u; i < min(u32(round(frame.pbrParams.w)), 16u); i++) {
+      let lamp = frame.pointLights[i];
+      let to = lamp.xyz - p.pos;
+      let d = length(to);
+      let falloff = clamp(1.0 - d / max(lamp.w, 0.1), 0.0, 1.0);
+      let strength = frame.pointColors[i].w * falloff * falloff / (1.0 + d * d * 0.045);
+      blast += frame.pointColors[i].rgb * strength;
+      source += to / max(d, 0.5) * strength;
+    }
+    let dir = normalize(source);
+    out.blastColor = blast * 0.32;
+    out.blastDir = vec3<f32>(dot(dir, local), dot(dir, axisY), dot(dir, toCam));
+  } else if (p.kind < 1.5) {
+    // Sparks and tracer shrapnel: a streak as long as the way travelled in a moment, never thinner than a pixel
+    let size = mix(p.startSize, p.endSize, t) * select(0.42, 1.0, p.kind < 0.5);
+    let width = max(size, pixel * 0.7);
+    let trail = p.vel * select(0.03, 0.045, p.kind < 0.5);
+    let along = trail - toCam * dot(trail, toCam);
+    let alongLength = length(along);
+    let dir = select(up, along / max(alongLength, 1e-4), alongLength > 1e-3);
+    let side = cross(dir, toCam);
+    world = p.pos + side * corner.x * width + dir * (corner.y * (width + alongLength * 0.5) - alongLength * 0.5);
+    out.colorAlpha = vec4<f32>(color, (1.0 - t * t) * min(1.0, size / width));
+    out.traits = vec4<f32>(p.kind, t, 0.05, 0.0);
+  } else {
+    let radius = mix(p.startSize, p.endSize, t);
+    world = p.pos + (right * corner.x + up * corner.y) * radius;
+    out.colorAlpha = vec4<f32>(color, (1.0 - t) * (1.0 - t));
+    out.traits = vec4<f32>(p.kind, t, clamp(radius * 0.6, 0.05, 2.5), 0.0);
+  }
+  out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
+  return out;
+}
+
+/// Colour of something glowing: 0 is out, 1 is white hot.
+fn fire_color(heat: f32) -> vec3<f32> {
+  let h = clamp(heat, 0.0, 1.0);
+  return vec3<f32>(1.0, 0.05 + 0.62 * h * h, 0.01 + 0.34 * h * h * h * h) * (h * h * 9.0);
+}
+
+/// Light coming out of the puff for a light in direction `d` along its own axes.
+fn six_way(d: vec3<f32>, plus: vec3<f32>, minus: vec3<f32>) -> f32 {
+  return dot(select(minus, plus, d > vec3<f32>(0.0)), d * d);
+}
+
+/// Premultiplied: smoke covers what is behind it, sparks and fire add their light.
+@fragment
+fn particle_fs(input: ParticleVsOut) -> @location(0) vec4<f32> {
+  // This pass has no depth attachment, so occlusion by the opaque scene is tested here
+  let inFront = layer_scene_depth(vec2<i32>(input.clipPos.xy)) - linear_depth(input.clipPos.z);
+  let r2 = dot(input.uv, input.uv);
+  let kind = input.traits.x;
+  if (inFront <= 0.0 || (r2 >= 1.0 && kind > 1.5)) {
+    discard;
+  }
+  let soft = clamp(inFront / input.traits.z, 0.0, 1.0);
+  let t = input.traits.y;
+
+  if (kind > 7.5) {
+    let a = textureSampleLevel(puffLightA, puffSampler, input.cellUv, input.traits.w);
+    // Thin parts go first, so that an old puff breaks up instead of fading evenly
+    let eaten = smoothstep(0.2, 1.0, t) * 0.75;
+    let cover = smoothstep(eaten, eaten + 0.5, a.a) * input.colorAlpha.a * soft;
+    if (cover < 0.004) {
+      discard;
+    }
+    let b = textureSampleLevel(puffLightB, puffSampler, input.cellUv, input.traits.w);
+
+    let sunlight = six_way(input.sun.xyz, a.rgb, b.rgb);
+    // Thin smoke glows when the sun stands behind it
+    let glow = 1.0 + 1.6 * pow(max(-input.sun.z, 0.0), 4.0) * (1.0 - a.a);
+    var light = frame.sunRadiance.rgb * (0.62 * sunlight * glow * input.sun.w);
+    light += (frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb) * (0.35 + 0.65 * a.g) + frame.groundBounce.rgb * b.g;
+    light += input.blastColor * (0.25 + 0.75 * six_way(input.blastDir, a.rgb, b.rgb));
+    var color = mix(input.colorAlpha.rgb * light, frame.fogColor.rgb, input.fog);
+
+    if (kind > 8.5) {
+      // Fire burns out from the edges of its lobes inwards, and leaves the smoke
+      let heat = 1.08 - t * 2.3 - (1.0 - b.a) * 0.62 + a.b * 0.10;
+      color += fire_color(heat);
+    }
+    return vec4<f32>(color * cover, cover);
+  }
+
+  var glow = vec3<f32>(0.0);
+  if (kind < 1.5) {
+    let across = 1.0 - input.uv.x * input.uv.x;
+    // Brightest at the head, thinning out towards the tail
+    let along = smoothstep(-1.0, 0.7, input.uv.y) * (1.0 - smoothstep(0.8, 1.0, input.uv.y));
+    let core = across * across * along;
+    let base = pow(input.colorAlpha.rgb, vec3<f32>(1.6));
+    glow = (base * 3.4 + vec3<f32>(2.6, 2.3, 1.7) * core * (1.0 - t)) * core;
+  } else {
+    glow = pow(input.colorAlpha.rgb, vec3<f32>(1.6)) * (3.2 * exp(-r2 * 4.0) * (1.0 - r2));
+  }
+  return vec4<f32>(glow * (input.colorAlpha.a * soft * (1.0 - input.fog)), 0.0);
+}
+
+@vertex
+fn particle_layer_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(f32(vid & 1u) * 4.0 - 1.0, f32(vid >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+/// Lays the particles over the scene. Of the four nearest pixels of the layer, those that saw the
+/// scene at another depth count for little, so smoke behind a unit does not bleed over its edge.
+@fragment
+fn particle_layer_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let depth = linear_depth(textureLoad(sceneDepthTex, vec2<i32>(pos.xy), 0));
+  let last = vec2<i32>(textureDimensions(particleLayer)) - 1;
+  let at = pos.xy / f32(LAYER_SCALE) - 0.5;
+  let base = floor(at);
+  let part = at - base;
+  var sum = vec4<f32>(0.0);
+  var total = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let corner = vec2<i32>(k & 1, k >> 1u);
+    let pixel = clamp(vec2<i32>(base) + corner, vec2<i32>(0), last);
+    let share = mix(1.0 - part, part, vec2<f32>(corner));
+    let apart = abs(layer_scene_depth(pixel) - depth) / max(abs(depth), 0.1);
+    let weight = (share.x * share.y + 1e-3) / (0.02 + apart);
+    sum += textureLoad(particleLayer, pixel, 0) * weight;
+    total += weight;
+  }
+  return sum / total;
 }
 
 // ============================================================================
