@@ -287,6 +287,98 @@ test "a big battle restored from a snapshot goes on exactly as the original, tur
     }
 }
 
+/// The bits of what `Marks.push` and a plain loop over `shove` make of the first `count` of
+/// `marks`, for the unit of `radius` in slot 0 at `here`. `from` entries of junk come first.
+priv fn sc_push_both(marks: Vec<Mark>, from: u64, count: u64, here: bfcore.Vec2, radius: f32) -> ((u32, u32), (u32, u32)) {
+    let packed = Marks.default()
+    // Left over from a fuller tick: all on the same spot, so that reading any of it shows.
+    packed.make_room(from + count + 9)
+    for k in 0..packed.slot.len() {
+        packed.put(k, Mark { x: here.x + 0.25, z: here.y, radius: 1.0, slot: 77 })
+    }
+    let start = sc_v2(0.125, -0.5)
+    let plain = start
+    for k in 0..count {
+        let m = marks[k]
+        packed.put(from + k, m)
+        if m.slot != 0 {
+            plain = plain.add(shove(0, m.slot.to_u64(), here.sub(sc_v2(m.x, m.z)), radius + m.radius))
+        }
+    }
+    let wide = packed.push(from, from + count, 0, here, radius, start)
+    ((wide.x.to_bits(), wide.y.to_bits()), (plain.x.to_bits(), plain.y.to_bits()))
+}
+
+test "separation four at a time has the same bits as one at a time" {
+    let rng = bfcore.Rng.new(77)
+    let here = sc_v2(13.7, -41.3)
+    for count in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 31, 127, 128, 129, 300] {
+        for round in 0u64..24 {
+            let marks: Vec<Mark> = []
+            for k in 0..count {
+                // Crowded, sparse, or stacked on the very same spot; and the unit itself among them.
+                let spread: f32 = if round % 3 == 0 { 2.0 } else if round % 3 == 1 { 12.0 } else { 0.5 }
+                let on_top = round % 4 == 3 && k % 3 == 0
+                let at = if on_top { here } else { here.add(sc_v2(rng.range_f32(0.0 - spread, spread), rng.range_f32(0.0 - spread, spread))) }
+                marks.push(Mark { x: at.x, z: at.y, radius: rng.range_f32(0.3, 2.0), slot: k.to_u32() + 1 })
+            }
+            if count > 0 && round % 2 == 0 {
+                marks[round % count] = Mark { x: here.x, z: here.y, radius: 0.8, slot: 0 }
+            }
+            let both = sc_push_both(marks, round % 5, count, here, 0.8)
+            assert both.0 == both.1
+        }
+    }
+}
+
+priv fn sc_mark(x: f32, z: f32, slot: u32) -> Mark { Mark { x, z, radius: 1.0, slot } }
+
+test "four at a time keeps to the edge cases: just touching, out of reach, one on another" {
+    let here = sc_v2(0.0, 0.0)
+    let still = (sc_v2(0.125, 0.0).x.to_bits(), sc_v2(0.0, -0.5).y.to_bits())
+    // Exactly as far apart as both radii, a hair further, and far away: nobody pushes.
+    let clear = sc_push_both([sc_mark(2.0, 0.0, 1), sc_mark(0.0, -2.0, 2), sc_mark(2.0001, 0.0, 3), sc_mark(50.0, 50.0, 4)], 0, 4, here, 1.0)
+    assert clear.0 == still && clear.1 == still
+    // A hair closer pushes, in every lane.
+    for lane in 0u64..4 {
+        let marks: Vec<Mark> = [sc_mark(9.0, 0.0, 1), sc_mark(9.0, 0.0, 2), sc_mark(9.0, 0.0, 3), sc_mark(9.0, 0.0, 4)]
+        marks[lane] = sc_mark(1.99, 0.0, 5)
+        let close = sc_push_both(marks, 0, 4, here, 1.0)
+        assert close.0 == close.1 && close.0 != still
+    }
+    // Two units on one spot part in opposite directions.
+    let low = shove(3, 8, here, 2.0)
+    let high = shove(8, 3, here, 2.0)
+    assert low.len() > 0.49 && low.x == 0.0 - high.x && low.y == 0.0 - high.y
+}
+
+test "stacks of units come apart alike on every core and however many there are" {
+    for count in [1u64, 3, 4, 5, 8] {
+        let b = sc_battle(65, 41)
+        for _ in 0..count {
+            let _ = sc_place(mut b, SC_WALKER, SC_US, 3.0, 3.0)
+        }
+        b.run(90)
+        for i in 0..count {
+            for j in 0..i {
+                assert b.world.ground_position(i).dist(b.world.ground_position(j)) > 0.5
+            }
+        }
+    }
+    let serial = sc_battle(65, 42)
+    for k in 0u64..600 {
+        let _ = sc_place(mut serial, if k % 7 == 0 { SC_TANK } else { SC_WALKER }, SC_US, (k % 12).to_f32(), (k / 120).to_f32())
+    }
+    let parallel = Battle.load_snapshot(serial.save_snapshot(), serial.registry.clone(), serial.theater.clone())?
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..30 {
+            serial.step()
+            parallel.step_parallel()
+            assert serial.state_hash() == parallel.state_hash()
+        }
+    }
+}
+
 /// Ticks until the tank in slot 0 fires at a target standing in the open, among `others` bystanders.
 priv fn sc_reaction(others: u64, slot: u64) -> u64 {
     let b = sc_battle(161, 35)
