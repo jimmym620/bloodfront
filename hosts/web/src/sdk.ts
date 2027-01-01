@@ -45,6 +45,7 @@ export {
   MAX_PARTICLES,
   VFX_DROP_TRAIL,
   VFX_EXPLOSION,
+  VFX_FIRE,
   VFX_KIND_DECAL,
   VFX_MUZZLE,
   VFX_SHIELD_RIPPLE,
@@ -55,6 +56,13 @@ export {
   VisualParticleSystem,
   type GpuParticleFrame,
 } from './particles';
+
+export {
+  DEFAULT_PARTICLE_EFFECTS,
+  type ParticleEffect,
+  type ParticleEffects,
+  type ParticleLayer,
+} from './particle_effects';
 
 export { MAX_WRECKS, WreckManager } from './wrecks';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';

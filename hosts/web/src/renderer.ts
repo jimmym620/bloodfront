@@ -37,12 +37,12 @@ import {
 } from './meshes';
 import {
   GPU_MAX_PARTICLES,
-  GPU_PARTICLE_FLOATS,
   type GpuParticleFrame,
   VFX_EXPLOSION,
   VFX_KIND_DECAL,
   VFX_MUZZLE,
   VFX_SKY_BEAM,
+  VFX_SHOCK_RING,
 } from './particles';
 import {
   PROP_INSTANCE_FLOATS,
@@ -59,7 +59,8 @@ import {
   type GraphicsQualityProfile,
   scaledSceneSize,
 } from './quality';
-import { cullCode, particlesCode, postfxCode, shaderCode } from './shaders';
+import { PARTICLE_LAYER_BLEND, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
+import { cullCode, postfxCode, shaderCode } from './shaders';
 import {
   type ChunkInfo,
   OBSTACLE_STRIDE_FLOATS,
@@ -294,9 +295,6 @@ const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
 /** One palette per clip and phase bucket: 16 banks of 64 joints, 64 KB. */
 const SKIN_JOINT_BUFFER_BYTES = POSE_BANKS * POSE_BANK_FLOATS * 4;
 const MAX_POINT_LIGHTS = 16;
-const GPU_PARTICLE_BYTES = GPU_PARTICLE_FLOATS * 4;
-const PARTICLE_WORKGROUP_SIZE = 64; // matches `particles_cs`
-const PARTICLE_PARAMS_BYTES = 16;
 const CULL_WORKGROUP_SIZE = 64; // matches `cull_cs`
 const CULL_STATS_BYTES = 8; // visible and culled units, u32 each
 const FRAME_TIMESTAMP_BYTES = 16; // start and end of the frame's GPU work, u64 each
@@ -863,6 +861,11 @@ export function matchSubmeshes(
   return draws.length > 0 && draws.every((d) => d.material >= 0) ? draws : null;
 }
 
+/** Flashes and shock rings belong to the ground under the smoke; tracers and beams go over it. */
+function isUnderParticles(vfxKind: number): boolean {
+  return vfxKind === VFX_EXPLOSION || vfxKind === VFX_SHOCK_RING;
+}
+
 export class WebGpuRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: GPUCanvasContext;
@@ -930,16 +933,16 @@ export class WebGpuRenderer {
   private readonly propPipelines: Readonly<Record<PropKind, GPURenderPipeline>>;
   private readonly staticPropPipeline: GPURenderPipeline;
   private readonly vfxPipeline: GPURenderPipeline;
-  private readonly gpuSmokePipeline: GPURenderPipeline;
-  private readonly gpuParticlePipeline: GPURenderPipeline;
-  private readonly particleComputePipeline: GPUComputePipeline;
+  private readonly particleLayerPipeline: GPURenderPipeline;
+  private readonly particlePipeline: GPURenderPipeline;
   private readonly overlayPipeline: GPURenderPipeline;
   private readonly orderLinePipeline: GPURenderPipeline;
   private readonly rigGizmoPipeline: GPURenderPipeline;
 
-  // Scene depth for the soft VFX pass, which reads it instead of attaching it
-  private readonly vfxDepthBindGroupLayout: GPUBindGroupLayout;
-  private vfxDepthBindGroup: GPUBindGroup | null = null;
+  // What the VFX and particle passes read: scene depth, which they test against instead of attaching
+  // it, the puff atlas and the particles
+  private readonly vfxBindGroupLayout: GPUBindGroupLayout;
+  private vfxBindGroup: GPUBindGroup | null = null;
 
   // Half-resolution ambient occlusion; the textures exist only while the preset uses them
   private readonly ssaoBindGroupLayout: GPUBindGroupLayout;
@@ -1051,21 +1054,15 @@ export class WebGpuRenderer {
   private vfxCap = 1024;
   private vfxScratch = new Float32Array(1024 * VFX_STRIDE_FLOATS);
   private vfxCount = 0;
+  /** How many of them, first in the buffer, lie under the particles. */
+  private vfxUnderCount = 0;
 
   private decalInstanceBuffer: GPUBuffer;
   private decalCap = 256;
   private decalScratch = new Float32Array(256 * VFX_STRIDE_FLOATS);
   private decalCount = 0;
 
-  // GPU-simulated particles: the compute pass writes this buffer, the later HDR pass draws from it
-  private readonly gpuParticleBuffer: GPUBuffer;
-  private readonly particleParamsBuffer: GPUBuffer;
-  private readonly particleBindGroup: GPUBindGroup;
-  private readonly particleParams = new ArrayBuffer(PARTICLE_PARAMS_BYTES);
-  private readonly particleParamsF32 = new Float32Array(this.particleParams);
-  private readonly particleParamsU32 = new Uint32Array(this.particleParams);
-  private particleSlotCount = 0;
-  private particlePendingDt = 0;
+  private readonly particleGpu: ParticleGpu;
 
   private readonly pointLightsPosRad = new Float32Array(MAX_POINT_LIGHTS * 4);
   private readonly pointLightsColInt = new Float32Array(MAX_POINT_LIGHTS * 4);
@@ -1148,7 +1145,8 @@ export class WebGpuRenderer {
     unitBindGroupLayout: GPUBindGroupLayout,
     emptyBindGroup: GPUBindGroup,
     postBindGroupLayout: GPUBindGroupLayout,
-    vfxDepthBindGroupLayout: GPUBindGroupLayout,
+    vfxBindGroupLayout: GPUBindGroupLayout,
+    particleGpu: ParticleGpu,
     ssaoBindGroupLayout: GPUBindGroupLayout,
     shadowSampler: GPUSampler,
     linearSampler: GPUSampler,
@@ -1169,9 +1167,8 @@ export class WebGpuRenderer {
       foliage: GPURenderPipeline;
       staticProp: GPURenderPipeline;
       vfx: GPURenderPipeline;
-      gpuSmoke: GPURenderPipeline;
-      gpuParticle: GPURenderPipeline;
-      particleCompute: GPUComputePipeline;
+      particleLayer: GPURenderPipeline;
+      particle: GPURenderPipeline;
       cull: GPUComputePipeline;
       overlay: GPURenderPipeline;
       orderLine: GPURenderPipeline;
@@ -1197,7 +1194,7 @@ export class WebGpuRenderer {
     this.unitBindGroupLayout = unitBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
-    this.vfxDepthBindGroupLayout = vfxDepthBindGroupLayout;
+    this.vfxBindGroupLayout = vfxBindGroupLayout;
     this.ssaoBindGroupLayout = ssaoBindGroupLayout;
     this.shadowTexture = this.createShadowAtlas();
     this.shadowSampler = shadowSampler;
@@ -1218,9 +1215,9 @@ export class WebGpuRenderer {
     this.propPipelines = { boulder: pipelines.boulder, foliage: pipelines.foliage };
     this.staticPropPipeline = pipelines.staticProp;
     this.vfxPipeline = pipelines.vfx;
-    this.gpuSmokePipeline = pipelines.gpuSmoke;
-    this.gpuParticlePipeline = pipelines.gpuParticle;
-    this.particleComputePipeline = pipelines.particleCompute;
+    this.particleLayerPipeline = pipelines.particleLayer;
+    this.particlePipeline = pipelines.particle;
+    this.particleGpu = particleGpu;
     this.cullPipeline = pipelines.cull;
     this.overlayPipeline = pipelines.overlay;
     this.orderLinePipeline = pipelines.orderLine;
@@ -1315,20 +1312,6 @@ export class WebGpuRenderer {
       label: 'VFX Instance Buffer',
       size: this.vfxCap * VFX_STRIDE_FLOATS * 4,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    this.gpuParticleBuffer = device.createBuffer({
-      label: 'GPU Particle Ring',
-      size: GPU_MAX_PARTICLES * GPU_PARTICLE_BYTES,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    this.particleParamsBuffer = this.createUniformBuffer('Particle Compute UB', PARTICLE_PARAMS_BYTES);
-    this.particleBindGroup = device.createBindGroup({
-      label: 'Particle Compute BG',
-      layout: this.particleComputePipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.particleParamsBuffer } },
-        { binding: 1, resource: { buffer: this.gpuParticleBuffer } },
-      ],
     });
     this.decalInstanceBuffer = device.createBuffer({
       label: 'Decal Instance Buffer',
@@ -1817,16 +1800,14 @@ export class WebGpuRenderer {
     const swapFormat = navigator.gpu.getPreferredCanvasFormat();
     context.configure({ device, format: swapFormat, alphaMode: 'opaque' });
 
-    const [shaderModule, postModule, particlesModule, cullModule] = [
+    const [shaderModule, postModule, cullModule] = [
       device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: shaderCode }),
       device.createShaderModule({ label: 'Bloodfront HDR PostFX WGSL', code: postfxCode }),
-      device.createShaderModule({ label: 'Bloodfront Particle Compute WGSL', code: particlesCode }),
       device.createShaderModule({ label: 'Bloodfront Unit Culling WGSL', code: cullCode }),
     ];
     for (const [label, mod] of [
       ['tactical.wgsl', shaderModule],
       ['postfx.wgsl', postModule],
-      ['particles_compute.wgsl', particlesModule],
       ['cull_compute.wgsl', cullModule],
     ] as const) {
       const info = await mod.getCompilationInfo();
@@ -1886,8 +1867,8 @@ export class WebGpuRenderer {
       label: 'Frame + Shadow + FOW BGL',
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
@@ -1948,12 +1929,8 @@ export class WebGpuRenderer {
       ],
     });
 
-    const vfxDepthBgl = device.createBindGroupLayout({
-      label: 'VFX Scene Depth BGL',
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
-      ],
-    });
+    const vfxBgl = createVfxBindGroupLayout(device);
+    const particleLayerBgl = createParticleLayerLayout(device);
     const ssaoBgl = device.createBindGroupLayout({
       label: 'SSAO BGL',
       entries: [
@@ -1971,17 +1948,6 @@ export class WebGpuRenderer {
     const staticPropLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
     const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, emptyBgl, unitBgl] });
     const skinnedUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, skinBgl, unitBgl] });
-    const particleComputeLayout = device.createPipelineLayout({
-      bindGroupLayouts: [
-        device.createBindGroupLayout({
-          label: 'Particle Compute BGL',
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-          ],
-        }),
-      ],
-    });
     const cullLayout = device.createPipelineLayout({
       bindGroupLayouts: [
         device.createBindGroupLayout({
@@ -1992,7 +1958,7 @@ export class WebGpuRenderer {
         }),
       ],
     });
-    const vfxLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxDepthBgl] });
+    const vfxLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxBgl] });
     const ssaoLayout = device.createPipelineLayout({ bindGroupLayouts: [ssaoBgl] });
     const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl] });
 
@@ -2007,10 +1973,6 @@ export class WebGpuRenderer {
     const alphaBlend: GPUBlendState = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-    };
-    const smokeBlend: GPUBlendState = {
-      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-      alpha: coverOpaque,
     };
     const overlayBlend: GPUBlendState = {
       color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
@@ -2095,21 +2057,6 @@ export class WebGpuRenderer {
       },
     ];
 
-    const gpuParticleBuffers: GPUVertexBufferLayout[] = [
-      vfxBuffers[0]!,
-      {
-        arrayStride: GPU_PARTICLE_BYTES,
-        stepMode: 'instance',
-        attributes: [
-          { shaderLocation: 1, offset: 0, format: 'float32x4' },
-          { shaderLocation: 2, offset: 16, format: 'float32x4' },
-          { shaderLocation: 3, offset: 32, format: 'float32x2' },
-          { shaderLocation: 4, offset: 48, format: 'unorm8x4' },
-          { shaderLocation: 5, offset: 52, format: 'float32' },
-        ],
-      },
-    ];
-
     const orderLineVbLayout: GPUVertexBufferLayout = {
       arrayStride: OVERLAY_LINE_FLOATS * 4,
       stepMode: 'instance',
@@ -2145,9 +2092,8 @@ export class WebGpuRenderer {
       foliage,
       staticProp,
       vfx,
-      gpuSmoke,
-      gpuParticle,
-      particleCompute,
+      particleLayer,
+      particle,
       cull,
       overlay,
       orderLine,
@@ -2280,23 +2226,18 @@ export class WebGpuRenderer {
         primitive: { topology: 'triangle-list', cullMode: 'none' },
       }),
       device.createRenderPipelineAsync({
-        label: 'Alpha-Blended GPU Smoke Pipeline',
-        layout: vfxLayout,
-        vertex: { module: shaderModule, entryPoint: 'gpu_smoke_vs', buffers: gpuParticleBuffers },
-        fragment: { module: shaderModule, entryPoint: 'smoke_fs', targets: [{ format: hdrFormat, blend: smokeBlend }] },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        label: 'Particle Layer Pipeline',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [frameBgl, vfxBgl, particleLayerBgl] }),
+        vertex: { module: shaderModule, entryPoint: 'particle_layer_vs' },
+        fragment: { module: shaderModule, entryPoint: 'particle_layer_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
+        primitive: { topology: 'triangle-list' },
       }),
       device.createRenderPipelineAsync({
         label: 'GPU Particle Pipeline',
         layout: vfxLayout,
-        vertex: { module: shaderModule, entryPoint: 'gpu_particle_vs', buffers: gpuParticleBuffers },
-        fragment: { module: shaderModule, entryPoint: 'vfx_fs', targets: [{ format: hdrFormat, blend: additiveBlend }] },
+        vertex: { module: shaderModule, entryPoint: 'particle_vs', buffers: PARTICLE_VERTEX_BUFFERS },
+        fragment: { module: shaderModule, entryPoint: 'particle_fs', targets: [{ format: hdrFormat, blend: PARTICLE_LAYER_BLEND }] },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
-      }),
-      device.createComputePipelineAsync({
-        label: 'Particle Compute Pipeline',
-        layout: particleComputeLayout,
-        compute: { module: particlesModule, entryPoint: 'particles_cs' },
       }),
       device.createComputePipelineAsync({
         label: 'Unit Culling Pipeline',
@@ -2379,7 +2320,8 @@ export class WebGpuRenderer {
       unitBgl,
       emptyBindGroup,
       postBgl,
-      vfxDepthBgl,
+      vfxBgl,
+      await ParticleGpu.create(device, particleLayerBgl),
       ssaoBgl,
       shadowSampler,
       linearSampler,
@@ -2400,9 +2342,8 @@ export class WebGpuRenderer {
         foliage,
         staticProp,
         vfx,
-        gpuSmoke,
-        gpuParticle,
-        particleCompute,
+        particleLayer,
+        particle,
         cull,
         overlay,
         orderLine,
@@ -2438,11 +2379,7 @@ export class WebGpuRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const depthView = this.depthTexture.createView();
-    this.vfxDepthBindGroup = this.device.createBindGroup({
-      label: 'VFX Scene Depth BG',
-      layout: this.vfxDepthBindGroupLayout,
-      entries: [{ binding: 0, resource: depthView }],
-    });
+    this.vfxBindGroup = this.particleGpu.resize(this.vfxBindGroupLayout, depthView, w, h);
     this.hdrTexture = this.device.createTexture({
       label: 'HDR Scene Color',
       size: { width: w, height: h },
@@ -2550,7 +2487,7 @@ export class WebGpuRenderer {
       this.frameBindGroup = this.createFrameBindGroup();
       this.farShadowDirty = true;
     }
-    this.particleSlotCount = Math.min(this.particleSlotCount, this.profile.maxParticles);
+    this.particleGpu.limitSlots(this.profile.maxParticles);
     this.frameStats.particleCapacity = this.profile.maxParticles;
     this.writeCompositeUniform();
     this.resize();
@@ -3471,6 +3408,7 @@ export class WebGpuRenderer {
    */
   public uploadVfx(data: Float32Array, count: number): void {
     let vCount = 0;
+    let underCount = 0;
     let dCount = 0;
     let lCount = 0;
 
@@ -3485,6 +3423,12 @@ export class WebGpuRenderer {
           usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });
       }
+
+      for (let i = 0; i < count; i++) {
+        if (isUnderParticles(Math.round(data[i * VFX_STRIDE_FLOATS + 11] ?? 0))) underCount++;
+      }
+      let under = 0;
+      let over = underCount;
 
       for (let i = 0; i < count; i++) {
         const srcOff = i * VFX_STRIDE_FLOATS;
@@ -3510,7 +3454,7 @@ export class WebGpuRenderer {
           }
           dCount++;
         } else {
-          const dstOff = vCount * VFX_STRIDE_FLOATS;
+          const dstOff = (isUnderParticles(kRound) ? under++ : over++) * VFX_STRIDE_FLOATS;
           for (let k = 0; k < VFX_STRIDE_FLOATS; k++) {
             this.vfxScratch[dstOff + k] = data[srcOff + k]!;
           }
@@ -3542,6 +3486,7 @@ export class WebGpuRenderer {
     }
 
     this.vfxCount = vCount;
+    this.vfxUnderCount = underCount;
     this.decalCount = dCount;
     this.pointLightCount = lCount;
     this.frameStats.vfx = vCount;
@@ -3569,25 +3514,13 @@ export class WebGpuRenderer {
 
   /** Uploads only the particles spawned since the last frame; `render` then simulates and draws all. */
   public uploadParticles(frame: GpuParticleFrame): void {
-    this.particleSlotCount = Math.min(frame.slotCount, this.profile.maxParticles);
-    this.particlePendingDt += frame.dt;
+    this.particleGpu.upload(frame, this.profile.maxParticles);
     this.frameStats.particles = frame.liveCount;
-
-    const beforeWrap = Math.min(frame.spawnCount, frame.capacity - frame.spawnStart);
-    this.writeParticleSlots(frame.data, frame.spawnStart, beforeWrap);
-    this.writeParticleSlots(frame.data, 0, frame.spawnCount - beforeWrap);
   }
 
-  private writeParticleSlots(ring: Float32Array, firstSlot: number, count: number): void {
-    if (count <= 0) return;
-    const byteOffset = firstSlot * GPU_PARTICLE_BYTES;
-    this.device.queue.writeBuffer(
-      this.gpuParticleBuffer,
-      byteOffset,
-      ring.buffer,
-      ring.byteOffset + byteOffset,
-      count * GPU_PARTICLE_BYTES,
-    );
+  /** Wind over the ground in m/s, which carries smoke and embers. */
+  public setWind(x: number, z: number): void {
+    this.particleGpu.setWind(x, z);
   }
 
   private ensureOverlayCapacity(additionalFloats: number): void {
@@ -3865,7 +3798,7 @@ export class WebGpuRenderer {
     timeSec: number,
   ): void {
     if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
-    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.vfxDepthBindGroup) return;
+    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.vfxBindGroup) return;
 
     // Keep the camera for the next frame's selection rings, and extract planes for unit & chunk culling
     this.lastViewProj.set(viewProj);
@@ -4002,18 +3935,8 @@ export class WebGpuRenderer {
       shadowFarPass.end();
     }
 
-    // PASS 1C: GPU particle simulation. Its storage write must stay outside the pass that draws the particles.
-    if (this.particleSlotCount > 0) {
-      this.particleParamsF32[0] = this.particlePendingDt;
-      this.particleParamsU32[1] = this.particleSlotCount;
-      this.device.queue.writeBuffer(this.particleParamsBuffer, 0, this.particleParams);
-      const particlePass = encoder.beginComputePass({ label: 'GPU Particle Simulation' });
-      particlePass.setPipeline(this.particleComputePipeline);
-      particlePass.setBindGroup(0, this.particleBindGroup);
-      particlePass.dispatchWorkgroups(Math.ceil(this.particleSlotCount / PARTICLE_WORKGROUP_SIZE));
-      particlePass.end();
-    }
-    this.particlePendingDt = 0;
+    // PASS 1C: GPU particle simulation. Its storage writes must stay outside the pass that draws the particles.
+    this.particleGpu.encodeSimulation(encoder, this.renderFrustumPlanes, this.lastCameraEye, timeSec);
 
     // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + Static Props + Env Props + LOD Units + Overlays)
     const [clearR, clearG, clearB] = this.theme.fogColor;
@@ -4102,33 +4025,44 @@ export class WebGpuRenderer {
 
     scenePass.end();
 
-    // PASS 2.5: Soft VFX and particles. Alpha-blended dark smoke draws first so additive fire/lasers shine over it.
-    if (this.vfxCount > 0 || this.particleSlotCount > 0) {
+    // PASS 2.5: Particles into their own half-resolution layer, from far to near
+    const drawParticles = this.particleGpu.active;
+    if (drawParticles) {
+      const layerPass = this.particleGpu.beginLayer(encoder);
+      layerPass.setPipeline(this.particlePipeline);
+      layerPass.setBindGroup(0, this.frameBindGroup);
+      layerPass.setBindGroup(1, this.vfxBindGroup);
+      layerPass.setVertexBuffer(0, this.vfxQuadBuffer);
+      this.particleGpu.draw(layerPass);
+      layerPass.end();
+      drawCalls++;
+    }
+
+    // PASS 2.6: The simulation's flashes and shock rings, the particles over them, and the rest of its
+    // VFX on top: tracers and beams stay readable through smoke.
+    if (this.vfxCount > 0 || drawParticles) {
       const vfxPass = encoder.beginRenderPass({
-        label: 'HDR Soft VFX & Compute Particles Pass',
+        label: 'HDR Particles & VFX Pass',
         colorAttachments: [{ view: this.hdrTexture.createView(), loadOp: 'load', storeOp: 'store' }],
       });
       vfxPass.setBindGroup(0, this.frameBindGroup);
-      vfxPass.setBindGroup(1, this.vfxDepthBindGroup);
+      vfxPass.setBindGroup(1, this.vfxBindGroup);
       vfxPass.setVertexBuffer(0, this.vfxQuadBuffer);
-      if (this.particleSlotCount > 0) {
-        vfxPass.setPipeline(this.gpuSmokePipeline);
-        vfxPass.setVertexBuffer(1, this.gpuParticleBuffer);
-        vfxPass.draw(6, this.particleSlotCount);
-        drawCalls++;
-      }
-      if (this.vfxCount > 0) {
+      vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
+      const drawVfx = (first: number, count: number): void => {
+        if (count === 0) return;
         vfxPass.setPipeline(this.vfxPipeline);
-        vfxPass.setVertexBuffer(1, this.vfxInstanceBuffer);
-        vfxPass.draw(6, this.vfxCount);
+        vfxPass.draw(6, count, 0, first);
+        drawCalls++;
+      };
+      drawVfx(0, this.vfxUnderCount);
+      if (drawParticles) {
+        vfxPass.setPipeline(this.particleLayerPipeline);
+        vfxPass.setBindGroup(2, this.particleGpu.layerBindGroup);
+        vfxPass.draw(3);
         drawCalls++;
       }
-      if (this.particleSlotCount > 0) {
-        vfxPass.setPipeline(this.gpuParticlePipeline);
-        vfxPass.setVertexBuffer(1, this.gpuParticleBuffer);
-        vfxPass.draw(6, this.particleSlotCount);
-        drawCalls++;
-      }
+      drawVfx(this.vfxUnderCount, this.vfxCount - this.vfxUnderCount);
       vfxPass.end();
     }
 
@@ -4249,8 +4183,7 @@ export class WebGpuRenderer {
     this.obstacleInstanceBuffer.destroy();
     this.vfxInstanceBuffer.destroy();
     this.decalInstanceBuffer.destroy();
-    this.gpuParticleBuffer.destroy();
-    this.particleParamsBuffer.destroy();
+    this.particleGpu.destroy();
     this.orderLineBuffer?.destroy();
     this.overlayVertexBuffer.destroy();
     this.rigGizmoVertexBuffer.destroy();
