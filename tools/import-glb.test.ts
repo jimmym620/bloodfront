@@ -11,10 +11,10 @@ import {
   parseGlbPbrAsset,
 } from '../hosts/web/src/gltf_pbr';
 import { autoRigAsset, exportRiggedGlb, generateRiggedPresetGlb } from '../hosts/web/src/rigging';
-import { decimatePbrAsset, mapCanonicalClips, triangleCount } from './import-bloodlathe';
+import { decimatePbrAsset, mapCanonicalClips, triangleCount } from './import-glb';
 
-const TOOL = resolve(import.meta.dir, 'import-bloodlathe.ts');
-const tmp = mkdtempSync(join(tmpdir(), 'bloodfront-lathe-test-'));
+const TOOL = resolve(import.meta.dir, 'import-glb.ts');
+const tmp = mkdtempSync(join(tmpdir(), 'bloodfront-import-glb-test-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 function parse(bytes: Uint8Array): PbrMeshAsset {
@@ -240,7 +240,7 @@ describe('mapCanonicalClips', () => {
   });
 });
 
-describe('import-bloodlathe CLI', () => {
+describe('import-glb CLI', () => {
   test('writes three LODs and a manifest the web host can load', async () => {
     const lod0 = highPoly('humanoid');
     lod0.animations = lod0.animations.map((c, i) => ({ ...c, name: ['Stand', 'Run', 'Attack', 'Collapse'][i]! }));

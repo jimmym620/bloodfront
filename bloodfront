@@ -14,8 +14,7 @@
 #   bloodfront rig <input.glb> --preset humanoid|mech|tank|turret|ship --out <output.glb> [--json]
 #   bloodfront rig --generate <preset> --out <output.glb> [--json]
 #   bloodfront rig <input.glb> --inspect [--json]
-#   bloodfront import-bloodlathe <input.glb> --name <unit_key> --out-dir <dir> [--budget infantry|vehicle|hero] [--preset P] [--strict] [--json]
-#   bloodfront lathe <args...>            (runs the optional Bloodlathe checkout at $BLOODLATHE_DIR)
+#   bloodfront import-glb <input.glb> --name <unit_key> --out-dir <dir> [--budget infantry|vehicle|hero] [--preset P] [--strict] [--json]
 #
 # <target> is the directory of a game or example package whose `main` hands its scenario to
 # tools/cli (see examples/skirmish_demo/main.blood). This launcher builds that program
@@ -25,7 +24,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -40,18 +39,8 @@ elif [ "$command" = "validate-asset" ]; then
   exec bun "$root/scripts/validate-asset.ts" "$@"
 elif [ "$command" = "rig" ]; then
   exec bun "$root/tools/rig-asset.ts" "$@"
-elif [ "$command" = "import-bloodlathe" ]; then
-  exec bun "$root/tools/import-bloodlathe.ts" "$@"
-elif [ "$command" = "lathe" ]; then
-  for dir in "${BLOODLATHE_DIR:-}" "$root/../bloodlathe"; do
-    if [ -n "$dir" ] && [ -x "$dir/bloodlathe" ]; then
-      exec "$dir/bloodlathe" "$@"
-    fi
-  done
-  echo "bloodfront: Bloodlathe (optional 3D asset companion) was not found." >&2
-  echo "  git clone https://github.com/Sstobo/bloodlathe && ./bloodlathe/bloodlathe setup" >&2
-  echo "  export BLOODLATHE_DIR=/path/to/bloodlathe" >&2
-  exit 2
+elif [ "$command" = "import-glb" ]; then
+  exec bun "$root/tools/import-glb.ts" "$@"
 fi
 
 # `catalog` works standalone without naming a scenario target.

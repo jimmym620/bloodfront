@@ -50,7 +50,7 @@ export function matchCanonicalClips(clips: readonly Pick<GltfAnimationClip, 'nam
     return hits.map((hit) => ({
       ...hit,
       index,
-      // Prefer mocap `_Loop` / `_Cycle` walk/idle clips (e.g. Bloodlathe `Walk_Loop`, `Jog_Fwd_Loop`)
+      // Prefer mocap `_Loop` / `_Cycle` walk/idle clips (e.g. `Walk_Loop`, `Jog_Fwd_Loop`)
       // over bare physics `Walk` clips when both exist, while keeping exact canonical names first otherwise.
       loopedWalk: hit.canonical === 'walk' && words.some((w) => w === 'loop' || w === 'cycle'),
       exact: clip.name.toLowerCase() === hit.canonical,

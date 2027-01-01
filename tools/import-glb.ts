@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * Bloodlathe -> Bloodfront importer: turns one `.glb` into a 3-tier LOD set plus a manifest entry.
- * See `HELP` below for usage. Contains no Bloodlathe code; it only reads standard glTF 2.0.
+ * Generic glTF 2.0 (`.glb`) -> Bloodfront importer: turns any `.glb` (Blender, Mixamo, asset packs,
+ * or 3D generators) into a 3-tier LOD set plus a `manifest.json` entry. See `HELP` below for usage.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -26,7 +26,7 @@ import {
 } from '../hosts/web/src/rigging';
 
 const HELP = `Usage:
-  bloodfront import-bloodlathe <input.glb> --name <unit_key> --out-dir <dir>
+  bloodfront import-glb <input.glb> --name <unit_key> --out-dir <dir>
     [--manifest <manifest.json>]           (default: <out-dir>/manifest.json; merged if it exists)
     [--budget infantry|vehicle|hero]       (LOD0 triangles: 3500 | 10000 | 35000; default vehicle)
     [--max-tris <N>]                       (override the LOD0 budget)
@@ -643,7 +643,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return Uint8Array.from(bytes).buffer;
 }
 
-export function importBloodlathe(options: ImportOptions): ImportReport {
+export function importGlb(options: ImportOptions): ImportReport {
   const budget = options.budget ?? 'vehicle';
   const buffer = toArrayBuffer(readFileSync(options.input));
   const parsed = parseGlbPbrAsset(buffer);
@@ -771,13 +771,13 @@ function main(args: string[]): number {
     return 0;
   }
   try {
-    const report = importBloodlathe(parseArgs(args));
+    const report = importGlb(parseArgs(args));
     if (args.includes('--json')) {
       console.log(JSON.stringify(report, null, 2));
       return 0;
     }
     const clips = Object.entries(report.clipsMapped).map(([to, from]) => `${from} -> ${to}`);
-    console.log(`bloodfront import-bloodlathe: ${report.name} OK`);
+    console.log(`bloodfront import-glb: ${report.name} OK`);
     console.log(`  triangles: ${report.tris.lod0} / ${report.tris.lod1} / ${report.tris.lod2} (LOD0 / LOD1 / LOD2)`);
     console.log(`  bones:     ${report.bones}`);
     console.log(`  clips:     ${clips.join(', ') || 'none'}`);
