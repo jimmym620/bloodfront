@@ -1,0 +1,43 @@
+# Runs the desktop app's Rust tests. Only when that code changes: building its dependencies is slow.
+name: Desktop
+
+on:
+  push:
+    branches: [main]
+    paths: ["hosts/desktop/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    paths: ["hosts/desktop/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Desktop Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
+      # Tauri checks at build time that these exist; the tests do not use what is in them.
+      - name: Stand in for the built web app and simulation
+        run: |
+          mkdir -p hosts/web/dist hosts/desktop/src-tauri/resources
+          echo '<!doctype html>' > hosts/web/dist/index.html
+          touch hosts/desktop/src-tauri/resources/skirmish_demo
+
+      - name: Test
+        working-directory: hosts/desktop/src-tauri
+        run: cargo test --locked

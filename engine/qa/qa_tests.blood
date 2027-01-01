@@ -47,6 +47,13 @@ test "a sound battle has no problems; each kind of corruption is named" {
     assert problems(c).len() == 4
 }
 
+test "a flyer at its altitude is not a problem" {
+    let b = tiny(1)
+    b.registry.archetypes[0] = bfsim.ArchetypeDef { locomotion: .Air, cruise_altitude: 15.0, ..b.registry.archetype(0) }
+    b.run(30)
+    assert b.world.pos_y[0] == 15.0 && problems(b).len() == 0
+}
+
 test "metrics describe the run" {
     let b = tiny(6)
     b.run(40)

@@ -314,6 +314,7 @@ pub fn RtsState.start_research(mut r: RtsState, faction: u32, tech: TechId) -> b
 
 /// Places a new structure for `faction` at `pos` (deducting costs and checking prerequisites).
 /// Set `instant_complete` for initial map bases; normal gameplay builds over `build_ticks`.
+/// Knows nothing of the ground or its neighbours: `Battle` checks for room before it gets here.
 pub fn RtsState.place_structure(
     mut r: RtsState,
     faction: u32,
@@ -482,7 +483,7 @@ pub fn RtsState.step_territory_and_harvest(mut r: RtsState, world: World, dt: f3
 
 /// Steps capture points and resource harvesting using live unit positions from `world`.
 /// `query(centre, radius)` returns the slots that may stand within `radius` of `centre`, each
-/// once and in any order. It may return too many, but must not miss one.
+/// once and in any order. It may return some further off, but must not miss one that counts.
 pub fn RtsState.step_territory_and_harvest_with(
     mut r: RtsState,
     world: World,

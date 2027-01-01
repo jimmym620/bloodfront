@@ -1,13 +1,13 @@
 # Bloodfront — Phased Build Plan
 
-> **Current Phase:** All Phases 0–5 Complete (Engine Core, WebGPU/Audio Runtime, Agent QA/MCP, SDK Packaging, Space & Galaxy Multi-Theater)
+> **Current Phase:** Phases 0–8 complete
 > **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
 
 1. **Engine-only repository (zero hardcoded game content)**: `engine/*` provides generic, data-driven RTS/4X primitives (unit/weapon/faction archetype registries, terrain, LOS/defilade, flow-fields, ballistics, `OrbitalTheater`, rendering, audio, HUD, QA). Actual games live in separate repositories; this repo keeps only minimal `examples/` fixtures to exercise and regression-test engine features.
 2. **Pure sim core, zero hidden state**: `engine/sim`, `engine/ground`, and `engine/orbital` have zero GPU, OS, or wall-clock dependencies. Every unit, weapon, map, and scenario is typed Blood code/data validated by `blood check`.
-3. **One shader language (WGSL)**: Share one WGSL 3D shader suite between `hosts/web` (`wasm32-unknown` + browser WebGPU) and `hosts/native` (`wgpu-native` via `std/ffi`).
+3. **One shader language (WGSL)**: `hosts/web` (`wasm32-unknown` + browser WebGPU) draws with one WGSL 3D shader suite. `hosts/native` is a software rasterizer that matches its projection and palette for headless captures.
 4. **Provider-agnostic agent-native interfaces**: Never hardcode LLM providers inside the Blood engine. Expose a deterministic JSON CLI, a thin MCP server (`engine-mcp`), and a repo `SKILL.md` so T3 Code (Claude + Gemini + Codex) or any coding agent can build, test, and inspect games end-to-end. Keep optional in-game AI as a separate later sidecar.
 5. **Ground-first, multi-theater ready**: Ship ground combat first while modeling orbit through an explicit `OrbitalTheater` interface so Space/Orbital and Strategic Galaxy layers plug in later with zero ground rewrite.
 
