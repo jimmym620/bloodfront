@@ -52,6 +52,7 @@ priv fn SpatialGrid.coord_x(g: SpatialGrid, x: f32) -> u64 { g.coord(x - g.origi
 priv fn SpatialGrid.coord_z(g: SpatialGrid, z: f32) -> u64 { g.coord(z - g.origin.y, g.rows) }
 
 /// Rebuilds the grid in O(N) counting-sort passes over all live entities in `world`.
+@overflow(wrap)
 pub fn SpatialGrid.rebuild(mut g: SpatialGrid, world: bfsim.World) {
     let total = g.cols * g.rows
     for c in 0..total {
@@ -103,6 +104,7 @@ pub fn SpatialGrid.query_box(g: SpatialGrid, center: bfcore.Vec2, radius: f32, m
 
 /// Appends the entries of cells `min_x..=max_x` in row `cz`. Cells of a row are stored back
 /// to back, so this is one contiguous run.
+@overflow(wrap)
 priv fn SpatialGrid.push_row(g: SpatialGrid, cz: u64, min_x: u64, max_x: u64, mut out: Vec<u64>) {
     let base = cz * g.cols
     for k in g.offsets[base + min_x]..g.offsets[base + max_x + 1] {

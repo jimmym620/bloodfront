@@ -18,6 +18,7 @@ priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 
 /// are, so the same terrain always yields the same field.
 /// A closed goal cell leaves the field unreachable (`Battle` snaps movement goals to
 /// `Terrain.nearest_open` before requesting a field).
+@overflow(wrap)
 pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
     let goal_cell = t.index_at(goal)
     let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
@@ -80,6 +81,7 @@ priv struct Beside {
 }
 
 /// Neighbour `n` of the cell at column `x`, row `z`, if the grid has one there.
+@overflow(wrap)
 @inline(always) fn Terrain.beside(t: Terrain, x: u64, z: u64, n: u64) -> Option<Beside> {
     let step = NEIGHBOURS[n]
     let nx = x.to_i64() + step.0
@@ -100,6 +102,7 @@ pub fn FlowField.reachable(f: FlowField, t: Terrain, from: bfcore.Vec2) -> bool 
 
 /// The neighbouring cell to walk to next from `cell`, or `.None` at the goal or where no
 /// route exists.
+@overflow(wrap)
 pub fn FlowField.next_cell(f: FlowField, t: Terrain, cell: u64) -> Option<u64> {
     if f.cost[cell] == UNREACHABLE || cell == f.goal { return .None }
     let best: Option<u64> = .None

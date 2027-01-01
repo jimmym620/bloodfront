@@ -852,6 +852,7 @@ priv fn Battle.rebuild_hostiles(mut b: Battle) {
 }
 
 /// Which entry of `Roster.starts` covers the unit in `slot`.
+@overflow(wrap)
 priv fn Battle.hostile_cell(b: Battle, slot: u64) -> u64 {
     let p = b.world.ground_position(slot)
     let g = b.spatial
@@ -861,6 +862,7 @@ priv fn Battle.hostile_cell(b: Battle, slot: u64) -> u64 {
 
 /// Lists the units hostile to `faction` that are at least `least`, more than `inner` and at
 /// most `ring` metres from `here`.
+@overflow(wrap)
 priv fn Battle.hostiles_within(
     b: Battle,
     faction: u32,
@@ -1440,6 +1442,7 @@ priv fn Battle.note_spots(mut b: Battle) {
 
 /// Sum of the pushes on live unit `i`: a quarter of each overlap, away from that neighbour.
 /// Exact zero-gap overlaps break ties deterministically by unit slot index.
+@overflow(wrap)
 priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let total = bfcore.Vec2 { x: 0.0, y: 0.0 }
     let a = b.registry.archetype(b.world.archetype[i])
@@ -1672,6 +1675,7 @@ priv fn Battle.trace(b: Battle, shot: Shot) -> Flight {
 
 /// The first live hostile unit a shot hits on its way to `to` before fraction `limit` of it, and
 /// where. Of several struck at the same instant the lowest slot counts, whatever cell it is in.
+@overflow(wrap)
 priv fn Battle.nearest_struck(b: Battle, shot: Shot, to: bfcore.Vec3, limit: f32) -> Option<(f32, u64)> {
     if b.hostiles.marks.len() == 0 || !shot.pos.is_finite() || !to.is_finite() { return .None }
     let a = shot.pos.ground()
