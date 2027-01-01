@@ -92,7 +92,7 @@ jobs:
   build-wasm:
     name: WebAssembly simulation
     needs: prepare
-    runs-on: [self-hosted, linux, x64, advin]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read

@@ -24,7 +24,7 @@ env:
 jobs:
   core:
     name: Core check, lint & test
-    runs-on: [self-hosted, linux, x64, advin]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
 
   scenarios:
     name: Verify scenarios
-    runs-on: [self-hosted, linux, x64, advin]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       # Core job already runs the full workspace `blood test` suite.
@@ -63,7 +63,7 @@ jobs:
 
   wasm-web:
     name: WASM & web host
-    runs-on: [self-hosted, linux, x64, advin]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
