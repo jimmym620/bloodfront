@@ -59,6 +59,11 @@ runs:
       run: |
         sys_clang="$(command -v clang || command -v clang-19 || command -v clang-18 || true)"
         sys_wld="$(command -v wasm-ld || command -v wasm-ld-19 || command -v wasm-ld-18 || true)"
+        if [ -z "$sys_wld" ] && sudo -n apt-get --version >/dev/null 2>&1; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lld
+          sys_wld="$(command -v wasm-ld || command -v wasm-ld-19 || command -v wasm-ld-18 || true)"
+        fi
         echo "clang=$sys_clang" >> "$GITHUB_OUTPUT"
         echo "wasm_ld=$sys_wld" >> "$GITHUB_OUTPUT"
         if [ -n "$sys_clang" ] && [ -n "$sys_wld" ]; then
@@ -74,7 +79,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/bf-tools
-        key: bf-tools-zig0.13-wasi25-linux-x86_64-v1
+        key: bf-tools-zig0.13-wasi25-linux-x86_64-v2
 
     - name: Ensure clang and wasm-ld (fallback, no sudo)
       if: steps.sys-tools.outputs.found_all != 'true'
@@ -99,7 +104,7 @@ runs:
         else
           if [ ! -x "$HOME/bf-tools/bin/wasm-ld" ]; then
             curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz" \
-              | tar -xz --strip-components=1 -C "$HOME/bf-tools" --wildcards '*/bin/lld' '*/bin/wasm-ld'
+              | tar -xz --strip-components=1 -C "$HOME/bf-tools" --wildcards '*/bin/lld' '*/bin/wasm-ld' '*/lib/libLLVM*.so*'
           fi
           echo "BLOOD_WASM_LD=$HOME/bf-tools/bin/wasm-ld" >> "$GITHUB_ENV"
         fi
