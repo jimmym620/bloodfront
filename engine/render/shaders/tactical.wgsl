@@ -1663,6 +1663,31 @@ fn overlay_vs(input: OverlayVsIn) -> OverlayVsOut {
   return out;
 }
 
+// Order lines come as one instance per unit under orders. The vertex shader makes the line and the
+// ring around its end: vertices 0 and 1 are the line, then two for each side of the ring.
+const ORDER_RING_SIDES: u32 = 10u;
+const ORDER_RING_RADIUS: f32 = 0.9;
+
+@vertex
+fn order_line_vs(
+  @builtin(vertex_index) vid: u32,
+  @location(0) start: vec3<f32>,
+  @location(1) end: vec3<f32>,
+  @location(2) color: vec4<f32>,
+) -> OverlayVsOut {
+  var out: OverlayVsOut;
+  var pos = select(start, end, vid == 1u);
+  out.color = color;
+  if (vid >= 2u) {
+    let corner = (vid - 2u) / 2u + (vid & 1u);
+    let angle = f32(corner) * 6.28318530718 / f32(ORDER_RING_SIDES);
+    pos = end + vec3<f32>(cos(angle), 0.0, sin(angle)) * ORDER_RING_RADIUS;
+    out.color.a = color.a * 0.8;
+  }
+  out.clipPos = frame.viewProj * vec4<f32>(pos, 1.0);
+  return out;
+}
+
 @fragment
 fn overlay_fs(input: OverlayVsOut) -> @location(0) vec4<f32> {
   // Slight HDR lift so selection rings & order lines stay vivid after ACES tonemapping

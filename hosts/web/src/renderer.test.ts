@@ -50,6 +50,24 @@ describe('buffers across sizes', () => {
     }
   });
 
+  test('order lines draw at any count, and upload only when a new tick arrives', () => {
+    const { queue } = renderer.getDevice();
+    const write = queue.writeBuffer.bind(queue) as (...args: unknown[]) => undefined;
+    let uploads = 0;
+    queue.writeBuffer = (buffer: GPUBuffer, ...rest: unknown[]) => {
+      if (buffer.label === 'Order Line Buffer') uploads++;
+      return write(buffer, ...rest);
+    };
+    for (const [version, count] of [1, 4, 5000, 4].entries()) {
+      const lines = new Float32Array(count * 10);
+      for (let drawn = 0; drawn < 3; drawn++) {
+        renderer.uploadUnitsAndOverlays(units(4), 4, lines, count, undefined, undefined, null, version);
+        render();
+      }
+      expect(uploads).toBe(version + 1);
+    }
+  });
+
   test('static props draw at 1, 4 and past the first buffer', () => {
     renderer.registerStaticPropMesh(1, buildBoulderMesh());
     for (const count of [1, 4, 200, 4]) {
