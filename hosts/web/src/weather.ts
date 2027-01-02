@@ -36,8 +36,11 @@ interface Track {
   duration: number;
 }
 
-/** Metres the wind has carried things, wrapped so that it stays exact in the shader. */
-const DRIFT_WRAP = 1000;
+/**
+ * Metres the wind has carried things, wrapped so that it stays exact in the shader: nine times the width of
+ * `PRECIPITATION_BOX` in `tactical.wgsl`, which repeats, so that nothing jumps.
+ */
+const DRIFT_WRAP = 990;
 /** Seconds after which nothing of a flash is left. */
 const FLASH_SECONDS = 0.6;
 
