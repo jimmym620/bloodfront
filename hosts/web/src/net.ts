@@ -17,6 +17,7 @@ export type NetCommandKind =
   | 'SetStance'
   | 'Game';
 
+/** An order as `game.dispatch` takes it. `kind` says which other fields count. */
 export interface NetCommand {
   kind: NetCommandKind;
   entityIds?: string[];
@@ -78,6 +79,7 @@ const SOCKET_OPEN = 1;
 const RETRY_MS = 500;
 const MAX_RETRY_MS = 8000;
 
+/** Bytes as text, for a save in `localStorage` or a message. */
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunkSize = 0x8000;
@@ -88,6 +90,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** The bytes `bytesToBase64` wrote. */
 export function base64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
   const out = new Uint8Array(binary.length);
@@ -97,6 +100,7 @@ export function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+/** Connection to a lockstep relay. `createGame({ lockstep })` uses one for you. */
 export class LockstepClient {
   private ws: LockstepSocket | null = null;
   private readonly handlers: LockstepHandlers;

@@ -42,6 +42,7 @@ import { type UnitInterpView, UnitInterpolator } from './unit_interp';
 import { type AbilitySlotHud, type HudSnapshot, RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 import { WreckManager } from './wrecks';
 
+/** Simulation ticks per second. */
 export const SIM_HZ = 30;
 const SIM_DT = 1 / SIM_HZ;
 const MAX_SUBSTEPS_PER_FRAME = 6;
@@ -53,11 +54,13 @@ const HUD_REFRESH_INTERVAL_MS = 66;
 const MINIMAP_CRATER_BAKE_INTERVAL_MS = 250;
 /** Share of a change in the fighting that the music has yet to follow after one second. */
 const COMBAT_INTENSITY_KEPT_PER_SEC = 0.0244;
+/** The game speeds `cycleSpeed` steps through. */
 export const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
 /** The seed a battle starts with unless `GameOptions.seed` says otherwise (as `WasmSim.load`). */
 export const DEFAULT_SEED = 0x51a7_c0de_2026n;
 const ABILITY_ACTIONS: readonly InputAction[] = ['ability1', 'ability2', 'ability3', 'ability4'];
 
+/** A point in the world: `[x, y, z]` with `y` up. */
 export type GroundPoint = [number, number, number];
 
 /** Meshes a game supplies itself instead of loading them from files. */
@@ -160,6 +163,7 @@ const CLAIMING_HOOKS: ReadonlySet<keyof GameHooks> = new Set([
   'pointerBlocked',
 ]);
 
+/** What `createGame` takes. Only `canvas` is needed. */
 export interface GameOptions {
   canvas: HTMLCanvasElement;
   /** The simulation build; `bloodfront_sim.wasm` at the site root by default. */
@@ -231,8 +235,10 @@ function createMarquee(): HTMLElement {
   return el;
 }
 
+/** A running game, as `createGame` returns it. */
 export type Game = Awaited<ReturnType<typeof createGame>>;
 
+/** Starts a battle on a canvas. Throws `GameStartError` when WebGPU or the simulation build is missing. */
 export async function createGame(options: GameOptions) {
   const { canvas } = options;
   const listeners: GameHooks[] = options.hooks ? [options.hooks] : [];

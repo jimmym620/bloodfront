@@ -43,6 +43,8 @@ const DO_MUSTER: u32 = 4
 const DO_ATTACK: u32 = 5
 const DO_NOTHING: u32 = 6
 
+/// A computer player for one faction: it researches, trains, retreats, captures and attacks.
+/// Call `think` between steps. Not from `GameRules`: its orders are logged, so a replay would give them twice.
 pub struct SkirmishAi {
     pub config: SkirmishAiConfig
     pub last_think_tick: u64

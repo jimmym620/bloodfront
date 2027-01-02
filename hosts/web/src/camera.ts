@@ -207,6 +207,7 @@ function transformPoint(m: Float32Array, x: number, y: number, z: number): [numb
   return [rx, ry, rz];
 }
 
+/** The orbiting camera over the battlefield. */
 export class TacticalCamera {
   private readonly limits: CameraLimits;
 

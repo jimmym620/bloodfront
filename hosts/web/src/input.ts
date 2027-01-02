@@ -107,6 +107,7 @@ function cloneDefaultBindings(): InputBindingMap {
   return out;
 }
 
+/** Which keys and controller buttons do what. Saved in the browser. */
 export class InputActionMap {
   private bindings: InputBindingMap;
   private readonly storageKey: string | null;

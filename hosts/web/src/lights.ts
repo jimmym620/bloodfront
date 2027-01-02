@@ -24,6 +24,7 @@ export interface LightCone {
   softness?: number;
 }
 
+/** A point light, or a spotlight when it has a `cone`. */
 export interface LightSpec {
   /** World position in metres. */
   position: Rgb3;

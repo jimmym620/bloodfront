@@ -391,6 +391,7 @@ export interface RtsHud {
   fog_of_war: boolean;
 }
 
+/** What a HUD shows, taken from the simulation about 15 times a second. */
 export interface HudSnapshot {
   tick: number;
   player_faction: number;

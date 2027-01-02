@@ -88,19 +88,19 @@ name="$(sed -n 's/^[[:space:]]*name:[[:space:]]*"\([^"]*\)".*/\1/p' "$target/pac
 
 export PATH="$HOME/.blood/bin:$PATH"
 bin="$root/target/bloodfront/$name"
-cd "$root"
-
-# Rebuild only when a Blood source or manifest is newer than the program.
+# Rebuild only when a Blood source or manifest is newer than the program. Blood runs from the
+# engine's root but the program from where the caller stands, so that relative `--out` and
+# `--golden` paths mean what they say.
 if [ ! -x "$bin" ] || [ -n "$(find "$root/engine" "$root/tools" "$root/hosts/native" "$root/hosts/web/abi" "$target" "$root/workspace.blood" \
     \( -name '*.blood' \) -newer "$bin" -print -quit)" ]; then
   mkdir -p "$(dirname "$bin")"
-  blood build "$name.main" -o "$bin" >&2
+  (cd "$root" && blood build "$name.main" -o "$bin") >&2
 fi
 
 if [ "$command" = "verify" ]; then
   "$bin" verify "$@"
   if [ "${BLOODFRONT_SKIP_TESTS:-0}" != "1" ]; then
-    blood test "$target" >&2
+    (cd "$root" && blood test "$target") >&2
   fi
 else
   exec "$bin" "$command" "$@"

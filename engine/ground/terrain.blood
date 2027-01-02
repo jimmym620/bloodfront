@@ -279,6 +279,7 @@ fn Terrain.changed(mut t: Terrain, r: CellRect, reroute: bool) {
     }
 }
 
+/// Sets the ground height at grid point `(ix, iz)`.
 pub fn Terrain.set_height(mut t: Terrain, ix: u64, iz: u64, height: f32) {
     t.heights[t.index(ix, iz)] = height
     t.version += 1
@@ -287,6 +288,7 @@ pub fn Terrain.set_height(mut t: Terrain, ix: u64, iz: u64, height: f32) {
     t.mark_dirty(here)
 }
 
+/// Sets how many percent of the damage a unit on foot shrugs off in a cell.
 pub fn Terrain.set_cover(mut t: Terrain, ix: u64, iz: u64, percent: u8) {
     t.cover[t.index(ix, iz)] = std.num.min(percent, 100u8)
 }

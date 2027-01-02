@@ -5,6 +5,7 @@
 import { type Atmosphere, luma, mix, times } from './sky';
 import type { Rgb3 } from './theme';
 
+/** How wet, snowy, foggy and windy it looks. Drawing only. */
 export interface Weather {
   /** 0 to 1, how hard it rains. */
   rain: number;
