@@ -544,7 +544,7 @@ interface GlbJson {
   animations?: Array<{ samplers?: Array<{ interpolation?: string }> }>;
 }
 
-const READ_EXTENSIONS = [MESHOPT, 'KHR_mesh_quantization', 'KHR_texture_basisu'];
+const READ_EXTENSIONS = [MESHOPT, 'KHR_mesh_quantization', 'KHR_texture_basisu', 'KHR_texture_transform'];
 
 /** Finds what `parseGlbPbrAsset` would silently get wrong, and which mesh nodes have no skin. */
 function inspectInput(buffer: ArrayBuffer): { rigidNodes: Set<number>; warnings: string[] } {

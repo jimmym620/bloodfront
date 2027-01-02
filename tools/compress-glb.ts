@@ -6,6 +6,7 @@
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import type { EncodeReply, EncodeRequest } from './encode-worker';
 
 /** What the compressor needs from `tools/node_modules`, loaded on first use. */
 async function loadEncoders() {
@@ -62,6 +63,8 @@ export async function encodeKtx2(rgba: Uint8Array, width: number, height: number
       // Rate-distortion optimisation is what lets Zstandard shrink UASTC
       encoder.setRDOUASTC(true);
       encoder.setRDOUASTCQualityScalar(kind.normal ? 0.5 : 1);
+      // A quarter of the default dictionary: a third less time for a few percent more bytes
+      encoder.setRDOUASTCDictSize(1024);
       encoder.setKTX2UASTCSupercompression(true);
     }
     encoder.setSliceSourceImage(0, rgba, width, height, 0);
@@ -71,6 +74,31 @@ export async function encodeKtx2(rgba: Uint8Array, width: number, height: number
     return out.slice(0, length);
   } finally {
     encoder.delete();
+  }
+}
+
+/** How many textures are encoded at once; each takes a few hundred megabytes. */
+const ENCODERS = Math.min(4, navigator.hardwareConcurrency);
+let running = 0;
+const waiting: Array<() => void> = [];
+
+/** `encodeKtx2` on another thread, as one of at most `ENCODERS`. */
+async function encodeInWorker(request: EncodeRequest): Promise<Uint8Array> {
+  while (running >= ENCODERS) await new Promise<void>((free) => waiting.push(free));
+  running++;
+  const worker = new Worker(new URL('./encode-worker.ts', import.meta.url).href);
+  try {
+    const reply = await new Promise<EncodeReply>((resolve, reject) => {
+      worker.onmessage = ({ data }: MessageEvent<EncodeReply>) => resolve(data);
+      worker.onerror = (event) => reject(new Error(event.message));
+      worker.postMessage(request);
+    });
+    if ('error' in reply) throw new Error(reply.error);
+    return reply.bytes;
+  } finally {
+    worker.terminate();
+    running--;
+    waiting.shift()?.();
   }
 }
 
@@ -88,7 +116,7 @@ async function toKtx2(image: Uint8Array, kind: TextureKind): Promise<{ bytes: Ui
   const warning = size.width === width && size.height === height
     ? undefined
     : `Texture resized from ${width}x${height} to ${size.width}x${size.height}: compressed textures need multiples of 4.`;
-  return { bytes: await encodeKtx2(new Uint8Array(rgba), size.width, size.height, kind), warning };
+  return { bytes: await encodeInWorker({ rgba: new Uint8Array(rgba), width: size.width, height: size.height, kind }), warning };
 }
 
 /** The material factors a file spells out; `writeBinary` leaves out those equal to 1, which the loader needs. */
@@ -125,7 +153,7 @@ export async function compressGlb(input: Uint8Array): Promise<{ bytes: Uint8Arra
   const warnings: string[] = [];
 
   const textures = document.getRoot().listTextures().filter((t) => t.getMimeType() !== 'image/ktx2');
-  for (const texture of textures) {
+  await Promise.all(textures.map(async (texture) => {
     const slots = functions.listTextureSlots(texture);
     const normal = slots.some((s) => /normal/i.test(s));
     const kind = { color: !normal && !slots.some((s) => /metallicRoughness|occlusion/i.test(s)), normal };
@@ -136,7 +164,7 @@ export async function compressGlb(input: Uint8Array): Promise<{ bytes: Uint8Arra
     const { bytes, warning } = await result;
     if (warning) warnings.push(warning);
     texture.setImage(bytes).setMimeType('image/ktx2');
-  }
+  }));
   if (textures.length > 0) {
     document.createExtension(extensions.KHRTextureBasisu).setRequired(true);
   }

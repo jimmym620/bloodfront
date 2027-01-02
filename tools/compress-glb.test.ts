@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NodeIO } from '@gltf-transform/core';
+import { KHRTextureTransform } from '@gltf-transform/extensions';
 import {
   type PbrMeshAsset,
   createGltfGpuTexture,
@@ -154,6 +155,29 @@ describe('compressGlb', () => {
     const t = before.animations[0]!.duration * 0.6;
     const posed = worstError(triangles(before, evaluateSkinnedVertices(before, t)), triangles(after, evaluateSkinnedVertices(after, t)));
     expect(posed.position).toBeLessThan(size / 200);
+  }, 60000);
+
+  // As `gltfpack` writes them: small stored uv, scaled back up on the textures
+  test('scales quantized uv by the texture transform', async () => {
+    const plain = await fixture('tank', false);
+    const io = new NodeIO().registerExtensions([KHRTextureTransform]);
+    const document = await io.readBinary(plain);
+    const transforms = document.createExtension(KHRTextureTransform);
+    const done = new Set<unknown>();
+    for (const prim of document.getRoot().listMeshes().flatMap((m) => m.listPrimitives())) {
+      const uv = prim.getAttribute('TEXCOORD_0')!;
+      if (done.has(uv)) continue;
+      done.add(uv);
+      uv.setArray(Float32Array.from(uv.getArray()!, (v) => v / 2));
+    }
+    for (const m of document.getRoot().listMaterials()) {
+      for (const info of [m.getBaseColorTextureInfo(), m.getNormalTextureInfo(), m.getMetallicRoughnessTextureInfo()]) {
+        info!.setExtension('KHR_texture_transform', transforms.createTransform().setScale([2, 2]));
+      }
+    }
+    const { bytes } = await compressGlb(await io.writeBinary(document));
+    const error = worstError(triangles(await parse(plain)), triangles(await parse(bytes)));
+    expect(error.uv).toBeLessThan(1 / 1000);
   }, 60000);
 
   test('a file without compression loads the same through either loader', async () => {

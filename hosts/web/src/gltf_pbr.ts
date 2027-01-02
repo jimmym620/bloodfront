@@ -142,16 +142,21 @@ interface GltfBufferView {
   extensions?: Parameters<typeof inflateMeshopt>[0][number]['extensions'];
 }
 
+interface GltfTextureRef {
+  index: number;
+  extensions?: { KHR_texture_transform?: { offset?: [number, number]; scale?: [number, number]; rotation?: number } };
+}
+
 interface GltfMaterial {
   pbrMetallicRoughness?: {
     baseColorFactor?: [number, number, number, number];
     metallicFactor?: number;
     roughnessFactor?: number;
-    baseColorTexture?: { index: number };
-    metallicRoughnessTexture?: { index: number };
+    baseColorTexture?: GltfTextureRef;
+    metallicRoughnessTexture?: GltfTextureRef;
   };
-  normalTexture?: { index: number };
-  emissiveTexture?: { index: number };
+  normalTexture?: GltfTextureRef;
+  emissiveTexture?: GltfTextureRef;
   emissiveFactor?: [number, number, number];
   extras?: { teamColor?: unknown };
 }
@@ -387,6 +392,21 @@ function extractTextureBytes(
   };
 }
 
+/**
+ * Quantized files (`gltfpack`'s among them) store uv as small integers and scale them back with
+ * `KHR_texture_transform` on the textures. There is one uv set here, so it is scaled once, by the first
+ * texture's transform; a material's textures share it in such files.
+ */
+function uvUnpackOf(def: GltfMaterial | undefined): ((u: number, v: number) => [number, number]) | null {
+  const pbr = def?.pbrMetallicRoughness;
+  const ref = pbr?.baseColorTexture ?? def?.normalTexture ?? pbr?.metallicRoughnessTexture ?? def?.emissiveTexture;
+  const transform = ref?.extensions?.KHR_texture_transform;
+  if (!transform) return null;
+  const { offset = [0, 0], scale = [1, 1], rotation = 0 } = transform;
+  const cos = Math.cos(rotation), sin = Math.sin(rotation);
+  return (u, v) => [offset[0] + cos * scale[0] * u + sin * scale[1] * v, offset[1] - sin * scale[0] * u + cos * scale[1] * v];
+}
+
 /** Extracts material factors and embedded albedo, normal, metallic-roughness and emissive textures. */
 function readMaterial(
   def: GltfMaterial | undefined,
@@ -615,8 +635,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
         : null;
       if (unpack) unpacked = true;
       const toWorld = unpack ? mat4Identity() : m;
+      const unpackUv = doc.extensionsUsed?.includes('KHR_mesh_quantization') ? uvUnpackOf(doc.materials?.[prim.material ?? -1]) : null;
       const { POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0 } = prim.attributes;
-      const vertexKey = [POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0].join();
+      const vertexKey = [POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0, unpackUv && prim.material].join();
       const sharedBase = parsedVertices.get(vertexKey);
       const baseVertex = sharedBase ?? rawVerts.length / 9;
       parsedVertices.set(vertexKey, baseVertex);
@@ -649,8 +670,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
         const nl = Math.hypot(nx, ny, nz) || 1;
         nx /= nl; ny /= nl; nz /= nl;
 
-        const u = uv ? uv[i * 2]! : 0;
-        const v = uv ? uv[i * 2 + 1]! : 0;
+        let u = uv ? uv[i * 2]! : 0;
+        let v = uv ? uv[i * 2 + 1]! : 0;
+        if (unpackUv) [u, v] = unpackUv(u, v);
         rawVerts.push(px, py, pz, nx, ny, nz, u, v, partId);
         rawBindVerts.push(lx, ly, lz, lnx, lny, lnz, u, v, partId);
         rawVertexNodes.push(inst.nodeIdx);
