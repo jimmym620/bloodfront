@@ -146,7 +146,7 @@ import {
   writeThemeUniforms,
 } from './theme';
 import { autoRigAsset, exportRiggedGlb, generateRiggedPresetGlb } from './rigging';
-import { FrameBufferPool, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
+import { FrameBufferPool, SimHost, type FramePacket, type TickRequest, type WorkerRequest, collectTransferables, serveSim } from './sim_worker';
 import { startUpdater } from './updater';
 import {
   type HudSnapshot,
@@ -1504,6 +1504,7 @@ function makeFakeSim(log: string[] = []): WasmSim {
   let terrain = 0n;
   let dirty = new Set<number>([0, 1]);
   let obstacles = 1;
+  const boxes = new Float32Array(64);
   let cues = 0;
   let nextUnit = 1n;
   const sim = {
@@ -1540,7 +1541,7 @@ function makeFakeSim(log: string[] = []): WasmSim {
       return new Float32Array(9).fill(i);
     },
     readHeights: () => new Float32Array(16).fill(Number(terrain)),
-    readObstacles: () => new Float32Array(obstacles * 8),
+    readObstacles: () => boxes.slice(0, obstacles * 8),
     readRenderUnits: () => {
       units[0] = tick;
       return { data: units.subarray(0, 2 * RENDER_UNIT_STRIDE_FLOATS), count: 2 };
@@ -1566,6 +1567,7 @@ function makeFakeSim(log: string[] = []): WasmSim {
       return 5;
     },
     addObstacle: () => ++obstacles,
+    boxes,
     orderStop: () => {
       log.push('stop');
       return 1;
@@ -1754,6 +1756,26 @@ describe('10. SimClient: frame packets, backpressure & main-thread fallback', ()
     client.requestTick(STEP_REQUEST);
     const unchanged = await arrived;
     expect([unchanged.chunks, unchanged.heights, unchanged.obstacles]).toEqual([null, null, null]);
+  });
+
+  test('sends boxes that changed while their number stayed, and growing ones now and then', () => {
+    const sim = makeFakeSim();
+    const { boxes } = sim as unknown as { boxes: Float32Array };
+    const host = new SimHost(sim);
+    host.boot();
+    const sent = () => host.tick({ ...STEP_REQUEST, terrainVersionKnown: 0n, obstacleCountKnown: 1 }).obstacles;
+    expect(sent()).toBeNull();
+    boxes[0] = 30; // one building sold, another placed
+    expect(sent()![0]).toBe(30);
+    expect(sent()).toBeNull();
+    let packets = 0;
+    for (let i = 1; i <= 24; i++) {
+      boxes[4] = i / 24; // rising as it is built
+      if (sent()) packets++;
+    }
+    expect(packets).toBe(3);
+    for (let i = 0; i < 8; i++) if (sent()) packets++;
+    expect([packets, sent()]).toEqual([4, null]);
   });
 
   test('keeps at most one tick in flight and runs calls in issue order', async () => {

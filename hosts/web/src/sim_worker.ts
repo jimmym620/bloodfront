@@ -8,7 +8,7 @@
 // before that tick, and replies come back in the order the requests were made.
 
 import { EMPTY_TICK_PROFILE, type TickProfileCounters } from './profiler';
-import { type ChunkInfo, type GridShape, type HudSnapshot, type MapRefusal, WasmSim } from './wasm';
+import { type ChunkInfo, type GridShape, type HudSnapshot, type MapRefusal, OBSTACLE_STRIDE_FLOATS, WasmSim } from './wasm';
 
 /** One unit of work for the render loop's pipelined tick. `steps: 0` only refreshes the frame. */
 export interface TickRequest {
@@ -206,10 +206,32 @@ function readLayers(sim: WasmSim): Float32Array | null {
   return typeof sim.readLayers === 'function' ? sim.readLayers() : null;
 }
 
+/**
+ * Ticks between packets that only tell how far buildings under construction have risen. Every other
+ * change of the boxes is sent at once. The same as in `native_server.blood`.
+ */
+const BOX_HEIGHT_TICKS = 8;
+
+/** How boxes differ from those sent before: not, only in height, or in place, size, kind or number. */
+function boxChange(sent: Float32Array, now: Float32Array): 'none' | 'height' | 'other' {
+  if (sent.length !== now.length) return 'other';
+  let change: 'none' | 'height' = 'none';
+  for (let i = 0; i < now.length; i++) {
+    if (sent[i] === now[i]) continue;
+    const field = i % OBSTACLE_STRIDE_FLOATS;
+    if (field !== 1 && field !== 4) return 'other';
+    change = 'height';
+  }
+  return change;
+}
+
 export class SimHost {
   public readonly buffers = new FrameBufferPool();
   /** Chunks whose WASM dirty flag an explicit `readAllChunks` cleared before a frame sent them. */
   private readonly owedChunks = new Set<number>();
+  /** The boxes of the last packet that had them, and its tick. */
+  private sentBoxes: Float32Array = EMPTY_F32;
+  private boxesSentAt = 0;
 
   constructor(public readonly sim: WasmSim) {}
 
@@ -264,7 +286,7 @@ export class SimHost {
     const layers = terrainChanged ? readLayers(sim) : null;
     const workerTerrainMs = terrainChanged ? performance.now() - terrainStartMs : 0;
 
-    const obstacles = obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null;
+    const obstacles = this.changedBoxes(obstacleCount, req.obstacleCountKnown);
     const losBytes = req.wantLos ? buffers.copyU8('losBytes', sim.readLosOverlay()) : null;
     const visionBytes = req.wantVision ? buffers.copyU8('visionBytes', sim.readVisionOverlay()) : null;
     const hudSnapshot = req.wantHud ? sim.readHudSnapshot() : null;
@@ -302,6 +324,19 @@ export class SimHost {
       visionBytes,
       hudSnapshot,
     };
+  }
+
+  /** The boxes if the host has to hear of them. Their number alone misses one sold as another is placed. */
+  private changedBoxes(count: number, known: number): Float32Array | null {
+    const boxes = count > 0 ? this.sim.readObstacles() : EMPTY_F32;
+    const tick = Number(this.sim.tick());
+    if (count === known) {
+      const change = boxChange(this.sentBoxes, boxes);
+      if (change === 'none' || (change === 'height' && Math.abs(tick - this.boxesSentAt) < BOX_HEIGHT_TICKS)) return null;
+    }
+    this.sentBoxes = boxes.slice();
+    this.boxesSentAt = tick;
+    return boxes.slice();
   }
 
   public world(): WorldPacket {
