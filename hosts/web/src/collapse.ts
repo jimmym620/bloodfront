@@ -22,6 +22,8 @@ export interface BrokenStructure {
   scale: readonly [number, number, number];
   primary: [number, number, number];
   accent: [number, number, number];
+  /** As in `StaticPropInstance`. */
+  emissiveBoost?: number;
 }
 
 /** One piece to draw. It is placed as a prop would be, `meshId` being the broken mesh. */
@@ -89,9 +91,8 @@ export class CollapseManager {
     return this.seed / 2 ** 32;
   };
 
-  /** Forgets all buildings and rubble: call it when another battle starts or loads. */
+  /** Forgets the rubble: call it when another battle starts or loads, before or after `noteStructures`. */
   public clear(): void {
-    this.standing.clear();
     this.vanished.length = 0;
     this.rubble.length = 0;
     this.ownSolids.clear();
@@ -219,6 +220,7 @@ export class CollapseManager {
       sz: from.scale[2],
       primary: from.primary,
       accent: from.accent,
+      emissiveBoost: from.emissiveBoost,
       hpFrac: 1,
       turn: body.turn,
     };

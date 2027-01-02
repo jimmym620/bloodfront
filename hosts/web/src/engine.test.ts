@@ -68,6 +68,7 @@ import {
   VFX_SKY_BEAM,
   VFX_SMOKE,
   VFX_TRACER,
+  VFX_TRAVEL_UNIT,
   MAX_GPU_RIBBONS,
   MAX_RIBBONS,
   MAX_RIBBON_LEADERS,
@@ -3198,14 +3199,19 @@ describe('sub-tick unit interpolation', () => {
   test('sub-tick VFX advection slides tracers smoothly even with zero ground decals', () => {
     const ps = new VisualParticleSystem();
     const vfx = new Float32Array(12);
-    // VFX_TRACER (kind=0) pointing +X from x=10 to x=15.5
-    vfx.set([10, 1, 0, 15.5, 1, 0, 0.2, 0.6, 1.0, 0.96, 0.22, 0]);
+    // VFX_TRACER (kind=0) pointing +X from x=10 to x=15.5, 3 m further than a tick ago
+    vfx.set([10, 1, 0, 15.5, 1, 0, 0.2, 0.6, 1.0, 0.96, 0.22, 3 / VFX_TRAVEL_UNIT]);
     const atHalf = ps.mergeWithSimVfx(vfx, 1, 0.5);
     expect(atHalf.count).toBe(1);
     expect(atHalf.data[3]!).toBeLessThan(15.5);
-    expect(atHalf.data[3]!).toBeCloseTo(15.5 - 7.8 * 0.5, 4);
+    expect(atHalf.data[3]!).toBeCloseTo(15.5 - 3 * 0.5, 4);
+    expect(atHalf.data[0]!).toBeCloseTo(10 - 3 * 0.5, 4);
+    expect(atHalf.data[11]).toBe(VFX_TRACER);
     const atEnd = ps.mergeWithSimVfx(vfx, 1, 1.0);
     expect(atEnd.data[3]!).toBeCloseTo(15.5, 4);
+    // One that stands still, such as the trail of an event, stays where it is
+    vfx[11] = VFX_DROP_TRAIL;
+    expect(ps.mergeWithSimVfx(vfx, 1, 0.1).data[3]).toBe(15.5);
   });
 
   test('10,000 units ingest and pack without new buffers, and quickly', () => {

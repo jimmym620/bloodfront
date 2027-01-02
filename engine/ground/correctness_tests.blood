@@ -76,7 +76,12 @@ test "units walk around a structure, and onto its ground once it falls" {
     // The ground closes cell by cell, so a unit may brush the edge by half a cell.
     assert closest > radius - b.terrain.cell * 0.5 && b.world.pos_x[0] > 15.0
 
-    let _ = b.rts.damage_structure(0, 1000000.0)
+    b.record_events = true
+    let _ = b.take_events()
+    assert !b.damage_structure(0, 1.0) && b.take_events().len() == 0
+    assert b.damage_structure(0, 1000000.0) && !b.damage_structure(0, 1.0)
+    let told = b.take_events()
+    assert told.len() == 1 && told[0] is .Killed { .. }
     b.step()
     assert b.terrain.footprint_open(Footprint { center: sc_v2(0.0, 0.0), radius })
     b.command(b.world.tick, .Move { unit, to: sc_v2(0.0, 0.0) })

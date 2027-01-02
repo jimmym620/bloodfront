@@ -2,7 +2,9 @@
 // Pass your own to `VisualParticleSystem` to change the built-in ones, or to `emit` and `play`.
 
 // Canonical VFX primitive kinds matching `engine/render/frame.blood` verbatim:
+/** A shot's or pod's kind has the metres it moved in the last tick, over `VFX_TRAVEL_UNIT`, as its fraction. */
 export const VFX_TRACER = 0;
+export const VFX_TRAVEL_UNIT = 1000;
 export const VFX_MUZZLE = 1;
 export const VFX_EXPLOSION = 2;
 export const VFX_SHOCK_RING = 3;

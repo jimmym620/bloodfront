@@ -46,7 +46,10 @@ pub const VFX_FLOATS: u64 = 12
 pub const OVERLAY_LINE_FLOATS: u64 = 10
 
 /// VFX primitive kinds rendered by `tactical.wgsl`.
+/// The kinds of a shot and a pod carry how far it moved in the last tick as their fraction, in units of
+/// `VFX_TRAVEL_UNIT` metres, so that a host can slide it along between ticks. Round a kind before comparing.
 pub const VFX_TRACER: f32 = 0.0
+pub const VFX_TRAVEL_UNIT: f32 = 1000.0
 pub const VFX_MUZZLE: f32 = 1.0
 pub const VFX_EXPLOSION: f32 = 2.0
 pub const VFX_SHOCK_RING: f32 = 3.0
@@ -616,6 +619,11 @@ pub fn RenderState.vfx_count(r: RenderState, battle: bfground.Battle) -> u64 {
     battle.shots.len() + r.emitters.len()
 }
 
+/// Length of a tracer that has just left its gun, in metres.
+const SHORTEST_TRACER: f32 = 0.2
+
+priv fn travel_fraction(metres: f32) -> f32 { std.f32.min(metres / VFX_TRAVEL_UNIT, 0.45) }
+
 /// Seconds a shot takes from where the barrel is drawn to its true path.
 const MUZZLE_BLEND_SEC: f32 = 0.3
 
@@ -660,18 +668,30 @@ pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle
         // Only off-map orbital strikes (`NO_SHOOTER`) draw as vertical sky beams — never ground artillery!
         let is_orbital_strike = !is_pod && s.shooter.index == bfground.NO_SHOOTER.index && s.crater_radius > 0.0
         let tail_len = if is_pod { 16.0 } else if is_orbital_strike { 22.0 } else if s.crater_radius > 0.0 { 8.5 } else { 5.5 }
-        let dir = s.vel.normalized()
+        // What it has moved by since the last tick, as drawn
+        let step = if s.age == 0 { bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 } } else { s.vel.scale(battle.world.dt) }
         let pos = s.pos
         if !is_pod && !is_orbital_strike {
-            let flown = s.age.to_f32() * battle.world.dt
-            // No longer than the way it has come: a slow shell would trail out of the back of its gun
-            tail_len = std.f32.min(tail_len, s.vel.len() * flown)
             // From the barrel it slips over to where the simulation has it
-            let apart = 1.0 - flown / MUZZLE_BLEND_SEC
-            if apart > 0.0 {
-                pos = pos.add(r.muzzle_offset(battle, s.shooter, battle.world.tick - std.num.min(battle.world.tick, s.age.to_u64())).scale(apart))
+            let offset = r.muzzle_offset(battle, s.shooter, battle.world.tick - std.num.min(battle.world.tick, s.age.to_u64()))
+            // Slowly enough for a slow shell to keep going forward meanwhile
+            let blend = std.f32.max(MUZZLE_BLEND_SEC, 2.0 * offset.len() / std.f32.max(s.vel.len(), 1.0))
+            let apart = std.f32.max(1.0 - s.age.to_f32() * battle.world.dt / blend, 0.0)
+            pos = pos.add(offset.scale(apart))
+            if s.age > 0 {
+                let was_apart = std.f32.max(1.0 - (s.age.to_f32() - 1.0) * battle.world.dt / blend, 0.0)
+                step = step.sub(offset.scale(was_apart - apart))
+                // No longer than the way it had come a tick ago, where hosts slide it back to between two
+                // ticks: it would trail out of the back of its gun
+                tail_len = std.f32.min(tail_len, step.len() * (s.age.to_f32() - 1.0))
+            } else {
+                tail_len = 0.0
             }
+            // Long enough to show which way it goes
+            tail_len = std.f32.max(tail_len, SHORTEST_TRACER)
         }
+        let travel = step.len()
+        let dir = if travel > 0.0 { step.scale(1.0 / travel) } else { s.vel.normalized() }
         let tail = pos.sub(dir.scale(tail_len))
         let at = written * VFX_FLOATS
         out[at] = tail.x
@@ -686,7 +706,7 @@ pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle
             out[at + 8] = f_col.b
             out[at + 9] = 0.95
             out[at + 10] = 0.95
-            out[at + 11] = VFX_DROP_TRAIL
+            out[at + 11] = VFX_DROP_TRAIL + travel_fraction(travel)
         } else if is_orbital_strike {
             out[at + 6] = 1.0
             out[at + 7] = 0.82
@@ -701,7 +721,7 @@ pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle
             out[at + 8] = f_col.b * 0.92 + 0.08
             out[at + 9] = 0.96
             out[at + 10] = if s.crater_radius > 0.0 { 0.56 } else if s.blast_radius > 0.0 { 0.42 } else { 0.22 }
-            out[at + 11] = VFX_TRACER
+            out[at + 11] = VFX_TRACER + travel_fraction(travel)
         }
         written += 1
     }
