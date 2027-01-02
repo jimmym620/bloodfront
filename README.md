@@ -39,9 +39,10 @@ Open the address it prints.
 - **Building and economy:** resources, buildings, production queues, capture points and a tech tree.
 - **Water, ships, bridges and tunnels.**
 - **Your own rules and commands**, run inside the simulation, so replays and saves include them.
-- **Graphics:** physically based shading, shadows, bloom, time of day, weather, clouds and mist, lights of your own,
-  painted ground, animated glTF models (compressed ones too), particles, wrecks and text in the
-  world, with quality presets and a scale setting for slower machines.
+- **Graphics:** physically based shading, shadows, ambient occlusion, bloom, sun shafts, colour
+  grading, time of day, weather, clouds and mist, lights of your own, painted ground, animated glTF
+  models (compressed ones too), particles, wrecks and text in the world, with quality presets and a
+  scale setting for slower machines.
 - **Playing it:** mouse and keyboard, controllers and touch, spatial sound, saved games, and
   lockstep multiplayer.
 - **A map editor** in the browser: shape and paint the ground, lay bridges, place units and models,

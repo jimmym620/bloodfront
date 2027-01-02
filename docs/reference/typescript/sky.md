@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`Atmosphere`](#atmosphere) · [`BIOME_THEMES`](#biome_themes) · [`BiomeTheme`](#biometheme) · [`BiomeThemeName`](#biomethemename) · [`CLEAR_WEATHER`](#clear_weather) · [`EFFECT_LIGHT_RESERVE`](#effect_light_reserve) · [`LightCone`](#lightcone) · [`LightHandle`](#lighthandle) · [`LightSpec`](#lightspec) · [`MAX_LIGHTS`](#max_lights) · [`Rgb3`](#rgb3) · [`SHADER_ABI_VERSION`](#shader_abi_version) · [`THEME_UNIFORM_FLOATS`](#theme_uniform_floats) · [`THEME_UNIFORM_OFFSET`](#theme_uniform_offset) · [`Weather`](#weather) · [`isBiomeThemeName`](#isbiomethemename) · [`resolveBiomeTheme`](#resolvebiometheme) · [`skyAt`](#skyat) · [`writeThemeUniforms`](#writethemeuniforms)
+[`Atmosphere`](#atmosphere) · [`BIOME_THEMES`](#biome_themes) · [`BiomeTheme`](#biometheme) · [`BiomeThemeName`](#biomethemename) · [`CLEAR_WEATHER`](#clear_weather) · [`ColorGrade`](#colorgrade) · [`EFFECT_LIGHT_RESERVE`](#effect_light_reserve) · [`LightCone`](#lightcone) · [`LightHandle`](#lighthandle) · [`LightSpec`](#lightspec) · [`MAX_LIGHTS`](#max_lights) · [`Rgb3`](#rgb3) · [`SHADER_ABI_VERSION`](#shader_abi_version) · [`THEME_UNIFORM_FLOATS`](#theme_uniform_floats) · [`THEME_UNIFORM_OFFSET`](#theme_uniform_offset) · [`ToneCurve`](#tonecurve) · [`Weather`](#weather) · [`gradeColor`](#gradecolor) · [`isBiomeThemeName`](#isbiomethemename) · [`resolveBiomeTheme`](#resolvebiometheme) · [`skyAt`](#skyat) · [`writeThemeUniforms`](#writethemeuniforms)
 
 ## Atmosphere
 
@@ -97,6 +97,8 @@ interface BiomeTheme {
   readonly horizon?: Horizon;
   /** Multiplies the light of the night sky, for `setTimeOfDay`. 1 if left out; a theme with a bright sky needs less. */
   readonly nightLight?: number;
+  /** The curve that fits light to the screen, and the game's own colour grading. Plain ACES if left out. */
+  readonly grade?: ColorGrade;
 }
 ```
 
@@ -110,6 +112,23 @@ type BiomeThemeName = 'temperate' | 'arid' | 'arctic' | 'ash';
 
 ```ts
 const CLEAR_WEATHER: Weather
+```
+
+## ColorGrade
+
+```ts
+interface ColorGrade {
+  /** `aces` if left out. */
+  readonly curve?: ToneCurve;
+  /** Multiplies the light before the curve. 1 if left out. */
+  readonly exposure?: number;
+  /** Above 1 sets dark and bright further apart. 1 if left out. */
+  readonly contrast?: number;
+  /** 0 is grey, 1 as it is. 1 if left out. */
+  readonly saturation?: number;
+  /** Multiplies the finished colour's channels, as a filter in front of the lens does. White if left out. */
+  readonly tint?: Rgb3;
+}
 ```
 
 ## EFFECT_LIGHT_RESERVE
@@ -178,7 +197,7 @@ type Rgb3 = readonly [number, number, number];
 ## SHADER_ABI_VERSION
 
 ```ts
-const SHADER_ABI_VERSION = 17
+const SHADER_ABI_VERSION = 18
 ```
 
 Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
@@ -200,6 +219,15 @@ const THEME_UNIFORM_OFFSET = 112
 
 Float offset into `FrameUniforms` where the 16 biome `vec4<f32>` entries begin.
 
+## ToneCurve
+
+```ts
+type ToneCurve = 'aces' | 'agx';
+```
+
+`aces` is contrasty, and turns bright colours toward pure ones: fire goes yellow. `agx` keeps hues and lets
+bright light fade to white as film does, which suits explosions and a low sun.
+
 ## Weather
 
 ```ts
@@ -220,6 +248,14 @@ interface Weather {
 ```
 
 How wet, snowy, foggy and windy it looks. Drawing only.
+
+## gradeColor
+
+```ts
+function gradeColor(grade: ColorGrade, light: Rgb3): [number, number, number]
+```
+
+What `grade` makes of `light` (linear), as the screen's own values, 0 to 1.
 
 ## isBiomeThemeName
 

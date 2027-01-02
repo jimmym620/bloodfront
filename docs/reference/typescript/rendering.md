@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`DEFAULT_GRAPHICS_QUALITY`](#default_graphics_quality) · [`DomeOptions`](#domeoptions) · [`DragOverlayState`](#dragoverlaystate) · [`DynamicScaleController`](#dynamicscalecontroller) · [`FrameRenderStats`](#framerenderstats) · [`GRAPHICS_QUALITIES`](#graphics_qualities) · [`GRAPHICS_QUALITY_PROFILES`](#graphics_quality_profiles) · [`GraphicsQuality`](#graphicsquality) · [`GraphicsQualityProfile`](#graphicsqualityprofile) · [`GridMode`](#gridmode) · [`ObstacleBatch`](#obstaclebatch) · [`POSE_BANKS`](#pose_banks) · [`PROP_INSTANCE_FLOATS`](#prop_instance_floats) · [`PbrExtraLods`](#pbrextralods) · [`PropField`](#propfield) · [`PropKind`](#propkind) · [`PropSet`](#propset) · [`QualityOverrides`](#qualityoverrides) · [`RENDER_SCALE_MODES`](#render_scale_modes) · [`RenderScaleMode`](#renderscalemode) · [`STATIC_PROP_INSTANCE_FLOATS`](#static_prop_instance_floats) · [`ShapeColor`](#shapecolor) · [`ShapeList`](#shapelist) · [`ShapePoint`](#shapepoint) · [`StaticPropBatch`](#staticpropbatch) · [`StaticPropInstance`](#staticpropinstance) · [`StructureMeshBinding`](#structuremeshbinding) · [`TerrainStats`](#terrainstats) · [`TurretMode`](#turretmode) · [`UNIT_VERTEX_FLOATS`](#unit_vertex_floats) · [`UnitLodSet`](#unitlodset) · [`UnitMeshGeometry`](#unitmeshgeometry) · [`WebGpuRenderer`](#webgpurenderer) · [`alignLodToBase`](#alignlodtobase) · [`bakeMaterialTexels`](#bakematerialtexels) · [`buildBoulderMesh`](#buildbouldermesh) · [`buildFoliageTuftMesh`](#buildfoliagetuftmesh) · [`buildFortificationMesh`](#buildfortificationmesh) · [`buildLod2ImpostorMesh`](#buildlod2impostormesh) · [`buildUnitLodSet`](#buildunitlodset) · [`evaluatePoseBanks`](#evaluateposebanks) · [`formatRenderScale`](#formatrenderscale) · [`groundProps`](#groundprops) · [`loadGraphicsQuality`](#loadgraphicsquality) · [`loadRenderScaleMode`](#loadrenderscalemode) · [`matchSubmeshes`](#matchsubmeshes) · [`packStaticPropInstances`](#packstaticpropinstances) · [`partIdForName`](#partidforname) · [`partitionObstaclesByVariant`](#partitionobstaclesbyvariant) · [`resolveCanonicalClipIndices`](#resolvecanonicalclipindices) · [`resolveTurretMode`](#resolveturretmode) · [`resolveUnitClip`](#resolveunitclip) · [`sampleFieldHeight`](#samplefieldheight) · [`saveGraphicsQuality`](#savegraphicsquality) · [`saveRenderScaleMode`](#saverenderscalemode) · [`scaledSceneSize`](#scaledscenesize) · [`scatterEnvironmentProps`](#scatterenvironmentprops) · [`selectUnitAnimation`](#selectunitanimation) · [`structuresToStaticProps`](#structurestostaticprops) · [`writeProjectionTerms`](#writeprojectionterms)
+[`DEFAULT_GRAPHICS_QUALITY`](#default_graphics_quality) · [`DomeOptions`](#domeoptions) · [`DragOverlayState`](#dragoverlaystate) · [`DynamicScaleController`](#dynamicscalecontroller) · [`FrameRenderStats`](#framerenderstats) · [`GRAPHICS_QUALITIES`](#graphics_qualities) · [`GRAPHICS_QUALITY_LABELS`](#graphics_quality_labels) · [`GRAPHICS_QUALITY_PROFILES`](#graphics_quality_profiles) · [`GraphicsQuality`](#graphicsquality) · [`GraphicsQualityProfile`](#graphicsqualityprofile) · [`GridMode`](#gridmode) · [`ObstacleBatch`](#obstaclebatch) · [`POSE_BANKS`](#pose_banks) · [`PROP_INSTANCE_FLOATS`](#prop_instance_floats) · [`PbrExtraLods`](#pbrextralods) · [`PropField`](#propfield) · [`PropKind`](#propkind) · [`PropSet`](#propset) · [`QualityOverrides`](#qualityoverrides) · [`RENDER_SCALE_MODES`](#render_scale_modes) · [`RenderScaleMode`](#renderscalemode) · [`STATIC_PROP_INSTANCE_FLOATS`](#static_prop_instance_floats) · [`ShapeColor`](#shapecolor) · [`ShapeList`](#shapelist) · [`ShapePoint`](#shapepoint) · [`StaticPropBatch`](#staticpropbatch) · [`StaticPropInstance`](#staticpropinstance) · [`StructureMeshBinding`](#structuremeshbinding) · [`TerrainStats`](#terrainstats) · [`TurretMode`](#turretmode) · [`UNIT_VERTEX_FLOATS`](#unit_vertex_floats) · [`UnitLodSet`](#unitlodset) · [`UnitMeshGeometry`](#unitmeshgeometry) · [`WebGpuRenderer`](#webgpurenderer) · [`alignLodToBase`](#alignlodtobase) · [`bakeMaterialTexels`](#bakematerialtexels) · [`buildBoulderMesh`](#buildbouldermesh) · [`buildFoliageTuftMesh`](#buildfoliagetuftmesh) · [`buildFortificationMesh`](#buildfortificationmesh) · [`buildLod2ImpostorMesh`](#buildlod2impostormesh) · [`buildUnitLodSet`](#buildunitlodset) · [`evaluatePoseBanks`](#evaluateposebanks) · [`formatRenderScale`](#formatrenderscale) · [`groundProps`](#groundprops) · [`loadGraphicsQuality`](#loadgraphicsquality) · [`loadRenderScaleMode`](#loadrenderscalemode) · [`matchSubmeshes`](#matchsubmeshes) · [`packStaticPropInstances`](#packstaticpropinstances) · [`partIdForName`](#partidforname) · [`partitionObstaclesByVariant`](#partitionobstaclesbyvariant) · [`resolveCanonicalClipIndices`](#resolvecanonicalclipindices) · [`resolveTurretMode`](#resolveturretmode) · [`resolveUnitClip`](#resolveunitclip) · [`sampleFieldHeight`](#samplefieldheight) · [`saveGraphicsQuality`](#savegraphicsquality) · [`saveRenderScaleMode`](#saverenderscalemode) · [`scaledSceneSize`](#scaledscenesize) · [`scatterEnvironmentProps`](#scatterenvironmentprops) · [`selectUnitAnimation`](#selectunitanimation) · [`structuresToStaticProps`](#structurestostaticprops) · [`writeProjectionTerms`](#writeprojectionterms)
 
 ## DEFAULT_GRAPHICS_QUALITY
 
@@ -85,6 +85,12 @@ interface FrameRenderStats {
 const GRAPHICS_QUALITIES: readonly GraphicsQuality[]
 ```
 
+## GRAPHICS_QUALITY_LABELS
+
+```ts
+const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>>
+```
+
 ## GRAPHICS_QUALITY_PROFILES
 
 ```ts
@@ -94,7 +100,7 @@ const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<Graph
 ## GraphicsQuality
 
 ```ts
-type GraphicsQuality = 'low' | 'medium' | 'high';
+type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
 ```
 
 ## GraphicsQualityProfile
@@ -120,6 +126,12 @@ interface GraphicsQualityProfile {
   msaa: boolean;
   /** Half-resolution ambient occlusion computed from the depth buffer. */
   ssaoEnabled: boolean;
+  /** Cuts through the view around a pixel that it is worked out from, 1 to 4. More are smoother and truer. */
+  aoSlices: number;
+  /** Short shadows under what is too small for the shadow maps, such as feet, straps and stones. Half resolution. */
+  contactShadows: boolean;
+  /** Looks along each pixel's way through the mist for shafts of sunlight, 0 for none. Only for a theme with `mist`. */
+  shaftSteps: number;
   /** Rotates the shadow filter per pixel, which trades banding for fine grain. */
   softShadows: boolean;
   /** Painted ground shows three layers a pixel with normals, roughness and anti-tiling; two in colour only otherwise. */
