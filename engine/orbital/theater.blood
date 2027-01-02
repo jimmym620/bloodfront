@@ -30,6 +30,8 @@ pub struct SupportDef {
     pub cooldown_ticks: u32
     /// Share of orbital dominance (0 to 1) the caller's faction must hold.
     pub min_dominance: f32
+    /// How hard a strike shoves what its blast reaches, as `WeaponDef.knockback` does.
+    pub knockback: f32 = 0.0
 }
 
 @derive(Copy, Eq, Show)
@@ -79,6 +81,7 @@ pub struct Release {
     pub faction: u32
     pub payload: Payload
     pub at: bfcore.Vec2
+    pub knockback: f32 = 0.0
 }
 
 @derive(Copy)
@@ -202,7 +205,7 @@ pub fn OrbitalTheater.request(
     t.assets[a].slots[s].ready_tick = tick + def.cooldown_ticks.to_u64()
     t.pending.push(Pending {
         release_tick: tick + def.delay_ticks.to_u64()
-        release: Release { faction, payload: def.payload, at }
+        release: Release { faction, payload: def.payload, at, knockback: def.knockback }
     })
     .None
 }
@@ -277,13 +280,17 @@ pub fn OrbitalTheater.hash(t: OrbitalTheater, seed: u64) -> u64 {
         h = bfcore.mix_u64(h, p.release_tick)
         h = bfcore.mix_u64(h, p.release.faction.to_u64())
         h = mix_payload(h, p.release.payload)
+        if p.release.knockback != 0.0 { h = bfcore.mix_f32(h, p.release.knockback) }
         h = bfcore.mix_f32(bfcore.mix_f32(h, p.release.at.x), p.release.at.y)
     }
     h
 }
 
 /// First bytes of `encode_state` output; bump it when the layout changes.
-const STATE_MAGIC: u32 = 0x3142_524f // "ORB1"
+const STATE_MAGIC: u32 = 0x3242_524f // "ORB2"
+
+/// Still read. These lack `Release.knockback`: payloads on their way shove nobody.
+const STATE_MAGIC_1: u32 = 0x3142_524f // "ORB1"
 
 priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
 
@@ -306,6 +313,7 @@ pub fn OrbitalTheater.encode_state(t: OrbitalTheater) -> Vec<u8> {
         out.push_u32_le(p.release.faction)
         push_f32(mut out, p.release.at.x)
         push_f32(mut out, p.release.at.y)
+        push_f32(mut out, p.release.knockback)
         match p.release.payload {
             .Strike { damage, penetration, blast_radius, crater_radius, crater_depth, altitude, fall_speed } => {
                 out.push_byte(0)
@@ -356,11 +364,12 @@ priv fn Reader.u64(mut r: Reader, bytes: [u8]) -> u64 fails { BadState } {
 
 priv fn Reader.f32(mut r: Reader, bytes: [u8]) -> f32 fails { BadState } { std.f32.from_bits(r.u32(bytes)?) }
 
-priv fn read_pending(mut r: Reader, bytes: [u8]) -> Pending fails { BadState } {
+priv fn read_pending(mut r: Reader, bytes: [u8], shoves: bool) -> Pending fails { BadState } {
     let release_tick = r.u64(bytes)?
     let faction = r.u32(bytes)?
     let x = r.f32(bytes)?
     let y = r.f32(bytes)?
+    let knockback = if shoves { r.f32(bytes)? } else { 0.0 }
     let tag = r.u8(bytes)?
     let payload = if tag == 0 {
         Payload.Strike {
@@ -382,12 +391,13 @@ priv fn read_pending(mut r: Reader, bytes: [u8]) -> Pending fails { BadState } {
     } else {
         fail BadState {}
     }
-    Pending { release_tick, release: Release { faction, payload, at: bfcore.Vec2 { x, y } } }
+    Pending { release_tick, release: Release { faction, payload, at: bfcore.Vec2 { x, y }, knockback } }
 }
 
 priv fn read_state(t: OrbitalTheater, bytes: [u8]) -> (Vec<Asset>, Vec<Pending>) fails { BadState } {
     let r = Reader { at: 0 }
-    if r.u32(bytes)? != STATE_MAGIC || r.u64(bytes)? != t.assets.len() { fail BadState {} }
+    let magic = r.u32(bytes)?
+    if (magic != STATE_MAGIC && magic != STATE_MAGIC_1) || r.u64(bytes)? != t.assets.len() { fail BadState {} }
     let assets = t.assets.clone()
     for i in 0..assets.len() {
         assets[i].health = r.f32(bytes)?
@@ -396,7 +406,7 @@ priv fn read_state(t: OrbitalTheater, bytes: [u8]) -> (Vec<Asset>, Vec<Pending>)
         for s in 0..assets[i].slots.len() { assets[i].slots[s].ready_tick = r.u64(bytes)? }
     }
     let pending: Vec<Pending> = []
-    for _ in 0..r.u64(bytes)? { pending.push(read_pending(mut r, bytes)?) }
+    for _ in 0..r.u64(bytes)? { pending.push(read_pending(mut r, bytes, magic == STATE_MAGIC)?) }
     if r.at != bytes.len() { fail BadState {} }
     (assets, pending)
 }

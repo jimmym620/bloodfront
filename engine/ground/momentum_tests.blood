@@ -1,7 +1,8 @@
 namespace bfground
 
 // Weight and momentum: units work up to speed and brake, weigh on each other in a crowd, and climb
-// slower than they drive on the flat. All of it is off unless an archetype asks for it.
+// slower than they drive on the flat, and blasts shove them. All of it is off unless an archetype or
+// a weapon asks for it.
 
 /// `sc_registry` with a tank, a walker and a flyer (the last archetype) that take time to get going.
 priv fn mo_battle(points: u64) -> Battle {
@@ -130,6 +131,8 @@ priv fn mo_armies(seed: u64) -> Battle {
         b.registry.archetypes[k].mass = if k == SC_TANK.index { 40.0 } else { 1.0 }
         b.registry.archetypes[k].slope_slowdown = 2.0
     }
+    b.registry.weapons[0].knockback = 30.0
+    b.registry.weapons[1].knockback = 2.0
     b
 }
 
@@ -159,4 +162,70 @@ test "a battle saved while its units speed up goes on the same" {
     a.run(60)
     b.run(60)
     assert a.state_hash() == b.state_hash() && a.stats == b.stats
+}
+
+/// A mortar shell coming down at the origin among tanks and walkers of the other side.
+priv fn mo_shelled(knockback: f32) -> Battle {
+    let b = sc_battle(65, 5)
+    b.registry.archetypes[SC_TANK.index].mass = 20.0
+    for at in [sc_v2(3.0, 0.0), sc_v2(-4.0, 0.0), sc_v2(0.0, 5.5)] { let _ = sc_place(mut b, SC_WALKER, SC_THEM, at.x, at.y) }
+    let _ = sc_place(mut b, SC_TANK, SC_THEM, 0.0, -3.5)
+    let _ = sc_place(mut b, SC_DUMMY, SC_THEM, 3.5, 3.5)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, -3.0, -3.0)
+    b.shots.push(Shot {
+        pos: bfcore.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, vel: bfcore.Vec3 { x: 0.0, y: -40.0, z: 0.0 }
+        faction: 0, damage: 1.0, penetration: 0.0, blast_radius: 7.0, crater_radius: 0.0, crater_depth: 0.0
+        cargo: .Shell, age: 0, knockback
+    })
+    b
+}
+
+test "a blast shoves the units near it outwards, the near and light ones furthest" {
+    let still = mo_shelled(0.0)
+    let b = mo_shelled(20.0)
+    still.run(60)
+    b.run(60)
+    let moved: Vec<f32> = []
+    for i in 0u64..6 { moved.push(b.world.ground_position(i).len() - still.world.ground_position(i).len()) }
+    assert moved[0] > moved[1] && moved[1] > moved[2] && moved[2] > 0.05
+    // Straight away from it, and a tank of 20 times the mass hardly at all.
+    assert b.world.pos_z[0].abs() < 0.05 && b.world.pos_x[0] > 5.0 && b.world.pos_x[1] < -5.0
+    assert moved[3] >= 0.0 && moved[3] < 0.05 * moved[0]
+    // Emplacements and the gunner's own side stay where they were, and everyone comes to rest.
+    assert moved[4].abs() < 0.001 && moved[5].abs() < 0.001
+    for i in 0..b.world.capacity() { assert b.world.slide_x[i] == 0.0 && b.world.slide_z[i] == 0.0 }
+}
+
+test "a sliding unit stops at a wall, and a slide outlives a save" {
+    let b = mo_shelled(40.0)
+    b.terrain.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: 6.0, y: 0.0, z: -6.0 }, max: bfcore.Vec3 { x: 9.0, y: 3.0, z: 6.0 } })
+    b.run(4)
+    assert b.world.slide_x[1] < -5.0
+    let c = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    assert c.state_hash() == b.state_hash()
+    b.run(60)
+    c.run(60)
+    assert c.state_hash() == b.state_hash()
+    assert b.world.pos_x[0] < 6.0 && b.terrain.cost[b.terrain.index_at(b.world.ground_position(0))] != 0
+}
+
+test "a shell in the air and a strike on its way keep how hard they shove through a save" {
+    let b = mo_shelled(20.0)
+    b.shots[0].pos.y = 60.0
+    let strike = b.theater.add_support(bforbital.SupportDef {
+        payload: .Strike {
+            damage: 1.0, penetration: 0.0, blast_radius: 9.0, crater_radius: 0.0, crater_depth: 0.0
+            altitude: 30.0, fall_speed: 60.0
+        }
+        delay_ticks: 10, cooldown_ticks: 90, min_dominance: 0.0, knockback: 15.0
+    })
+    let asset = b.theater.add_asset(0, 100.0, 1.0, [strike])
+    b.command(1, .CallSupport { faction: 0, asset, slot: 0, at: sc_v2(0.0, 3.0) })
+    b.run(3)
+    let c = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    b.run(100)
+    c.run(100)
+    assert c.state_hash() == b.state_hash() && b.stats.strikes == 1
+    // Both landed: the walker at (0, 5.5) took one shove from each.
+    assert b.world.pos_z[2] > 8.0
 }

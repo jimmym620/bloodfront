@@ -11,7 +11,8 @@ namespace bfground
 /// lack the economy, theater, handle generations and statistics.
 pub const SNAPSHOT_MAGIC: u32 = 0x42465335u32 // "BFS5"
 
-/// Still loaded. These lack `World.speed`: units with an `acceleration` set off anew.
+/// Still loaded. These lack `World.speed`, what slides and how hard shots shove: units with an
+/// `acceleration` set off anew, and shells in the air shove nobody.
 const SNAPSHOT_MAGIC_4: u32 = 0x42465334u32 // "BFS4"
 
 /// Still loaded. These also lack `Battle.game`, which starts empty.
@@ -274,6 +275,8 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
             push_f32(mut out, b.world.pos_z[i])
             push_f32(mut out, b.world.yaw[i])
             push_f32(mut out, b.world.speed[i])
+            push_f32(mut out, b.world.slide_x[i])
+            push_f32(mut out, b.world.slide_z[i])
             push_f32(mut out, b.world.turret_yaw[i])
             push_f32(mut out, b.world.recoil[i])
             push_f32(mut out, b.world.health[i])
@@ -315,6 +318,7 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
         push_f32(mut out, s.crater_depth)
         out.push_u32_le(s.age.to_u32())
         out.push_u64_le(s.shooter.raw())
+        push_f32(mut out, s.knockback)
         match s.cargo {
             .Shell => { out.push_byte(0u8) },
             .Pod { archetype, count } => {
@@ -446,7 +450,11 @@ pub fn Battle.load_snapshot_with_rts(
             b.world.pos_y[i] = r.f32(bytes)?
             b.world.pos_z[i] = r.f32(bytes)?
             b.world.yaw[i] = r.f32(bytes)?
-            if magic == SNAPSHOT_MAGIC { b.world.speed[i] = r.f32(bytes)? }
+            if magic == SNAPSHOT_MAGIC {
+                b.world.speed[i] = r.f32(bytes)?
+                b.world.slide_x[i] = r.f32(bytes)?
+                b.world.slide_z[i] = r.f32(bytes)?
+            }
             b.world.turret_yaw[i] = r.f32(bytes)?
             b.world.recoil[i] = r.f32(bytes)?
             b.world.health[i] = r.f32(bytes)?
@@ -492,6 +500,7 @@ pub fn Battle.load_snapshot_with_rts(
         let crater_depth = r.f32(bytes)?
         let age = r.u16(bytes)?
         let shooter = bfcore.EntityId.from_raw(r.u64(bytes)?)
+        let knockback = if magic == SNAPSHOT_MAGIC { r.f32(bytes)? } else { 0.0 }
         let ctag = r.u8(bytes)?
         let cargo = if ctag == 0u8 {
             Cargo.Shell
@@ -501,7 +510,7 @@ pub fn Battle.load_snapshot_with_rts(
         } else {
             fail BadSnapshot { at: r.at - 1 }
         }
-        b.shots.push(Shot { pos, vel, faction, damage, penetration, blast_radius, crater_radius, crater_depth, cargo, age, shooter })
+        b.shots.push(Shot { pos, vel, faction, damage, penetration, blast_radius, crater_radius, crater_depth, cargo, age, shooter, knockback })
     }
 
     let vis_n = r.u64(bytes)?

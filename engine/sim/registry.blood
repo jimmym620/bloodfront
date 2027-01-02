@@ -52,6 +52,9 @@ pub struct WeaponDef {
     pub dispersion: f32
     /// Damage per shot to an orbiting asset; 0 means the weapon cannot engage orbit.
     pub orbit_damage: f32
+    /// How hard a hit shoves: metres per second given to a unit of mass 1, a heavier one getting
+    /// less in proportion. A blast shoves outwards, fading to its edge; a direct hit along the shot.
+    pub knockback: f32 = 0.0
 }
 
 @derive(Copy)
@@ -177,6 +180,7 @@ pub fn Registry.problems(r: Registry) -> Vec<str> {
         if !(non_negative(w.crater_radius) && non_negative(w.crater_depth) && non_negative(w.dispersion)) {
             out.push("weapon $name: crater size and dispersion must not be negative")
         }
+        if !non_negative(w.knockback) { out.push("weapon $name: knockback must not be negative") }
         if !non_negative(w.orbit_damage) { out.push("weapon $name: orbit_damage must not be negative") }
     }
     for i in 0..r.archetypes.len() {

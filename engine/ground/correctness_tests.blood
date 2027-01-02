@@ -159,13 +159,13 @@ test "saves in the previous formats still load, with defaults for what they lack
     b.run(3)
     let config_end: u64 = 57
     let ground_end = config_end + 12 + 48 + b.terrain.cost.len() * 6 + 8
-    // "BFS4" is the present layout without the speed of the one unit, whose row follows the closed
+    // "BFS4" is the present layout without the speed and the slide of the one unit, whose row follows the closed
     // ground and the slots.
     let now = b.save_snapshot()
     let speed_at = ground_end + 24 + 25 + 24
     let fourth: Vec<u8> = []
     for k in 0..now.len() {
-        if k < speed_at || k >= speed_at + 4 { fourth.push(now[k]) }
+        if k < speed_at || k >= speed_at + 12 { fourth.push(now[k]) }
     }
     fourth[0] = 0x34
     let f = Battle.load_snapshot(fourth, b.registry.clone(), b.theater.clone())?

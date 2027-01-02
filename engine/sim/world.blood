@@ -43,6 +43,9 @@ pub struct World {
     /// Metres per second along its facing, backwards if negative. Only kept for archetypes with an
     /// `acceleration`; 0 for all others, however fast they go.
     pub speed: Vec<f32>
+    /// Metres per second at which a blast has it sliding over the ground, whatever it drives.
+    pub slide_x: Vec<f32>
+    pub slide_z: Vec<f32>
     /// Independent turret / weapon azimuth in radians; tracks aimed target separately from hull.
     pub turret_yaw: Vec<f32>
     /// Visual/kinematic barrel recoil in `[0, 1]`, bumped on fire and decaying each tick.
@@ -83,6 +86,8 @@ pub fn World.new(seed: u64, dt: f32) -> World {
         yaw: []
         turret_yaw: []
         speed: []
+        slide_x: []
+        slide_z: []
         recoil: []
         health: []
         cooldown: []
@@ -153,6 +158,8 @@ priv fn World.push_row(mut w: World) {
     w.yaw.push(0.0)
     w.turret_yaw.push(0.0)
     w.speed.push(0.0)
+    w.slide_x.push(0.0)
+    w.slide_z.push(0.0)
     w.recoil.push(0.0)
     w.health.push(0.0)
     w.cooldown.push(0)
@@ -186,6 +193,8 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
     w.yaw[i] = wrapped_yaw
     w.turret_yaw[i] = wrapped_yaw
     w.speed[i] = 0.0
+    w.slide_x[i] = 0.0
+    w.slide_z[i] = 0.0
     w.recoil[i] = 0.0
     w.health[i] = registry.archetype(s.archetype.index).max_health
     w.cooldown[i] = 0
@@ -281,6 +290,7 @@ pub fn World.hash(w: World, seed: u64) -> u64 {
             h = bfcore.mix_f32(h, w.turret_yaw[i])
             h = bfcore.mix_f32(h, w.recoil[i])
             if w.speed[i] != 0.0 { h = bfcore.mix_f32(h, w.speed[i]) }
+            if w.slide_x[i] != 0.0 || w.slide_z[i] != 0.0 { h = bfcore.mix_f32(bfcore.mix_f32(h, w.slide_x[i]), w.slide_z[i]) }
             h = bfcore.mix_f32(h, w.health[i])
             h = bfcore.mix_u64(h, w.cooldown[i].to_u64())
             h = mix_order(h, w.order[i])
