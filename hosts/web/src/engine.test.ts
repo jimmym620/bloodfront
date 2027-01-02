@@ -2172,6 +2172,27 @@ describe('11. Native simulation: binary protocol & client mode', () => {
     expect(pixels[0]).toBe(0xffff0000);
     expect(pixels.includes(0xff00ff00)).toBe(false);
   });
+
+  test('stamps a side in its HUD colour where the snapshot names the paint of its units', () => {
+    const units = new Float32Array(2 * RENDER_UNIT_STRIDE_FLOATS);
+    // Both with white hulls, told apart by their accents
+    units.set([-5, 0, 0], 0);
+    units.set([1, 1, 1], 8);
+    units.set([1, 0, 0], 12);
+    units.set([5, 0, 0], RENDER_UNIT_STRIDE_FLOATS);
+    units.set([1, 1, 1], RENDER_UNIT_STRIDE_FLOATS + 8);
+    units.set([0, 0, 1], RENDER_UNIT_STRIDE_FLOATS + 12);
+    const factions = [{ index: 0, name: 'a', alive: 1, orbital_dominance: 0, color: '#ff8000', paint: [1, 1, 1, 1, 0, 0] }];
+    const at = { originX: -10, originZ: -10, worldWidth: 20, worldDepth: 20 };
+    const pixels = new Uint32Array(20 * 20);
+    stampUnitBlips(pixels, 20, 20, units, 2, at, 'hud', factions);
+    expect(pixels[10 * 20 + 5]).toBe(0xff0080ff);
+    expect(pixels[10 * 20 + 15]).toBe(0xffffffff);
+    // A game that asks for the paint gets it
+    pixels.fill(0);
+    stampUnitBlips(pixels, 20, 20, units, 2, at, 'primary', factions);
+    expect(pixels[10 * 20 + 5]).toBe(0xffffffff);
+  });
 });
 
 describe('hardware benchmark', () => {

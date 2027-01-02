@@ -1,4 +1,5 @@
 import { WorldText } from './world_text';
+import { contactIndices, orderContacts } from './contact';
 import { analyzeGait, footReach, type Gait, groundWeight, legShare, STRIDE_POSES } from './gait';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode } from './clips';
 import { barrelPartId, isGpuSkinnable, PART_BARREL, SKINNED_UNIT_VERTEX_FLOATS } from './parts';
@@ -1237,6 +1238,12 @@ export class WebGpuRenderer {
   private decalCount = 0;
   /** Of the largest live mark: every mark is drawn with as many. */
   private decalVertices = 0;
+  private readonly contactCells = contactIndices();
+  private contactIndexBuffer!: GPUBuffer;
+  private contactOrderBuffer: GPUBuffer | null = null;
+  private contactOrder = new Uint32Array(0);
+  private contactSizes = new Uint8Array(0);
+  private contactCounts: number[] = [];
   private decalTerrain: GPUTexture | null = null;
   private decalBindGroup: GPUBindGroup | null = null;
 
@@ -1483,6 +1490,11 @@ export class WebGpuRenderer {
     this.unitBuffer = this.createUnitBuffer(256);
     this.prevUnitBuffer = this.createPrevUnitBuffer(256);
     this.visibleIndexBuffer = this.createVisibleIndexBuffer(2048);
+    const contacts = this.contactCells.indices;
+    this.contactIndexBuffer = device.createBuffer({
+      label: 'Contact Shadow Cells', size: contacts.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.contactIndexBuffer, 0, contacts.buffer, 0, contacts.byteLength);
     this.indirectArgsBuffer = this.createIndirectArgsBuffer(64);
     this.bucketTableBuffer = device.createBuffer({
       label: 'Unit Bucket Table',
@@ -2475,7 +2487,7 @@ export class WebGpuRenderer {
         make({
           label: 'Unit Contact Shadow Pipeline',
           layout: contactLayout,
-          vertex: { module: shaderModule, entryPoint: 'contact_vs' },
+          vertex: { module: shaderModule, entryPoint: 'contact_vs', buffers: [unitIndexVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'contact_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
           primitive: { topology: 'triangle-list', cullMode: 'none' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal', depthBias: -2, depthBiasSlopeScale: -1.0 },
@@ -4123,6 +4135,7 @@ export class WebGpuRenderer {
         for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
         this.unitPacker.packTick(unitData, unitCount, stride, this.hasMesh, interp);
         this.unitStride = stride;
+        this.uploadContacts(unitData, stride);
 
         const unitBytes = unitCount * PACKED_UNIT_BYTES;
         const prevBytes = unitCount * PACKED_PREV_BYTES;
@@ -4619,6 +4632,37 @@ export class WebGpuRenderer {
     return 1;
   }
 
+  /** Sorts the units by the size of their contact shadow, into the buffer it is drawn from. */
+  private uploadContacts(unitData: Float32Array, stride: number): void {
+    if (this.unitCount > this.contactOrder.length) {
+      this.contactOrder = new Uint32Array(this.unitCount * 2);
+      this.contactSizes = new Uint8Array(this.unitCount * 2);
+      this.contactOrderBuffer?.destroy();
+      this.contactOrderBuffer = this.device.createBuffer({
+        label: 'Contact Shadow Order', size: this.contactOrder.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.contactCounts = orderContacts(unitData, this.unitCount, stride, this.cellSize, this.contactOrder, this.contactSizes);
+    this.device.queue.writeBuffer(this.contactOrderBuffer!, 0, this.contactOrder.buffer, 0, this.unitCount * 4);
+  }
+
+  /** One draw for each size of patch that some unit has. */
+  private drawContacts(pass: GPURenderPassEncoder): number {
+    if (!this.contactOrderBuffer) return 0;
+    pass.setVertexBuffer(0, this.contactOrderBuffer);
+    pass.setIndexBuffer(this.contactIndexBuffer, 'uint16');
+    let first = 0;
+    let calls = 0;
+    this.contactCounts.forEach((units, size) => {
+      if (units > 0) {
+        pass.drawIndexed(this.contactCells.count[size]!, units, this.contactCells.first[size]!, 0, first);
+        calls++;
+      }
+      first += units;
+    });
+    return calls;
+  }
+
   private drawUnits(pass: GPURenderPassEncoder, view: CullView): number {
     if (this.unitCount === 0) return 0;
     const isShadow = view !== 'camera';
@@ -4982,8 +5026,7 @@ export class WebGpuRenderer {
       scenePass.setBindGroup(1, this.emptyBindGroup);
       scenePass.setBindGroup(2, this.emptyBindGroup);
       scenePass.setBindGroup(3, this.unitBindGroup);
-      scenePass.draw(6, this.unitCount);
-      drawCalls++;
+      drawCalls += this.drawContacts(scenePass);
     }
     drawCalls += this.drawUnits(scenePass, 'camera');
 
@@ -5317,8 +5360,9 @@ export class WebGpuRenderer {
     this.vfxQuadBuffer.destroy();
     for (const buffer of [
       this.unitBuffer, this.prevUnitBuffer, this.visibleIndexBuffer, this.indirectArgsBuffer, this.bucketTableBuffer,
-      this.cullParamsBuffer, this.cullStatsBuffer, ...this.frameReadbacks.map((slot) => slot.buffer),
+      this.cullParamsBuffer, this.cullStatsBuffer, this.contactIndexBuffer, ...this.frameReadbacks.map((slot) => slot.buffer),
     ]) buffer.destroy();
+    this.contactOrderBuffer?.destroy();
     this.timestampResolveBuffer?.destroy();
     this.timestampQuerySet?.destroy();
     this.obstacleInstanceBuffer.destroy();

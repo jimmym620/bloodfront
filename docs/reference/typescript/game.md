@@ -331,8 +331,11 @@ interface MinimapColors {
   obstacle?: string;
   /** CSS colour of bridges. */
   bridge?: string;
-  /** Which of a faction's colours its units are drawn in. */
-  units?: 'primary' | 'accent';
+  /**
+   * The colour of units: `hud` is their faction's HUD colour (`bfrender.FactionStyle.hud`), which is
+   * `primary` unless the faction says otherwise or its hulls are grey.
+   */
+  units?: 'hud' | 'primary' | 'accent';
 }
 ```
 

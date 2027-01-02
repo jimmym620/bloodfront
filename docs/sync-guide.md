@@ -33,7 +33,7 @@ What used to need an edit, and what replaces it:
 | Day and night, rain, snow, fog, your own lights | `game.renderer.setTimeOfDay`, `setWeather`, `addLight` (section 13) |
 | Own effects or sounds from battle events | `onVfx`, `onPacket`, `particles`, `audio` |
 | Own HUD, menus, end screens | your HTML, filled in `onHud`; `setPaused` |
-| HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })` |
+| HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })`, or per faction `bfrender.FactionStyle.hud` (section 18) |
 | Clicks, hover, hotkeys of your own | `onPointerDown`, `onPointerMove`, `onKeyDown` |
 | State your rules keep, shown on the page | `game.hud.gameWords` (your `Battle.game`) |
 | Orders your rules understand | `game.dispatch({ kind: 'Game', ... })`, section 7 |
@@ -539,7 +539,11 @@ await editor.close();         // the page is as before
 - While you edit, the pointer and the keys are the editor's: neither the engine's shortcuts nor your `onKeyDown` hooks run. During Play they are your game's again, except Space (pause), the full stop (one tick), Shift+F5 (stop) and those with Ctrl or Cmd.
 - The arrows pan the camera and a right drag turns it. While it is being dragged, letters fly it as in the game.
 - `game.on(hooks, { first: true })` puts a tool of your own before the other hooks in the same way.
-- The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open.
+- The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open, with `decodeMap` or `sim.loadMap(text)`.
+- **A game that used `MapEditorController` with its own `main.ts`** (no `createGame`): delete its import and wiring, then choose one.
+  - Move to `createGame` and call `attachEditor` as above. This is the supported way.
+  - Call `attachEditor(myGame)` with an object of your own that has what `EditorGame` (`attach_editor.ts`) lists: `canvas`, `camera`, `sim`, `ground`, `guard`, `on`, `paused`, `speed`, `setPaused`, `setSpeed`, `step`, `sampleHeight`, `worldToClient`, and `loadMap`, `updateMap`, `setMapHeights` and `saveMap` (`createMapHost` in `map_host_game.ts` makes those four from your `sim`, renderer and assets). `open` rejects without them. `on` has to pass your pointer and key events to the hooks it is given.
+  - Do without an editor in the game, and make maps with a page built on `createGame`.
 
 ## 17. Destructible obstacles, crater rims and stripped cover
 
@@ -560,3 +564,28 @@ let down = b.damage_obstacle(index, 120.0)  // true when this hit brings it down
 - **Stripped cover:** `Config.cover_strip` is the percent of cover that a blast of 100 damage takes from the cell at its centre, fading to nothing at its radius, so that woods thin out. A blast high above the ground takes none.
 - **Saves and hashes:** snapshots are `BFS8` and keep all of it.
 - **Action for a game:** none unless you use it. Rebuild the WASM and the web host together. Code that matches every `bfground.Event` needs an arm for `ObstacleDestroyed`, and code that builds `bfground.Obstacle` or reads `Terrain.obstacles` should check `standing()`.
+
+## 18. Coming From v0.8.0 With a Web Host of Your Own
+
+### Which files go together
+
+- **`sdk.ts` re-exports the whole engine**, so it needs all of `hosts/web/src` (the `*.test.ts` files, `fake_*.ts` and `main.ts` aside), with `map_editor/`, `fonts/`, `vendor/` and the shaders. A copy of only some of it fails with `TS2307` (`Cannot find module './match_guard'`, `'./map_editor/map_document'` and so on).
+- **`sim_client.ts` alone** needs `sim_worker.ts`, `wasm.ts`, `net.ts`, `profiler.ts`, `layers.ts`, `match_guard.ts`, `ground_paint.ts`, `theme.ts`, `sky.ts`, `weather.ts`, `map_editor/map_file.ts` and `map_editor/map_document.ts`.
+- **Contact shadows:** `renderer.ts`, `contact.ts` and `tactical.wgsl` go together. The patch under a unit is now drawn with the terrain's own triangles, so that slopes no longer cut it into hard wedges.
+
+Taking the whole folder, or moving to the package (first section), saves keeping these lists.
+
+### HUD colours
+
+The faction dots, capture points and radar of the engine's HUD now show a side in the colour of its `bfrender.FactionStyle`, not in a fixed blue and orange. That is its `primary`, or the `accent` where `primary` is white, grey or black and `accent` is not. To name another:
+
+```blood
+vr.set_faction(ALPHA, bfrender.FactionStyle { primary: hull, secondary: shade, accent: trim, hud: .Some(bfrender.Rgb.new(0.2, 0.6, 1.0)) })
+```
+
+- A HUD of your own reads it as `FactionHud.color`. Sync the Blood files, rebuild the WASM and sync the web files together.
+- `attachTacticalHud(game, { minimap: { units: 'primary' } })` (or `'accent'`) still draws the radar in the units' own paint.
+
+### Buildings look darker
+
+Static props no longer have the blue light on their edges that units have, which buildings drawn as props had up to v0.9.0. **No theme setting brings it back:** `unitRim` scales that light on units only. To make buildings lighter, give the props a lighter `primary` or texture.

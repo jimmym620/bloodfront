@@ -129,10 +129,21 @@ pub struct FactionStyle {
     pub primary: Rgb
     pub secondary: Rgb
     pub accent: Rgb
+    /// What the HUD, the radar and faction dots show this side in, where that is not the colour of its
+    /// hulls. Left out, `primary`, or `accent` where `primary` is white, grey or black and `accent` is not.
+    pub hud: Option<Rgb> = .None
 }
 ```
 
 The colours of one side.
+
+#### FactionStyle.hud_color
+
+```blood
+pub fn bfrender.FactionStyle.hud_color(f: FactionStyle) -> Rgb
+```
+
+The colour a faction is shown in by the HUD: see `FactionStyle.hud`.
 
 ### Lean
 
@@ -713,6 +724,12 @@ pub const FLAG_SELECTED: u32 = 1u32
 ```
 
 Unit instance flag bits packed into float slot 15.
+
+### GREY_SATURATION
+
+```blood
+const GREY_SATURATION: f32 = 0.15
+```
 
 ### HUGE_CROWD
 

@@ -913,8 +913,11 @@ fn ground_offset(unit: UnitState, worldPos: vec3<f32>, height: f32, follow: f32)
 // ============================================================================
 
 // The patch reaches this much past the unit's own width and length: a share of them, and metres.
+// Keep in sync with contact.ts.
 const CONTACT_REACH = vec2<f32>(0.4, 0.35);
 const CONTACT_DARKNESS: f32 = 0.55;
+// Terrain cells along one side of each size of patch. Keep in sync with `CONTACT_SIDES` in contact.ts.
+const CONTACT_SIDES = array<i32, 4>(3, 6, 12, 24);
 
 struct ContactOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -924,12 +927,12 @@ struct ContactOut {
   @location(2) @interpolate(flat) strength: f32,
 }
 
+// A patch is made of the terrain's own triangles under the unit, so it lies on the ground on any
+// slope. `corner` says which corner of its cells a vertex is (see contact.ts); those beyond the
+// patch's last collapse onto it.
 @vertex
-fn contact_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) index: u32) -> ContactOut {
-  var corners = array<vec2<f32>, 6>(
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0),
-    vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
-  );
+fn contact_vs(@builtin(vertex_index) corner: u32, @location(4) index: u32) -> ContactOut {
+  var sides = CONTACT_SIDES;
   var out: ContactOut;
   out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
   if (textureDimensions(unitGround).x < 2u) {
@@ -943,10 +946,26 @@ fn contact_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) index: u
     return out;
   }
   out.half = unit.scale.xz * 0.5;
-  out.at = corners[vid] * (out.half * (1.0 + CONTACT_REACH.x) + CONTACT_REACH.y);
-  var world = unit.pos + rotate_yaw(vec3<f32>(out.at.x, 0.0, out.at.y), unit.yaw);
-  world.y = ground_height(world.xz) + 0.05;
-  out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
+  let patch_half = out.half * (1.0 + CONTACT_REACH.x) + CONTACT_REACH.y;
+  // The box around the turned patch
+  let c = abs(cos(unit.yaw));
+  let s = abs(sin(unit.yaw));
+  let extent = vec2<f32>(c * patch_half.x + s * patch_half.y, s * patch_half.x + c * patch_half.y);
+
+  let cells = vec2<i32>(textureDimensions(unitGround)) - 1;
+  let cellSize = frame.terrainParams.y;
+  let middle = unit.pos.xz - frame.fieldBounds.xy;
+  let first = clamp(vec2<i32>(floor((middle - extent) / cellSize)), vec2<i32>(0), cells);
+  let last = clamp(vec2<i32>(ceil((middle + extent) / cellSize)), vec2<i32>(0), cells);
+  let span = last - first;
+  let side = sides[corner >> 10u];
+  let stride = max(1, (max(span.x, span.y) + side - 1) / side);
+  let at = min(first + vec2<i32>(i32(corner & 31u), i32((corner >> 5u) & 31u)) * stride, last);
+  let ground = frame.fieldBounds.xy + vec2<f32>(at) * cellSize;
+
+  let offset = ground - unit.pos.xz;
+  out.at = rotate_yaw(vec3<f32>(offset.x, 0.0, offset.y), -unit.yaw).xz;
+  out.clipPos = frame.viewProj * vec4<f32>(ground.x, textureLoad(unitGround, at, 0).x + 0.05, ground.y, 1.0);
   return out;
 }
 

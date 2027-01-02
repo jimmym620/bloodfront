@@ -1192,7 +1192,14 @@ pub fn hud_json_len(handle: u64) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
         let snap = bfui.build_hud_snapshot(s.battle, s.selection, s.ability_metas)
         for k in 0..snap.factions.len() {
-            snap.factions[k].color = s.render.visuals.faction_style(snap.factions[k].index).primary.hex()
+            let style = s.render.visuals.faction_style(snap.factions[k].index)
+            let shown = style.hud_color()
+            snap.factions[k].color = shown.hex()
+            if shown != style.primary {
+                for c in [style.primary, style.accent] {
+                    for v in [c.r, c.g, c.b] { snap.factions[k].paint.push(v) }
+                }
+            }
         }
         s.hud_bytes = std.bytes.of_str(std.json.encode(snap))
         s.hud_bytes.len().to_u32()
