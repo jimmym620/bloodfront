@@ -47,6 +47,11 @@ pub struct ArchetypeStyle {
     /// How much of the lean is drawn: 1 lies flat on slopes, rocks and banks, 0 always stands level.
     /// Left out, it is 1, and 0 for `Locomotion.Foot`. Walking machines look best with about 0.3.
     pub lean: Option<f32> = .None
+    /// Where shots and muzzle flashes are drawn to start: metres right of the unit's middle (`x`),
+    /// above its feet (`y`) and ahead along its aim (`z`), so `z` is how far the barrel reaches. With
+    /// an `x` they take turns on both sides, for twin guns. Left out, the unit's middle at `eye_height`,
+    /// where the simulation has them start in any case.
+    pub muzzle: Option<bfcore.Vec3> = .None
 }
 
 @derive(Copy)

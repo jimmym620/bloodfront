@@ -52,6 +52,7 @@ import { isBiomeThemeName } from './theme';
 import { UnitInterpolator } from './unit_interp';
 import { startUpdater } from './updater';
 import { CollapseManager } from './collapse';
+import { Solids } from './solids';
 import { WreckManager } from './wrecks';
 import {
   type AbilitySlotHud,
@@ -285,6 +286,7 @@ async function boot(): Promise<void> {
   const particles = new VisualParticleSystem();
   const wrecks = new WreckManager();
   const collapses = new CollapseManager(renderer);
+  const solids = new Solids();
   const assets = new AssetManager({
     gpuDevice: renderer.getDevice?.() ?? null,
     audioContext: () => audio.getAudioContext(),
@@ -811,6 +813,7 @@ async function boot(): Promise<void> {
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
     sim.releaseChunks();
     collapses.noteStructures(sim.obstacles);
+    solids.setBuildings(sim.obstacles);
     bakeMinimap();
     losDirty = true;
     fowDirty = true;
@@ -857,6 +860,7 @@ async function boot(): Promise<void> {
     if (frame.obstacles) {
       renderer.uploadObstacles(frame.obstacles);
       collapses.noteStructures(frame.obstacles);
+      solids.setBuildings(frame.obstacles);
       bakeMinimap();
       minimapCraterDirty = false;
       lastMinimapBakeMs = arriveMs;
@@ -907,6 +911,7 @@ async function boot(): Promise<void> {
     wrecks.clear();
     renderer.setWrecks([]);
     collapses.clear();
+    solids.clear();
     renderer.setDebris([]);
     syncTerrainFull(benchReframe);
   };
@@ -1853,13 +1858,14 @@ async function boot(): Promise<void> {
       wrecks.clear();
       renderer.setWrecks([]);
       collapses.clear();
+      solids.clear();
       renderer.setDebris([]);
     } else {
       wrecks.ingestUnits(sim.tick, units, unitCount, RENDER_UNIT_STRIDE_FLOATS);
       wrecks.throwBy(particles.blasts);
-      renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles, sampleHeight));
+      renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles, sampleHeight, solids));
       collapses.throwBy(particles.blasts);
-      renderer.setDebris(collapses.step(paused ? 0 : dt, vfx, vfxCount, sampleHeight, particles));
+      renderer.setDebris(collapses.step(paused ? 0 : dt, vfx, vfxCount, sampleHeight, particles, solids));
     }
     if (!interpEnabled || paused || benchRunner) {
       // Show the exact tick, and start afresh later so the wait does not count as a slow tick.

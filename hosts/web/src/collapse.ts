@@ -6,6 +6,7 @@ import type { MeshPiece } from './fracture';
 import type { ParticleEffect } from './particle_effects';
 import { VFX_EXPLOSION, type VisualParticleSystem } from './particles';
 import type { StaticPropInstance } from './renderer';
+import { Solids } from './solids';
 import { OBSTACLE_STRIDE_FLOATS, VFX_STRIDE_FLOATS } from './wasm';
 
 /** A building as it stood, and the pieces its mesh breaks into. */
@@ -40,8 +41,6 @@ const MATCH_WITHIN = 0.6;
 const SAME_PLACE = 0.75;
 const LIFE: readonly [number, number] = [22, 30];
 const SINK_SECONDS = 4;
-/** Rubble piles up to this share of the building's height. */
-const PILE = 0.2;
 
 /** Dust that rolls out from under a falling building, for one 6 m across at scale 1. */
 const COLLAPSE_DUST: ParticleEffect = [
@@ -64,7 +63,6 @@ interface Rubble {
   from: BrokenStructure;
   piece: number;
   body: LooseBody;
-  ground: GroundHeight;
   /** Seconds until what held it up is gone. */
   wait: number;
   age: number;
@@ -82,6 +80,7 @@ export class CollapseManager {
   private readonly rubble: Rubble[] = [];
   private readonly out: DebrisInstance[] = [];
   private seed = 0x1b873593;
+  private readonly ownSolids = new Solids();
 
   constructor(private readonly breaker: StructureBreaker) {}
 
@@ -95,6 +94,7 @@ export class CollapseManager {
     this.standing.clear();
     this.vanished.length = 0;
     this.rubble.length = 0;
+    this.ownSolids.clear();
     this.out.length = 0;
   }
 
@@ -132,16 +132,18 @@ export class CollapseManager {
 
   /**
    * Starts the collapses the simulation's effects tell of, moves the pieces on by `dtSec`, and returns
-   * what to pass to `renderer.setDebris`.
+   * what to pass to `renderer.setDebris`. Pieces land on each other, and with `solids` on whatever else
+   * is in them too.
    */
   public step(
     dtSec: number, vfx: Float32Array, vfxCount: number, ground: GroundHeight, particles?: VisualParticleSystem,
+    solids: Solids = this.ownSolids,
   ): readonly DebrisInstance[] {
     const dt = Math.max(0, Math.min(dtSec, 0.25));
     for (let i = this.vanished.length - 1; i >= 0; i--) {
       const was = this.vanished[i]!;
       const fell = explodedAt(was.box, vfx, vfxCount);
-      if (fell) this.collapse(was.box, was.look, ground, particles);
+      if (fell) this.collapse(was.box, was.look, ground, solids, particles);
       was.age += dt;
       if (fell || was.age > MATCH_WITHIN) this.vanished.splice(i, 1);
     }
@@ -150,25 +152,29 @@ export class CollapseManager {
     let kept = 0;
     for (const r of this.rubble) {
       r.age += dt;
-      if (r.age >= r.life) continue;
+      if (r.age >= r.life) {
+        solids.remove(r.body);
+        continue;
+      }
       this.rubble[kept++] = r;
       if (r.wait > 0) r.wait -= dt;
-      else if (dt > 0) stepBody(r.body, dt, r.ground);
+      else if (dt > 0) {
+        stepBody(r.body, dt, ground, solids);
+        solids.track(r.body);
+      }
       this.out.push(this.instanceOf(r));
     }
     this.rubble.length = kept;
     return this.out;
   }
 
-  private collapse(box: Box, look: BrokenStructure | null, ground: GroundHeight, particles?: VisualParticleSystem): void {
+  private collapse(box: Box, look: BrokenStructure | null, ground: GroundHeight, solids: Solids, particles?: VisualParticleSystem): void {
     const [x, z] = [box[0]!, box[2]!];
     const [width, height, depth] = [box[3]!, box[4]!, box[5]!];
     const across = Math.max(width, depth);
     const base = ground(x, z);
     particles?.emit(COLLAPSE_DUST, x, base, z, { scale: Math.min(3, Math.max(0.5, across / 6)) });
     if (!look) return;
-    // Pieces do not hold each other up, so those from above land on a heap that stands for the others.
-    const heap: GroundHeight = (px, pz) => ground(px, pz) + height * PILE * Math.max(0, 1 - Math.hypot(px - x, pz - z) / (across * 0.6));
     const turn = [0, Math.sin(look.yaw / 2), 0, Math.cos(look.yaw / 2)] as const;
     const [cos, sin] = [Math.cos(look.yaw), Math.sin(look.yaw)];
     look.pieces.forEach((piece, k) => {
@@ -176,16 +182,18 @@ export class CollapseManager {
       const size = [0, 1, 2].map((a) => piece.size[a]! * look.scale[a]!) as [number, number, number];
       const body = looseBody(look.x + lx * cos + lz * sin, look.y + ly, look.z - lx * sin + lz * cos, ...size, turn);
       const high = Math.min(1, Math.max(0, (body.y - base) / Math.max(height, 0.1)));
+      // What was at the bottom is crushed the most
+      body.firm = 0.6 + 0.3 * high;
       // It gives way from the middle outwards and leans out as it goes
       const [dx, dz] = [(body.x - x) / across, (body.z - z) / across];
-      const out = (0.8 + this.random() * 2.2) * (0.4 + high);
+      const out = (0.8 + this.random() * 2.2) * (0.9 + high);
       body.vx = dx * 2 * out + (this.random() - 0.5) * 0.8;
       body.vz = dz * 2 * out + (this.random() - 0.5) * 0.8;
       body.wx = (dz + (this.random() - 0.5) * 0.8) * (0.5 + high * 1.6);
       body.wz = (-dx + (this.random() - 0.5) * 0.8) * (0.5 + high * 1.6);
-      if (this.rubble.length >= MAX_RUBBLE) this.rubble.shift();
+      if (this.rubble.length >= MAX_RUBBLE) solids.remove(this.rubble.shift()!.body);
       this.rubble.push({
-        from: look, piece: k, body, ground: high > 0.35 ? heap : ground,
+        from: look, piece: k, body,
         wait: (high * 0.3 + Math.hypot(dx, dz) * 0.3) * (0.5 + this.random()),
         age: 0, life: LIFE[0] + this.random() * (LIFE[1] - LIFE[0]),
       });

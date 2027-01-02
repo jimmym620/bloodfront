@@ -5,6 +5,7 @@
 import { footOf, heightOf, looseBody, stepBody, thenTurn, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 import type { ParticleEmitter, VisualParticleSystem } from './particles';
 import type { StaticPropInstance } from './renderer';
+import type { Solids } from './solids';
 import { COL_LEAN_X, COL_LEAN_Z } from './unit_interp';
 import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 
@@ -16,8 +17,10 @@ const MAX_TICK_GAP = 15;
 const TICKS_PER_SEC = 30;
 /** Faster than this it was not driven but put there. */
 const MAX_UNIT_SPEED = 60;
-/** Standing soldiers go down with at least this much spin, in radians per second. */
+/** Standing soldiers go down with this much spin, in radians per second. */
 const KNOCKED_OVER = 2.8;
+/** What topples does so with this many times the spin that just tips it. */
+const TIPPED_WELL = 1.35;
 
 interface TrackedUnit {
   meshId: number;
@@ -93,10 +96,21 @@ export class WreckManager {
   private hasDeathList = false;
   private readonly wrecks: WreckRecord[] = [];
   private readonly outInstances: StaticPropInstance[] = [];
+  /** Bodies dropped for new ones since the last `step`, which has to take them out of its solids. */
+  private readonly evicted: LooseBody[] = [];
   private rng = 0x51a7_7e3d;
+  private toppling: ReadonlySet<number> = new Set();
 
   constructor(maxWrecks = MAX_WRECKS) {
     this.maxWrecks = Math.max(1, maxWrecks);
+  }
+
+  /**
+   * Names the units whose wrecks fall on their side in place of staying upright, such as walking machines,
+   * by the mesh ids in the unit stream: 16 and up for your own models. Soldiers always do.
+   */
+  public setToppling(meshIds: Iterable<number>): void {
+    this.toppling = new Set(meshIds);
   }
 
   private nextRand(): number {
@@ -114,6 +128,7 @@ export class WreckManager {
     this.currUnits.clear();
     for (const wreck of this.wrecks) wreck.fire?.stop();
     this.wrecks.length = 0;
+    this.evicted.length = 0;
     this.outInstances.length = 0;
     this.deaths.clear();
     this.lastTick = -1;
@@ -228,10 +243,18 @@ export class WreckManager {
     body.vx = u.vx;
     body.vy = u.vy;
     body.vz = u.vz;
-    if (u.onFoot) {
-      const way = this.nextRand() * 2 * Math.PI;
-      body.wx = Math.cos(way) * KNOCKED_OVER;
-      body.wz = Math.sin(way) * KNOCKED_OVER;
+    if (u.onFoot || this.toppling.has(u.meshId)) {
+      let way = this.nextRand() * 2 * Math.PI;
+      let spin = KNOCKED_OVER;
+      if (!u.onFoot) {
+        // To its narrow side, left or right: over its edge the middle has to rise the least
+        way = (u.sx <= u.sz ? Math.PI / 2 : 0) - yaw + (this.nextRand() - 0.5) * 0.6 + (this.nextRand() < 0.5 ? Math.PI : 0);
+        const slant = Math.hypot(Math.min(u.sx, u.sz) / 2, up);
+        // Part of it is lost as it turns from its feet onto its edge
+        spin = (TIPPED_WELL * Math.sqrt(1.5 * 9.81 * (slant - up)) * 4 * slant) / (slant * slant + 3 * up * up);
+      }
+      body.wx = Math.cos(way) * spin;
+      body.wz = Math.sin(way) * spin;
       // About the feet, not the middle
       body.vx -= body.wz * up;
       body.vz += body.wx * up;
@@ -241,7 +264,9 @@ export class WreckManager {
 
   private spawnWreck(u: TrackedUnit): void {
     if (this.wrecks.length >= this.maxWrecks) {
-      this.wrecks.shift()?.fire?.stop();
+      const oldest = this.wrecks.shift();
+      oldest?.fire?.stop();
+      if (oldest) this.evicted.push(oldest.body);
     }
     if (u.onFoot) {
       this.wrecks.push({
@@ -290,19 +315,28 @@ export class WreckManager {
   /**
    * Advances active corpses & wrecks by `dtSec`, emits rising dark smoke plumes from burning
    * vehicle wrecks, and rebuilds `instances`. With `ground` they fall, tumble and come to rest on it;
-   * without, each lies where its unit died.
+   * without, each lies where its unit died. With `solids` they do not pass through what is in them.
    */
-  public step(dtSec: number, particles?: VisualParticleSystem, ground?: GroundHeight): readonly StaticPropInstance[] {
+  public step(dtSec: number, particles?: VisualParticleSystem, ground?: GroundHeight, solids?: Solids): readonly StaticPropInstance[] {
     const dt = Math.max(0, Math.min(dtSec, 0.25));
     let write = 0;
     this.outInstances.length = 0;
+    for (const body of this.evicted) solids?.remove(body);
+    this.evicted.length = 0;
 
     for (let i = 0; i < this.wrecks.length; i++) {
       const w = this.wrecks[i]!;
       w.age += dt;
-      if (w.age >= w.life) continue;
       const { body } = w;
-      if (ground && dt > 0) stepBody(body, dt, ground);
+      if (w.age >= w.life) {
+        solids?.remove(body);
+        continue;
+      }
+      if (ground && dt > 0) {
+        stepBody(body, dt, ground, solids);
+        // The box of a fallen soldier is much fatter than the soldier, so nothing lies on those
+        if (!w.onFoot) solids?.track(body);
+      }
 
       // Vehicles burn: flames, smoke and sparks, until `burnLife`
       const fireX = ground ? body.x : w.x;

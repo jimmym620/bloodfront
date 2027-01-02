@@ -153,7 +153,7 @@ pub struct Stats {
 /// Drives VFX emitters and procedural audio without affecting simulation state or hashes.
 @derive(Copy, Show)
 pub enum Event {
-    Fired { from: bfcore.Vec3, dir: bfcore.Vec3, faction: u32, arcing: bool, heavy: bool }
+    Fired { from: bfcore.Vec3, dir: bfcore.Vec3, faction: u32, arcing: bool, heavy: bool, shooter: bfcore.EntityId = NO_SHOOTER }
     Impact { at: bfcore.Vec3, normal: bfcore.Vec3, faction: u32, blast_radius: f32, hit_unit: bool, deflected: bool }
     Crater { at: bfcore.Vec3, radius: f32, depth: f32 }
     Killed { at: bfcore.Vec3, faction: u32, vehicle: bool }
@@ -1111,7 +1111,7 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64, target: Option<bfcore.Vec3>) {
         knockback: weapon.knockback
     })
     b.stats.shots += 1
-    b.emit(.Fired { from: muzzle, dir: shot_vel.normalized(), faction, arcing: high, heavy: weapon.damage >= 40.0 })
+    b.emit(.Fired { from: muzzle, dir: shot_vel.normalized(), faction, arcing: high, heavy: weapon.damage >= 40.0, shooter: b.world.id_at(i) })
     let reload = (weapon.cooldown_ticks.to_f32() * (1.0 + SUPPRESSED_RELOAD * b.world.suppression[i])).to_u32()
     b.world.cooldown[i] = reload
     b.engaged_until[i] = tick + reload.to_u64() + b.config.acquire_ticks.to_u64() + 1

@@ -239,7 +239,8 @@ pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, even
     // Spawn new emitters for each battle event.
     for ev in events {
         match ev {
-            .Fired { from, dir, faction, arcing, heavy } => {
+            .Fired { from: source, dir, faction, arcing, heavy, shooter } => {
+                let from = source.add(r.muzzle_offset(battle, shooter, battle.world.tick))
                 let col = r.visuals.faction_style(faction).accent
                 let flash_r = if heavy { 1.45 } else { 0.65 }
                 let flash_life = if arcing { 0.22 } else { 0.14 }
@@ -615,6 +616,26 @@ pub fn RenderState.vfx_count(r: RenderState, battle: bfground.Battle) -> u64 {
     battle.shots.len() + r.emitters.len()
 }
 
+/// Seconds a shot takes from where the barrel is drawn to its true path.
+const MUZZLE_BLEND_SEC: f32 = 0.3
+
+/// From where the simulation starts the shots of `shooter` to the end of its barrel as drawn.
+fn RenderState.muzzle_offset(r: RenderState, battle: bfground.Battle, shooter: bfcore.EntityId, fired: u64) -> bfcore.Vec3 {
+    let none = bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let .Some(i) = battle.world.index_of(shooter) else { return none }
+    let kind = battle.world.archetype[i]
+    let style = r.visuals.archetype_style(kind)
+    let .Some(muzzle) = style.muzzle else { return none }
+    let def = battle.registry.archetype(kind)
+    let reload = if def.weapon is .Some(w) { std.num.max(battle.registry.weapon(w).cooldown_ticks, 1u32) } else { 1u32 }
+    let side = if (fired / reload.to_u64()) % 2 == 0 { muzzle.x } else { 0.0 - muzzle.x }
+    let ahead = bfcore.forward(battle.world.turret_yaw[i])
+    let level = bfcore.Vec3 { x: ahead.x * muzzle.z + ahead.y * side, y: muzzle.y, z: ahead.y * muzzle.z - ahead.x * side }
+    let lean = r.lean_of(i, style, def)
+    let end = tipped(level, lean.up)
+    bfcore.Vec3 { x: end.x, y: end.y + lean.lift - def.eye_height, z: end.z }
+}
+
 /// `write_vfx_for_faction` for a viewer that sees everything.
 pub fn RenderState.write_vfx(r: RenderState, battle: bfground.Battle, mut out: [f32]) -> u64 {
     r.write_vfx_for_faction(battle, ALL_SEEING, mut out)
@@ -640,14 +661,25 @@ pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle
         let is_orbital_strike = !is_pod && s.shooter.index == bfground.NO_SHOOTER.index && s.crater_radius > 0.0
         let tail_len = if is_pod { 16.0 } else if is_orbital_strike { 22.0 } else if s.crater_radius > 0.0 { 8.5 } else { 5.5 }
         let dir = s.vel.normalized()
-        let tail = s.pos.sub(dir.scale(tail_len))
+        let pos = s.pos
+        if !is_pod && !is_orbital_strike {
+            let flown = s.age.to_f32() * battle.world.dt
+            // No longer than the way it has come: a slow shell would trail out of the back of its gun
+            tail_len = std.f32.min(tail_len, s.vel.len() * flown)
+            // From the barrel it slips over to where the simulation has it
+            let apart = 1.0 - flown / MUZZLE_BLEND_SEC
+            if apart > 0.0 {
+                pos = pos.add(r.muzzle_offset(battle, s.shooter, battle.world.tick - std.num.min(battle.world.tick, s.age.to_u64())).scale(apart))
+            }
+        }
+        let tail = pos.sub(dir.scale(tail_len))
         let at = written * VFX_FLOATS
         out[at] = tail.x
         out[at + 1] = tail.y
         out[at + 2] = tail.z
-        out[at + 3] = s.pos.x
-        out[at + 4] = s.pos.y
-        out[at + 5] = s.pos.z
+        out[at + 3] = pos.x
+        out[at + 4] = pos.y
+        out[at + 5] = pos.z
         if is_pod {
             out[at + 6] = f_col.r
             out[at + 7] = f_col.g

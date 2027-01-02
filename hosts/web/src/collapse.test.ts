@@ -4,6 +4,7 @@ import { CollapseManager, MAX_RUBBLE, type BrokenStructure, type DebrisInstance 
 import { breakMesh } from './fracture';
 import { buildFortificationMesh, UNIT_VERTEX_FLOATS, type UnitMeshGeometry } from './meshes';
 import { VFX_EXPLOSION } from './particles';
+import { Solids } from './solids';
 import { VFX_STRIDE_FLOATS } from './wasm';
 
 const MESH = buildFortificationMesh();
@@ -95,9 +96,24 @@ describe('collapsing buildings', () => {
     const before = highest();
     for (let k = 0; k < 600; k++) highest();
     expect(before).toBeGreaterThan(3);
-    expect(highest()).toBeLessThan(before * 0.65);
+    expect(highest()).toBeLessThan(before * 0.75);
     for (let k = 0; k < 90; k++) c.step(0.25, new Float32Array(0), 0, flat);
     expect(c.count).toBe(0);
+  });
+
+  test('pieces come to lie on each other', () => {
+    const c = new CollapseManager(breaker);
+    const solids = new Solids();
+    c.noteStructures(box);
+    c.noteStructures(new Float32Array(0));
+    c.step(1 / 60, explosion(10, -6), 1, flat, undefined, solids);
+    let out = c.step(1 / 60, explosion(10, -6), 0, flat, undefined, solids);
+    for (let k = 0; k < 800; k++) out = c.step(1 / 60, explosion(10, -6), 0, flat, undefined, solids);
+    const lying = solids.near(10, -6, 20, []);
+    expect(lying.length).toBe(out.length);
+    // Near the middle of a box that lies there, hardly any other has its middle
+    const buried = lying.filter((a) => lying.some((b) => a !== b && Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) < Math.min(a.hx, a.hy, a.hz, b.hx, b.hy, b.hz)));
+    expect(buried.length).toBeLessThan(3);
   });
 
   test('many at once keep to the limit', () => {

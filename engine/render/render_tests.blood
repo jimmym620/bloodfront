@@ -248,6 +248,59 @@ test "ground artillery with large craters draws as vivid tracer while only off-m
     assert out[VFX_FLOATS + 11] == VFX_SKY_BEAM
 }
 
+/// The one shot of `b` as drawn, from its tail to its tip.
+priv fn drawn_shot(b: bfground.Battle, muzzle: Option<bfcore.Vec3>, age: u16) -> [f32; 6] {
+    let vis = VisualRegistry.default_for(b.registry)
+    vis.archetypes[0] = ArchetypeStyle { muzzle, ..vis.archetypes[0] }
+    let out: Vec<f32> = Vec.filled(VFX_FLOATS, 0.0)
+    assert RenderState.new(b, move vis).write_vfx(b, mut out) == 1
+    [out[0], out[1], out[2], out[3], out[4], out[5]]
+}
+
+test "shots and flashes are drawn from the barrel, and slip over to their true path" {
+    let b = test_battle()
+    // Aims towards +X, so its right is -Z
+    b.world.turret_yaw[0] = std.f32.PI * 0.5
+    let at = b.world.position(0)
+    let eye = v3(at.x, at.y + 2.2, at.z)
+    let shooter = b.world.id_at(0)
+    for age in [0u16, 2u16, 30u16] {
+        b.shots.clear()
+        let flown = age.to_f32() * b.world.dt * 90.0
+        b.shots.push(bfground.Shot {
+            pos: eye.add(v3(flown, 0.0, 0.0)), vel: v3(90.0, 0.0, 0.0), faction: 0, damage: 10.0, penetration: 10.0
+            blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age, shooter
+        })
+        let plain = drawn_shot(b, .None, age)
+        let barrel = drawn_shot(b, .Some(v3(0.0, 1.5, 3.0)), age)
+        // Its tail never reaches back behind where it started
+        assert plain[0] >= eye.x - 0.001 && barrel[0] >= eye.x - 0.001
+        if age == 0 {
+            assert (barrel[3] - (eye.x + 3.0)).abs() < 0.01 && (barrel[4] - (at.y + 1.5)).abs() < 0.01 && (barrel[5] - at.z).abs() < 0.01
+        } else if age == 30 {
+            assert barrel == plain
+        } else {
+            assert barrel[3] > plain[3] && barrel[4] < plain[4]
+        }
+    }
+    // Twin guns take turns
+    b.shots.clear()
+    let vis = VisualRegistry.default_for(b.registry)
+    vis.archetypes[0] = ArchetypeStyle { muzzle: .Some(v3(0.5, 1.5, 3.0)), ..vis.archetypes[0] }
+    let rs = RenderState.new(b, move vis)
+    let first = rs.muzzle_offset(b, shooter, 0)
+    let second = rs.muzzle_offset(b, shooter, 20)
+    assert (first.z + 0.5).abs() < 0.01 && (second.z - 0.5).abs() < 0.01 && (first.x - 3.0).abs() < 0.01
+    // On a hull that leans the barrel leans too, and keeps its length
+    let over = tipped(v3(3.0, 1.5, 0.0), v2(-0.6, 0.0))
+    assert (over.x - (3.0 * 0.8 - 1.5 * 0.6)).abs() < 0.001 && (over.y - (1.5 * 0.8 + 3.0 * 0.6)).abs() < 0.001 && over.z == 0.0
+    // The flash is there as well
+    rs.advance(mut b, [.Fired { from: eye, dir: v3(1.0, 0.0, 0.0), faction: 0, arcing: false, heavy: false, shooter }], 0.001)
+    let out: Vec<f32> = Vec.filled(4 * VFX_FLOATS, 0.0)
+    assert rs.write_vfx(b, mut out) >= 1
+    assert (out[0] - (eye.x + 3.0)).abs() < 0.05 && (out[1] - (at.y + 1.5)).abs() < 0.05
+}
+
 test "a destroyed structure leaves the list as an explosion goes off in the middle of its box" {
     // What `CollapseManager` in the web host tells a fallen building from one hidden by fog with.
     let b = test_battle()
