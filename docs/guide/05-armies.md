@@ -1,6 +1,6 @@
 # 5. Factions and a battle that plays itself
 
-At the end both sides have tanks and mortars, and each picks its own targets and fight it out.
+At the end both sides have tanks and mortars, and each picks its own targets and fights it out.
 
 Add a vehicle and a mortar. A vehicle turns along a curve, can reverse, and has thick armor in front.
 A mortar fires `.Arcing`: its shells fly over the hill and blow craters.

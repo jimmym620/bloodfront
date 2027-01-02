@@ -7,6 +7,7 @@
  *   ```blood file=units.blood   written to that file of the game
  *   ```sh run                   run in the game's folder
  *   ```sh skip                  needs a person or a long-lived server; not run
+ *   ```ts skip                  shows a part of a file; not built
  *
  * After each chapter that wrote files the game must pass `bun run check` and `blood test`; at the end
  * it is built and started on a fake GPU.
@@ -31,8 +32,8 @@ export function parseBlocks(chapter: string, markdown: string): Block[] {
     if (i >= lines.length) throw new Error(`${chapter}:${line}: fence is never closed`);
     const file = attr.startsWith('file=') ? attr.slice(5) : undefined;
     const run = lang === 'sh' && attr === 'run';
-    if (!file && !run && !(lang === 'sh' && attr === 'skip')) {
-      throw new Error(`${chapter}:${line}: a block needs file=<path>, or "sh run" or "sh skip"`);
+    if (!file && !run && attr !== 'skip') {
+      throw new Error(`${chapter}:${line}: a block needs file=<path>, "skip" or "sh run"`);
     }
     blocks.push({ lang, file, run, text: `${body.join('\n')}\n`, line });
   }

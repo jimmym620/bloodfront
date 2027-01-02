@@ -22,6 +22,7 @@ Every public function and type, with the comments from the source. To learn the 
 ## TypeScript: the web page
 
 - [The game and its HUD](typescript/game.md)
+- [Maps and the map editor](typescript/maps.md)
 - [The simulation](typescript/simulation.md)
 - [Camera and input](typescript/input.md)
 - [Rendering and quality](typescript/rendering.md)

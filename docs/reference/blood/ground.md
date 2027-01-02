@@ -259,6 +259,16 @@ and deterministic continuation. `theater` must hold the same assets and `rts_tem
 same resource, structure and tech definitions as the saved battle; whatever changes during
 play in them is replaced. Host-side event recording is off in the result.
 
+#### Battle.map_json
+
+```blood
+pub fn bfground.Battle.map_json(b: Battle, name: str) -> str
+```
+
+The battle as a map file, for the editor: its definitions, ground, water, bridges and tunnels still
+standing, obstacles, live units and standing structures, as `load_map_json` reads them. Cover,
+movement costs and what is going on (orders, damage, economy) are not part of a map.
+
 #### Battle.may_enter
 
 ```blood
@@ -2071,6 +2081,25 @@ Launch velocity that carries a shell from `from` to `to` at `speed` under `gravi
 `high` picks the lobbed (arcing) solution over the flat one. `.None` when the target is
 beyond what the speed can reach.
 
+### load_map_json
+
+```blood
+pub fn bfground.load_map_json(
+    text: str,
+    running: Battle,
+    rng: u64,
+    move theater: bforbital.OrbitalTheater,
+) -> Battle fails { bfsim.LoadError }
+```
+
+A new battle from a map file, at tick 0. The file gives the definitions (registry, resources,
+techs, structures), the ground, water, bridges, tunnels, obstacles, units and structures. `running`
+gives what a file does not hold: `Config`, the tick length, the steepest climb, the victory point
+target, the base supply cap and, if the file has no `heights`, the ground itself. `rng` is the
+random state to start from and `theater` the orbital theater overhead. Units stand exactly where the
+file says, on the ground; structures stand finished and cost nothing. The same arguments always
+give a battle with the same `state_hash`. Nothing changes when it fails.
+
 ### near_box
 
 ```blood
@@ -2332,6 +2361,14 @@ const LAYER_WATER: u32 = 1
 
 Which of its optional layers the map has; each that is there follows.
 
+### MAP_VERSION
+
+```blood
+pub const MAP_VERSION: u32 = 1
+```
+
+`"bfmap"` of the files this reads and writes.
+
 ### MARK_LANES
 
 ```blood
@@ -2348,6 +2385,23 @@ const MAX_FLOW_BUILDS_PER_TICK: u32 = 12
 
 Maximum flow fields built for `Move`/`AttackMove` orders in a single tick before deferring
 remaining new goals to the next tick (prevents cache-thrashing freezes on 1,000+ unit waves).
+
+### MAX_MAP_SIDE
+
+```blood
+pub const MAX_MAP_SIDE: u64 = 4097
+```
+
+Grid points along a side.
+
+### MAX_MAP_SPAN
+
+```blood
+pub const MAX_MAP_SPAN: f32 = 32768.0
+```
+
+Metres along a side. Vision and the spatial grid are laid out over the whole field, so a damaged
+file must not be able to ask for one the size of a country.
 
 ### MISS_MARGIN
 

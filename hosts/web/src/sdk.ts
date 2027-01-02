@@ -79,6 +79,7 @@ export { Solids, type Solid } from './solids';
 export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';
 export { footOf, looseBody, stepBody, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';
+export type { FramePacket, SavedSnapshot, WorldPacket } from './sim_worker';
 export { SimClient, planSteps, tauriInvoke, type SimClientOptions, type SimThreadMode } from './sim_client';
 export {
   AUDIO_CUE_FLOATS,
@@ -201,6 +202,11 @@ export {
 } from './game';
 export { attachTacticalHud, type TacticalHudOptions } from './game_hud';
 export { attachEditor, type EditorGame, type EditorOptions } from './attach_editor';
+export type { DraftStorage } from './map_editor/autosave';
+export type { EditorFiles } from './map_editor/files';
+export type { MapData, MapDocument, MapEnvironment, MapFile, MapObject, MapTerrain } from './map_editor/map_document';
+export { MapError, decodeMap, encodeMap } from './map_editor/map_file';
+export type { MapAsset } from './map_editor/map_host';
 export { TacticalHud, type MinimapColors } from './hud';
 export {
   DEFAULT_GROUND_LAYERS,

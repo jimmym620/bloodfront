@@ -164,7 +164,8 @@ function bloodPage(dir: string, name: string, about: string): string {
 
 const SUBJECTS: ReadonlyArray<[file: string, title: string, modules: string[]]> = [
   ['game', 'The game and its HUD', ['game', 'game_hud', 'hud']],
-  ['simulation', 'The simulation', ['sim_client', 'wasm', 'unit_interp']],
+  ['maps', 'Maps and the map editor', ['attach_editor', ...['map_document', 'map_file', 'map_host', 'files', 'autosave'].map((m) => `map_editor/${m}`)]],
+  ['simulation', 'The simulation', ['sim_client', 'sim_worker', 'wasm', 'unit_interp']],
   ['input', 'Camera and input', ['camera', 'input', 'controls', 'gamepad', 'touch']],
   ['rendering', 'Rendering and quality', ['renderer', 'quality', 'meshes', 'shapes', 'props', 'clips', 'parts']],
   ['sky', 'Themes, sky, weather and lights', ['theme', 'sky', 'weather', 'lights']],

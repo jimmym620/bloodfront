@@ -43,6 +43,8 @@ is released as a tag, `--engine` can be left out.
   world, with quality presets and a scale setting for slower machines.
 - **Playing it:** mouse and keyboard, controllers and touch, spatial sound, saved games, and
   lockstep multiplayer.
+- **A map editor** in the browser: shape and paint the ground, lay bridges, place units and models,
+  change the numbers of units and weapons, and play the result in place.
 - **Testing without a screen:** headless runs, balance sweeps over many seeds, replay checks and
   images drawn on the CPU.
 
@@ -57,7 +59,7 @@ is released as a tag, `--engine` can be left out.
   can join it.
 - Painted ground does not change movement, and your own lights cast no shadows.
 - Text in the world has no kerning or line breaking.
-- The map editor is not finished.
+- Maps do not hold capture points, resource nodes or movement costs yet.
 
 ## Working on the engine
 

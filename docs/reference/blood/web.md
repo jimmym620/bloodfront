@@ -324,6 +324,15 @@ pub fn bfweb.layer_floats(handle: u64) -> u32
 
 Floats `write_layers` writes.
 
+### load_map
+
+```blood
+pub fn bfweb.load_map(handle: u64, text: [u8]) -> u32
+```
+
+Replaces the battle with the map in `text`, at tick 0 (see `bfground.load_map_json`). Returns 1, or
+0 leaving the battle alone, with why in `write_map_json`.
+
 ### load_snapshot
 
 ```blood
@@ -333,6 +342,22 @@ pub fn bfweb.load_snapshot(handle: u64, bytes: [u8]) -> u32
 Restores a binary snapshot into the running session. Returns 1 on success, 0 on error.
 The save holds the ground battle and the health of the fleet in its theater, but not the
 fleet battle itself: a save from the other side of the first `space_step` resets that.
+
+### map_bytes_len
+
+```blood
+pub fn bfweb.map_bytes_len(handle: u64) -> u32
+```
+
+Byte length of what `write_map_json` would write now.
+
+### map_json_len
+
+```blood
+pub fn bfweb.map_json_len(handle: u64, name: [u8]) -> u32
+```
+
+Writes the battle into the session as a map file named `name` and returns its byte length.
 
 ### obstacle_count
 
@@ -594,6 +619,16 @@ pub fn bfweb.set_fog_of_war(handle: u64, enabled: u32) -> u32
 
 Turns Fog of War on (`enabled != 0`) or off. This is battle configuration, not a command:
 it is not in the replay log, so lockstep peers must all make the same call on the same tick.
+
+### set_heights
+
+```blood
+pub fn bfweb.set_heights(handle: u64, x0: u32, z0: u32, x1: u32, z1: u32, values: [f32]) -> u32
+```
+
+Sets the heights of the grid points from `(x0, z0)` up to but not including `(x1, z1)`, row by row.
+Like `sculpt_terrain`, units stay on the ground; obstacles standing on it move with it. Returns the
+points changed; nothing changes unless every value is a finite number and the rectangle is on the grid.
 
 ### set_param
 
@@ -872,6 +907,15 @@ pub fn bfweb.write_los_overlay(handle: u64, mut out: [u8]) -> u32
 ```
 
 Writes `width * depth` LOS/defilade overlay bytes for the primary selected unit (or first live unit).
+
+### write_map_json
+
+```blood
+pub fn bfweb.write_map_json(handle: u64, mut out: [u8]) -> u32
+```
+
+Copies the text of the last `map_json_len`, or of why the last `load_map` was refused (a JSON array of
+the place and the reason), into `out`. Returns its length; 0, writing nothing, if `out` is too small.
 
 ### write_obstacles
 

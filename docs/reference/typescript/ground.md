@@ -101,6 +101,8 @@ class GroundPaint {
   erase(brush: GroundBrush): void;
   /** Paints the whole map with one layer, or with `null` brings back the natural ground everywhere. */
   fill(layer: string | number | null): void;
+  /** Whether any of the ground is painted with this layer. */
+  isUsed(layer: string): boolean;
   /** What is painted at a world point, strongest first; the weights add up to 1 at most. Empty on natural ground. */
   sample(x: number, z: number): Array<{ layer: string; weight: number }>;
   /** The paint of the texels that touch `area`, e.g. a brush's square before it paints. */

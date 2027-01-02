@@ -70,6 +70,12 @@ interface Game {
   text: WorldText;
   /** Paints ground layers on the terrain, for looks only (`ground_paint.ts`). */
   ground: GroundPaint;
+  /** Loading, updating and saving maps (`MapHost` of `map_editor/map_host.ts`). */
+  mapAssets: readonly MapAsset[];
+  loadMap(map: MapDocument | string): Promise<MapDocument>;
+  updateMap(from: MapDocument, to: MapDocument): Promise<void>;
+  setMapHeights(rect: HeightRect, values: Float32Array): Promise<void>;
+  saveMap(name: string): Promise<MapDocument>;
   sim: SimClient;
   camera: TacticalCamera;
   inputMap: InputActionMap;
@@ -93,8 +99,11 @@ interface Game {
   /** The lockstep match, or `null` offline. */
   match: LockstepMatch | null;
   seed: bigint;
-  /** Adds hooks beside those of `createGame`; returns a function that removes them. */
-  on(hooks: GameHooks): () => void;
+  /**
+   * Adds hooks beside those of `createGame`; returns a function that removes them. With `first` they
+   * run before the others, so that a menu or a tool can claim keys the game uses too.
+   */
+  on(hooks: GameHooks, { first }?: { first?: boolean; }): () => void;
   readonly paused: boolean;
   readonly speed: number;
   /** Battle seconds per second now: lockstep turns ignore the speed setting. */
@@ -180,7 +189,7 @@ interface GameHooks {
   onStateChange?: () => void;
   /** A packet of ticks arrived from the simulation. */
   onPacket?: (frame: FramePacket) => void;
-  /** A reset or a snapshot replaced the whole battle. */
+  /** A reset, a snapshot or a map replaced the whole battle. */
   onWorld?: (world: WorldPacket) => void;
   /** Terrain or obstacles changed enough to redraw a map of them. */
   onMapChanged?: () => void;
@@ -252,6 +261,10 @@ interface GameOptions {
   /** The render scale; from `?scale=` or the player's saved one by default. */
   renderScale?: RenderScaleMode;
   meshes?: GameMeshes;
+  /** Models and textures that every map can name by key (`MapHost.mapAssets`). */
+  mapAssets?: readonly MapAsset[];
+  /** A map to start on, as a document or a file's text; the simulation build's own scenario otherwise. */
+  map?: MapDocument | string;
   /** Draw units between ticks. True by default. */
   interpolate?: boolean;
   /** Shake the camera for nearby blasts. True by default. */

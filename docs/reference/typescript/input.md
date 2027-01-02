@@ -160,6 +160,8 @@ type InputDevice = 'mouse' | 'gamepad' | 'touch';
 
 ```ts
 class TacticalCamera {
+  /** Keys that do something else for now, such as a tool's shortcuts. */
+  ignoreKey: ((e: KeyboardEvent) => boolean) | null;
   readonly viewProj: Float32Array<ArrayBuffer>;
   readonly invViewProj: Float32Array<ArrayBuffer>;
   readonly eye: Float32Array<ArrayBuffer>;
@@ -168,6 +170,8 @@ class TacticalCamera {
   getPose(): CameraPose;
   onKeyDown(e: KeyboardEvent): void;
   onKeyUp(e: KeyboardEvent): void;
+  /** Pans or orbits with the pointer of `e` until it is released. */
+  startDrag(mode: 'pan' | 'orbit', e: PointerEvent): void;
   /**
    * Analog camera input that holds until the next call, each value in `-1..1`: pan right and
    * forward, orbit, tilt (positive looks down more steeply) and zoom (positive moves closer).
@@ -204,6 +208,10 @@ class TacticalCamera {
     spanZ: number,
   ): void;
   reset(): void;
+  /** Changes some limits and returns what they were. */
+  setLimits(patch: Partial<CameraLimits>): Partial<CameraLimits>;
+  /** Looks at the whole of an area, from the south and high above. */
+  showArea(centerX: number, centerY: number, centerZ: number, spanX: number, spanZ: number): void;
   focusWorld(x: number, y: number, z: number, zoomDistance?: number): void;
   get right(): [number, number, number];
   getRightAxis(): [number, number, number];

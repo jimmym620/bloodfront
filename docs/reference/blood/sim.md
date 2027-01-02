@@ -1140,6 +1140,23 @@ Deterministic veterancy rank (`0..=3`) derived from accumulated combat XP.
 
 ## Functions
 
+### count
+
+```blood
+pub fn bfsim.count(n: std.json.DocNode, key: str, path: str) -> u32 fails { LoadError }
+```
+
+### count_or
+
+```blood
+pub fn bfsim.count_or(
+    n: std.json.DocNode,
+    key: str,
+    path: str,
+    fallback: u32,
+) -> u32 fails { LoadError }
+```
+
 ### load_registry_json
 
 ```blood
@@ -1165,6 +1182,97 @@ On failure `rts` is unchanged.
 
 ```blood
 fn bfsim.mix_level(h: u64, level: u32) -> u64
+```
+
+### number
+
+```blood
+pub fn bfsim.number(n: std.json.DocNode, key: str, path: str) -> f32 fails { LoadError }
+```
+
+### number_or
+
+```blood
+pub fn bfsim.number_or(
+    n: std.json.DocNode,
+    key: str,
+    path: str,
+    fallback: f32,
+) -> f32 fails { LoadError }
+```
+
+### parse_object
+
+```blood
+pub fn bfsim.parse_object(text: str) -> std.json.Doc fails { LoadError }
+```
+
+### position_of
+
+```blood
+pub fn bfsim.position_of(names: Vec<str>, name: str) -> Option<u32>
+```
+
+### read_registry
+
+```blood
+pub fn bfsim.read_registry(root: std.json.DocNode) -> Registry fails { LoadError }
+```
+
+`load_registry_json` of a document already parsed.
+
+### read_rts_defs
+
+```blood
+pub fn bfsim.read_rts_defs(mut rts: RtsState, root: std.json.DocNode) -> () fails { LoadError }
+```
+
+`load_rts_defs_json` of a document already parsed.
+
+### required
+
+```blood
+pub fn bfsim.required(
+    n: std.json.DocNode,
+    key: str,
+    path: str,
+) -> std.json.DocNode from { n } fails { LoadError }
+```
+
+### section
+
+```blood
+pub fn bfsim.section(
+    n: std.json.DocNode,
+    key: str,
+    path: str,
+) -> Option<std.json.DocNode> from { n } fails { LoadError }
+```
+
+The array under `key`, or `.None` when the key is absent.
+
+### text_of
+
+```blood
+pub fn bfsim.text_of(n: std.json.DocNode, key: str, path: str) -> str fails { LoadError }
+```
+
+### to_count
+
+```blood
+pub fn bfsim.to_count(v: std.json.DocNode, path: str) -> u32 fails { LoadError }
+```
+
+### to_number
+
+```blood
+pub fn bfsim.to_number(v: std.json.DocNode, path: str) -> f32 fails { LoadError }
+```
+
+### to_text
+
+```blood
+pub fn bfsim.to_text(v: std.json.DocNode, path: str) -> str fails { LoadError }
 ```
 
 ## Constants

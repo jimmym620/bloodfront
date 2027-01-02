@@ -19,7 +19,7 @@ You should be able to program a little. You need not know Blood or this engine.
 14. [Speed](14-speed.md)
 15. [Multiplayer](15-multiplayer.md)
 16. [Publishing](16-publishing.md)
-17. [The map editor](17-map-editor.md) (not written yet)
+17. [The map editor](17-map-editor.md)
 
 Do the chapters in order: later ones build on the files of earlier ones. The code is built and run by
 `scripts/check-guide.ts` on every change to the engine, so it matches the engine it ships with.

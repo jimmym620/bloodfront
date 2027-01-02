@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`AUDIO_CUE_FLOATS`](#audio_cue_floats) · [`AbilitySlotHud`](#abilityslothud) · [`BloodWasmExports`](#bloodwasmexports) · [`ChunkInfo`](#chunkinfo) · [`FactionHud`](#factionhud) · [`HudSnapshot`](#hudsnapshot) · [`OBSTACLE_STRIDE_FLOATS`](#obstacle_stride_floats) · [`OVERLAY_LINE_FLOATS`](#overlay_line_floats) · [`RENDER_UNIT_STRIDE_FLOATS`](#render_unit_stride_floats) · [`RtsHud`](#rtshud) · [`SPECTATOR_FACTION`](#spectator_faction) · [`SelectedUnitCard`](#selectedunitcard) · [`SimClient`](#simclient) · [`SimClientOptions`](#simclientoptions) · [`SimThreadMode`](#simthreadmode) · [`StructureDefHud`](#structuredefhud) · [`StructureHud`](#structurehud) · [`TERRAIN_VERTEX_FLOATS`](#terrain_vertex_floats) · [`UnitInterpView`](#unitinterpview) · [`UnitInterpolator`](#unitinterpolator) · [`UnitStanceName`](#unitstancename) · [`VFX_STRIDE_FLOATS`](#vfx_stride_floats) · [`WasmSim`](#wasmsim) · [`formatStateHash`](#formatstatehash) · [`lerpAngle`](#lerpangle) · [`planSteps`](#plansteps) · [`tauriInvoke`](#tauriinvoke) · [`unitSlotTag`](#unitslottag)
+[`AUDIO_CUE_FLOATS`](#audio_cue_floats) · [`AbilitySlotHud`](#abilityslothud) · [`BloodWasmExports`](#bloodwasmexports) · [`ChunkInfo`](#chunkinfo) · [`FactionHud`](#factionhud) · [`FramePacket`](#framepacket) · [`HudSnapshot`](#hudsnapshot) · [`OBSTACLE_STRIDE_FLOATS`](#obstacle_stride_floats) · [`OVERLAY_LINE_FLOATS`](#overlay_line_floats) · [`RENDER_UNIT_STRIDE_FLOATS`](#render_unit_stride_floats) · [`RtsHud`](#rtshud) · [`SPECTATOR_FACTION`](#spectator_faction) · [`SavedSnapshot`](#savedsnapshot) · [`SelectedUnitCard`](#selectedunitcard) · [`SimClient`](#simclient) · [`SimClientOptions`](#simclientoptions) · [`SimThreadMode`](#simthreadmode) · [`StructureDefHud`](#structuredefhud) · [`StructureHud`](#structurehud) · [`TERRAIN_VERTEX_FLOATS`](#terrain_vertex_floats) · [`UnitInterpView`](#unitinterpview) · [`UnitInterpolator`](#unitinterpolator) · [`UnitStanceName`](#unitstancename) · [`VFX_STRIDE_FLOATS`](#vfx_stride_floats) · [`WasmSim`](#wasmsim) · [`WorldPacket`](#worldpacket) · [`formatStateHash`](#formatstatehash) · [`lerpAngle`](#lerpangle) · [`planSteps`](#plansteps) · [`tauriInvoke`](#tauriinvoke) · [`unitSlotTag`](#unitslottag)
 
 ## AUDIO_CUE_FLOATS
 
@@ -82,6 +82,12 @@ interface BloodWasmExports {
   bf_save_snapshot_len?: (handle: bigint) => number;
   bf_write_snapshot?: (handle: bigint, ptr: number, len: number) => number;
   bf_load_snapshot?: (handle: bigint, ptr: number, len: number) => number;
+  // Maps (optional for older WASMs)
+  bf_load_map?: (handle: bigint, ptr: number, len: number) => number;
+  bf_map_json_len?: (handle: bigint, ptr: number, len: number) => number;
+  bf_map_bytes_len?: (handle: bigint) => number;
+  bf_write_map_json?: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_heights?: (handle: bigint, x0: number, z0: number, x1: number, z1: number, ptr: number, len: number) => number;
   // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
   bf_selected_count?: (handle: bigint) => number;
   bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
@@ -291,6 +297,49 @@ interface FactionHud {
 }
 ```
 
+## FramePacket
+
+```ts
+interface FramePacket {
+  tick: number;
+  stateHash: bigint | null;
+  steps: number;
+  workerSimMs: number;
+  workerReadbackMs: number;
+  workerTerrainMs: number;
+  tickProfile: TickProfileCounters;
+  units: Float32Array;
+  unitCount: number;
+  vfx: Float32Array;
+  vfxCount: number;
+  orderLines: Float32Array;
+  orderLineCount: number;
+  audioCues: Float32Array;
+  audioCueCount: number;
+  /**
+   * Slot tags of the units the player saw die since the previous packet; `null` or absent if the
+   * simulation cannot tell.
+   */
+  deaths?: Uint32Array | null;
+  terrainVersion: bigint;
+  chunks: ChunkPacket[] | null;
+  heights: Float32Array | null;
+  /** The map's layers (see `decodeLayers`) when the terrain changed; absent if the simulation has none. */
+  layers?: Float32Array | null;
+  obstacleCount: number;
+  obstacles: Float32Array | null;
+  losBytes: Uint8Array | null;
+  visionBytes: Uint8Array | null;
+  hudSnapshot: HudSnapshot | null;
+}
+```
+
+Everything the renderer needs for one frame. Nullable fields are sent only when they changed.
+
+The `FRAME_STREAMS` arrays are on loan: once a newer packet has arrived, the next tick request
+hands their buffers back to the host. Copy them to keep them longer (`visionBytes` stays valid
+until newer vision bytes arrive).
+
 ## HudSnapshot
 
 ```ts
@@ -353,6 +402,16 @@ interface RtsHud {
 
 ```ts
 const SPECTATOR_FACTION = 0xffff_ffff
+```
+
+## SavedSnapshot
+
+```ts
+interface SavedSnapshot {
+  bytes: Uint8Array;
+  tick: number;
+  stateHash: bigint;
+}
 ```
 
 ## SelectedUnitCard
@@ -506,13 +565,13 @@ const VFX_STRIDE_FLOATS = 12
 
 ```ts
 class WasmSim {
-  readonly gridWidth: number;
-  readonly gridDepth: number;
-  readonly cellSize: number;
-  readonly originX: number;
-  readonly originZ: number;
-  readonly worldWidth: number;
-  readonly worldDepth: number;
+  readonly gridWidth!: number;
+  readonly gridDepth!: number;
+  readonly cellSize!: number;
+  readonly originX!: number;
+  readonly originZ!: number;
+  readonly worldWidth!: number;
+  readonly worldDepth!: number;
   static async load(url = '/bloodfront_sim.wasm', seed = 0x51a7_c0de_2026n): Promise<WasmSim>;
   step(steps = 1): bigint;
   /** Fast single-player step that skips per-tick full state hashing when `bf_step_fast` is exported. */
@@ -623,6 +682,12 @@ class WasmSim {
   saveSnapshot(): Uint8Array | null;
   /** Restores a binary battle snapshot into the running session. */
   loadSnapshot(bytes: Uint8Array): boolean;
+  /** Replaces the battle with a map file's text. Returns why it was refused, leaving the battle alone. */
+  loadMap(text: string): MapRefusal | null;
+  /** The running battle as a map file named `name`. */
+  writeMap(name: string): string;
+  /** Sets the grid points from `(x0, z0)` up to `(x1, z1)`, row by row. Returns how many changed. */
+  setHeights(x0: number, z0: number, x1: number, z1: number, values: Float32Array): number;
   setPlayerFaction(faction: number): void;
   pickUnit(
     origin: [number, number, number],
@@ -661,6 +726,21 @@ class WasmSim {
   destroy(): void;
 }
 ```
+
+## WorldPacket
+
+```ts
+interface WorldPacket extends FramePacket {
+  /** The grid of this world, which need not be the last one's. */
+  grid?: GridShape & { chunkCount: number };
+  stateHash: bigint;
+  chunks: ChunkPacket[];
+  heights: Float32Array;
+  obstacles: Float32Array;
+}
+```
+
+A frame with the complete terrain, for boot, reset and snapshot restore.
 
 ## formatStateHash
 

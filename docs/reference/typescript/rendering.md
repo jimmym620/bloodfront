@@ -472,6 +472,8 @@ class WebGpuRenderer {
   setDecks({ meshes, props, cleared, bridges }: DeckScene): void;
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
   setStaticProps(props: readonly StaticPropInstance[]): void;
+  /** The props of a loaded map, beside the game's own of `setStaticProps`. */
+  setMapProps(props: readonly StaticPropInstance[]): void;
   /** Binds `StructureDefId` indices to registered static prop mesh IDs for 3D RTS buildings. */
   setStructureMeshMap(map: Readonly<Record<number, StructureMeshBinding>>): void;
   /** Syncs 3D structure meshes from `HudSnapshot.rts.structures` without touching static landmarks. */
@@ -558,6 +560,8 @@ class WebGpuRenderer {
    * `null`, the default, is the theme's own fixed sun and sky. The game runs the clock.
    */
   setTimeOfDay(hours: number | null): void;
+  /** What `setTimeOfDay` was last given. */
+  getTimeOfDay(): number | null;
   /**
    * Blends what `weather` names over `blendSeconds` of render time; the rest stays. Everything is 0 to 1
    * but the wind, in m/s, and all is 0 until set.
