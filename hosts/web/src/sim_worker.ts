@@ -241,6 +241,8 @@ export class SimHost {
     const losBytes = req.wantLos ? buffers.copyU8('losBytes', sim.readLosOverlay()) : null;
     const visionBytes = req.wantVision ? buffers.copyU8('visionBytes', sim.readVisionOverlay()) : null;
     const hudSnapshot = req.wantHud ? sim.readHudSnapshot() : null;
+    const gameWords = hudSnapshot ? sim.readGameWords() : [];
+    if (hudSnapshot && gameWords.length > 0) hudSnapshot.gameWords = gameWords;
     const copiedUnits = buffers.copyF32('units', units.data);
     const copiedVfx = buffers.copyF32('vfx', vfx.data);
     const copiedOrders = buffers.copyF32('orderLines', orders.data);

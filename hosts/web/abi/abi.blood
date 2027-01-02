@@ -707,6 +707,24 @@ pub fn write_selected_ids(handle: u64, mut out: [u64]) -> u32 {
     } ?? 0
 }
 
+/// How many words of its own the game keeps in `Battle.game`.
+pub fn game_word_count(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.battle.game.len().to_u32() } ?? 0
+}
+
+/// Copies `Battle.game`, so a game's page can show what its rules keep there. Returns how many
+/// words, or 0 when `out` is too small for all of them.
+pub fn write_game_words(handle: u64, mut out: [u64]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.battle.game.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.battle.game[i]
+        }
+        n.to_u32()
+    } ?? 0
+}
+
 priv fn optional_yaw(has_facing: u32, yaw: f32) -> Option<f32> {
     if has_facing != 0 && yaw.is_finite() { .Some(yaw) } else { .None }
 }

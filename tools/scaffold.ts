@@ -413,6 +413,12 @@ pub fn bf_load_snapshot(handle: u64, bytes: [u8]) -> u32 { bfweb.load_snapshot(h
 pub fn bf_selected_count(handle: u64) -> u32 { bfweb.selected_count(handle) }
 @export("bf_write_selected_ids")
 pub fn bf_write_selected_ids(handle: u64, mut out: [u64]) -> u32 { bfweb.write_selected_ids(handle, mut out) }
+
+@export("bf_game_word_count")
+pub fn bf_game_word_count(handle: u64) -> u32 { bfweb.game_word_count(handle) }
+
+@export("bf_write_game_words")
+pub fn bf_write_game_words(handle: u64, mut out: [u64]) -> u32 { bfweb.write_game_words(handle, mut out) }
 @export("bf_order_move_units")
 pub fn bf_order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
     bfweb.order_move_units(handle, units, x, z, attack, has_facing, yaw)
