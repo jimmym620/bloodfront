@@ -14,7 +14,7 @@
 #   bloodfront rig <input.glb> --preset humanoid|mech|tank|turret|ship --out <output.glb> [--json]
 #   bloodfront rig --generate <preset> --out <output.glb> [--json]
 #   bloodfront rig <input.glb> --inspect [--json]
-#   bloodfront import-glb <input.glb> --name <unit_key> --out-dir <dir> [--budget infantry|vehicle|hero] [--preset P] [--strict] [--json]
+#   bloodfront import-glb <input.glb> --name <unit_key> --out-dir <dir> [--budget infantry|vehicle|hero] [--preset P] [--strict] [--compress] [--json]
 #
 # <target> is the directory of a game or example package whose `main` hands its scenario to
 # tools/cli (see examples/skirmish_demo/main.blood). This launcher builds that program
