@@ -41,7 +41,7 @@ blender -b --factory-startup -P examples/showcase/art/units_vehicles.py -- --out
   --budget vehicle --lod1-tris 900 --lod2-tris 240 --compress
 ```
 
-The ground textures are from [Poly Haven](https://polyhaven.com), under
+The textures of the ground and the bridge are from [Poly Haven](https://polyhaven.com), under
 [CC0](https://creativecommons.org/publicdomain/zero/1.0/), scaled down to 1024 pixels:
 
 | Files | Source |
@@ -54,3 +54,5 @@ The ground textures are from [Poly Haven](https://polyhaven.com), under
 | `soil_*` | <https://polyhaven.com/a/brown_mud_02> |
 | `road_*` | <https://polyhaven.com/a/rocky_trail> |
 | `cobble_*` | <https://polyhaven.com/a/cobblestone_floor_04> |
+| `bridge/asphalt_*` | <https://polyhaven.com/a/asphalt_02> |
+| `bridge/concrete_*` | <https://polyhaven.com/a/concrete_wall_008> |

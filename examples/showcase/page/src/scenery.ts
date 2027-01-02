@@ -90,6 +90,11 @@ export async function buildScenery(game: Game): Promise<Scenery> {
     }),
   );
 
+  const scan = (name: string, tileSize: number) => ({
+    albedo: `assets/bridge/${name}_color.jpg`, normal: `assets/bridge/${name}_normal.jpg`, orm: `assets/bridge/${name}_orm.jpg`, tileSize,
+  });
+  await renderer.setDeckMaterials({ road: scan('asphalt', 3), concrete: scan('concrete', 2.7) });
+
   // The simulation's boxes for the houses stay solid, but the models stand in for them.
   renderer.registerObstacleMesh(0, { vertices: new Float32Array(27), indices: new Uint32Array(3) });
 

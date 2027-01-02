@@ -1381,6 +1381,9 @@ export class WebGpuRenderer {
     this.linearSampler = linearSampler;
     this.unitMatSampler = device.createSampler({
       label: 'Unit Material Sampler',
+      // What glTF means when a file names no wrapping
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
       magFilter: 'linear',
       minFilter: 'linear',
       mipmapFilter: 'linear',

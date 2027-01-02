@@ -46,18 +46,18 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 16
+import { SHADER_ABI_VERSION } from './sdk'; // currently 17
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 16` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 17` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 16`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 17`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15, and the `w` of eight others and of `lightGrid` clouds, mist and the land beyond the map, new in 16).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16) (shadow passes bind `@group(0) @binding(0)` uniform-only).
-  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
+  - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9, `occlusion` in 17) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 13) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation; its last word is the unit's place in its stride since 13), binding 2 = `unitGround` (the terrain heights, new in 13).
@@ -112,6 +112,8 @@ Never shoehorn buildings or landmarks into live unit slots:
 - **Compressed models** load as they are: `KHR_mesh_quantization`, `EXT_meshopt_compression` and KTX2 textures (`KHR_texture_basisu`, ETC1S or UASTC). Draco is not read. Files from `gltfpack -c` and `-cc` load too; add `-kn -ke -km` to keep node names (turrets, barrels), `teamColor` and materials apart, which it otherwise drops. `bloodfront import-glb ... --compress` writes all of it, after `bun install` in the engine's `tools/` (`node_modules/bloodfront/tools` with the package, again after an upgrade; a model with three 2048 maps takes about half a minute). `bloodfront validate-asset` prints download size and estimated graphics memory. In code, load bytes with `await loadGlbPbrAsset(buffer)`; `parseGlbPbrAsset` cannot start the meshopt decoder. Textures stay compressed on GPUs with BC, ASTC or ETC2 and become RGBA8 elsewhere; their sides should be multiples of 4, and they should carry their mip levels.
   - With the engine as a package there is nothing to add: `createGame` loads these files, the package brings `meshoptimizer` and the transcoder, and `bloodfront()` in `vite.config.ts` keeps Vite from pre-bundling them. A game that keeps a copy runs `bun add meshoptimizer`, copies `gltf_compression.ts`, `ktx2.ts`, `ktx2_transcode.ts`, `ktx2_worker.ts` and `vendor/basis/` with their neighbours and `tactical.wgsl` (it rebuilds Z of two-channel normal maps), and keeps `THIRD_PARTY_NOTICES.md`'s Basis entry with the transcoder.
 - **Normal maps** are read as glTF defines them (+X right, +Y up). Before version 7 the red channel came out mirrored, so remove any flip you added at load.
+- **Ambient occlusion** (ABI 17): a glTF material whose `occlusionTexture` is the same picture as its `metallicRoughnessTexture` (occlusion, roughness and metalness in red, green and blue, as exporters pack them) has its corners darkened in ambient light, by `strength`. An occlusion picture of its own is not read, so pack it. Models without one look as before.
+- **Textures repeat** (changed in ABI 17) where a model's uv goes outside 0 to 1, as glTF says for a file that names no wrapping. They used to smear their last pixels. A model whose uv stays inside looks the same.
 - **Glossy glTF materials** stay calm at a distance: their textures have mip levels, and `unit_fs` widens the highlight where the surface or its normal map bends inside one pixel. Author roughness for close up and use the same maps for every LOD. Normal maps have to hold unit-length normals, as a short normal is read as a rougher surface. Leave a few pixels of padding around UV islands, or their neighbours' colours bleed in from far away.
 - **Outlines** are smoothed with 4x MSAA on presets whose `msaa` is true, which is only `high` here, and with FXAA otherwise. It is on at full render scale only, and comes on a moment after start, once its pipelines are compiled. A game with its own `main.ts` should call `renderer.setRenderScale(controller.update(...), controller.getMsaa())`, so that `AUTO` switches MSAA off before it lowers the resolution. Left out, the second argument is true at a scale of 1. `postfx.wgsl`, `renderer.ts` and `quality.ts` have to be synced together.
 - **RTS structures:** `renderer.setStructureMeshMap({ [defId]: { meshId, scale: [6, 4, 6] } })` + `renderer.syncStructuresFromHud(hud.rts.structures, sampleHeight)` — scales automatically with `build_remaining` and darkens with `health / max_health`.
@@ -437,6 +439,14 @@ let tube = t.add_deck(bfground.Deck.tunnel(v3(34.0, 0.6, 44.0), v3(58.0, 0.6, 44
 - **Shape the ground to the tunnel:** the earth should rise steeply at its ends, or the engine draws a concrete casing until there is enough of it above. Cut the approach into a gentle slope.
 - **Your own `match` on `Event`** needs an arm for `.DeckChanged`.
 - Generate `abi_exports.blood` again (`bloodfront exports`): the three move orders take a last `level` parameter. An older WASM still works, and sends every order to the ground.
+- **Pictures for the built-in meshes:** bridges and portals are plain colours until you give them materials, for the roadway and for the concrete (kerbs, sides, underside, piers, portals); railings and girders stay plain. One of the two may be left out. Pieces of a fallen bridge keep them.
+
+  ```ts
+  await game.renderer.setDeckMaterials({
+    road: { albedo: 'asphalt_color.jpg', normal: 'asphalt_normal.jpg', orm: 'asphalt_orm.jpg', tileSize: 3 },
+    concrete: { albedo: 'concrete_color.jpg', normal: 'concrete_normal.jpg', orm: 'concrete_orm.jpg', tileSize: 2.7 },
+  });
+  ```
 - **Weather** treats a bridge's roadway like the ground: snow settles on it and rain wets it. Nothing settles on water or on the bed under it. Units with fitted feet stand on the roadway.
 
 ## 15. Maps

@@ -2535,6 +2535,20 @@ describe('multi-material GLB', () => {
     expect(factors(bare)).toEqual([[0, 1], [1, 1]]);
   });
 
+  test('reads occlusion from the red of the metallic-roughness picture only where the file says it is there', () => {
+    const orm = { metallicRoughnessTexture: { index: 0 } };
+    const materials = [
+      { pbrMetallicRoughness: orm, occlusionTexture: { index: 0 } },
+      { pbrMetallicRoughness: orm, occlusionTexture: { index: 0, strength: 0.5 } },
+      { pbrMetallicRoughness: orm },
+      { pbrMetallicRoughness: orm, occlusionTexture: { index: 1 } },
+    ];
+    const asset = parseGlbPbrAsset(buildMaterialGlb([0, 1, 2, 3], materials, [IMAGE, new Uint8Array([1, 2, 3, 4])]));
+    const strengths = (a: typeof asset) => a.submeshes!.map((s) => s.material.occlusionStrength);
+    expect(strengths(asset)).toEqual([1, 0.5, undefined, undefined]);
+    expect(strengths(roundTrip(asset))).toEqual(strengths(asset));
+  });
+
   test('bakes direct 0..1 glTF roughness and metallic factors into texels', () => {
     const [red, glowing] = parse().submeshes!.map((s) => bakeMaterialTexels(s.material));
     expect(red).toEqual({ albedo: [255, 0, 0, 255], mr: [255, 128, 0, 255], emissive: null });

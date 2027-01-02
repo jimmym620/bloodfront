@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`DEFAULT_GROUND_LAYERS`](#default_ground_layers) · [`GroundArea`](#groundarea) · [`GroundBrush`](#groundbrush) · [`GroundLayer`](#groundlayer) · [`GroundPaint`](#groundpaint) · [`GroundSnapshot`](#groundsnapshot) · [`MAX_GROUND_LAYERS`](#max_ground_layers) · [`MapDeck`](#mapdeck) · [`MapLayers`](#maplayers) · [`MapPiers`](#mappiers) · [`NO_LAYERS`](#no_layers) · [`bridgeLevelAt`](#bridgelevelat) · [`decodeLayers`](#decodelayers) · [`inTunnel`](#intunnel) · [`pickBridge`](#pickbridge)
+[`DEFAULT_GROUND_LAYERS`](#default_ground_layers) · [`DeckMaterial`](#deckmaterial) · [`DeckMaterials`](#deckmaterials) · [`GroundArea`](#groundarea) · [`GroundBrush`](#groundbrush) · [`GroundLayer`](#groundlayer) · [`GroundPaint`](#groundpaint) · [`GroundSnapshot`](#groundsnapshot) · [`MAX_GROUND_LAYERS`](#max_ground_layers) · [`MapDeck`](#mapdeck) · [`MapLayers`](#maplayers) · [`MapPiers`](#mappiers) · [`NO_LAYERS`](#no_layers) · [`bridgeLevelAt`](#bridgelevelat) · [`decodeLayers`](#decodelayers) · [`inTunnel`](#intunnel) · [`pickBridge`](#pickbridge)
 
 ## DEFAULT_GROUND_LAYERS
 
@@ -13,6 +13,35 @@ const DEFAULT_GROUND_LAYERS: readonly GroundLayer[]
 ```
 
 Plain-colour layers, so that painting works with no art at all.
+
+## DeckMaterial
+
+```ts
+interface DeckMaterial {
+  albedo: string | Uint8Array;
+  /** glTF-style normal map (green up). */
+  normal?: string | Uint8Array;
+  /** Ambient occlusion, roughness and metalness in red, green and blue, as Poly Haven's `arm` and glTF have them. */
+  orm?: string | Uint8Array;
+  /** Metres one copy of the pictures covers, 3 if left out. */
+  tileSize?: number;
+}
+```
+
+Pictures for a surface of the built-in bridges and tunnel portals, by URL or as file bytes.
+
+## DeckMaterials
+
+```ts
+interface DeckMaterials {
+  /** The roadway. */
+  road?: DeckMaterial;
+  /** Kerbs, sides, underside, piers and portals. */
+  concrete?: DeckMaterial;
+}
+```
+
+For `renderer.setDeckMaterials`. A surface left out keeps its plain colour.
 
 ## GroundArea
 

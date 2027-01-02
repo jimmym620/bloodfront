@@ -74,6 +74,11 @@ interface PbrMaterialData {
   normalMimeType?: string;
   metallicRoughnessImageBytes?: Uint8Array;
   metallicRoughnessMimeType?: string;
+  /**
+   * How strongly the red of the metallic-roughness picture darkens corners in ambient light, 0 to 1. Set for a
+   * glTF material whose `occlusionTexture` is that same picture, as exporters pack them; one of its own is not read.
+   */
+  occlusionStrength?: number;
   emissiveImageBytes?: Uint8Array;
   emissiveMimeType?: string;
   /**
