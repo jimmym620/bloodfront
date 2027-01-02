@@ -71,12 +71,12 @@ material sets:
 
 | Files | Source |
 | --- | --- |
-| `farmhouse_a`, `farmhouse_b`, `ruin_a`, `ruin_b` (brick) | <https://polyhaven.com/a/red_brick> |
-| `farmhouse_a`, `farmhouse_b`, `chapel`, `ruin_a`, `ruin_b` (plaster) | <https://polyhaven.com/a/painted_plaster_wall> |
-| `farmhouse_a`, `ruin_a` (terracotta roof tiles) | <https://polyhaven.com/a/clay_roof_tiles_02> |
-| `farmhouse_b`, `barn`, `chapel`, `ruin_b` (slate roof) | <https://polyhaven.com/a/roof_slates_02> |
-| `farmhouse_*`, `barn`, `chapel`, `ruin_*`, `cart`, `crates`, `dead_tree` (planks) | <https://polyhaven.com/a/weathered_brown_planks> |
-| `farmhouse_*`, `barn`, `chapel`, `ruin_*`, `stone_wall`, `sandbags` (stone) | <https://polyhaven.com/a/rustic_stone_wall_02> |
+| `farmhouse_a`, `farmhouse_b`, `ruin_a`, `ruin_b`, `rubble_a`, `rubble_b` (brick) | <https://polyhaven.com/a/red_brick> |
+| `farmhouse_a`, `farmhouse_b`, `chapel`, `ruin_a`, `ruin_b`, `rubble_a`, `rubble_b` (plaster) | <https://polyhaven.com/a/painted_plaster_wall> |
+| `farmhouse_a`, `ruin_a`, `rubble_a`, `rubble_b` (terracotta roof tiles) | <https://polyhaven.com/a/clay_roof_tiles_02> |
+| `farmhouse_b`, `barn`, `chapel`, `ruin_b`, `rubble_b` (slate roof) | <https://polyhaven.com/a/roof_slates_02> |
+| `farmhouse_*`, `barn`, `chapel`, `ruin_*`, `rubble_*`, `cart`, `crates`, `dead_tree` (planks) | <https://polyhaven.com/a/weathered_brown_planks> |
+| `farmhouse_*`, `barn`, `chapel`, `ruin_*`, `rubble_*`, `stone_wall`, `sandbags` (stone) | <https://polyhaven.com/a/rustic_stone_wall_02> |
 | `oak_a`, `oak_b`, `birch_a`, `bush_a`, `dead_tree` (bark) | <https://polyhaven.com/a/bark_brown_02> |
 | `pine_a`, `pine_b` (pine bark) | <https://polyhaven.com/a/pine_bark> |
 | `sandbags`, `hay_bale` (burlap cloth & twine) | <https://polyhaven.com/a/hessian_230> |
