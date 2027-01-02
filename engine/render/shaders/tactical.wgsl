@@ -1948,7 +1948,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   var rimColor = mix(vec3<f32>(0.35, 0.55, 0.85), vetAccent, 0.45);
   // It sets units apart from the scenery, so props have none. It is the sky's light and goes with the day
   let isProp = input.vetAndSupp.y < 0.0;
-  var rimStrength = select(0.22 + vetBoost * 0.16, 0.0, isProp) * mix(0.12, 1.0, frame.weather.z);
+  var rimStrength = select(0.22 + vetBoost * 0.16, 0.0, isProp) * mix(0.12, 1.0, frame.weather.z) * frame.cameraPos.w;
   if (isSelected) {
     rimColor = vec3<f32>(0.35, 1.65, 0.85);
     rimStrength = 0.95;
