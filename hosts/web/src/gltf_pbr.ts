@@ -1204,7 +1204,60 @@ export function evaluateSkinnedVertices(
   return out;
 }
 
-/** Decodes embedded GLB image bytes into a GPU texture ready for PBR sampling. */
+const MIP_SHADER = /* wgsl */ `
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var linearClamp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return VsOut(vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0), p);
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(source, linearClamp, in.uv, 0.0);
+}`;
+
+const mipPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+
+function mipPipeline(device: GPUDevice, format: GPUTextureFormat): GPURenderPipeline {
+  const byFormat = mipPipelines.get(device) ?? new Map<GPUTextureFormat, GPURenderPipeline>();
+  mipPipelines.set(device, byFormat);
+  let pipeline = byFormat.get(format);
+  if (!pipeline) {
+    const module = device.createShaderModule({ label: 'glTF mip chain', code: MIP_SHADER });
+    pipeline = device.createRenderPipeline({
+      label: `glTF mip chain (${format})`,
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+    });
+    byFormat.set(format, pipeline);
+  }
+  return pipeline;
+}
+
+/**
+ * Fills every mip level below the first by averaging the one above. Normals are left as short as the
+ * average makes them: `unit_fs` reads from their length how rough the surface looks from far away.
+ */
+function fillMipLevels(device: GPUDevice, texture: GPUTexture): void {
+  const pipeline = mipPipeline(device, texture.format);
+  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const level = (baseMipLevel: number): GPUTextureView => texture.createView({ baseMipLevel, mipLevelCount: 1 });
+  const encoder = device.createCommandEncoder({ label: 'glTF mip chain' });
+  for (let i = 1; i < texture.mipLevelCount; i++) {
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: level(i), loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: level(i - 1) }, { binding: 1, resource: sampler }],
+    }));
+    pass.draw(3);
+    pass.end();
+  }
+  device.queue.submit([encoder.finish()]);
+}
+
+/** Decodes embedded GLB image bytes into a GPU texture with all its mip levels, ready for PBR sampling. */
 export async function createGltfGpuTexture(
   device: GPUDevice,
   bytes: Uint8Array,
@@ -1212,18 +1265,19 @@ export async function createGltfGpuTexture(
   format: GPUTextureFormat = 'rgba8unorm-srgb',
 ): Promise<GPUTexture> {
   const blob = new Blob([bytes as unknown as BlobPart], { type: mimeType });
-  const bitmap = await createImageBitmap(blob);
+  // glTF maps are plain data: a colour profile or alpha channel must not change their values
+  const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const size = { width: bitmap.width, height: bitmap.height };
+  const mipLevelCount = Math.floor(Math.log2(Math.max(size.width, size.height))) + 1;
   const tex = device.createTexture({
     label: `glTF PBR Texture (${format})`,
-    size: { width: bitmap.width, height: bitmap.height },
+    size,
     format,
+    mipLevelCount,
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
-  device.queue.copyExternalImageToTexture(
-    { source: bitmap },
-    { texture: tex },
-    { width: bitmap.width, height: bitmap.height },
-  );
+  device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, size);
   bitmap.close();
+  if (mipLevelCount > 1) fillMipLevels(device, tex);
   return tex;
 }
