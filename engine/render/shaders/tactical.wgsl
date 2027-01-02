@@ -1025,7 +1025,7 @@ fn range_height(at: vec2<f32>, seed: f32) -> f32 {
 fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
   let flat = max(length(dir.xz), 1e-4);
   let toward = dir.xz / flat;
-  let from = frame.cameraPos.xz;
+  let here_xz = frame.cameraPos.xz;
   let eye = frame.cameraPos.y - frame.lightGrid.w;
   let sun = normalize(frame.sunDir.xyz);
   let ambient = frame.skyHorizon.rgb * 0.62 + frame.skyZenith.rgb * 0.85 + frame.groundBounce.rgb;
@@ -1034,13 +1034,13 @@ fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
   var color = sky;
   for (var k = 2; k >= 0; k--) {
     let range = ranges[k];
-    let along = dot(from, toward);
-    let inside = along * along - dot(from, from) + range * range;
+    let along = dot(here_xz, toward);
+    let inside = along * along - dot(here_xz, here_xz) + range * range;
     // A camera this far out has the range behind it or under it
     if (inside <= 0.0) { continue; }
     let reach = sqrt(inside) - along;
     if (reach <= 0.0) { continue; }
-    let at = (from + toward * reach) / range;
+    let at = (here_xz + toward * reach) / range;
     let tall = frame.foliageSecondary.w * talls[k];
     let seed = 4.7 + f32(k) * 13.3;
     let height = (0.12 + 0.88 * range_height(at, seed)) * tall;
@@ -1048,17 +1048,18 @@ fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     // The outline is a pixel or two wide
     let cover = smoothstep(0.0, reach * 0.0024, height - here);
     if (cover > 0.0) {
-      // Slopes that fall toward the sun along the range are lit, the others lie in shade. Spurs run down them.
+      // Slopes that fall toward the sun along the range are lit, the others lie in shade.
       let side = vec2<f32>(-at.y, at.x);
       let down = here / max(tall, 1.0);
-      let spur = at * 34.0 + side * down * 2.5;
+      // Going outward in the noise is going uphill, so that nothing runs slantwise
+      let spur = at * ((range + max(here, 0.0) * 2.2) / 75.0);
       let bumps = value_noise(spur) + 0.5 * value_noise(spur * 2.7);
       let bumps_beside = value_noise(spur + side * 0.3) + 0.5 * value_noise((spur + side * 0.3) * 2.7);
       let beside = range_height(at + side * 0.02, seed);
-      let fall = clamp((height / max(tall, 1.0) - 0.12 - beside * 0.88) * 9.0 + (bumps - bumps_beside) * 0.9, -1.0, 1.0);
+      let fall = clamp((height / max(tall, 1.0) - 0.12 - beside * 0.88) * 9.0 + (bumps - bumps_beside) * 0.55, -1.0, 1.0);
       let lit = clamp(0.42 + 0.58 * fall * sign(dot(side, sun.xz) + 1e-4), 0.0, 1.0);
       // Woods in the folds, rock toward the top
-      let wood = smoothstep(0.55, 0.95, bumps) * (1.0 - smoothstep(0.25, 0.6, down));
+      let wood = smoothstep(0.7, 0.9, bumps) * (1.0 - smoothstep(0.3, 0.7, down)) * 0.7;
       let grown = mix(frame.terrainGrass.rgb, frame.foliagePrimary.rgb * 0.6, wood);
       let ground = mix(grown, frame.terrainRockLight.rgb, smoothstep(0.35, 0.8, down));
       let place = vec3<f32>(0.0, max(here, 0.0) + frame.lightGrid.w, 0.0);

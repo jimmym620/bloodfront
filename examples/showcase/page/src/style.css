@@ -845,6 +845,17 @@ button[aria-pressed="true"] .icon {
   }
 }
 
+/* The buttons take two rows here, and the clock would sit on the last mark. */
+@media (max-width: 560px) {
+  #caption {
+    bottom: calc(var(--edge) + 168px);
+  }
+
+  .mark-night .mark-label {
+    display: none;
+  }
+}
+
 @media (max-width: 420px) {
   #bar button {
     padding: 0 8px;

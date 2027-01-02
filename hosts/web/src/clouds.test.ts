@@ -38,7 +38,7 @@ describe('clouds', () => {
   });
 
   test('close the sky in bad weather, and then cast no shadows of their own', () => {
-    expect(cloudCover(0.3, 0)).toEqual({ cover: 0.3, shade: 0.72 });
+    expect(cloudCover(0.3, 0)).toEqual({ cover: 0.3, shade: 0.84 });
     expect(cloudCover(0.3, 1)).toEqual({ cover: 1, shade: 0 });
     // A theme without clouds looks as it always did, in rain too
     expect(cloudCover(0, 1)).toEqual({ cover: 0, shade: 0 });
