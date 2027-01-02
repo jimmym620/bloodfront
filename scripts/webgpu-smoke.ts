@@ -3,7 +3,7 @@
 // Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
-// how textured units are coloured and lit.
+// how textured units are coloured and lit, and that their gloss does not sparkle.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -671,6 +671,29 @@ await check('every particle look');
     }
   }
   renderer.setStaticProps([]);
+  // Far enough away that several engraved normals share a pixel: gloss must not sparkle as the unit moves
+  const engraved = new Uint8Array(256 * 256 * 4);
+  for (let i = 0; i < 256 * 256; i++) {
+    const tilt = [Math.sin(i * 12.9898) * 0.5, Math.sin(i * 78.233) * 0.5] as const;
+    engraved.set([...tilt, Math.sqrt(1 - tilt[0] ** 2 - tilt[1] ** 2)].map((v) => v * 127.5 + 127.5), i * 4);
+  }
+  const plain = plateAsset({ albedo: [244, 196, 92] });
+  const gold = { ...plain, material: { ...plain.material, normalImageBytes: engraved, metallicFactor: 0.92, roughnessFactor: 0.2 } };
+  await renderer.registerPbrAsset(30, gold as never);
+  const middle = async (shift: number): Promise<number[]> => {
+    const unit = new Float32Array([at[0] + shift, at[1], at[2], 0, 2, 2, 2, 1, ...RED, 30, 0.9, 0.7, 0.2, 0, 0, 0, 0, 0]);
+    renderer.uploadUnitsAndOverlays(unit, 1, new Float32Array(0), 0);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    await device.queue.onSubmittedWorkDone();
+    const { width, height, rgb } = await readPixels();
+    return Array.from({ length: 400 }, (_, i) => rgb[((height / 2 - 20 + Math.floor(i / 20)) * width + width / 2 - 10 + (i % 20)) * 3 + 1]!);
+  };
+  // Mip levels alone would also keep still, but turn the gold dull: its normals average out to flat
+  const before = await middle(0);
+  const after = await middle(0.01);
+  const sparkle = before.reduce((sum, v, i) => sum + Math.abs(v - after[i]!), 0) / before.length;
+  const brightness = before.reduce((sum, v) => sum + v, 0) / before.length;
+  assert(sparkle < 4 && brightness > 100, `engraved gold far away keeps still as it moves (${sparkle.toFixed(1)} of 255, brightness ${brightness.toFixed(0)})`);
   await check('textured units');
 }
 

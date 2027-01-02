@@ -885,6 +885,8 @@ export class WebGpuRenderer {
   private readonly skinBindGroupLayout: GPUBindGroupLayout;
   private readonly emptyBindGroup: GPUBindGroup;
   private readonly linearSampler: GPUSampler;
+  /** For the textures of units and static props, which have mip levels and are often seen at a slant. */
+  private readonly unitMatSampler: GPUSampler;
   private readonly shadowSampler: GPUSampler;
   private readonly whiteTexture: GPUTexture;
   private readonly defaultNormalTexture: GPUTexture;
@@ -1203,6 +1205,13 @@ export class WebGpuRenderer {
     this.shadowTexture = this.createShadowAtlas();
     this.shadowSampler = shadowSampler;
     this.linearSampler = linearSampler;
+    this.unitMatSampler = device.createSampler({
+      label: 'Unit Material Sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      maxAnisotropy: 4,
+    });
 
     this.shadowTerrainPipeline = pipelines.shadowTerrain;
     this.shadowObstaclePipeline = pipelines.shadowObstacle;
@@ -1509,7 +1518,7 @@ export class WebGpuRenderer {
       label: 'Unit PBR Material BindGroup',
       layout: this.unitMatBindGroupLayout,
       entries: [
-        { binding: 0, resource: this.linearSampler },
+        { binding: 0, resource: this.unitMatSampler },
         { binding: 1, resource: albedoTex.createView() },
         { binding: 2, resource: normalTex.createView() },
         { binding: 3, resource: mrTex.createView() },

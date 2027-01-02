@@ -248,11 +248,15 @@ fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f3
   return mix(1.0, shadowFactor, frame.pbrParams.x);
 }
 
+// Below a roughness of 0.29 this cuts off the peak of a highlight, and with it up to all of its light. Water and
+// the engine's own models are tuned to that. `unit_fs` lowers it for glTF materials, whose gloss has to be true.
+var<private> ggxFloor: f32 = 1e-4;
+
 fn ggx_distribution(ndh: f32, roughness: f32) -> f32 {
   let a = roughness * roughness;
   let a2 = a * a;
   let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-  return a2 / max(PI * denom * denom, 1e-4);
+  return a2 / max(PI * denom * denom, ggxFloor);
 }
 
 fn smith_geometry(ndv: f32, ndl: f32, roughness: f32) -> f32 {
@@ -268,6 +272,19 @@ fn fresnel_schlick(cosTheta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 fn fresnel_schlick_roughness(cosTheta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
   return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// Roughness that also covers how much the surface bends inside one pixel. Without it a small or distant glossy
+// surface sparkles, as its highlight falls between the pixels. `normalSpread` is the squared change of the
+// normal over a pixel, `mapLength` the length of the sampled normal map: its mip levels average normals that
+// point apart, which makes them shorter. Hardly visible on matte surfaces, whose highlight is wider than that.
+// Both follow the usual methods (Kaplanyan and Tokuyoshi, Toksvig), but those assume highlights without GGX's
+// long tail and blur too much: 0.1 and 0.25 come closest to supersampled pictures of gold at 20 to 150 m.
+fn antialiased_roughness(roughness: f32, normalSpread: f32, mapLength: f32) -> f32 {
+  // 8 bits per channel alone can shorten a normal by 0.007
+  let mapSpread = max(1.0 - mapLength - 0.007, 0.0) / max(mapLength, 0.1);
+  let a = roughness * roughness;
+  return sqrt(sqrt(min(a * a + min(0.1 * normalSpread + 0.25 * mapSpread, 0.18), 1.0)));
 }
 
 // Light arriving from around `dir`, averaged over a lobe that widens with `roughness`: stands in for a
@@ -1035,6 +1052,8 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let dp2 = dpdy(input.worldPos);
   let duv1 = dpdx(input.uv);
   let duv2 = dpdy(input.uv);
+  let dn1 = dpdx(baseN);
+  let dn2 = dpdy(baseN);
   let dp2perp = cross(dp2, baseN);
   let dp1perp = cross(baseN, dp1);
   // Framebuffer y points down, so on a surface facing the camera this determinant is negative and would
@@ -1098,7 +1117,9 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // glTF materials carry direct 0..1 roughness (G) & metallic (B) with A=1;
   // the procedural fallback uses A=0 so procedural per-part metallic/roughness defaults stay intact.
   if (unitMaterial.hasAlbedoMap != 0u || mrSample.a > 0.5) {
-    roughness = clamp(mrSample.g, 0.06, 0.98);
+    ggxFloor = 1e-9;
+    let mapLength = length(normalSample * 2.0 - vec3<f32>(1.0));
+    roughness = antialiased_roughness(clamp(mrSample.g, 0.06, 0.98), dot(dn1, dn1) + dot(dn2, dn2), mapLength);
     metallic = clamp(mrSample.b, 0.0, 1.0);
   }
   // Additive HDR glow from glTF emissive map
