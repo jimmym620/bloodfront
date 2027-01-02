@@ -1139,6 +1139,21 @@ assert(withoutFeature.every((v) => v === 0), `firstInstance 4 without its featur
   const twoChannel = await draw(withImages(original, { normalImageBytes: normals }), 'two-channel normal map');
   const rebuilt = apart(before, twoChannel, empty);
   assert(rebuilt.mean < missing.mean / 3, `a two-channel normal map reads like the three-channel one: ${rebuilt.mean.toFixed(2)} of 255, against ${missing.mean.toFixed(2)} without it`);
+
+  // Painted ground takes compressed pictures too
+  const { DEFAULT_GROUND_LAYERS } = await import(join(web, 'src/ground_paint.ts'));
+  const ground = renderer.groundPaint;
+  const paintWith = async (picture: Uint8Array, normal: Uint8Array): Promise<Uint8Array> => {
+    await ground.setLayers([{ name: 'picture', albedo: picture, normal }]);
+    ground.fill('picture');
+    return draw(original, 'ground painted with a picture');
+  };
+  const paintedPlain = await paintWith(pixels(albedo), pixels(bumps));
+  const paintedCompressed = await paintWith(await encodeKtx2(pixels(albedo), SIDE, SIDE, { color: true }), normals);
+  const painted = apart(paintedPlain, paintedCompressed, before);
+  assert(painted.pixels > 2000 && painted.mean < 4, `compressed ground pictures look like their originals: ${painted.mean.toFixed(2)} of 255 over ${painted.pixels} pixels`);
+  ground.fill(null);
+  await ground.setLayers(DEFAULT_GROUND_LAYERS);
   renderer.setEnvironmentPropsEnabled(true);
 
   // Every format the transcoder can be asked for, on a device that has only that one
