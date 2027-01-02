@@ -218,12 +218,10 @@ fn world_to_field_uv(worldPos: vec3<f32>) -> vec2<f32> {
 }
 
 fn apply_fog_of_war(color: vec3<f32>, worldPos: vec3<f32>) -> vec3<f32> {
-  // Always sample unconditionally in uniform control flow
-  let fowUv = world_to_field_uv(worldPos);
-  let vis = textureSample(fowMap, fowSampler, fowUv).r;
   if (frame.pbrParams.z < 0.5) {
     return color;
   }
+  let vis = textureSampleLevel(fowMap, fowSampler, world_to_field_uv(worldPos), 0.0).r;
   let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
   let desat = vec3<f32>(luma * 0.90, luma * 0.96, luma * 1.08);
   // 0.0 = Unexplored (0.12 deep shroud), 0.5 = Explored (0.48 desaturated fog), 1.0 = Visible (1.0 clear)
@@ -366,23 +364,24 @@ fn sample_cascade_pcf(at: ShadowReceiver, layer: u32, rotation: vec2<f32>) -> f3
 }
 
 fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f32>) -> f32 {
-  // Cascade 0 around what the camera looks at, cascade 1 over the whole field
-  let near = shadow_receiver(frame.lightViewProj, worldPos, worldNormal);
-  let far = shadow_receiver(frame.lightViewProjFar, worldPos, worldNormal);
-
   let angle = interleaved_gradient_noise(pixel) * 2.0 * PI * frame.sunDir.w;
   let rotation = vec2<f32>(cos(angle), sin(angle));
-  let visNear = sample_cascade_pcf(near, 0u, rotation);
-  let visFar = sample_cascade_pcf(far, 1u, rotation);
 
-  let farEdgeDist = min(min(far.uv.x, 1.0 - far.uv.x), min(far.uv.y, 1.0 - far.uv.y));
-  let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, far.depth >= 0.0 && far.depth <= 1.0);
-  let visFarFaded = mix(1.0, visFar, farBorderFade);
-
-  // Smooth cascade transition near Cascade 0 edge ([0.80..0.95] NDC)
+  // Cascade 0 around what the camera looks at, cascade 1 over the whole field. Only the one that shows is
+  // read, except where the near one fades into the far one close to its edge ([0.80..0.95] NDC).
+  let near = shadow_receiver(frame.lightViewProj, worldPos, worldNormal);
   let nearMaxNdc = max(abs(near.uv.x - 0.5), abs(near.uv.y - 0.5)) * 2.0;
   let inNearDepth = select(0.0, 1.0, near.depth >= 0.0 && near.depth <= 1.0);
   let nearWeight = (1.0 - smoothstep(0.80, 0.95, nearMaxNdc)) * inNearDepth;
+  var visNear = 1.0;
+  if (nearWeight > 0.0) { visNear = sample_cascade_pcf(near, 0u, rotation); }
+  var visFarFaded = 1.0;
+  if (nearWeight < 1.0) {
+    let far = shadow_receiver(frame.lightViewProjFar, worldPos, worldNormal);
+    let farEdgeDist = min(min(far.uv.x, 1.0 - far.uv.x), min(far.uv.y, 1.0 - far.uv.y));
+    let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, far.depth >= 0.0 && far.depth <= 1.0);
+    if (farBorderFade > 0.0) { visFarFaded = mix(1.0, sample_cascade_pcf(far, 1u, rotation), farBorderFade); }
+  }
 
   let shadowFactor = mix(visFarFaded, visNear, nearWeight);
   return mix(1.0, shadowFactor, frame.pbrParams.x) * cloud_sunlight(worldPos);
@@ -1496,12 +1495,15 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let detailFade = 1.0 - smoothstep(65.0, 220.0, dist);
   let eps = 0.22;
   let d0 = terrain_detail_fbm(input.worldPos.xz);
-  let dx = terrain_detail_fbm(input.worldPos.xz + vec2<f32>(eps, 0.0)) - d0;
-  let dz = terrain_detail_fbm(input.worldPos.xz + vec2<f32>(0.0, eps)) - d0;
   let slope = 1.0 - clamp(baseN.y, 0.0, 1.0);
-  let bumpAmp = (0.44 + slope * 0.98 + input.scorch * 0.88) * detailFade;
-  let paintFade = paint.normal * detailFade;
-  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp * paint.bumps, 0.0, -dz * bumpAmp * paint.bumps) + paintFade);
+  let bumpAmp = (0.44 + slope * 0.98 + input.scorch * 0.88) * detailFade * paint.bumps;
+  var bump = vec3<f32>(0.0);
+  // Far away and under most paint there is nothing of it to see
+  if (bumpAmp > 0.004) {
+    bump.x = (d0 - terrain_detail_fbm(input.worldPos.xz + vec2<f32>(eps, 0.0))) * bumpAmp;
+    bump.z = (d0 - terrain_detail_fbm(input.worldPos.xz + vec2<f32>(0.0, eps))) * bumpAmp;
+  }
+  var n = normalize(baseN + bump + paint.normal * detailFade);
 
   let minH = frame.terrainParams.z;
   let maxH = max(frame.terrainParams.w, minH + 0.01);
@@ -1561,28 +1563,19 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
   color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * max(waterF * submerge, min(waterF, 0.3) * puddle);
 
-  // Screen-space derivatives unconditionally in uniform control flow
-  let minorInterval = select(2.0, 1.0, hSpan < 8.0);
-  let majorInterval = minorInterval * 5.0;
-  // Level ground at the height of a line would be one line all over. The normal will not do to tell: it is
-  // smooth, so a level cell beside a slope leans a little too.
-  let face = cross(dpdx(input.worldPos), dpdy(input.worldPos));
-  let sloping = smoothstep(0.002, 0.02, length(face.xz) / max(length(face), 1e-12));
-  let minorContour = line_factor(input.worldPos.y / minorInterval, 1.15) * sloping;
-  let majorContour = line_factor(input.worldPos.y / majorInterval, 1.55) * sloping;
-  let gridX = line_factor(input.worldPos.x / 10.0, 1.15);
-  let gridZ = line_factor(input.worldPos.z / 10.0, 1.15);
-  let tacticalGrid = max(gridX, gridZ);
-  let wireX = line_factor(input.gridUv.x, 1.25);
-  let wireZ = line_factor(input.gridUv.y, 1.25);
-  let wire = max(wireX, wireZ);
-
-  let fieldUv = world_to_field_uv(input.worldPos);
-  let losVal = textureSample(auxTexture, texSampler, fieldUv).r;
-
+  // `gridMode` is the same for every pixel, so derivatives are allowed inside
   let gridMode = frame.terrainParams.x;
-  let lineFade = 1.0 - smoothstep(140.0, 340.0, dist);
   if (gridMode < 1.5) {
+    let minorInterval = select(2.0, 1.0, hSpan < 8.0);
+    let majorInterval = minorInterval * 5.0;
+    // Level ground at the height of a line would be one line all over. The normal will not do to tell: it is
+    // smooth, so a level cell beside a slope leans a little too.
+    let face = cross(dpdx(input.worldPos), dpdy(input.worldPos));
+    let sloping = smoothstep(0.002, 0.02, length(face.xz) / max(length(face), 1e-12));
+    let minorContour = line_factor(input.worldPos.y / minorInterval, 1.15) * sloping;
+    let majorContour = line_factor(input.worldPos.y / majorInterval, 1.55) * sloping;
+    let tacticalGrid = max(line_factor(input.worldPos.x / 10.0, 1.15), line_factor(input.worldPos.z / 10.0, 1.15));
+    let lineFade = 1.0 - smoothstep(140.0, 340.0, dist);
     // The lines glow on their own, which would drown a dark scene in blue
     let contourTint = vec3<f32>(0.24, 0.56, 0.72) * frame.weather.z;
     let gridTint = vec3<f32>(0.16, 0.36, 0.52) * frame.weather.z;
@@ -1590,12 +1583,14 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
     color = mix(color, color * 0.58 + contourTint * 0.34, majorContour * 0.42 * lineFade);
     color = mix(color, color * 0.74 + gridTint * 0.26, tacticalGrid * 0.28 * lineFade);
     if (gridMode > 0.5) {
+      let wire = max(line_factor(input.gridUv.x, 1.25), line_factor(input.gridUv.y, 1.25));
       color = mix(color * 0.58, vec3<f32>(0.20, 0.65, 0.90) * frame.weather.z, wire * 0.72 * lineFade);
     }
   }
 
   let losAlpha = frame.fxParams.x;
   if (losAlpha > 0.01) {
+    let losVal = textureSampleLevel(auxTexture, texSampler, world_to_field_uv(input.worldPos), 0.0).r;
     var losColor = vec3<f32>(0.02, 0.04, 0.08);
     var blend = 0.48;
     if (losVal > 0.75) {

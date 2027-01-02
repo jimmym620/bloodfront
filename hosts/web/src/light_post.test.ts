@@ -1,7 +1,7 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
 import { bloomLevels } from './bloom';
-import { GRAPHICS_QUALITY_PROFILES } from './quality';
+import { GRAPHICS_QUALITY_PROFILES, softPassSize } from './quality';
 import { writeSunParams } from './sun_pass';
 import { BIOME_THEMES } from './theme';
 import { gradeColor, toneTable, toneTableLight, TONE_TABLE_SIZE } from './tone';
@@ -62,11 +62,19 @@ describe('colour grading', () => {
 });
 
 describe('bloom', () => {
-  test('levels halve from half the scene down, and a tiny scene still has one', () => {
-    expect(bloomLevels(1920, 1080)).toEqual([[960, 540], [480, 270], [240, 135], [120, 67], [60, 33], [30, 16]]);
-    expect(bloomLevels(64, 40)).toEqual([[32, 20], [16, 10]]);
+  test('levels halve from a quarter of the scene down, and a tiny scene still has one', () => {
+    expect(bloomLevels(1920, 1080)).toEqual([[480, 270], [240, 135], [120, 67], [60, 33], [30, 16]]);
+    expect(bloomLevels(128, 80)).toEqual([[32, 20], [16, 10]]);
     expect(bloomLevels(1, 1)).toEqual([[1, 1]]);
   });
+});
+
+test('soft passes take half the scene, and stop growing on a large screen', () => {
+  expect(softPassSize(1600, 900)).toEqual({ width: 800, height: 450 });
+  expect(softPassSize(1, 1)).toEqual({ width: 1, height: 1 });
+  const large = softPassSize(3840, 2160);
+  expect(large.width * large.height).toBeLessThanOrEqual(1_000_000);
+  expect(large.width / large.height).toBeCloseTo(16 / 9, 2);
 });
 
 describe('contact shadows and sun shafts', () => {

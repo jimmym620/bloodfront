@@ -2734,7 +2734,7 @@ describe('graphics quality', () => {
     expect(rows).toEqual([
       ['low', 256, false, 1, 35, 85, 4096, false, false, false, 80, 0],
       ['medium', 512, true, 1.25, 55, 125, 16384, false, true, true, 110, 275],
-      ['high', 1024, true, 2, 75, 165, 131072, true, true, true, 220, 550],
+      ['high', 1024, true, 1.5, 75, 165, 131072, true, true, true, 220, 550],
       ['ultra', 2048, true, 2, 110, 240, 131072, true, true, true, 220, 550],
     ]);
   });
@@ -3006,24 +3006,80 @@ describe('render scale', () => {
     expect([c.getScale(), c.getMsaa()]).toEqual([1, true]);
   });
 
-  test('auto holds between the thresholds, and settles when the cost follows the pixel count', () => {
-    const c = new DynamicScaleController();
-    let now = run(c, 20, 0, 480);
-    now = run(c, 8, now, 5000);
-    expect([c.getScale(), c.getMsaa()]).toEqual([1, false]);
-
-    for (const fullResMs of [5, 9, 12, 16, 24]) {
-      c.setMode('auto');
-      const seen: number[] = [1];
-      for (let i = 0; i < 1200; i++) {
-        now += 1000 / 60;
-        const scale = c.update(fullResMs * c.getScale() ** 2, now);
-        if (scale !== seen[seen.length - 1]) seen.push(scale);
-      }
-      // Only ever downwards: a rung that helped is never undone
-      expect(seen).toEqual([...seen].sort((a, b) => b - a));
-      expect(fullResMs * c.getScale() ** 2).toBeLessThanOrEqual(10.5);
+  /**
+   * A screen and a graphics card: `fullMs` is what a full-size frame costs at full clock. One with time to
+   * spare clocks down until a frame takes `lazy` of the time there is. Frames come late when it is not done in time.
+   */
+  const play = (c: DynamicScaleController, fullMs: number, seconds: number, screenMs = 1000 / 60, lazy = 0.6, from = 0): { now: number; scales: number[]; late: number } => {
+    let now = from;
+    const scales: number[] = [c.getScale()];
+    let late = 0;
+    let frames = 0;
+    while (now < from + seconds * 1000) {
+      const cost = fullMs * (0.2 + 0.8 * c.getScale() ** 2) * (c.getMsaa() ? 1.1 : 1);
+      const gap = Math.ceil(cost / screenMs - 1e-6) * screenMs;
+      now += gap;
+      frames++;
+      if (gap > screenMs * 1.5) late++;
+      c.frame(now);
+      const scale = c.update(Math.max(cost, screenMs * lazy), now);
+      if (scale !== scales[scales.length - 1]) scales.push(scale);
     }
+    return { now, scales, late: late / frames };
+  };
+
+  test('auto leaves the picture alone while no frame is late, however long a card at low clock takes', () => {
+    for (const fullMs of [3, 8, 11, 12.5]) {
+      const c = new DynamicScaleController();
+      expect(play(c, fullMs, 20).scales).toEqual([1]);
+      expect(c.getMsaa()).toBe(true);
+    }
+  });
+
+  test('auto lowers the resolution until frames are on time, and keeps it there', () => {
+    for (const fullMs of [18, 24, 32]) {
+      const c = new DynamicScaleController();
+      const { now } = play(c, fullMs, 6);
+      const settled = play(c, fullMs, 120, 1000 / 60, 0.6, now);
+      // It tries a rung up now and then, less and less often
+      expect(settled.late).toBeLessThan(0.04);
+      expect(settled.scales.length).toBeLessThan(16);
+    }
+  });
+
+  test('auto comes back up after a hard moment, also on a card that hides its room to spare', () => {
+    const c = new DynamicScaleController();
+    const { now } = play(c, 40, 6);
+    expect(c.getScale()).toBe(0.5);
+    play(c, 9, 40, 1000 / 60, 0.7, now);
+    expect(c.getScale()).toBe(1);
+  });
+
+  test('a fast screen gets its full rate while that costs little sharpness, and half of it otherwise', () => {
+    const fast = 1000 / 120;
+    // Seen while the game loads, when nothing is drawn yet
+    const loaded = (): DynamicScaleController => {
+      const c = new DynamicScaleController();
+      for (let t = 0; t < 60; t++) c.frame(t * fast);
+      return c;
+    };
+    const able = loaded();
+    play(able, 8, 20, fast, 0.6, 500);
+    expect(able.getScale()).toBeGreaterThanOrEqual(0.7);
+    expect(play(able, 8, 10, fast, 0.6, 21_000).late).toBeLessThan(0.1);
+
+    const weak = loaded();
+    play(weak, 14, 40, fast, 0.6, 500);
+    expect(weak.getScale()).toBe(1);
+  });
+
+  test('late frames of a card with little to do do not lower the resolution', () => {
+    const c = new DynamicScaleController();
+    for (let now = 0; now < 5000; now += 1000 / 30) {
+      c.frame(now);
+      c.update(4, now);
+    }
+    expect([c.getScale(), c.getMsaa()]).toEqual([1, true]);
   });
 
   test('one long hitch or a bad reading changes nothing', () => {

@@ -116,7 +116,7 @@ Never shoehorn buildings or landmarks into live unit slots:
 - **Ambient occlusion** (ABI 17): a glTF material whose `occlusionTexture` is the same picture as its `metallicRoughnessTexture` (occlusion, roughness and metalness in red, green and blue, as exporters pack them) has its corners darkened in ambient light, by `strength`. An occlusion picture of its own is not read, so pack it. Models without one look as before.
 - **Textures repeat** (changed in ABI 17) where a model's uv goes outside 0 to 1, as glTF says for a file that names no wrapping. They used to smear their last pixels. A model whose uv stays inside looks the same.
 - **Glossy glTF materials** stay calm at a distance: their textures have mip levels, and `unit_fs` widens the highlight where the surface or its normal map bends inside one pixel. Author roughness for close up and use the same maps for every LOD. Normal maps have to hold unit-length normals, as a short normal is read as a rougher surface. Leave a few pixels of padding around UV islands, or their neighbours' colours bleed in from far away.
-- **Outlines** are smoothed with 4x MSAA on presets whose `msaa` is true, which is only `high` here, and with FXAA otherwise. It is on at full render scale only, and comes on a moment after start, once its pipelines are compiled. A game with its own `main.ts` should call `renderer.setRenderScale(controller.update(...), controller.getMsaa())`, so that `AUTO` switches MSAA off before it lowers the resolution. Left out, the second argument is true at a scale of 1. `postfx.wgsl`, `renderer.ts` and `quality.ts` have to be synced together.
+- **Outlines** are smoothed with 4x MSAA on presets whose `msaa` is true, which are `high` and `ultra`, and with FXAA otherwise. It is on at full render scale only, and comes on a moment after start, once its pipelines are compiled. A game with its own `main.ts` should call `renderer.setRenderScale(controller.update(...), controller.getMsaa())`, so that `AUTO` switches MSAA off before it lowers the resolution. Left out, the second argument is true at a scale of 1. `postfx.wgsl`, `renderer.ts` and `quality.ts` have to be synced together.
 - **RTS structures:** `renderer.setStructureMeshMap({ [defId]: { meshId, scale: [6, 4, 6] } })` + `renderer.syncStructuresFromHud(hud.rts.structures, sampleHeight)` — scales automatically with `build_remaining` and darkens with `health / max_health`.
 - Structures whose def has a mapped, registered mesh are no longer also drawn as a fortification box. `bf_write_obstacles` marks structure boxes with `-1 - defId` in slot `7`; rebuild your WASM to get the marker.
 - **Per-obstacle meshes & rotation:** Pack yaw into float slot `6` and variant ID into slot `7` of the 8-float obstacle buffer, and call `renderer.registerObstacleMesh(variant, geom)`.
@@ -449,6 +449,7 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 
 | Field | Low | Medium | High | Ultra | What it does |
 |---|---|---|---|---|---|
+| `maxDpr` | 1 | 1.25 | 1.5 | 2 | Most pixels drawn for each CSS pixel, per side. It is most of the cost on a Retina or 4K screen |
 | `shadowTileSize` | 256 | 512 | 1024 | 2048 | Pixels along one side of each shadow map |
 | `ssaoEnabled` | no | yes | yes | yes | Ambient occlusion: creases and the ground under things get less light from the sky |
 | `aoSlices` | 1 | 1 | 2 | 3 | How carefully that is worked out |
@@ -456,6 +457,10 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 | `shaftSteps` | 0 | 0 | 10 | 24 | Shafts of sunlight in `mist`; 0 for none |
 | `bloomEnabled` | no | yes | yes | yes | Bright light spills over what is around it |
 | `msaa` | no | no | yes | yes | Smooth outlines; FXAA otherwise |
+
+`high` drew 2 pixels for each CSS pixel up to v0.11.0. Set `qualityProfiles: { high: { maxDpr: 2 } }` to have that back: it costs about 40% more GPU time on a Retina screen. Occlusion, contact shadows and sun shafts are drawn at half resolution and never at more than a million pixels.
+
+The **Auto** render scale goes by the screen: it lowers the resolution when frames come late because of the GPU, or are about to, and raises it again when they do not. It does not go by GPU time alone, because a graphics card with time to spare slows itself down and then looks just as busy. A page that runs its own loop with `DynamicScaleController` has to call `frame(now)` once for every frame now, beside `update`; `createGame` does it for you.
 
 A game that lists the presets in its own menu should read `GRAPHICS_QUALITIES` and `GRAPHICS_QUALITY_LABELS`, since `ultra` is new.
 

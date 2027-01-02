@@ -66,7 +66,7 @@ export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonl
     ragdolls: 24, ragdollDistance: 80,
   },
   high: {
-    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
+    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 1.5, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
     ssaoEnabled: true, aoSlices: 2, contactShadows: true, shaftSteps: 10, softShadows: true, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
     ragdolls: 72, ragdollDistance: 120,
   },
@@ -77,6 +77,15 @@ export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonl
     ragdolls: 72, ragdollDistance: 160,
   },
 };
+
+/** Most pixels of a pass that the composite blends over the scene: more cannot be seen, and a 4K screen has four times as many. */
+const MOST_SOFT_PIXELS = 1_000_000;
+
+/** Size of the passes for occlusion, contact shadows and sun shafts: half the scene's, and less on a large screen. */
+export function softPassSize(width: number, height: number): { width: number; height: number } {
+  const scale = Math.min(0.5, Math.sqrt(MOST_SOFT_PIXELS / (width * height)));
+  return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
+}
 
 /** Parts of the presets a game replaces with its own values. */
 export type QualityOverrides = Partial<Record<GraphicsQuality, Partial<GraphicsQualityProfile>>>;
@@ -159,16 +168,33 @@ export function scaledSceneSize(width: number, height: number, scale: number): {
 
 /** The top rung adds MSAA, so that a busy GPU loses that before it loses resolution. */
 const AUTO_SCALE_LADDER = [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1] as const;
-const AUTO_STEP_DOWN_MS = 10.5;
-const AUTO_STEP_UP_MS = 6;
+/** Below this rung a fast screen's full rate costs too much sharpness, and half of it is aimed for. */
+const AUTO_LEAST_FOR_FAST = 2;
 const AUTO_COOLDOWN_MS = 450;
 const AUTO_SMOOTHING = 0.1;
 /** Longer frames count as this, so that a single hitch does not lower the resolution. */
 const AUTO_MAX_SAMPLE_MS = 33;
+/** Shares of the time between two frames: above the first the GPU is about to be late, below the last it has room to spare. */
+const AUTO_FULL = 0.85;
+const AUTO_BUSY = 0.5;
+const AUTO_IDLE = 0.55;
+/** Share of late frames that shows. */
+const AUTO_LATE_SHARE = 0.1;
+/** Frames that lateness is judged by. */
+const AUTO_WINDOW = 40;
+/** Time without a late frame after which one rung up is tried, doubled each time that turns out too much. */
+const AUTO_TRY_UP_MS = 4000;
+const AUTO_MOST_TRY_UP_MS = 64_000;
+const SLOWEST_SCREEN_MS = 1000 / 60;
+const FASTEST_SCREEN_MS = 1000 / 144;
+/** A longer gap is a page that was in the background. */
+const PAUSE_MS = 250;
 
 /**
- * Chooses the render scale. In `auto` it moves one rung at a time to keep the smoothed GPU time of a
- * frame between the two thresholds, which are far enough apart that no rung leads straight back.
+ * Chooses the render scale. In `auto` it moves one rung at a time, by how long the GPU works on a frame
+ * against how often the screen wants one, and by how many frames come late. The GPU's time alone does not
+ * tell: one with little to do runs slower to save power, and then takes as long for a small picture as
+ * for a large one.
  */
 export class DynamicScaleController {
   private mode: RenderScaleMode;
@@ -176,6 +202,16 @@ export class DynamicScaleController {
   private smoothedMs: number | null = null;
   /** Start of the cooldown; null until the first sample. */
   private settledFrom: number | null = null;
+  private lastFrame: number | null = null;
+  private readonly gaps: number[] = [];
+  /** Time between two frames of this screen, as far as it has shown. */
+  private screenMs = SLOWEST_SCREEN_MS;
+  /** Whether a fast screen's own rate has proved out of reach. */
+  private halfRate = false;
+  private lastLate = 0;
+  private tryUpAfter = AUTO_TRY_UP_MS;
+  /** When a rung up was last tried without room to spare. */
+  private triedUp: number | null = null;
 
   constructor(mode: RenderScaleMode = DEFAULT_RENDER_SCALE_MODE) {
     this.mode = mode;
@@ -199,7 +235,24 @@ export class DynamicScaleController {
   public setMode(mode: RenderScaleMode): void {
     this.mode = mode;
     this.rung = AUTO_SCALE_LADDER.length - 1;
+    this.halfRate = false;
+    this.tryUpAfter = AUTO_TRY_UP_MS;
+    this.triedUp = null;
     this.restart(null);
+  }
+
+  /** Takes note of a frame that began at `nowMs`. Call it for every frame, with the time `requestAnimationFrame` gives. */
+  public frame(nowMs: number): void {
+    const gap = this.lastFrame === null ? 0 : nowMs - this.lastFrame;
+    this.lastFrame = nowMs;
+    if (gap <= 0 || gap > PAUSE_MS) return;
+    this.gaps.push(gap);
+    if (this.gaps.length > AUTO_WINDOW) this.gaps.shift();
+    if (gap > this.frameMs() * 1.5) this.lastLate = nowMs;
+    if (this.gaps.length === AUTO_WINDOW && gap < this.screenMs * 0.9) {
+      const quick = [...this.gaps].sort((a, b) => a - b)[AUTO_WINDOW >> 2]!;
+      this.screenMs = Math.max(FASTEST_SCREEN_MS, Math.min(this.screenMs, quick));
+    }
   }
 
   /** Feeds the GPU time of a frame finished at `nowMs`, and returns the scale for the next one. */
@@ -210,19 +263,45 @@ export class DynamicScaleController {
     this.settledFrom ??= nowMs;
     if (nowMs - this.settledFrom < AUTO_COOLDOWN_MS) return this.getScale();
 
-    const step = this.smoothedMs > AUTO_STEP_DOWN_MS ? -1 : this.smoothedMs < AUTO_STEP_UP_MS ? 1 : 0;
-    const next = Math.min(AUTO_SCALE_LADDER.length - 1, Math.max(0, this.rung + step));
-    if (next !== this.rung) {
-      this.rung = next;
-      // Times measured at the old resolution say nothing about the new one
-      this.restart(nowMs);
+    const budget = this.frameMs();
+    const load = this.smoothedMs / budget;
+    const late = this.gaps.filter((gap) => gap > budget * 1.5).length > this.gaps.length * AUTO_LATE_SHARE;
+    // Late frames of a GPU that is not busy come from elsewhere, and fewer pixels would not help
+    if (load > AUTO_FULL || (late && load > AUTO_BUSY)) {
+      if (this.screenMs < SLOWEST_SCREEN_MS * 0.75 && !this.halfRate && this.rung <= AUTO_LEAST_FOR_FAST) {
+        this.halfRate = true;
+        this.restart(nowMs);
+      } else {
+        if (this.triedUp !== null && nowMs - this.triedUp < AUTO_TRY_UP_MS) this.tryUpAfter = Math.min(this.tryUpAfter * 2, AUTO_MOST_TRY_UP_MS);
+        this.triedUp = null;
+        this.step(-1, nowMs);
+      }
+    } else if (!late && load < AUTO_IDLE) {
+      this.step(1, nowMs);
+    } else if (nowMs - Math.max(this.settledFrom, this.lastLate) > this.tryUpAfter) {
+      if (this.step(1, nowMs)) this.triedUp = nowMs;
     }
     return this.getScale();
+  }
+
+  /** The time there is for a frame. */
+  private frameMs(): number {
+    return this.halfRate ? Math.min(this.screenMs * 2, SLOWEST_SCREEN_MS) : this.screenMs;
+  }
+
+  private step(by: number, nowMs: number): boolean {
+    const next = Math.min(AUTO_SCALE_LADDER.length - 1, Math.max(0, this.rung + by));
+    if (next === this.rung) return false;
+    this.rung = next;
+    // What was measured at the old resolution says nothing about the new one
+    this.restart(nowMs);
+    return true;
   }
 
   private restart(nowMs: number | null): void {
     this.smoothedMs = null;
     this.settledFrom = nowMs;
+    this.gaps.length = 0;
   }
 }
 
