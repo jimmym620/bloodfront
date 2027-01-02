@@ -226,14 +226,14 @@ priv fn mover(locomotion: bfsim.Locomotion) -> bfsim.ArchetypeDef {
 test "vehicles turn along a radius, foot units go straight" {
     let dt: f32 = 0.1
     let east = v2(1.0, 0.0)
-    let foot = step_foot(v2(0.0, 0.0), 0.0, east, mover(.Foot), dt)
+    let foot = step_foot(v2(0.0, 0.0), 0.0, east, 50.0, 0.0, mover(.Foot), dt)
     assert (foot.pos.x - 0.6).abs() < 0.0001 && foot.pos.y == 0.0 && (foot.yaw - 0.1).abs() < 0.0001
 
     let m = Motion { pos: v2(0.0, 0.0), yaw: 0.0 }
-    let pivoting = step_vehicle(m.pos, m.yaw, east, 50.0, 6.0, mover(.Vehicle), dt)
+    let pivoting = step_vehicle(m.pos, m.yaw, east, 50.0, 6.0, 0.0, mover(.Vehicle), dt)
     assert (pivoting.yaw - 0.1).abs() < 0.0001 && pivoting.pos.len() < 0.01
     for _ in 0..60 {
-        let next = step_vehicle(m.pos, m.yaw, east, 50.0, 6.0, mover(.Vehicle), dt)
+        let next = step_vehicle(m.pos, m.yaw, east, 50.0, 6.0, 0.0, mover(.Vehicle), dt)
         assert bfcore.wrap_angle(next.yaw - m.yaw).abs() <= 0.1001
         assert next.pos.dist(m.pos) <= 0.6001
         m = next
@@ -246,13 +246,13 @@ test "vehicles turn along a radius, foot units go straight" {
 test "vehicles reverse to a close goal behind them and keep their front forward" {
     let dt: f32 = 0.1
     let south = v2(0.0, -1.0)
-    let back = step_vehicle(v2(0.0, 0.0), 0.0, south, 4.0, 6.0, mover(.Vehicle), dt)
+    let back = step_vehicle(v2(0.0, 0.0), 0.0, south, 4.0, 6.0, 0.0, mover(.Vehicle), dt)
     assert back.yaw.abs() < 0.00001 && (back.pos.y + 0.3).abs() < 0.0001 && back.pos.x.abs() < 0.0001
     // Too far to reverse: it turns around instead.
-    let turn = step_vehicle(v2(0.0, 0.0), 0.0, south, 40.0, 6.0, mover(.Vehicle), dt)
+    let turn = step_vehicle(v2(0.0, 0.0), 0.0, south, 40.0, 6.0, 0.0, mover(.Vehicle), dt)
     assert turn.yaw != 0.0 && turn.pos.len() < 0.01
     let no_reverse = bfsim.ArchetypeDef { reverse_speed: 0.0, ..mover(.Vehicle) }
-    assert step_vehicle(v2(0.0, 0.0), 0.0, south, 4.0, 6.0, no_reverse, dt).yaw != 0.0
+    assert step_vehicle(v2(0.0, 0.0), 0.0, south, 4.0, 6.0, 0.0, no_reverse, dt).yaw != 0.0
 }
 
 /// Flies a shell until it comes back down to `floor`; returns where.
@@ -348,7 +348,7 @@ test "wide_formation_offset spreads squads laterally wider than square formation
 
 test "air units bank forward without stalling or reversing" {
     let def = bfsim.ArchetypeDef { cruise_altitude: 14.0, ..mover(.Air) }
-    let m = step_air(v2(0.0, 0.0), 0.0, v2(0.0, -1.0), def, 0.1)
+    let m = step_air(v2(0.0, 0.0), 0.0, v2(0.0, -1.0), 50.0, 0.0, def, 0.1)
     assert m.pos.len() >= def.speed * 0.34 * 0.1
     assert m.yaw.abs() > 0.05
 }

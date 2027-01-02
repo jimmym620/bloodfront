@@ -85,26 +85,30 @@ pub fn registry() -> bfsim.Registry {
         locomotion: .Vehicle, max_health: 260.0, speed: 5.2, reverse_speed: 2.6, turn_rate: 1.25, radius: 1.9
         hull_height: 1.0, eye_height: 2.4, size: v3(3.4, 2.4, 5.8), sight_range: 52.0
         armor: heavy_plate, weapon: .Some(rail_cannon)
+        acceleration: 2.6, mass: 60.0, slope_slowdown: 1.5
     })
     let _ = r.add_archetype("Recon Striker", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 120.0, speed: 9.2, reverse_speed: 4.5, turn_rate: 2.4, radius: 1.4
         hull_height: 0.85, eye_height: 2.0, size: v3(2.4, 1.8, 4.2), sight_range: 64.0
         armor: scout_plate, weapon: .Some(autocannon)
+        acceleration: 6.0, mass: 12.0, slope_slowdown: 1.0
     })
     let _ = r.add_archetype("Assault Trooper", bfsim.ArchetypeDef {
         locomotion: .Foot, max_health: 34.0, speed: 3.4, reverse_speed: 0.0, turn_rate: 6.5, radius: 0.55
         hull_height: 0.9, eye_height: 1.7, size: v3(0.9, 1.8, 0.9), sight_range: 38.0
         armor: infantry_kit, weapon: .Some(carbine)
+        acceleration: 10.0, mass: 1.0, slope_slowdown: 1.0
     })
     let _ = r.add_archetype("Siege Mortar", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 135.0, speed: 3.8, reverse_speed: 1.8, turn_rate: 1.0, radius: 1.7
         hull_height: 0.95, eye_height: 2.1, size: v3(3.0, 2.1, 4.8), sight_range: 32.0
         armor: light_plate, weapon: .Some(howitzer)
+        acceleration: 1.9, mass: 40.0, slope_slowdown: 2.0
     })
     let _ = r.add_archetype("Orbital Battery", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 170.0, speed: 0.0, reverse_speed: 0.0, turn_rate: 0.0, radius: 2.2
         hull_height: 1.2, eye_height: 3.2, size: v3(3.8, 3.2, 3.8), sight_range: 0.0
-        armor: light_plate, weapon: .Some(ion_array)
+        armor: light_plate, weapon: .Some(ion_array), mass: 80.0
     })
 
     let _ = r.add_faction("vanguard", bfsim.FactionDef { alliance: 0 })

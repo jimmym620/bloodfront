@@ -9,9 +9,12 @@ namespace bfground
 
 /// First bytes of a snapshot; bump it when the layout changes. "BFS1" saves are refused: they
 /// lack the economy, theater, handle generations and statistics.
-pub const SNAPSHOT_MAGIC: u32 = 0x42465334u32 // "BFS4"
+pub const SNAPSHOT_MAGIC: u32 = 0x42465335u32 // "BFS5"
 
-/// Still loaded. These lack `Battle.game`, which starts empty.
+/// Still loaded. These lack `World.speed`: units with an `acceleration` set off anew.
+const SNAPSHOT_MAGIC_4: u32 = 0x42465334u32 // "BFS4"
+
+/// Still loaded. These also lack `Battle.game`, which starts empty.
 const SNAPSHOT_MAGIC_3: u32 = 0x42465333u32 // "BFS3"
 
 /// Still loaded. These also lack the flow fields, closed ground under structures, and two `Config`
@@ -270,6 +273,7 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
             push_f32(mut out, b.world.pos_y[i])
             push_f32(mut out, b.world.pos_z[i])
             push_f32(mut out, b.world.yaw[i])
+            push_f32(mut out, b.world.speed[i])
             push_f32(mut out, b.world.turret_yaw[i])
             push_f32(mut out, b.world.recoil[i])
             push_f32(mut out, b.world.health[i])
@@ -360,7 +364,7 @@ pub fn Battle.load_snapshot_with_rts(
 ) -> Battle fails { BadSnapshot } {
     let r = SnapReader { at: 0 }
     let magic = r.u32(bytes)?
-    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_3 && magic != SNAPSHOT_MAGIC_2 { fail BadSnapshot { at: 0 } }
+    if magic != SNAPSHOT_MAGIC && magic != SNAPSHOT_MAGIC_4 && magic != SNAPSHOT_MAGIC_3 && magic != SNAPSHOT_MAGIC_2 { fail BadSnapshot { at: 0 } }
     let full = magic != SNAPSHOT_MAGIC_2
     let tick = r.u64(bytes)?
     let dt = r.f32(bytes)?
@@ -442,6 +446,7 @@ pub fn Battle.load_snapshot_with_rts(
             b.world.pos_y[i] = r.f32(bytes)?
             b.world.pos_z[i] = r.f32(bytes)?
             b.world.yaw[i] = r.f32(bytes)?
+            if magic == SNAPSHOT_MAGIC { b.world.speed[i] = r.f32(bytes)? }
             b.world.turret_yaw[i] = r.f32(bytes)?
             b.world.recoil[i] = r.f32(bytes)?
             b.world.health[i] = r.f32(bytes)?
@@ -519,7 +524,7 @@ pub fn Battle.load_snapshot_with_rts(
     if played > b.log.entries.len() { fail BadSnapshot { at: r.at } }
     for _ in 0..played { let _ = b.log.next_due(std.u64.MAX) }
     if full { b.read_flows(mut r, bytes)? }
-    if magic == SNAPSHOT_MAGIC {
+    if magic == SNAPSHOT_MAGIC || magic == SNAPSHOT_MAGIC_4 {
         for _ in 0..r.count(bytes, 8)? { b.game.push(r.u64(bytes)?) }
     }
     if r.at != bytes.len() { fail BadSnapshot { at: r.at } }

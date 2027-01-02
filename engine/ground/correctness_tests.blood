@@ -157,20 +157,30 @@ test "saves in the previous formats still load, with defaults for what they lack
     let b = sc_battle(33, 5)
     let _ = sc_place(mut b, SC_WALKER, SC_US, 0.0, 0.0)
     b.run(3)
+    let config_end: u64 = 57
+    let ground_end = config_end + 12 + 48 + b.terrain.cost.len() * 6 + 8
+    // "BFS4" is the present layout without the speed of the one unit, whose row follows the closed
+    // ground and the slots.
     let now = b.save_snapshot()
-    // "BFS3" is the present layout without the game's own words (none here).
-    let third = now.view_of()[0..(now.len() - 8)].to_vec()
+    let speed_at = ground_end + 24 + 25 + 24
+    let fourth: Vec<u8> = []
+    for k in 0..now.len() {
+        if k < speed_at || k >= speed_at + 4 { fourth.push(now[k]) }
+    }
+    fourth[0] = 0x34
+    let f = Battle.load_snapshot(fourth, b.registry.clone(), b.theater.clone())?
+    assert f.state_hash() == b.state_hash()
+    // "BFS3" is that without the game's own words (none here).
+    let third = fourth.view_of()[0..(fourth.len() - 8)].to_vec()
     third[0] = 0x33
     let t = Battle.load_snapshot(third, b.registry.clone(), b.theater.clone())?
     assert t.state_hash() == b.state_hash()
     // "BFS2" is that without two config fields, the closed ground (none here)
     // and the flow fields (none here either).
-    let config_end: u64 = 57
-    let ground_end = config_end + 12 + 48 + b.terrain.cost.len() * 6 + 8
     let old: Vec<u8> = []
-    for k in 0..(now.len() - 24) {
+    for k in 0..(third.len() - 16) {
         let added = (k >= config_end && k < config_end + 12) || (k >= ground_end && k < ground_end + 24)
-        if !added { old.push(now[k]) }
+        if !added { old.push(third[k]) }
     }
     old[0] = 0x32
     let r = Battle.load_snapshot(old, b.registry.clone(), b.theater.clone())?
