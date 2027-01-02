@@ -52,13 +52,17 @@ class DynamicScaleController {
   getMsaa(): boolean;
   /** Switches mode. `auto` starts over from full resolution with MSAA. */
   setMode(mode: RenderScaleMode): void;
+  /** Takes note of a frame that began at `nowMs`. Call it for every frame, with the time `requestAnimationFrame` gives. */
+  frame(nowMs: number): void;
   /** Feeds the GPU time of a frame finished at `nowMs`, and returns the scale for the next one. */
   update(gpuMs: number, nowMs: number): number;
 }
 ```
 
-Chooses the render scale. In `auto` it moves one rung at a time to keep the smoothed GPU time of a
-frame between the two thresholds, which are far enough apart that no rung leads straight back.
+Chooses the render scale. In `auto` it moves one rung at a time, by how long the GPU works on a frame
+against how often the screen wants one, and by how many frames come late. The GPU's time alone does not
+tell: one with little to do runs slower to save power, and then takes as long for a small picture as
+for a large one.
 
 ## FrameRenderStats
 

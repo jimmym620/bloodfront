@@ -1,9 +1,9 @@
 // Bloom: what is brighter than the screen can show spills over its surroundings. The bright parts are halved
-// in size over and over, each time a little blurred, and then added back up from the smallest to the largest.
+// in size over and over from a quarter on, each time a little blurred, and then added back up from the smallest to the largest.
 // That makes a glow with a bright middle that reaches far, for less than one wide blur costs.
 
 /** Sizes the glow is made of. Each reaches twice as far as the one before. */
-const MOST_LEVELS = 6;
+const MOST_LEVELS = 5;
 /** Pixels of the smallest one's shorter side. */
 const LEAST_SIDE = 6;
 const FORMAT: GPUTextureFormat = 'rgba16float';
@@ -18,7 +18,7 @@ export interface BloomPipelines {
 /** Sizes of the levels for a scene of `width` x `height`, largest first. */
 export function bloomLevels(width: number, height: number): readonly (readonly [number, number])[] {
   const levels: [number, number][] = [];
-  let [w, h] = [Math.max(1, width >> 1), Math.max(1, height >> 1)];
+  let [w, h] = [Math.max(1, width >> 2), Math.max(1, height >> 2)];
   while (levels.length < MOST_LEVELS && (levels.length === 0 || Math.min(w, h) >= LEAST_SIDE)) {
     levels.push([w, h]);
     [w, h] = [Math.max(1, w >> 1), Math.max(1, h >> 1)];
@@ -57,7 +57,7 @@ export class Bloom {
   private readonly views: readonly GPUTextureView[];
   private readonly fromScene: GPUBindGroup;
   private readonly fromLevel: readonly GPUBindGroup[];
-  /** The finished glow, at half the scene's resolution. */
+  /** The finished glow, at a quarter of the scene's resolution. */
   public readonly view: GPUTextureView;
 
   constructor(device: GPUDevice, private readonly pipelines: BloomPipelines, sampler: GPUSampler, scene: GPUTexture, width: number, height: number) {

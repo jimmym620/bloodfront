@@ -1,7 +1,7 @@
 // Contact shadows and shafts of sunlight, at half the scene's resolution: `sun_pass.wgsl` says how. The
 // composite darkens the scene by one and adds the other.
 
-import type { GraphicsQualityProfile } from './quality';
+import { softPassSize, type GraphicsQualityProfile } from './quality';
 import type { BiomeTheme, Rgb3 } from './theme';
 
 /** Metres of mist that the shafts are followed through. */
@@ -76,7 +76,7 @@ export class SunPass {
     const make = (label: string): GPUTexture =>
       this.device.createTexture({
         label,
-        size: { width: Math.max(1, width >> 1), height: Math.max(1, height >> 1) },
+        size: softPassSize(width, height),
         format: FORMAT,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });

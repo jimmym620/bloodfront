@@ -69,6 +69,7 @@ import {
   type QualityOverrides,
   lodStretch,
   scaledSceneSize,
+  softPassSize,
 } from './quality';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode, sunPassCode } from './shaders';
@@ -2777,8 +2778,6 @@ export class WebGpuRenderer {
     });
     const msaaPipelines = this.wantedMsaaPipelines();
     if (msaaPipelines) this.msaa = this.createMsaaTargets(msaaPipelines, w, h);
-    const bw = Math.max(1, Math.floor(w / 2));
-    const bh = Math.max(1, Math.floor(h / 2));
     this.bloom = this.profile.bloomEnabled ? new Bloom(this.device, this.bloomPipelines, this.linearSampler, this.hdrTexture, w, h) : null;
     this.sunPass.resize(depthView, this.whiteTexture.createView(), w, h, this.profile);
     this.ssaoTexture = null;
@@ -2789,7 +2788,7 @@ export class WebGpuRenderer {
       const makeAoTexture = (label: string): GPUTexture =>
         this.device.createTexture({
           label,
-          size: { width: bw, height: bh },
+          size: softPassSize(w, h),
           format: 'r8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
         });

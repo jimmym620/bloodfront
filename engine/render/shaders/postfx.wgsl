@@ -308,6 +308,43 @@ fn msaa_resolve_fs(input: FullscreenOut) -> ResolveOut {
   return ResolveOut(sum / weights, textureLoad(msaaDepthTex, pixel, 0));
 }
 
+/// FXAA 3.11: blurs along an outline where the brightness steps, given the four nearest neighbours.
+fn fxaa(uv: vec2<f32>, texel: vec2<f32>, exposure: f32, hdrM: vec3<f32>, hdrN: vec3<f32>, hdrS: vec3<f32>, hdrW: vec3<f32>, hdrE: vec3<f32>) -> vec3<f32> {
+  let weights = vec3<f32>(0.299, 0.587, 0.114);
+  let lumaM = dot(aces_filmic(hdrM * exposure), weights);
+  let lumaN = dot(aces_filmic(hdrN * exposure), weights);
+  let lumaS = dot(aces_filmic(hdrS * exposure), weights);
+  let lumaW = dot(aces_filmic(hdrW * exposure), weights);
+  let lumaE = dot(aces_filmic(hdrE * exposure), weights);
+  let lumaNW = sample_tonemapped_luma(uv + vec2<f32>(-texel.x, -texel.y), exposure);
+  let lumaNE = sample_tonemapped_luma(uv + vec2<f32>(texel.x, -texel.y), exposure);
+  let lumaSW = sample_tonemapped_luma(uv + vec2<f32>(-texel.x, texel.y), exposure);
+  let lumaSE = sample_tonemapped_luma(uv + vec2<f32>(texel.x, texel.y), exposure);
+  let lumaMin = min(min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE))), min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+  let lumaMax = max(max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE))), max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+  if (lumaMax - lumaMin <= max(0.025, lumaMax * 0.0625)) {
+    return hdrM;
+  }
+  var dir = vec2<f32>(
+    -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+    (lumaNW + lumaSW) - (lumaNE + lumaSE),
+  );
+  let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
+  let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+  dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
+
+  let rgbA = 0.5 * (
+    textureSampleLevel(srcTex, linearSampler, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+    textureSampleLevel(srcTex, linearSampler, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
+  );
+  let rgbB = rgbA * 0.5 + 0.25 * (
+    textureSampleLevel(srcTex, linearSampler, uv + dir * -0.5, 0.0).rgb +
+    textureSampleLevel(srcTex, linearSampler, uv + dir * 0.5, 0.0).rgb
+  );
+  let lumaB = dot(aces_filmic(rgbB * exposure), weights);
+  return select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+}
+
 @fragment
 fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let texel = post.p0.xy;
@@ -317,7 +354,6 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let uv = input.uv + heat / (1.0 + length(heat) * 100.0);
 
   // `texel` is one of the scene's, which may be larger than the screen's.
-  // FXAA 3.11 edge-directed anti-aliasing + cardinal neighbors for sharper edge detection & local contrast
   let center = textureSample(srcTex, linearSampler, uv);
   let hdrM = center.rgb;
   let hdrN = textureSample(srcTex, linearSampler, uv + vec2<f32>(0.0, -texel.y)).rgb;
@@ -325,43 +361,10 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let hdrW = textureSample(srcTex, linearSampler, uv + vec2<f32>(-texel.x, 0.0)).rgb;
   let hdrE = textureSample(srcTex, linearSampler, uv + vec2<f32>(texel.x, 0.0)).rgb;
 
-  let lumaM = dot(aces_filmic(hdrM * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let lumaN = dot(aces_filmic(hdrN * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let lumaS = dot(aces_filmic(hdrS * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let lumaW = dot(aces_filmic(hdrW * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let lumaE = dot(aces_filmic(hdrE * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let lumaNW = sample_tonemapped_luma(uv + vec2<f32>(-texel.x, -texel.y), exposure);
-  let lumaNE = sample_tonemapped_luma(uv + vec2<f32>(texel.x, -texel.y), exposure);
-  let lumaSW = sample_tonemapped_luma(uv + vec2<f32>(-texel.x, texel.y), exposure);
-  let lumaSE = sample_tonemapped_luma(uv + vec2<f32>(texel.x, texel.y), exposure);
-
-  let lumaMinCard = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
-  let lumaMaxCard = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
-  let lumaMin = min(lumaMinCard, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-  let lumaMax = max(lumaMaxCard, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
-  let lumaRange = lumaMax - lumaMin;
-
   // MSAA has smoothed the outlines already, and FXAA on top would blur thin parts away
   var smoothed = hdrM;
-  if (post.p0.z > 0.5 && lumaRange > max(0.025, lumaMax * 0.0625)) {
-    var dir = vec2<f32>(
-      -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
-      (lumaNW + lumaSW) - (lumaNE + lumaSE),
-    );
-    let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
-    let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-    dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
-
-    let rgbA = 0.5 * (
-      textureSampleLevel(srcTex, linearSampler, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
-      textureSampleLevel(srcTex, linearSampler, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
-    );
-    let rgbB = rgbA * 0.5 + 0.25 * (
-      textureSampleLevel(srcTex, linearSampler, uv + dir * -0.5, 0.0).rgb +
-      textureSampleLevel(srcTex, linearSampler, uv + dir * 0.5, 0.0).rgb
-    );
-    let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
-    smoothed = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+  if (post.p0.z > 0.5) {
+    smoothed = fxaa(uv, texel, exposure, hdrM, hdrN, hdrS, hdrW, hdrE);
   }
   // Lasers, smoke and overlay lines lower the scene's alpha by their own coverage, so what is drawn over
   // the opaque scene is not darkened by the crevices behind it
@@ -387,10 +390,10 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
     col = cas_sharpen(col, colN, colS, colW, colE, clamp((1.0 - renderScale) * 2.0, 0.0, 1.0));
   }
   let cardAvg = (colN + colS + colW + colE) * 0.25;
-  let contrastWeight = 0.18 * (1.0 - smoothstep(0.10, 0.35, lumaRange));
   // Within the neighbours' range, or dark pixels beside brighter ones turn black
   let lo = min(col, min(min(colN, colS), min(colW, colE)));
   let hi = max(col, max(max(colN, colS), max(colW, colE)));
+  let contrastWeight = 0.18 * (1.0 - smoothstep(0.10, 0.35, dot(hi - lo, vec3<f32>(0.299, 0.587, 0.114))));
   col = clamp(col + (col - cardAvg) * contrastWeight, lo, hi);
 
   // Subtle radial ambient-occlusion vignette (darkens screen corners gently without crushing center)

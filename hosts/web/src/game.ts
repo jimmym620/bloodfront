@@ -328,6 +328,13 @@ export async function createGame(options: GameOptions) {
   const cameraShake = options.cameraShake ?? true;
   const profiler = new RuntimeProfiler();
   const renderScale = new DynamicScaleController();
+  // While everything loads nothing is drawn yet, which shows how often this screen wants a frame
+  let looks = 60;
+  const watchScreen = (nowMs: number): void => {
+    renderScale.frame(nowMs);
+    if (--looks > 0) requestAnimationFrame(watchScreen);
+  };
+  requestAnimationFrame(watchScreen);
   const marqueeEl = options.marquee ?? createMarquee();
   const showMarquee = (shown: boolean): void => {
     marqueeEl.classList.toggle('hidden', !shown);
@@ -1389,6 +1396,7 @@ export async function createGame(options: GameOptions) {
 
     // Prefer the GPU's hardware timestamp timer when available: `onSubmittedWorkDone` also includes
     // browser compositor / screenshot stalls that lower resolution cannot fix and that skew HUD/bench.
+    renderScale.frame(nowMs);
     const measuredGpuMs = renderer.getGpuFrameMs();
     if (measuredGpuMs !== null) {
       lastGpuMs = measuredGpuMs;
