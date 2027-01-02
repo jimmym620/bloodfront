@@ -45,6 +45,7 @@ export const SHARED_STATE_CALLS: Partial<Record<SimMethod, string>> = {
   startResearch: 'DIRECT ORDERS',
   startResearchFor: 'DIRECT ORDERS',
   gameCommandFor: 'DIRECT ORDERS',
+  callExport: 'CHANGING THE BATTLE FROM GAME CODE',
 };
 
 export class MatchGuard {
