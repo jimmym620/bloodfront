@@ -37,11 +37,12 @@ The transcoder includes the decoder of [Zstandard](https://github.com/facebook/z
 The `meshoptimizer` npm package (MIT, © Arseny Kapoulkine) is a dependency of `hosts/web`, whose build includes
 its decoder, and of the asset tools in `tools/`.
 
-## Ground and bridge textures of the showcase
+## Showcase textures
 
-`examples/showcase/page/public/assets/ground/` and `bridge/` beside it hold textures from Poly Haven (<https://polyhaven.com>),
+`examples/showcase/page/public/assets/ground/` and `bridge/` beside it hold textures, and the models in
+`props/` and `units/` embed textures baked from material scans, all from Poly Haven (<https://polyhaven.com>),
 released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). The showcase's
-[README](examples/showcase/README.md) lists each one. They are not part of the engine package.
+[README](examples/showcase/README.md) lists each source material. They are not part of the engine package.
 
 ## UI fonts
 

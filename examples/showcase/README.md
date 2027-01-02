@@ -31,12 +31,14 @@ and starts again. `H` hides the controls, and `?at=110` in the address starts at
 
 ## Models and textures
 
-The models were made for this example by the scripts in `art/` and share the repository's licence. To make
-them again with Blender 5.2 (each script says what it takes;
-the soldier and the rocketeer are imported with `--budget infantry`):
+The models were made for this example by the scripts in `art/` and share the repository's licence. Their
+textures are baked from CC0 1K/2K scanned PBR material sets downloaded outside the repository and passed
+via `--textures-dir` (each script lists the exact subfolders it expects in its header; the soldier and the
+rocketeer are imported with `--budget infantry`):
 
 ```sh
-blender -b --factory-startup -P examples/showcase/art/units_vehicles.py -- --out-dir /tmp/raw
+blender -b --factory-startup -P examples/showcase/art/units_vehicles.py -- \
+  --textures-dir /tmp/pbr-scans --out-dir /tmp/raw
 ./bloodfront import-glb /tmp/raw/tank.glb --name tank --out-dir examples/showcase/page/public/assets/units \
   --budget vehicle --lod1-tris 900 --lod2-tris 240 --compress
 ```
@@ -56,3 +58,26 @@ The textures of the ground and the bridge are from [Poly Haven](https://polyhave
 | `cobble_*` | <https://polyhaven.com/a/cobblestone_floor_04> |
 | `bridge/asphalt_*` | <https://polyhaven.com/a/asphalt_02> |
 | `bridge/concrete_*` | <https://polyhaven.com/a/concrete_wall_008> |
+
+The baked PBR textures embedded in `page/public/assets/props/*.glb` and `page/public/assets/units/*.glb`
+were baked from [Poly Haven](https://polyhaven.com) [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
+material sets:
+
+| Files | Source |
+| --- | --- |
+| `farmhouse_a`, `farmhouse_b`, `ruin_a`, `ruin_b` (brick) | <https://polyhaven.com/a/red_brick> |
+| `farmhouse_a`, `farmhouse_b`, `chapel`, `ruin_a`, `ruin_b` (plaster) | <https://polyhaven.com/a/painted_plaster_wall> |
+| `farmhouse_a`, `ruin_a` (terracotta roof tiles) | <https://polyhaven.com/a/clay_roof_tiles_02> |
+| `farmhouse_b`, `barn`, `chapel`, `ruin_b` (slate roof) | <https://polyhaven.com/a/roof_slates_02> |
+| `farmhouse_*`, `barn`, `chapel`, `ruin_*`, `cart`, `crates`, `dead_tree` (planks) | <https://polyhaven.com/a/weathered_brown_planks> |
+| `farmhouse_*`, `barn`, `chapel`, `ruin_*`, `stone_wall`, `sandbags` (stone) | <https://polyhaven.com/a/rustic_stone_wall_02> |
+| `oak_a`, `oak_b`, `birch_a`, `bush_a`, `dead_tree` (bark) | <https://polyhaven.com/a/bark_brown_02> |
+| `pine_a`, `pine_b` (pine bark) | <https://polyhaven.com/a/pine_bark> |
+| `sandbags`, `hay_bale` (burlap cloth & twine) | <https://polyhaven.com/a/hessian_230> |
+| `hay_bale` (straw) | <https://polyhaven.com/a/thatch_roof_angled> |
+| `tank`, `carrier`, `howitzer`, `gunship`, `soldier`, `rocketeer`, `crates` (painted & chipped metal) | <https://polyhaven.com/a/green_metal_rust> |
+| `tank_trap`, `cart`, `crates` (rusted steel) | <https://polyhaven.com/a/rusty_metal_02> |
+| `tank`, `carrier`, `howitzer`, `gunship`, `soldier`, `rocketeer`, `lamp_post`, `tank_trap` (bare steel) | <https://polyhaven.com/a/metal_plate> |
+| `tank`, `carrier`, `howitzer`, `soldier`, `rocketeer` (rubber) | <https://polyhaven.com/a/rubber_tiles> |
+| `soldier`, `rocketeer` (uniform cloth) | <https://polyhaven.com/a/rough_linen> |
+| `soldier`, `rocketeer` (tactical leather gear) | <https://polyhaven.com/a/brown_leather> |

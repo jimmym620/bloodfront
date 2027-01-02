@@ -4698,7 +4698,7 @@ export class WebGpuRenderer {
     u[64] = this.lastCameraEye[0]!;
     u[65] = this.lastCameraEye[1]!;
     u[66] = this.lastCameraEye[2]!;
-    u[67] = 1.0;
+    u[67] = theme.unitRim ?? 1;
 
     u[68] = theme.sunDir[0];
     u[69] = theme.sunDir[1];

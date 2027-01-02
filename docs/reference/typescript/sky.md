@@ -87,6 +87,8 @@ interface BiomeTheme {
   /** Optional explicit fog distance overrides (when undefined, derived from field size). */
   readonly fogStart?: number;
   readonly fogEnd?: number;
+  /** How strongly light on their edges sets units apart from the ground, 1 if left out. Less looks more natural; selected and hovered units keep theirs. */
+  readonly unitRim?: number;
   /** Share of a fair sky that drifting clouds cover, 0 to 1. Their shadows cross the ground. None if left out; bad weather closes the sky only for a theme that has clouds. */
   readonly clouds?: number;
   /** Mist that lies low and thins with height, so that what is far stands apart from what is near. None if left out. */

@@ -6,7 +6,14 @@
   idle, walk (stride 2.34 m / 0.90 s = 2.60 m/s), run (stride 3.60 m / 0.60 s = 6.00 m/s), fire, die.
 
 Usage:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/units_infantry.py -- --out-dir <raw_glb_dir> [--sheets-dir <sheets_dir>] [--only soldier,rocketeer]
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/units_infantry.py -- --textures-dir /tmp/bloodfront-pbr-scans --out-dir <raw_glb_dir> [--sheets-dir <sheets_dir>] [--only soldier,rocketeer]
+
+Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
+  green_metal_rust/  (green_metal_rust_{diff,rough,nor_gl,ao}_1k.jpg)
+  metal_plate/       (metal_plate_{diff,rough,nor_gl,ao,metal}_1k.jpg)
+  rubber_tiles/      (rubber_tiles_{diff,rough,nor_gl,ao}_1k.jpg)
+  rough_linen/       (rough_linen_{diff,rough,nor_gl,ao}_1k.jpg)
+  brown_leather/     (brown_leather_{diff,rough,nor_gl,ao}_1k.jpg)
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ from units_common import (
     export_unit_glb,
     get_palette,
     render_contact_sheet,
+    set_textures_dir,
     unwrap_shared_atlas,
 )
 
@@ -663,9 +671,11 @@ def main() -> None:
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     parser = argparse.ArgumentParser(description="Build Bloodfront showcase infantry units")
     parser.add_argument("--out-dir", required=True, help="Directory for raw exported GLBs")
+    parser.add_argument("--textures-dir", default="", help="Directory of downloaded Poly Haven CC0 PBR scans")
     parser.add_argument("--sheets-dir", default="", help="Optional directory for JPEG contact sheets")
     parser.add_argument("--only", default="soldier,rocketeer", help="Comma-separated list of models")
     args = parser.parse_args(argv)
+    set_textures_dir(args.textures_dir or None)
 
     names = [n.strip() for n in args.only.split(",") if n.strip()]
     for name in names:
