@@ -20,6 +20,7 @@
   },
   "files": [
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "bloodfront",
     "engine",
     "hosts/native",
@@ -36,10 +37,12 @@
     "scripts/validate-asset.ts",
     "skills",
     "tools",
-    "!tools/**/*.test.ts"
+    "!tools/**/*.test.ts",
+    "!tools/compress-fixtures.ts"
   ],
   "dependencies": {
-    "@webgpu/types": "^0.1.60"
+    "@webgpu/types": "^0.1.60",
+    "meshoptimizer": "^1.3.0"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

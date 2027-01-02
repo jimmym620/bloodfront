@@ -1,5 +1,7 @@
+import { WorldText } from './world_text';
+import { analyzeGait, footReach, type Gait, groundWeight, legShare, STRIDE_POSES } from './gait';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode } from './clips';
-import { barrelPartId, isGpuSkinnable, PART_BARREL } from './parts';
+import { barrelPartId, isGpuSkinnable, PART_BARREL, SKINNED_UNIT_VERTEX_FLOATS } from './parts';
 import {
   BUCKET_TABLE_BYTES,
   CULL_FLAG_SKIP_FAR,
@@ -20,12 +22,16 @@ import {
   type PbrMaterialData,
   type PbrMeshAsset,
   type SkinningScratch,
+  type GltfAnimationClip,
+  MAX_SKIN_JOINTS,
+  computeGpuJointMatrices,
   computeNodeWorldMatrices,
   createGltfGpuTexture,
   createSkinningScratch,
   evaluateSkinnedVertices,
   sampleAnimationClip,
 } from './gltf_pbr';
+import { TEXTURE_COMPRESSION_FEATURES } from './ktx2';
 import {
   type UnitLodSet,
   type UnitMeshGeometry,
@@ -65,7 +71,7 @@ import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PART
 import { cullCode, postfxCode, shaderCode } from './shaders';
 import { GroundPaintGpu, groundPaintLayout } from './ground_paint_gpu';
 import type { GroundPaint } from './ground_paint';
-import type { DeckScene } from './decks';
+import { bridgeFooting, type DeckScene } from './decks';
 import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
@@ -90,6 +96,20 @@ import type { UnitInterpView } from './unit_interp';
 import type { BrokenStructure, DebrisInstance } from './collapse';
 import { breakMesh, type MeshPiece } from './fracture';
 import { orderForVertexReuse, type IndexRange } from './vertex_order';
+import {
+  LIGHT_CELL_WORDS,
+  LIGHT_FLOATS,
+  LightSet,
+  MAX_LIGHTS,
+  type LightGrid,
+  type LightHandle,
+  type LightSpec,
+  binLights,
+  lightGridFor,
+  packLight,
+} from './lights';
+import { type Atmosphere, fixedAtmosphere, skyAt, smoothstep } from './sky';
+import { type Weather, WeatherState, foggedRange, weatherSky } from './weather';
 
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
 export { BIOME_THEMES, SHADER_ABI_VERSION, type BiomeTheme, type BiomeThemeName } from './theme';
@@ -148,7 +168,7 @@ export interface FrameRenderStats {
 /** Everything drawn into the 3D scene pass, all for one number of samples per pixel. */
 type ScenePipelines = Record<
   | 'skybox' | 'terrain' | 'terrainPainted' | 'water' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
-  | 'overlay' | 'orderLine' | 'rigGizmo' | 'shapeTriangle',
+  | 'overlay' | 'orderLine' | 'rigGizmo' | 'shapeTriangle' | 'precipitation',
   GPURenderPipeline
 >;
 
@@ -223,6 +243,8 @@ interface UnitMeshEntry {
   clipSlots: readonly number[];
   /** Clip every unit plays regardless of what it is doing, or null to choose per unit. */
   overrideClip: number | null;
+  /** How the mesh walks, if it is skinned and has legs that do. */
+  gait?: Gait | null;
   animSpeed: number;
   skinScratch?: SkinningScratch;
   animVertices?: Float32Array;
@@ -310,7 +332,7 @@ interface FrameReadback {
 }
 
 // FrameUniforms layout (std140):
-// 4 mat4 (64) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) + 16 theme vec4 (64) = 284 floats = 1136 bytes
+// 4 mat4 (64) + 7 vec4 (28) + 5 vec4 of lights and weather (20) + 16 theme vec4 (64) = 176 floats = 704 bytes
 export const STATIC_PROP_INSTANCE_FLOATS = 20;
 const UNIFORM_BUFFER_FLOATS = THEME_UNIFORM_OFFSET + THEME_UNIFORM_FLOATS;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
@@ -329,15 +351,22 @@ const FAR_SHADOW_INTERVAL_SEC = 1 / 30;
 const OVERLAY_VERTEX_FLOATS = 7;
 /** Vertices `order_line_vs` makes of one order line: the line, and a ring of 10 sides at its end. */
 const ORDER_LINE_VERTICES = 2 + 10 * 2;
-const SKINNED_UNIT_VERTEX_FLOATS = 17;
 /** Older unit records: without the lean, and without turret yaw, recoil, veterancy and suppression too. */
 const OLDER_UNIT_STRIDES = [20, 16];
-const MAX_SKIN_JOINTS = 64;
 const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
 /** `SkinPalette` in `tactical.wgsl`: 64 joints for each of 16 pose banks (64 KB), then where each has the turret bone. */
 const SKIN_TURRETS_AT = POSE_BANKS * POSE_BANK_FLOATS;
-const SKIN_PALETTE_FLOATS = SKIN_TURRETS_AT + POSE_BANKS * 4;
-const MAX_POINT_LIGHTS = 16;
+/** Then `gait` and `ground`, and the fixed poses of one walk and one run cycle with their turret bones. */
+const SKIN_GAIT_AT = SKIN_TURRETS_AT + POSE_BANKS * 4;
+const SKIN_STRIDE_AT = SKIN_GAIT_AT + 8;
+const SKIN_STRIDE_TURRETS_AT = SKIN_STRIDE_AT + 2 * STRIDE_POSES * POSE_BANK_FLOATS;
+const SKIN_PALETTE_FLOATS = SKIN_STRIDE_TURRETS_AT + 2 * STRIDE_POSES * 4;
+/** Instances of the rain and snow draw from here on are snow; `tactical.wgsl` has the same number. */
+const SNOW_INSTANCES = 65536;
+/** Metres above the ground at which rain and snow start to fade, and are gone. */
+const PRECIPITATION_FADE = [90, 190] as const;
+/** Metres ahead of the camera of the middle of the box they fall in. */
+const PRECIPITATION_AHEAD = 45;
 const CULL_WORKGROUP_SIZE = 64; // matches `cull_cs`
 const CULL_STATS_BYTES = 8; // visible and culled units, u32 each
 const FRAME_TIMESTAMP_BYTES = 16; // start and end of the frame's GPU work, u64 each
@@ -768,17 +797,20 @@ function buildProportionedImpostor(base: PbrMeshAsset): UnitMeshGeometry {
   return buildLod2ImpostorMesh(0.88 * spans[0] / longest, 0.86 * spans[1] / longest, 0.96 * spans[2] / longest);
 }
 
-function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
+function packSkinnedVertices(asset: PbrMeshAsset, gait: Gait | null): Float32Array {
   const useRawBind = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
   const src = useRawBind ? asset.rawBindVertices! : asset.vertices;
   const vCount = Math.floor(src.length / UNIT_VERTEX_FLOATS);
   const packed = new Float32Array(vCount * SKINNED_UNIT_VERTEX_FLOATS);
   const joints = asset.skinning?.joints;
   const weights = asset.skinning?.weights;
+  // Heights of the normalized vertices in the model's skinned space, where its longest side is 1
+  const heightScale = (asset.normScale?.[1] ?? 1) / Math.max(...(asset.normScale ?? [1]), 1e-4);
 
   for (let i = 0; i < vCount; i++) {
     const sOff = i * UNIT_VERTEX_FLOATS;
     const dOff = i * SKINNED_UNIT_VERTEX_FLOATS;
+    if (gait) packed[dOff + 17] = groundWeight(gait, asset.vertices[sOff + 1]! * heightScale, legShare(gait, asset, i));
     const jOff = i * 4;
     packed[dOff] = src[sOff]!;
     packed[dOff + 1] = src[sOff + 1]!;
@@ -813,69 +845,6 @@ function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
 }
 
 /**
- * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning,
- * writing from float `outBase` on.
- * Returns the number of populated joints (`<= MAX_SKIN_JOINTS`).
- */
-function computeGpuJointMatrices(
-  asset: PbrMeshAsset,
-  worlds: Float32Array,
-  outJointMats: Float32Array,
-  outBase = 0,
-): number {
-  const skin = asset.skins[0];
-  if (!skin || skin.joints.length === 0) return 0;
-
-  const nodeCount = Math.max(asset.nodeCount, 1);
-  const jointCount = Math.min(skin.joints.length, MAX_SKIN_JOINTS);
-  const ibms = skin.inverseBindMatrices;
-  const useNorm = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
-  // Uniform aspect-preserving normalization so rigged humanoids/mechs/ships keep exact 3D proportions
-  const uniformSpan = useNorm
-    ? Math.max(asset.normScale![0], asset.normScale![1], asset.normScale![2], 1e-4)
-    : 1;
-  const invSpan = useNorm ? 1 / uniformSpan : 1;
-  const tx = useNorm ? -asset.normOffset![0] * invSpan : 0;
-  const ty = useNorm ? -asset.normOffset![1] * invSpan : 0;
-  const tz = useNorm ? -asset.normOffset![2] * invSpan : 0;
-
-  for (let j = 0; j < jointCount; j++) {
-    const nodeIdx = skin.joints[j]!;
-    const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
-    const aOff = clampedNode * 16;
-    const bOff = j * 16;
-    const oOff = outBase + j * 16;
-
-    const a0 = worlds[aOff]!, a1 = worlds[aOff + 1]!, a2 = worlds[aOff + 2]!, a3 = worlds[aOff + 3]!;
-    const a4 = worlds[aOff + 4]!, a5 = worlds[aOff + 5]!, a6 = worlds[aOff + 6]!, a7 = worlds[aOff + 7]!;
-    const a8 = worlds[aOff + 8]!, a9 = worlds[aOff + 9]!, a10 = worlds[aOff + 10]!, a11 = worlds[aOff + 11]!;
-    const a12 = worlds[aOff + 12]!, a13 = worlds[aOff + 13]!, a14 = worlds[aOff + 14]!, a15 = worlds[aOff + 15]!;
-
-    for (let c = 0; c < 4; c++) {
-      const bc = bOff + c * 4;
-      const b0 = ibms[bc]!, b1 = ibms[bc + 1]!, b2 = ibms[bc + 2]!, b3 = ibms[bc + 3]!;
-      const m0 = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
-      const m1 = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
-      const m2 = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
-      const m3 = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
-      const oc = oOff + c * 4;
-      if (useNorm) {
-        outJointMats[oc] = m0 * invSpan + tx * m3;
-        outJointMats[oc + 1] = m1 * invSpan + ty * m3;
-        outJointMats[oc + 2] = m2 * invSpan + tz * m3;
-        outJointMats[oc + 3] = m3;
-      } else {
-        outJointMats[oc] = m0;
-        outJointMats[oc + 1] = m1;
-        outJointMats[oc + 2] = m2;
-        outJointMats[oc + 3] = m3;
-      }
-    }
-  }
-  return jointCount;
-}
-
-/**
  * Fills all 16 pose banks (`clip * 4 + phase`, see `anim_bank` in `tactical.wgsl`) for one
  * skinned mesh. Phase buckets start a quarter of the clip apart. A pinned `overrideClip` puts the same
  * pose in every bank, so a previewed clip plays in step with its skeleton gizmo. Where each pose has the
@@ -903,15 +872,47 @@ export function evaluatePoseBanks(
       continue;
     }
     const clip = asset.animations[overrideClip ?? clipIdx];
-    if (clip) sampleAnimationClip(clip, timeSec + (phase / ANIM_PHASES) * clip.duration, scratch.trsPose);
-    const worlds = computeNodeWorldMatrices(asset, scratch.trsPose, scratch.worldMatrices);
-    computeGpuJointMatrices(asset, worlds, out, bank * POSE_BANK_FLOATS);
-    if (turretMode > 0) {
-      const longest = Math.max(...(asset.normScale ?? [1]), 1e-4);
-      for (let k = 0; k < 3; k++) out[turretAt + k] = (worlds[asset.turretNode! * 16 + 12 + k]! - (asset.normOffset?.[k] ?? 0)) / longest;
-      out[turretAt + 3] = turretMode;
-    }
+    const time = clip ? timeSec + (phase / ANIM_PHASES) * clip.duration : 0;
+    writePose(asset, scratch, clip, time, out, bank * POSE_BANK_FLOATS, turretAt, turretMode);
   }
+}
+
+/**
+ * Writes the joint matrices of `clip` at `timeSec` from float `at` on, and where the turret bone is then
+ * from `turretAt` on.
+ */
+function writePose(
+  asset: PbrMeshAsset,
+  scratch: SkinningScratch,
+  clip: GltfAnimationClip | undefined,
+  timeSec: number,
+  out: Float32Array,
+  at: number,
+  turretAt: number,
+  turretMode: number,
+): void {
+  if (clip) sampleAnimationClip(clip, timeSec, scratch.trsPose);
+  const worlds = computeNodeWorldMatrices(asset, scratch.trsPose, scratch.worldMatrices);
+  computeGpuJointMatrices(asset, worlds, out, at);
+  if (turretMode > 0) {
+    const longest = Math.max(...(asset.normScale ?? [1]), 1e-4);
+    for (let k = 0; k < 3; k++) out[turretAt + k] = (worlds[asset.turretNode! * 16 + 12 + k]! - (asset.normOffset?.[k] ?? 0)) / longest;
+    out[turretAt + 3] = turretMode;
+  }
+}
+
+/** Writes the fixed poses of the walk and run cycles, which units go through by the distance they cover. */
+function writeStridePoses(asset: PbrMeshAsset, scratch: SkinningScratch, gait: Gait, out: Float32Array): void {
+  const turretMode = asset.turretNode === undefined ? 0 : resolveTurretMode(asset);
+  const sets = [[gait.walkClip, 0], [gait.runClip ?? gait.walkClip, gait.runShift]] as const;
+  sets.forEach(([clipIndex, shift], set) => {
+    const clip = asset.animations[clipIndex]!;
+    for (let k = 0; k < STRIDE_POSES; k++) {
+      const pose = set * STRIDE_POSES + k;
+      const time = ((k / STRIDE_POSES + shift) % 1) * clip.duration;
+      writePose(asset, scratch, clip, time, out, SKIN_STRIDE_AT + pose * POSE_BANK_FLOATS, SKIN_STRIDE_TURRETS_AT + pose * 4, turretMode);
+    }
+  });
 }
 
 type Texel = [number, number, number, number];
@@ -1089,6 +1090,9 @@ export class WebGpuRenderer {
 
   // Units, culled and sorted into LOD buckets on the GPU. The buffers grow with the battle.
   private readonly unitPacker = new UnitPacker();
+  private unitStride = RENDER_UNIT_STRIDE_FLOATS;
+  /** Names over units, damage numbers and labels on the map, drawn over the finished picture. */
+  public readonly text: WorldText;
   private readonly unitPlan = new UnitDrawPlan();
   private readonly hasMesh = new Uint8Array(MAX_MESH_SLOTS);
   private unitCount = 0;
@@ -1134,6 +1138,9 @@ export class WebGpuRenderer {
   private deckProps: StaticPropInstance[] = [];
   /** Boxes of `DeckScene.cleared`. */
   private deckGround: Float32Array = new Float32Array(0);
+  private bridges: DeckScene['bridges'] = [];
+  /** Heights the legs are fitted to where there are bridges; `decalTerrain` without. */
+  private footingTerrain: GPUTexture | null = null;
   /** How each structure was drawn last, as a destroyed one may have left the props before its pieces are made. */
   private readonly structureLooks = new Map<string, StaticPropInstance>();
   private structureMeshMap: Readonly<Record<number, StructureMeshBinding>> = {};
@@ -1178,9 +1185,23 @@ export class WebGpuRenderer {
 
   private readonly particleGpu: ParticleGpu;
 
-  private readonly pointLightsPosRad = new Float32Array(MAX_POINT_LIGHTS * 4);
-  private readonly pointLightsColInt = new Float32Array(MAX_POINT_LIGHTS * 4);
-  private pointLightCount = 0;
+  // The game's lights, those of the effects in the last VFX upload, and what is drawn of both
+  private readonly lightSet = new LightSet();
+  private readonly effectLights = new Float32Array(MAX_LIGHTS * LIGHT_FLOATS);
+  private effectLightCount = 0;
+  private readonly lightData = new Float32Array(MAX_LIGHTS * LIGHT_FLOATS);
+  private readonly lightCells = new Uint32Array(LIGHT_CELL_WORDS);
+  private lightGrid: LightGrid = lightGridFor(0, 0, 128, 128);
+  private lightCount = 0;
+  private lightsStale = true;
+  private readonly lightBuffer: GPUBuffer;
+  private readonly lightCellBuffer: GPUBuffer;
+  // Time of day, weather, and what they make of the theme in the frame being drawn
+  private timeOfDay: number | null = null;
+  private readonly weatherState = new WeatherState();
+  private lastRenderSec: number | null = null;
+  private atmosphere: Atmosphere = fixedAtmosphere(BIOME_THEMES.temperate);
+  private exposure = this.atmosphere.exposure;
 
   // Zero-alloc overlay line vertex scratch
   private overlayVertexBuffer: GPUBuffer;
@@ -1307,10 +1328,15 @@ export class WebGpuRenderer {
     this.shadowFrameBindGroup = shadowFrameBindGroup;
     this.shadowFarBindGroup = shadowFarBindGroup;
     this.frameBgl = frameBgl;
+    const storage = (label: string, size: number): GPUBuffer =>
+      device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.lightBuffer = storage('Point Lights', MAX_LIGHTS * LIGHT_FLOATS * 4);
+    this.lightCellBuffer = storage('Light Grid', LIGHT_CELL_WORDS * 4);
     this.decalBgl = decalBgl;
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
     this.skinBindGroupLayout = skinBindGroupLayout;
+    this.text = new WorldText(device, navigator.gpu.getPreferredCanvasFormat());
     this.unitBindGroupLayout = unitBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
@@ -1554,6 +1580,8 @@ export class WebGpuRenderer {
       entries: [
         { binding: 0, resource: { buffer: this.unitBuffer } },
         { binding: 1, resource: { buffer: this.prevUnitBuffer } },
+        // Legs are fitted to it; the one texel stand-in turns that off until there is a terrain
+        { binding: 2, resource: (this.footingTerrain ?? this.decalTerrain ?? this.whiteTexture).createView() },
       ],
     });
   }
@@ -1599,6 +1627,8 @@ export class WebGpuRenderer {
         { binding: 2, resource: this.shadowTexture.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 2 }) },
         { binding: 3, resource: this.linearSampler },
         { binding: 4, resource: this.fowTexture.createView() },
+        { binding: 5, resource: { buffer: this.lightBuffer } },
+        { binding: 6, resource: { buffer: this.lightCellBuffer } },
       ],
     });
   }
@@ -1743,9 +1773,12 @@ export class WebGpuRenderer {
     };
     const clipSlots = resolveCanonicalClipIndices(pbrAsset?.animations ?? []);
     const hasAuthoredLod2 = Boolean(extraLods.lod2);
+    this.unitPacker.strides.setMesh(meshCode, null);
 
     if (pbrAsset && isGpuSkinnable(pbrAsset)) {
-      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset, packSkinnedVertices(pbrAsset)), pbrAsset);
+      const skinScratch = createSkinningScratch(pbrAsset);
+      const gait = analyzeGait(pbrAsset, skinScratch, clipSlots[1]!);
+      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset, packSkinnedVertices(pbrAsset, gait)), pbrAsset);
       // LOD1 shares LOD0's joint matrices when its skeleton matches, otherwise it is rigid, like LOD2.
       const sharesSkeleton = extraLods.lod1
         && isGpuSkinnable(extraLods.lod1)
@@ -1754,7 +1787,7 @@ export class WebGpuRenderer {
         ? skinnedLod0
         : withSubmeshes(
             sharesSkeleton
-              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1, packSkinnedVertices(extraLods.lod1))
+              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1, packSkinnedVertices(extraLods.lod1, gait))
               : this.uploadSkinnedMesh(`Unit Mesh ${meshCode} LOD1`, extraLods.lod1, packRigidVertices(lodSet.lod1)),
             extraLods.lod1,
           );
@@ -1780,13 +1813,12 @@ export class WebGpuRenderer {
         entries: [{ binding: 0, resource: { buffer: jointBuffer } }],
       });
 
-      const skinScratch = createSkinningScratch(pbrAsset);
       const gpuJointMatrices = new Float32Array(SKIN_PALETTE_FLOATS);
       fillIdentityMatrices(gpuJointMatrices, POSE_BANKS * MAX_SKIN_JOINTS);
 
       // Initialize every bank so skinned meshes render cleanly immediately (with 0 clips, in bind pose)
       evaluatePoseBanks(pbrAsset, skinScratch, 0, clipSlots, null, gpuJointMatrices);
-      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, gpuJointMatrices.byteLength);
+      if (gait) writeStridePoses(pbrAsset, skinScratch, gait, gpuJointMatrices);
 
       this.meshes.set(meshCode, {
         lods: [skinnedLod0, lod1, lod2],
@@ -1806,7 +1838,10 @@ export class WebGpuRenderer {
         jointBuffer,
         skinBindGroup,
         gpuJointMatrices,
+        gait,
       });
+      this.applyGait(meshCode);
+      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, gpuJointMatrices.byteLength);
       return;
     }
 
@@ -1954,7 +1989,8 @@ export class WebGpuRenderer {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('Failed to acquire a WebGPU graphics adapter.');
     const device = await adapter.requestDevice({
-      requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [],
+      // Compressed textures stay compressed on the GPU only with these
+      requiredFeatures: (['timestamp-query', ...TEXTURE_COMPRESSION_FEATURES] as const).filter((f) => adapter.features.has(f)),
     });
     device.addEventListener('uncapturederror', (event) => {
       const msg = event.error?.message ?? String(event.error);
@@ -2038,6 +2074,8 @@ export class WebGpuRenderer {
         { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 5, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -2073,6 +2111,7 @@ export class WebGpuRenderer {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'unfilterable-float' } },
       ],
     });
 
@@ -2187,6 +2226,7 @@ export class WebGpuRenderer {
         { shaderLocation: 3, offset: 32, format: 'float32' },
         { shaderLocation: 9, offset: 36, format: 'float32x4' },
         { shaderLocation: 10, offset: 52, format: 'float32x4' },
+        { shaderLocation: 11, offset: 68, format: 'float32' },
       ],
     };
     /** A bucket's slice of `visibleIndices`: the unit each instance draws. */
@@ -2289,7 +2329,7 @@ export class WebGpuRenderer {
     const createScenePipelines = async (sampleCount: number): Promise<ScenePipelines> => {
       const make = (descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> =>
         device.createRenderPipelineAsync({ ...descriptor, multisample: { count: sampleCount } });
-      const [skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle] = await Promise.all([
+      const [skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation] = await Promise.all([
         make({
           label: 'Atmospheric Skybox Pipeline',
           layout: sharedLayout,
@@ -2411,8 +2451,16 @@ export class WebGpuRenderer {
           primitive: { topology: 'triangle-list', cullMode: 'none' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
         }),
+        make({
+          label: 'Rain and Snow Pipeline',
+          layout: sharedLayout,
+          vertex: { module: shaderModule, entryPoint: 'precipitation_vs' },
+          fragment: { module: shaderModule, entryPoint: 'precipitation_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+        }),
       ]);
-      return { skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle };
+      return { skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation };
     };
 
     const [
@@ -2768,7 +2816,7 @@ export class WebGpuRenderer {
     this.device.queue.writeBuffer(
       this.postUniformComposite,
       0,
-      new Float32Array([1 / this.sceneWidth, 1 / this.sceneHeight, this.msaa ? 0 : 1, bloom, 1.08, 0.24, ao, this.renderScale]),
+      new Float32Array([1 / this.sceneWidth, 1 / this.sceneHeight, this.msaa ? 0 : 1, bloom, this.exposure, 0.24, ao, this.renderScale]),
     );
   }
 
@@ -2805,6 +2853,7 @@ export class WebGpuRenderer {
       this.frameBindGroup = this.createFrameBindGroup();
       this.farShadowDirty = true;
     }
+    this.lightsStale = true;
     this.particleGpu.limitSlots(this.profile.maxParticles);
     this.frameStats.particleCapacity = this.profile.maxParticles;
     this.writeCompositeUniform();
@@ -3050,11 +3099,13 @@ export class WebGpuRenderer {
   }
 
   /** Draws the bridges and tunnels of `buildDeckScene`, in place of those before. */
-  public setDecks({ meshes, props, cleared }: Pick<DeckScene, 'meshes' | 'props' | 'cleared'>): void {
+  public setDecks({ meshes, props, cleared, bridges }: DeckScene): void {
     for (const { id, geometry } of meshes) this.registerStaticPropMesh(id, geometry);
     this.deckProps = props;
     this.deckGround = cleared;
+    this.bridges = bridges;
     this.refreshPropObstacles();
+    this.syncFooting();
     this.uploadCombinedStaticProps();
   }
 
@@ -3410,6 +3461,22 @@ export class WebGpuRenderer {
   }
 
   /**
+   * Tells the shader and the unit packer how a mesh walks. A pinned clip plays by the clock, but its
+   * feet still follow the ground.
+   */
+  private applyGait(meshCode: number): void {
+    const entry = this.meshes.get(meshCode)!;
+    const { gait, gpuJointMatrices: palette, jointBuffer } = entry;
+    if (!palette || !jointBuffer) return;
+    const walking = gait && entry.overrideClip === null ? gait : null;
+    this.unitPacker.strides.setMesh(meshCode, walking);
+    const header = palette.subarray(SKIN_GAIT_AT, SKIN_STRIDE_AT);
+    header.fill(0);
+    if (gait) header.set([gait.walkStride, gait.runStride, gait.turnRadius, walking ? 1 : 0, footReach(gait)]);
+    this.device.queue.writeBuffer(jointBuffer, SKIN_GAIT_AT * 4, palette.buffer as ArrayBuffer, SKIN_GAIT_AT * 4, header.byteLength);
+  }
+
+  /**
    * Pins every unit of a mesh code to one animation clip, at `speed`. `'auto'` goes back to choosing
    * the clip from what each unit is doing.
    */
@@ -3424,6 +3491,7 @@ export class WebGpuRenderer {
     if (!target) return;
     if (target === 'auto') {
       entry.overrideClip = null;
+      this.applyGait(meshCode);
       return;
     }
     let idx = anims.findIndex((c) => c.name.toLowerCase() === target);
@@ -3432,13 +3500,16 @@ export class WebGpuRenderer {
     }
     if (idx >= 0) {
       entry.overrideClip = idx;
+      this.applyGait(meshCode);
     }
   }
 
   /** Lets each unit of a mesh code play the clip that fits what it is doing again. */
   public clearClipOverrideForMesh(meshCode: number): void {
     const entry = this.meshes.get(meshCode);
-    if (entry) entry.overrideClip = null;
+    if (!entry) return;
+    entry.overrideClip = null;
+    this.applyGait(meshCode);
   }
 
   /** Returns the registered `PbrMeshAsset` for a mesh code (used by Rig Studio inspector). */
@@ -3490,6 +3561,11 @@ export class WebGpuRenderer {
     extractFrustumPlanes(viewProj, this.shapePlanes);
   }
 
+  /** The battle time of the units next uploaded, which tells how fast they walk. */
+  public setUnitTime(seconds: number): void {
+    this.unitPacker.seconds = seconds;
+  }
+
   /** Returns live per-frame render telemetry for the profiler HUD. */
   public getFrameStats(): FrameRenderStats {
     return { ...this.frameStats };
@@ -3521,6 +3597,8 @@ export class WebGpuRenderer {
     this.minHeight = minH;
     this.maxHeight = maxH;
     const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
+    this.lightGrid = lightGridFor(this.originX, this.originZ, this.fieldWidthWorld, this.fieldDepthWorld);
+    this.lightsStale = true;
     this.fogStart = this.theme.fogStart ?? Math.max(maxSpan * 1.1, 140);
     this.fogEnd = this.theme.fogEnd ?? Math.max(maxSpan * 3.0, 380);
 
@@ -3666,14 +3744,39 @@ export class WebGpuRenderer {
     if (!this.propField) return;
     const { heights, gridWidth, gridDepth, cellSize, originX, originZ } = this.propField;
     this.particleGpu.setTerrain(heights, gridWidth, gridDepth, cellSize, originX, originZ);
+    this.syncFooting();
     const terrain = this.particleGpu.getTerrain();
     if (terrain === this.decalTerrain) return;
     this.decalTerrain = terrain;
+    this.unitBindGroup = this.createUnitBindGroup();
     this.decalBindGroup = this.device.createBindGroup({
       label: 'Decal BG',
       layout: this.decalBgl,
       entries: [{ binding: 0, resource: terrain.createView() }],
     });
+  }
+
+  /** Brings the heights that legs are fitted to up to date with the ground and the bridges. */
+  private syncFooting(): void {
+    if (!this.propField || this.bridges.length === 0) {
+      if (!this.footingTerrain) return;
+      this.footingTerrain.destroy();
+      this.footingTerrain = null;
+      this.unitBindGroup = this.createUnitBindGroup();
+      return;
+    }
+    const size = { width: this.propField.gridWidth, height: this.propField.gridDepth };
+    if (this.footingTerrain?.width !== size.width || this.footingTerrain.height !== size.height) {
+      this.footingTerrain?.destroy();
+      this.footingTerrain = this.device.createTexture({
+        label: 'Unit Footing Heights', size, format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.unitBindGroup = this.createUnitBindGroup();
+    }
+    const heights = bridgeFooting(this.bridges, this.propField);
+    this.device.queue.writeTexture(
+      { texture: this.footingTerrain }, heights as unknown as BufferSource, { bytesPerRow: size.width * 4, rowsPerImage: size.height }, size,
+    );
   }
 
   public uploadLosOverlay(bytes: Uint8Array, width: number, height: number): void {
@@ -3780,6 +3883,7 @@ export class WebGpuRenderer {
           ?? 16;
         for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
         this.unitPacker.packTick(unitData, unitCount, stride, this.hasMesh, interp);
+        this.unitStride = stride;
 
         const unitBytes = unitCount * PACKED_UNIT_BYTES;
         const prevBytes = unitCount * PACKED_PREV_BYTES;
@@ -3807,7 +3911,9 @@ export class WebGpuRenderer {
         this.unitBufferUploads++;
       }
       this.pushUnitRings(alpha);
+      this.text.trackUnits(unitData, this.unitCount, this.unitStride, !sameTick);
     } else {
+      this.text.trackUnits(unitData, 0, this.unitStride, true);
       this.uploadedUnitsRef = null;
       this.uploadedUnitsCount = 0;
       this.uploadedUnitsKey = -1;
@@ -3920,7 +4026,7 @@ export class WebGpuRenderer {
 
   /**
    * Splits incoming VFX stream into additive HDR VFX + alpha-blended persistent ground decals
-   * AND extracts up to 16 dynamic point lights from explosions, muzzle flashes, and orbital beams.
+   * AND takes point lights from explosions, muzzle flashes, and orbital beams.
    */
   public uploadVfx(data: Float32Array, count: number): void {
     let vCount = 0;
@@ -3978,24 +4084,20 @@ export class WebGpuRenderer {
           }
           vCount++;
 
-          // Auto-populate up to 16 dynamic point lights from explosions (2), sky beams (6), and muzzle flashes (1)
-          if (lCount < MAX_POINT_LIGHTS) {
+          // Dynamic point lights from explosions (2), sky beams (6), and muzzle flashes (1)
+          if (lCount < MAX_LIGHTS) {
             const alpha = data[srcOff + 9] ?? 0;
             const rad = data[srcOff + 10] ?? 1;
             const isExplosion = kRound === VFX_EXPLOSION && alpha > 0.35;
             const isSkyBeam = kRound === VFX_SKY_BEAM && alpha > 0.20;
             const isFlash = kRound === VFX_MUZZLE && alpha > 0.65 && rad >= 0.3;
             if (isExplosion || isSkyBeam || isFlash) {
-              const lo = lCount * 4;
-              this.pointLightsPosRad[lo] = data[srcOff]!;
-              this.pointLightsPosRad[lo + 1] = data[srcOff + 1]! + (isSkyBeam ? 4.0 : 1.4);
-              this.pointLightsPosRad[lo + 2] = data[srcOff + 2]!;
-              this.pointLightsPosRad[lo + 3] = isSkyBeam ? Math.max(28.0, rad * 8.5) : isExplosion ? Math.max(14.0, rad * 4.5) : 9.0;
-
-              this.pointLightsColInt[lo] = data[srcOff + 6]!;
-              this.pointLightsColInt[lo + 1] = data[srcOff + 7]!;
-              this.pointLightsColInt[lo + 2] = data[srcOff + 8]!;
-              this.pointLightsColInt[lo + 3] = (isSkyBeam ? 18.0 : isExplosion ? 10.5 : 4.2) * alpha;
+              packLight(this.effectLights, lCount * LIGHT_FLOATS, {
+                position: [data[srcOff]!, data[srcOff + 1]! + (isSkyBeam ? 4.0 : 1.4), data[srcOff + 2]!],
+                color: [data[srcOff + 6]!, data[srcOff + 7]!, data[srcOff + 8]!],
+                intensity: (isSkyBeam ? 18.0 : isExplosion ? 10.5 : 4.2) * alpha,
+                radius: isSkyBeam ? Math.max(28.0, rad * 8.5) : isExplosion ? Math.max(14.0, rad * 4.5) : 9.0,
+              });
               lCount++;
             }
           }
@@ -4007,7 +4109,9 @@ export class WebGpuRenderer {
     this.vfxUnderCount = underCount;
     this.decalCount = dCount;
     this.decalVertices = decalVertexCount(largestDecal, this.cellSize);
-    this.pointLightCount = lCount;
+    // Without effect lights before or now, the game's own stay binned as they are
+    if (lCount > 0 || this.effectLightCount > 0) this.lightsStale = true;
+    this.effectLightCount = lCount;
     this.frameStats.vfx = vCount;
     this.frameStats.decals = dCount;
 
@@ -4048,9 +4152,44 @@ export class WebGpuRenderer {
     bitmap.close();
   }
 
-  /** Wind over the ground in m/s, which carries smoke and embers. */
+  /** Wind over the ground in m/s, which carries smoke and embers and leans rain and snow. */
   public setWind(x: number, z: number): void {
+    this.weatherState.set({ wind: [x, z] });
     this.particleGpu.setWind(x, z);
+  }
+
+  /**
+   * Lights the scene for `hours` on a 24-hour clock, with the sun or the moon, blended with the theme.
+   * `null`, the default, is the theme's own fixed sun and sky. The game runs the clock.
+   */
+  public setTimeOfDay(hours: number | null): void {
+    this.timeOfDay = hours;
+  }
+
+  /**
+   * Blends what `weather` names over `blendSeconds` of render time; the rest stays. Everything is 0 to 1
+   * but the wind, in m/s, and all is 0 until set.
+   */
+  public setWeather(weather: Partial<Weather>, blendSeconds = 0): void {
+    this.weatherState.set(weather, blendSeconds);
+  }
+
+  /** The weather as it is now, part way through a blend. */
+  public getWeather(): Readonly<Weather> {
+    return this.weatherState.current;
+  }
+
+  /** Lightning: lights everything for a moment from `direction` (above without). It casts no shadows. */
+  public flash(strength: number, direction?: readonly [number, number, number]): void {
+    this.weatherState.flash(strength, direction);
+  }
+
+  /**
+   * Adds a point light, or a spotlight with `cone`, which stays until removed. Lights cast no shadows.
+   * How many are drawn at once is `maxLights` of the quality preset, shared with battle effects.
+   */
+  public addLight(light: LightSpec): LightHandle {
+    return this.lightSet.add(light);
   }
 
   private ensureOverlayCapacity(additionalFloats: number): void {
@@ -4110,13 +4249,8 @@ export class WebGpuRenderer {
 
       if (entry.jointBuffer && entry.gpuJointMatrices && entry.skinScratch) {
         evaluatePoseBanks(asset, entry.skinScratch, animTime, entry.clipSlots, entry.overrideClip, entry.gpuJointMatrices);
-        this.device.queue.writeBuffer(
-          entry.jointBuffer,
-          0,
-          entry.gpuJointMatrices.buffer,
-          entry.gpuJointMatrices.byteOffset,
-          entry.gpuJointMatrices.byteLength,
-        );
+        // The stride poses behind them never change
+        this.device.queue.writeBuffer(entry.jointBuffer, 0, entry.gpuJointMatrices.buffer as ArrayBuffer, 0, SKIN_GAIT_AT * 4);
         continue;
       }
 
@@ -4170,7 +4304,7 @@ export class WebGpuRenderer {
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, this.theme.sunDir, this.profile.shadowTileSize,
+      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, this.atmosphere.shadowDir, this.profile.shadowTileSize,
     );
 
     // Cascade 1 (Far): texel-snapped 145m radius covering the full battlefield
@@ -4180,7 +4314,7 @@ export class WebGpuRenderer {
       this.lightViewProjFar,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      fieldCenterX, midY, fieldCenterZ, farRadius, this.theme.sunDir, this.profile.shadowTileSize,
+      fieldCenterX, midY, fieldCenterZ, farRadius, this.atmosphere.shadowDir, this.profile.shadowTileSize,
     );
   }
 
@@ -4365,6 +4499,11 @@ export class WebGpuRenderer {
     this.hasCamera = true;
     extractFrustumPlanes(viewProj, this.renderFrustumPlanes);
 
+    this.updateAtmosphere(timeSec);
+    const { theme, shadowStrength, daylight } = this.atmosphere;
+    const weather = this.weatherState.current;
+    this.updateLights(this.lastCameraEye);
+
     // Update texel-snapped shadow frustums & animated glTF meshes
     this.updateShadowFrustum(invViewProj, cameraEye);
     extractFrustumPlanes(this.lightViewProj, this.shadowNearFrustumPlanes);
@@ -4383,9 +4522,9 @@ export class WebGpuRenderer {
     u[66] = this.lastCameraEye[2]!;
     u[67] = 1.0;
 
-    u[68] = this.theme.sunDir[0];
-    u[69] = this.theme.sunDir[1];
-    u[70] = this.theme.sunDir[2];
+    u[68] = theme.sunDir[0];
+    u[69] = theme.sunDir[1];
+    u[70] = theme.sunDir[2];
     u[71] = this.profile.softShadows ? 1.0 : 0.0;
 
     u[72] = this.gridMode;
@@ -4395,27 +4534,37 @@ export class WebGpuRenderer {
 
     u[76] = this.losOverlayEnabled ? 1.0 : 0.0;
     u[77] = timeSec;
-    u[78] = this.fogStart;
-    u[79] = this.fogEnd;
+    [u[78], u[79]] = foggedRange(this.fogStart, this.fogEnd, weather.fog);
 
     u[80] = this.originX;
     u[81] = this.originZ;
     u[82] = this.fieldWidthWorld;
     u[83] = this.fieldDepthWorld;
 
-    u[84] = 0.85; // shadowStrength
+    u[84] = shadowStrength;
     u[85] = 0.0011; // shadowBias
     u[86] = this.fogOfWarEnabled ? 1.0 : 0.0;
-    u[87] = this.pointLightCount;
+    u[87] = this.lightCount;
 
     u[88] = this.simWater ?? this.waterLevel;
     u[89] = this.simWater !== null ? 2.0 : this.waterEnabled ? 1.0 : 0.0;
     u[90] = this.ssaoUniformData[2]!;
     u[91] = this.ssaoUniformData[3]!;
 
-    u.set(this.pointLightsPosRad, 92);
-    u.set(this.pointLightsColInt, 156);
-    writeThemeUniforms(this.theme, u, THEME_UNIFORM_OFFSET);
+    const precipitation = this.writePrecipitationUniforms(u, 100, invViewProj, viewProj);
+    u[92] = this.lightGrid.originX;
+    u[93] = this.lightGrid.originZ;
+    u[94] = 1 / this.lightGrid.cellSize;
+    u[96] = weather.wetness;
+    u[97] = weather.snowCover;
+    u[98] = 0.25 + 0.75 * daylight;
+    u[104] = weather.wind[0];
+    u[105] = weather.wind[1];
+    u[106] = this.weatherState.drift[0];
+    u[107] = this.weatherState.drift[1];
+    u.set(this.weatherState.flashDir, 108);
+    u[111] = this.weatherState.flashLevel;
+    writeThemeUniforms(theme, u, THEME_UNIFORM_OFFSET);
     // Pack GPU sub-tick unit interpolation alpha into fogColor.w (zero extra uniform floats)
     u[THEME_UNIFORM_OFFSET + 3] = this.unitInterpAlpha;
 
@@ -4498,7 +4647,7 @@ export class WebGpuRenderer {
     this.particleGpu.encodeSimulation(encoder, this.renderFrustumPlanes, this.lastCameraEye, timeSec);
 
     // PASS 2: Main HDR 3D Scene Pass (Skybox + Frustum-Culled Terrain + Decals + Obstacles + Static Props + Env Props + LOD Units + Overlays)
-    const [clearR, clearG, clearB] = this.theme.fogColor;
+    const [clearR, clearG, clearB] = theme.fogColor;
     const scenePass = encoder.beginRenderPass({
       label: 'HDR Tactical 3D Pass',
       colorAttachments: [
@@ -4560,6 +4709,14 @@ export class WebGpuRenderer {
 
     drawCalls += this.drawUnits(scenePass, 'camera');
     drawCalls += this.drawWater(scenePass);
+
+    if (precipitation.rain + precipitation.snow > 0) {
+      scenePass.setPipeline(this.scenePipelines.precipitation);
+      scenePass.setBindGroup(0, this.frameBindGroup);
+      if (precipitation.rain > 0) scenePass.draw(6, precipitation.rain);
+      if (precipitation.snow > 0) scenePass.draw(6, precipitation.snow, 0, SNOW_INSTANCES);
+      drawCalls += Number(precipitation.rain > 0) + Number(precipitation.snow > 0);
+    }
 
     if (this.orderLineCount > 0 && this.orderLineBuffer) {
       scenePass.setPipeline(this.scenePipelines.orderLine);
@@ -4718,8 +4875,25 @@ export class WebGpuRenderer {
     compPass.setPipeline(this.compositePipeline);
     compPass.setBindGroup(0, this.particleGpu.bendsView && this.profile.heatShimmer ? this.bgCompositeHeat! : this.bgComposite);
     compPass.draw(3);
-    compPass.end();
     drawCalls++;
+
+    // Text goes over the finished picture in the same pass, at the canvas's own resolution
+    if (this.text.active) {
+      drawCalls += this.text.draw(compPass, {
+        viewProj,
+        eye: this.lastCameraEye,
+        width: this.canvas.width,
+        height: this.canvas.height,
+        pixelRatio: this.canvas.clientWidth > 0 ? this.canvas.width / this.canvas.clientWidth : window.devicePixelRatio || 1,
+        time: timeSec,
+        projection: this.ssaoUniformData,
+        interpAlpha: this.unitInterpAlpha,
+        depth: this.depthTexture,
+        units: this.unitBuffer,
+        prevUnits: this.prevUnitBuffer,
+      });
+    }
+    compPass.end();
 
     this.frameStats.drawCalls = drawCalls;
     this.frameStats.visibleChunks = visibleChunks;
@@ -4729,8 +4903,61 @@ export class WebGpuRenderer {
     if (readback) void this.collectReadback(readback, hasUnits);
   }
 
+  /** What the time of day and the weather make of the theme at `timeSec`. */
+  private updateAtmosphere(timeSec: number): void {
+    const dt = this.lastRenderSec === null ? 0 : Math.max(0, timeSec - this.lastRenderSec);
+    this.lastRenderSec = timeSec;
+    this.weatherState.advance(dt);
+    const wind = this.weatherState.takeWind();
+    if (wind) this.particleGpu.setWind(wind[0], wind[1]);
+    const sky = this.timeOfDay === null ? fixedAtmosphere(this.theme) : skyAt(this.theme, this.timeOfDay);
+    this.atmosphere = weatherSky(sky, this.weatherState.current, this.weatherState.flashLevel);
+    if (this.atmosphere.exposure !== this.exposure) {
+      this.exposure = this.atmosphere.exposure;
+      this.writeCompositeUniform();
+    }
+  }
+
+  /** Uploads the lights and which of them reach each cell of the ground, if anything has changed. */
+  private updateLights(eye: ArrayLike<number>): void {
+    if (!this.lightsStale && !this.lightSet.dirty && !this.lightSet.crowded) return;
+    this.lightsStale = false;
+    this.lightCount = this.lightSet.compose(this.lightData, this.effectLights, this.effectLightCount, this.profile.maxLights, eye);
+    if (this.lightCount === 0) return;
+    const words = binLights(this.lightData, this.lightCount, this.lightGrid, this.lightCells);
+    this.device.queue.writeBuffer(this.lightBuffer, 0, this.lightData, 0, this.lightCount * LIGHT_FLOATS);
+    this.device.queue.writeBuffer(this.lightCellBuffer, 0, this.lightCells, 0, words);
+  }
+
+  /** The box rain and snow fall in, at `u[at]`. Returns how many drops and flakes to draw. */
+  private writePrecipitationUniforms(
+    u: Float32Array,
+    at: number,
+    invViewProj: Float32Array,
+    viewProj: Float32Array,
+  ): { rain: number; snow: number } {
+    const { rain, snow } = this.weatherState.current;
+    const eye = this.lastCameraEye;
+    const height = eye[1]! - (this.minHeight + this.maxHeight) * 0.5;
+    const shown = 1 - smoothstep(PRECIPITATION_FADE[0], PRECIPITATION_FADE[1], height);
+    u[99] = shown;
+    if (shown <= 0 || rain + snow <= 0) return { rain: 0, snow: 0 };
+    // Toward the middle of the view: the far plane's centre, unprojected
+    const w = invViewProj[11]! + invViewProj[15]! || 1;
+    const ahead = [0, 1, 2].map((k) => (invViewProj[8 + k]! + invViewProj[12 + k]!) / w - eye[k]!);
+    const length = Math.hypot(...ahead) || 1;
+    for (let k = 0; k < 3; k++) u[at + k] = eye[k]! + (ahead[k]! / length) * PRECIPITATION_AHEAD;
+    const focal = Math.hypot(viewProj[1]!, viewProj[5]!, viewProj[9]!) || 1;
+    u[at + 3] = 2 / (focal * Math.max(this.sceneHeight, 1));
+    const count = (amount: number): number => Math.min(SNOW_INSTANCES, Math.round(this.profile.maxPrecipitation * amount));
+    return { rain: count(rain), snow: count(snow) };
+  }
+
   public destroy(): void {
     this.destroyed = true;
+    this.lightBuffer.destroy();
+    this.lightCellBuffer.destroy();
+    this.text.destroy();
     for (const chunk of this.terrainChunks) {
       chunk.vertexBuffer.destroy();
       chunk.indexBuffer.destroy();
@@ -4752,6 +4979,7 @@ export class WebGpuRenderer {
       entry.mesh.indexBuffer.destroy();
       for (const tex of entry.textures) tex.destroy();
     }
+    this.footingTerrain?.destroy();
     this.staticPropInstanceBuffer?.destroy();
     this.wreckInstanceBuffer?.destroy();
     this.debrisInstanceBuffer?.destroy();

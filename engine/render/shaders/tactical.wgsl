@@ -17,18 +17,24 @@ struct FrameUniforms {
   fxParams: vec4<f32>,
   // x: originX, y: originZ, z: fieldWidthWorld, w: fieldDepthWorld
   fieldBounds: vec4<f32>,
-  // x: shadowStrength (0..1), y: shadowBias, z: fogOfWarEnabled (0|1), w: pointLightCount (0..16)
+  // x: shadowStrength (0..1), y: shadowBias, z: fogOfWarEnabled (0|1), w: point lights in `lights`
   pbrParams: vec4<f32>,
   // x: waterLevel (-1.8), y: 0 for no water, 1 to shade it onto the ground under it, 2 when `water_fs`
   // draws its surface
   // zw: projection terms P10 and P14, for `linear_depth`
   extraParams: vec4<f32>,
-  // Dynamic point lights from active explosions, muzzle flashes & orbital beams:
-  // xyz: worldPos, w: radius
-  pointLights: array<vec4<f32>, 16>,
-  // rgb: linear color, w: intensity
-  pointColors: array<vec4<f32>, 16>,
-  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 220..283; SHADER_ABI_VERSION = 2)
+  // Grid over the ground that lists the lights reaching each cell: xy: its origin, z: cells per metre
+  lightGrid: vec4<f32>,
+  // x: wetness, y: snow cover, z: daylight (1 by day, which keeps the terrain lines as they are),
+  // w: how much of the rain and snow shows from where the camera is
+  weather: vec4<f32>,
+  // xyz: middle of the box rain and snow fall in, w: metres a pixel covers at one metre from the camera
+  precipitation: vec4<f32>,
+  // xy: wind over the ground (x, z) in m/s, zw: metres it has carried rain and snow
+  wind: vec4<f32>,
+  // xyz: direction lightning comes from, w: how bright it is now
+  flash: vec4<f32>,
+  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 112..175; SHADER_ABI_VERSION = 12)
   fogColor: vec4<f32>,
   sunRadiance: vec4<f32>,
   sunWarmth: vec4<f32>,
@@ -53,6 +59,19 @@ struct FrameUniforms {
 @group(0) @binding(2) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(3) var fowSampler: sampler;
 @group(0) @binding(4) var fowMap: texture_2d<f32>;
+
+// A point light or spotlight. `packLight` in `hosts/web/src/lights.ts` writes it.
+struct Light {
+  // xyz: world position, w: radius
+  posRadius: vec4<f32>,
+  // rgb: linear color, w: intensity
+  color: vec4<f32>,
+  // The light reaches a place by `clamp(dot(fromLight, xyz) - w, 0, 1)`: 1 for all without a cone
+  cone: vec4<f32>,
+}
+@group(0) @binding(5) var<storage, read> lights: array<Light>;
+// Per grid cell `offset | count << 24`, then the light indices those offsets point at
+@group(0) @binding(6) var<storage, read> lightCells: array<u32>;
 
 @group(1) @binding(0) var texSampler: sampler;
 @group(1) @binding(1) var auxTexture: texture_2d<f32>;
@@ -79,6 +98,14 @@ struct SkinPalette {
   // Per bank, xyz: where the turret bone is in that pose. w: 0 when the skeleton has none, 1 when it has,
   // 2 when it has one and the model has no fire clip
   turrets: array<vec4<f32>, 16>,
+  // x, y: how far one walk and one run cycle take the body in the model's own units, z: how far the feet
+  // are from the axis it turns about, w: 1 when it walks by distance, 0 when by the clock or not at all
+  gait: vec4<f32>,
+  // x: furthest a foot moves to reach its ground, in the model's own units; 0 turns fitting off
+  ground: vec4<f32>,
+  // `writeStridePoses`: STRIDE_POSES evenly spaced poses of the walk cycle, then as many of the run
+  strideJoints: array<mat4x4<f32>, 2048>,
+  strideTurrets: array<vec4<f32>, 32>,
 }
 @group(2) @binding(0) var<storage, read> skin: SkinPalette;
 
@@ -98,12 +125,15 @@ struct UnitPacked {
 struct UnitPrevPose {
   // xyz: previous world position, w: previous hull yaw
   posYaw: vec4<f32>,
-  // x: previous turret yaw, yz: previous lean, w: unused
+  // x: previous turret yaw, yz: previous lean, w: where the unit is in its stride now, 0..1 of a cycle,
+  // plus its walk to run blend in whole eighths (`StrideOdometer` in `hosts/web/src/gait.ts`)
   turretLean: vec4<f32>,
 }
 
 @group(3) @binding(0) var<storage, read> units: array<UnitPacked>;
 @group(3) @binding(1) var<storage, read> prevUnits: array<UnitPrevPose>;
+// Height of the terrain at each corner of its cells, for the legs of skinned units
+@group(3) @binding(2) var unitGround: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const TWO_PI: f32 = 6.28318531;
@@ -327,6 +357,26 @@ fn eval_sky_ibl(dir: vec3<f32>, roughness: f32, sunVis: f32) -> vec3<f32> {
   return mix(frame.groundBounce.rgb, sky, smoothstep(-blur, blur, dir.y));
 }
 
+const LIGHT_GRID: i32 = 64;
+
+/// `offset | count << 24` of the lights that reach the cell of the ground below or above a place.
+fn light_cell(worldPos: vec3<f32>) -> u32 {
+  if (frame.pbrParams.w < 0.5) {
+    return 0u;
+  }
+  let cell = clamp(
+    vec2<i32>(floor((worldPos.xz - frame.lightGrid.xy) * frame.lightGrid.z)),
+    vec2<i32>(0),
+    vec2<i32>(LIGHT_GRID - 1),
+  );
+  return lightCells[cell.y * LIGHT_GRID + cell.x];
+}
+
+/// How much of a light's cone a place is in, from the direction from the place to the light.
+fn cone_share(light: Light, toLight: vec3<f32>) -> f32 {
+  return smoothstep(0.0, 1.0, clamp(dot(-toLight, light.cone.xyz) - light.cone.w, 0.0, 1.0));
+}
+
 fn eval_point_lights(
   worldPos: vec3<f32>,
   albedo: vec3<f32>,
@@ -335,21 +385,21 @@ fn eval_point_lights(
   n: vec3<f32>,
   viewDir: vec3<f32>,
 ) -> vec3<f32> {
-  let count = min(u32(round(frame.pbrParams.w)), 16u);
+  let cell = light_cell(worldPos);
+  let count = cell >> 24u;
   if (count == 0u) {
     return vec3<f32>(0.0);
   }
+  let first = cell & 0xffffffu;
   let r = clamp(roughness, 0.08, 0.96);
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-  let ndv = max(dot(n, viewDir), 0.001);
   var accum = vec3<f32>(0.0);
 
   for (var i: u32 = 0u; i < count; i = i + 1u) {
-    let lp = frame.pointLights[i];
-    let lc = frame.pointColors[i];
-    let toL = lp.xyz - worldPos;
+    let light = lights[lightCells[first + i]];
+    let toL = light.posRadius.xyz - worldPos;
     let distSq = dot(toL, toL);
-    let radius = max(lp.w, 0.1);
+    let radius = light.posRadius.w;
     if (distSq >= radius * radius) {
       continue;
     }
@@ -360,16 +410,35 @@ fn eval_point_lights(
       continue;
     }
     let falloff = clamp(1.0 - dist / radius, 0.0, 1.0);
-    let atten = (falloff * falloff) / (1.0 + distSq * 0.045);
+    let atten = (falloff * falloff) / (1.0 + distSq * 0.045) * cone_share(light, lDir);
     let hVec = normalize(lDir + viewDir);
     let ndh = max(dot(n, hVec), 0.0);
     let D = ggx_distribution(ndh, r);
     let F = fresnel_schlick(max(dot(hVec, viewDir), 0.0), f0);
     let spec = D * F * 0.25;
     let kd = (vec3<f32>(1.0) - F) * (1.0 - metallic);
-    accum += (kd * albedo / PI + spec) * lc.rgb * (lc.w * atten * ndl);
+    accum += (kd * albedo / PI + spec) * light.color.rgb * (light.color.w * atten * ndl);
   }
   return accum;
+}
+
+/// Wet and snowed-over surfaces. `up` is the y of the normal, `noise` 0..1 breaks the snow into patches,
+/// and `wet` is the share of the weather's water the surface takes. Returns albedo and roughness.
+fn weathered(albedo: vec3<f32>, roughness: f32, up: f32, noise: f32, wet: f32, snow: f32) -> vec4<f32> {
+  var out = vec4<f32>(albedo, roughness);
+  let water = frame.weather.x * wet;
+  if (water > 0.0) {
+    // Water runs off what is steep and gathers where the noise is low
+    let pooled = water * smoothstep(0.35, 0.9, up);
+    out = vec4<f32>(out.rgb * (1.0 - 0.45 * water), mix(out.w, 0.3 + 0.18 * noise, pooled * 0.85));
+  }
+  let cover = frame.weather.y * snow;
+  if (cover > 0.0) {
+    let settled = clamp(cover * 1.9 - (1.0 - up) * 2.6 - noise * 0.75, 0.0, 1.0) * smoothstep(0.35, 0.75, up);
+    let white = vec3<f32>(0.62, 0.67, 0.76) * (0.9 + 0.2 * noise);
+    out = vec4<f32>(mix(out.rgb, white, settled), mix(out.w, 0.72, settled));
+  }
+  return out;
 }
 
 fn eval_pbr_lighting(
@@ -405,7 +474,11 @@ fn eval_pbr_lighting(
   let envKd = (vec3<f32>(1.0) - envF) * (1.0 - metallic);
   let ibl = (envKd * albedo * envDiff * 0.95 + envF * envSpec) * ao;
 
-  return direct + ibl;
+  var lit = direct + ibl;
+  if (frame.flash.w > 0.0) {
+    lit += albedo * vec3<f32>(0.75, 0.82, 1.0) * (frame.flash.w * max(dot(n, frame.flash.xyz), 0.0));
+  }
+  return lit;
 }
 
 // Procedural hash/value noise for tactile terrain micro-detail normals (no extra texture fetch!)
@@ -523,30 +596,51 @@ fn anim_bank(flags: u32, hpFrac: f32, recoil: f32, turretMode: f32) -> u32 {
   return clipSlot * 4u + phase;
 }
 
+const STRIDE_POSES: u32 = 16u;
+// Banks from here on are stride poses, numbered after the 16 that play by the clock
+const STRIDE_BANK: u32 = 16u;
+
+fn joint_matrix(bank: u32, joint: u32) -> mat4x4<f32> {
+  if (bank < STRIDE_BANK) {
+    return skin.joints[bank * 64u + joint];
+  }
+  return skin.strideJoints[(bank - STRIDE_BANK) * 64u + joint];
+}
+
+fn bank_skin_matrix(bank: u32, j: vec4<u32>, w: vec4<f32>) -> mat4x4<f32> {
+  return joint_matrix(bank, j.x) * w.x + joint_matrix(bank, j.y) * w.y +
+    joint_matrix(bank, j.z) * w.z + joint_matrix(bank, j.w) * w.w;
+}
+
 // 4-bone linear-blend GPU skeletal skinning in local mesh space
 fn skin_vertex_local(
   localPos: vec3<f32>,
   localNormal: vec3<f32>,
-  joints: vec4<f32>,
-  weights: vec4<f32>,
-  bankOffset: u32,
+  skinMat: mat4x4<f32>,
 ) -> mat2x3<f32> {
-  // Joints past the palette stay inside their own bank instead of reading the next pose
-  let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u));
-  let w = weights / (weights.x + weights.y + weights.z + weights.w);
-
-  let skinMat =
-    skin.joints[bankOffset + j.x] * w.x +
-    skin.joints[bankOffset + j.y] * w.y +
-    skin.joints[bankOffset + j.z] * w.z +
-    skin.joints[bankOffset + j.w] * w.w;
-
   let skinnedPos = (skinMat * vec4<f32>(localPos, 1.0)).xyz;
   let skinMat3 = mat3x3<f32>(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
   let rawNorm = skinMat3 * localNormal;
   let nLen = length(rawNorm);
   let skinnedNormal = select(localNormal, rawNorm / nLen, nLen > 1e-5);
   return mat2x3<f32>(skinnedPos, skinnedNormal);
+}
+
+// Where a walking unit is between its stride poses: by how far it has come, so its feet do not slide.
+// The packed word says where it is at the latest tick, so what it has yet to cover of that tick's way is
+// taken off. Returns xy: the two poses of the walk, z: the share of the second, w: the share of the run.
+fn stride_pose(index: u32, unit: UnitState) -> vec4<f32> {
+  let prev = prevUnits[index];
+  let word = prev.turretLean.w;
+  let run = floor(word) / 8.0;
+  let scale = max(unit.scale.x, max(unit.scale.y, unit.scale.z));
+  let stride = max(mix(skin.gait.x, skin.gait.y, run) * scale, 1e-3);
+  let now = units[index].posYaw;
+  let turn = lerp_angle(prev.posYaw.w, now.w, 1.0) - prev.posYaw.w;
+  let left = (length(now.xz - prev.posYaw.xz) + abs(turn) * skin.gait.z * scale) * (1.0 - frame.fogColor.w);
+  let at = fract(word - floor(word) - left / stride) * f32(STRIDE_POSES);
+  let first = u32(at) % STRIDE_POSES;
+  return vec4<f32>(f32(first), f32((first + 1u) % STRIDE_POSES), fract(at), run);
 }
 
 // A vertex of a model with a skeleton: posed by its clip, then aimed. Its far LODs are rigid, which their
@@ -558,6 +652,7 @@ fn animate_skinned_unit_local(
   joints: vec4<f32>,
   weights: vec4<f32>,
   unit: UnitState,
+  unitIndex: u32,
 ) -> mat2x3<f32> {
   let turretMode = skin.turrets[0].w;
   if (weights.x + weights.y + weights.z + weights.w < 1e-5) {
@@ -565,14 +660,73 @@ fn animate_skinned_unit_local(
       localPos, localNormal, partId, unit.yaw, unit.turretYaw, unit.recoil, unit.pos, unit.flags, skin.turrets[0].xyz,
     );
   }
+  // Joints past the palette stay inside their own bank instead of reading the next pose
+  let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u));
+  let w = weights / (weights.x + weights.y + weights.z + weights.w);
   let bank = anim_bank(unit.flags, unit.hpFrac, unit.recoil, turretMode);
-  let posed = skin_vertex_local(localPos, localNormal, joints, weights, bank * 64u);
+  var skinMat: mat4x4<f32>;
+  var pivot = skin.turrets[bank].xyz;
+  if (bank / 4u == 1u && skin.gait.w > 0.5) {
+    let stride = stride_pose(unitIndex, unit);
+    let first = u32(stride.x);
+    let second = u32(stride.y);
+    skinMat = bank_skin_matrix(STRIDE_BANK + first, j, w) * (1.0 - stride.z) +
+      bank_skin_matrix(STRIDE_BANK + second, j, w) * stride.z;
+    pivot = skin.strideTurrets[first].xyz;
+    if (stride.w > 0.0) {
+      let run = bank_skin_matrix(STRIDE_BANK + STRIDE_POSES + first, j, w) * (1.0 - stride.z) +
+        bank_skin_matrix(STRIDE_BANK + STRIDE_POSES + second, j, w) * stride.z;
+      skinMat = skinMat * (1.0 - stride.w) + run * stride.w;
+      pivot = mix(pivot, skin.strideTurrets[STRIDE_POSES + first].xyz, stride.w);
+    }
+  } else {
+    skinMat = bank_skin_matrix(bank, j, w);
+  }
+  let posed = skin_vertex_local(localPos, localNormal, skinMat);
   if (turretMode < 0.5) {
     return posed;
   }
   // The fire clip has a recoil of its own
   let recoil = select(unit.recoil, 0.0, bank / 4u == 2u);
-  return aim_part_local(posed[0], posed[1], partId, unit.turretYaw - unit.yaw, recoil, skin.turrets[bank].xyz);
+  return aim_part_local(posed[0], posed[1], partId, unit.turretYaw - unit.yaw, recoil, pivot);
+}
+
+// Legs are only fitted near the camera, where a foot off the ground shows
+const GROUND_FIT_FADE: f32 = 70.0;
+const GROUND_FIT_END: f32 = 95.0;
+
+// Height of the drawn terrain at a world x and z, on the same two triangles a cell that it is split into
+fn ground_height(xz: vec2<f32>) -> f32 {
+  let last = vec2<i32>(textureDimensions(unitGround)) - 1;
+  let at = clamp((xz - frame.fieldBounds.xy) / frame.terrainParams.y, vec2<f32>(0.0), vec2<f32>(last));
+  let cell = min(vec2<i32>(at), last - 1);
+  let f = at - vec2<f32>(cell);
+  let h10 = textureLoad(unitGround, cell + vec2<i32>(1, 0), 0).x;
+  let h01 = textureLoad(unitGround, cell + vec2<i32>(0, 1), 0).x;
+  if (f.x + f.y <= 1.0) {
+    let h00 = textureLoad(unitGround, cell, 0).x;
+    return h00 + (h10 - h00) * f.x + (h01 - h00) * f.y;
+  }
+  let h11 = textureLoad(unitGround, cell + vec2<i32>(1, 1), 0).x;
+  return h11 + (h01 - h11) * (1.0 - f.x) + (h10 - h11) * (1.0 - f.y);
+}
+
+// How far to move a leg vertex up or down so that its foot stands on the ground under it. `height` is how
+// high the pose has it over the unit's base, so a lifted foot stays lifted, and the base is wherever the
+// hull's lean has put it, which is therefore not counted twice. A unit well off the ground under its
+// middle, such as a flyer or one on a deck, is left alone.
+fn ground_offset(unit: UnitState, worldPos: vec3<f32>, height: f32, follow: f32) -> f32 {
+  let reach = skin.ground.x * max(unit.scale.x, max(unit.scale.y, unit.scale.z));
+  if (follow <= 0.0 || reach <= 0.0 || textureDimensions(unitGround).x < 2u) {
+    return 0.0;
+  }
+  let near = 1.0 - smoothstep(GROUND_FIT_FADE, GROUND_FIT_END, distance(unit.pos, frame.cameraPos.xyz));
+  if (near <= 0.0) {
+    return 0.0;
+  }
+  let standing = 1.0 - smoothstep(reach, 2.0 * reach, abs(unit.pos.y - ground_height(unit.pos.xz)));
+  let delta = ground_height(worldPos.xz) - (worldPos.y - height);
+  return clamp(delta, -reach, reach) * follow * near * standing;
 }
 
 // ============================================================================
@@ -672,15 +826,18 @@ fn shadow_skinned_unit_vs(
   @location(4) unitIndex: u32,
   @location(9) joints: vec4<f32>,
   @location(10) weights: vec4<f32>,
+  @location(11) follow: f32,
 ) -> @builtin(position) vec4<f32> {
   let unit = load_unit(unitIndex);
   let pos = unit.pos;
   let yaw = unit.yaw;
   let scale = unit.scale;
-  let skinned = animate_skinned_unit_local(localPos, vec3<f32>(0.0, 1.0, 0.0), partId, joints, weights, unit);
+  let skinned = animate_skinned_unit_local(localPos, vec3<f32>(0.0, 1.0, 0.0), partId, joints, weights, unit, unitIndex);
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = skinned[0] * uScale;
-  return frame.lightViewProj * vec4<f32>(pos + tip_over(rotate_yaw(scaled, yaw), unit.lean), 1.0);
+  var worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
+  worldPos.y += ground_offset(unit, worldPos, scaled.y, follow);
+  return frame.lightViewProj * vec4<f32>(worldPos, 1.0);
 }
 
 // ============================================================================
@@ -802,7 +959,7 @@ fn no_ground_paint() -> GroundPaint {
 }
 
 // How high one ground stands here, for blending borders; `seed` gives each layer its own.
-fn ground_height(xz: vec2<f32>, seed: vec2<f32>, detailed: bool) -> f32 {
+fn layer_height(xz: vec2<f32>, seed: vec2<f32>, detailed: bool) -> f32 {
   var height = 0.6 + 0.8 * value_noise(xz * 2.1 + seed);
   if (detailed) { height += 0.4 * value_noise(xz * 7.3 + seed) - 0.2; }
   return height;
@@ -853,10 +1010,10 @@ fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPai
   var natural = max(1.0 - total, 0.0);
   var share = vec3<f32>(1.0, 0.0, 0.0);
   if (natural > 0.002 || weight.y > 0.002) {
-    if (natural > 0.002) { natural = pow8(natural * ground_height(xz, vec2<f32>(91.7, 13.1), detailed)); }
+    if (natural > 0.002) { natural = pow8(natural * layer_height(xz, vec2<f32>(91.7, 13.1), detailed)); }
     share = vec3<f32>(0.0);
     for (var k = 0; k < 3; k++) {
-      if (weight[k] > 0.002) { share[k] = pow8(weight[k] * ground_height(xz, f32(layer[k]) * vec2<f32>(19.7, 7.3), detailed)); }
+      if (weight[k] > 0.002) { share[k] = pow8(weight[k] * layer_height(xz, f32(layer[k]) * vec2<f32>(19.7, 7.3), detailed)); }
     }
     let sum = natural + share.x + share.y + share.z;
     share = share / sum;
@@ -1015,9 +1172,21 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let hNorm = clamp((input.worldPos.y - minH) / hSpan, 0.0, 1.0);
 
   let splat = eval_terrain_splat(input.worldPos, hNorm, slope, input.scorch, d0, paint);
-  var albedo = splat.rgb;
+  let dry = mix(splat.w, paint.roughness, paint.coverage * (1.0 - clamp(input.scorch, 0.0, 1.0)));
+  // The bed of a river neither gets wetter nor snows over
+  let dryLand = select(1.0, 1.0 - smoothstep(-0.1, 0.0, frame.extraParams.x - input.worldPos.y), frame.extraParams.y > 0.5);
+  let ground = weathered(splat.rgb, dry, baseN.y, d0, dryLand, dryLand);
+  var albedo = ground.rgb;
   var metallic = 0.04;
-  var roughness = mix(splat.w, paint.roughness, paint.coverage * (1.0 - clamp(input.scorch, 0.0, 1.0)));
+  var roughness = ground.w;
+  // Puddles lie on the flat, where the fine noise is low
+  var puddle = 0.0;
+  if (frame.weather.x > 0.0) {
+    puddle = dryLand * frame.weather.x * smoothstep(0.93, 0.995, baseN.y) * smoothstep(0.56, 0.38, d0);
+    n = normalize(mix(n, baseN, puddle));
+    albedo *= 1.0 - 0.3 * puddle;
+    roughness = mix(roughness, 0.14, puddle);
+  }
   let craterAo = (1.0 - input.scorch * 0.42) * mix(1.0, 0.84, smoothstep(0.22, 0.72, slope) * (1.0 - hNorm));
 
   // Optional animated water surface in deep low basins (y < waterLevel, default -1.8)
@@ -1050,7 +1219,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * submerge);
+  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * max(submerge, puddle * 0.9));
 
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
@@ -1070,13 +1239,14 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let gridMode = frame.terrainParams.x;
   let lineFade = 1.0 - smoothstep(140.0, 340.0, dist);
   if (gridMode < 1.5) {
-    let contourTint = vec3<f32>(0.24, 0.56, 0.72);
-    let gridTint = vec3<f32>(0.16, 0.36, 0.52);
+    // The lines glow on their own, which would drown a dark scene in blue
+    let contourTint = vec3<f32>(0.24, 0.56, 0.72) * frame.weather.z;
+    let gridTint = vec3<f32>(0.16, 0.36, 0.52) * frame.weather.z;
     color = mix(color, color * 0.72 + contourTint * 0.16, minorContour * 0.24 * lineFade);
     color = mix(color, color * 0.58 + contourTint * 0.34, majorContour * 0.42 * lineFade);
     color = mix(color, color * 0.74 + gridTint * 0.26, tacticalGrid * 0.28 * lineFade);
     if (gridMode > 0.5) {
-      color = mix(color * 0.58, vec3<f32>(0.20, 0.65, 0.90), wire * 0.72 * lineFade);
+      color = mix(color * 0.58, vec3<f32>(0.20, 0.65, 0.90) * frame.weather.z, wire * 0.72 * lineFade);
     }
   }
 
@@ -1223,6 +1393,8 @@ struct SkinnedUnitVsIn {
   // Per-vertex skeletal skinning attributes:
   @location(9) joints: vec4<f32>,
   @location(10) weights: vec4<f32>,
+  // How much the vertex follows the ground under it
+  @location(11) follow: f32,
 }
 
 @vertex
@@ -1232,7 +1404,9 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   let yaw = unit.yaw;
   let scale = unit.scale;
 
-  let skinned = animate_skinned_unit_local(input.localPos, input.localNormal, input.partId, input.joints, input.weights, unit);
+  let skinned = animate_skinned_unit_local(
+    input.localPos, input.localNormal, input.partId, input.joints, input.weights, unit, input.unitIndex,
+  );
   let animPos = skinned[0];
   let animNormal = skinned[1];
 
@@ -1242,7 +1416,8 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   let scaledNormal = normalize(animNormal);
   let worldNormal = normalize(tip_over(rotate_yaw(scaledNormal, yaw), unit.lean));
 
-  let worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
+  var worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
+  worldPos.y += ground_offset(unit, worldPos, scaled.y, input.follow);
 
   var out: UnitVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
@@ -1272,6 +1447,9 @@ struct StaticPropVsIn {
   @location(8) instTurn: vec4<f32>,
 }
 
+// Flag of a static prop that is ground to walk on, such as a bridge. The same as in decks.ts
+const STATIC_PROP_GROUND: u32 = 64u;
+
 @vertex
 fn static_prop_vs(input: StaticPropVsIn) -> UnitVsOut {
   let scale = input.instScaleHp.xyz;
@@ -1288,9 +1466,11 @@ fn static_prop_vs(input: StaticPropVsIn) -> UnitVsOut {
   out.accentColor = input.instAccentEmissive.rgb;
   out.uv = input.uv;
   out.partId = input.partId;
-  out.localHeight = clamp(input.localPos.y, 0.0, 1.0);
   out.hpAndFlags = vec2<f32>(input.instScaleHp.w, input.instPrimaryFlags.w);
-  out.vetAndSupp = vec2<f32>(input.instAccentEmissive.w, 0.0);
+  // Ground does not darken towards its own y = 0. A suppression below zero tells `unit_fs` what it is
+  let isGround = (u32(round(input.instPrimaryFlags.w)) & STATIC_PROP_GROUND) != 0u;
+  out.localHeight = select(clamp(input.localPos.y, 0.0, 1.0), 1.0, isGround);
+  out.vetAndSupp = vec2<f32>(input.instAccentEmissive.w, select(0.0, -1.0, isGround));
   return out;
 }
 
@@ -1313,7 +1493,11 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Sample all 4 glTF PBR maps & screen-space derivatives unconditionally in uniform control flow
   let albedoSample = textureSample(auxTexture, texSampler, input.uv);
   let texSample = albedoSample.rgb;
-  let normalSample = textureSample(normalTexture, texSampler, input.uv).rgb;
+  let normalTexel = textureSample(normalTexture, texSampler, input.uv).rgb;
+  // A two-channel map (BC5, EAC RG11) reads blue as 0, which no glTF normal map holds: Z is rebuilt
+  let flatXy = normalTexel.xy * 2.0 - vec2<f32>(1.0);
+  let rebuiltZ = sqrt(max(1.0 - dot(flatXy, flatXy), 0.0)) * 0.5 + 0.5;
+  let normalSample = select(normalTexel, vec3<f32>(normalTexel.xy, rebuiltZ), normalTexel.z == 0.0);
   let mrSample = textureSample(mrTexture, texSampler, input.uv);
   let emissiveSample = textureSample(emissiveTexture, texSampler, input.uv).rgb;
 
@@ -1397,6 +1581,13 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
 
   // Combat wear / battle-damage darkening
   albedo = mix(vec3<f32>(0.06, 0.05, 0.045), albedo, 0.45 + 0.55 * hpFrac);
+
+  let likeGround = input.vetAndSupp.y < 0.0;
+  if (frame.weather.y > 0.0 || likeGround) {
+    let snowed = weathered(albedo, roughness, baseN.y, value_noise(input.worldPos.xz * 2.5), select(0.0, 0.8, likeGround), select(0.6, 1.0, likeGround));
+    albedo = snowed.rgb;
+    roughness = snowed.w;
+  }
 
   let heightAo = mix(0.36, 1.0, smoothstep(0.0, 0.42, input.localHeight));
   let underAo = mix(0.72, 1.0, smoothstep(-0.45, 0.25, baseN.y));
@@ -1556,6 +1747,10 @@ fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
   let bevel = smoothstep(0.25, 0.5, baseN.y) * (1.0 - smoothstep(0.85, 0.97, baseN.y));
   albedo += albedo * bevel * 0.7;
 
+  let weather = weathered(albedo, roughness, baseN.y, grit, 0.8, 1.0);
+  albedo = weather.rgb;
+  roughness = weather.w;
+
   let groundContact = mix(0.72, 1.0, smoothstep(0.0, 0.1, input.localPos.y));
   let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy) * groundContact;
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
@@ -1605,9 +1800,13 @@ fn shade_prop(input: PropVsOut, albedo: vec3<f32>, roughness: f32, ao: f32) -> v
   let viewVec = frame.cameraPos.xyz - input.worldPos;
   let dist = length(viewVec);
   let viewDir = viewVec / max(dist, 1e-4);
+  var surface = vec4<f32>(albedo, roughness);
+  if (frame.weather.x + frame.weather.y > 0.0) {
+    surface = weathered(albedo, roughness, n.y, value_noise(input.worldPos.xz * 2.5), 0.8, 1.0);
+  }
   let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy);
-  var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, ao);
-  color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
+  var color = eval_pbr_lighting(surface.rgb, 0.0, surface.w, n, viewDir, shadowVis, ao);
+  color += eval_point_lights(input.worldPos, surface.rgb, 0.0, surface.w, n, viewDir);
   color = apply_fog_of_war(color, input.worldPos);
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
   return vec4<f32>(mix(color, frame.fogColor.rgb, fogT * 0.92), 1.0);
@@ -1646,6 +1845,104 @@ fn foliage_fs(input: PropVsOut) -> @location(0) vec4<f32> {
   var albedo = mix(green, straw, input.tint * 0.8);
   albedo *= 0.55 + 0.75 * input.localHeight;
   return shade_prop(input, albedo, 0.82, mix(0.4, 1.0, input.localHeight));
+}
+
+// ============================================================================
+// 4c. Rain and Snow: one instanced draw of streaks and flakes in a box around where the camera looks
+// ============================================================================
+
+struct PrecipitationOut {
+  @builtin(position) clipPos: vec4<f32>,
+  // Across and along the drop, -1..1
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) @interpolate(flat) snow: u32,
+}
+
+// Instances from here on are snow
+const SNOW_INSTANCES: u32 = 65536u;
+const PRECIPITATION_BOX = vec3<f32>(110.0, 56.0, 110.0);
+
+fn hash3(seed: u32) -> vec3<f32> {
+  var v = vec3<u32>(seed) * vec3<u32>(1664525u, 2246822519u, 3266489917u) + vec3<u32>(1013904223u, 374761393u, 668265263u);
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= v >> vec3<u32>(16u);
+  v.x += v.y * v.z;
+  return vec3<f32>(v >> vec3<u32>(8u)) / 16777216.0;
+}
+
+@vertex
+fn precipitation_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) instance: u32) -> PrecipitationOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+  );
+  let corner = corners[vid];
+  let snow = instance >= SNOW_INSTANCES;
+  let seed = hash3(instance);
+  let more = hash3(instance + 7919u);
+  let time = frame.fxParams.y;
+  let fall = select(24.0 + 8.0 * more.x, 1.7 + 1.1 * more.x, snow);
+
+  var place = seed * PRECIPITATION_BOX + vec3<f32>(frame.wind.z, -fall * time, frame.wind.w);
+  if (snow) {
+    place += vec3<f32>(sin(time * (0.7 + more.y) + seed.x * TWO_PI), 0.0, cos(time * (0.6 + more.z) + seed.z * TWO_PI)) * 0.7;
+  }
+  // The box follows the camera and what leaves one side comes back at the other
+  let middle = frame.precipitation.xyz;
+  place = middle + (fract((place - middle) / PRECIPITATION_BOX + 0.5) - 0.5) * PRECIPITATION_BOX;
+
+  let toEye = frame.cameraPos.xyz - place;
+  let dist = length(toEye);
+  let pixel = frame.precipitation.w * dist;
+  let inside = (place - middle) / (PRECIPITATION_BOX * 0.5);
+  var alpha = frame.weather.w
+    * (1.0 - smoothstep(0.75, 1.0, max(abs(inside.x), abs(inside.z))))
+    * (1.0 - smoothstep(0.75, 1.0, abs(inside.y)))
+    * smoothstep(3.0, 9.0, dist);
+
+  // Rain is drawn as the streak it makes along its fall, snow as a soft dot
+  var along = normalize(vec3<f32>(frame.wind.x, -fall, frame.wind.y));
+  var half = vec2<f32>(0.012, 0.4 + 0.3 * more.y);
+  if (snow) {
+    let up = vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y);
+    along = normalize(up);
+    half = vec2<f32>(0.045 + 0.05 * more.y);
+  }
+  let across = normalize(cross(along, toEye));
+  // Never thinner than a pixel, and fainter by as much as it was widened
+  let width = max(half.x, pixel * 0.75);
+  alpha *= sqrt(half.x / width);
+  if (snow) {
+    half.y = width;
+  }
+  let world = place + across * (corner.x * width) + along * (corner.y * half.y);
+
+  var light = frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb + frame.groundBounce.rgb + frame.sunRadiance.rgb * 0.07;
+  light += vec3<f32>(0.75, 0.82, 1.0) * (frame.flash.w * 0.4);
+  let fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.8;
+  var out: PrecipitationOut;
+  out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
+  if (alpha <= 0.001) {
+    out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+  }
+  out.uv = corner;
+  let color = light * select(vec3<f32>(0.85, 0.95, 1.1), vec3<f32>(1.5, 1.6, 1.75), snow);
+  out.color = vec4<f32>(mix(color, frame.fogColor.rgb, fog), alpha * select(0.28, 0.85, snow));
+  out.snow = u32(snow);
+  return out;
+}
+
+@fragment
+fn precipitation_fs(input: PrecipitationOut) -> @location(0) vec4<f32> {
+  // A flake is a round dot; a streak is soft across and toward both ends
+  var shape = max(1.0 - input.uv.x * input.uv.x, 0.0) * max(1.0 - input.uv.y * input.uv.y, 0.0);
+  if (input.snow == 1u) {
+    shape = max(1.0 - dot(input.uv, input.uv), 0.0);
+  }
+  return vec4<f32>(input.color.rgb, input.color.a * shape);
 }
 
 // ============================================================================
@@ -2063,17 +2360,19 @@ struct Blast {
   dir: vec3<f32>,
 }
 
-/// Light of nearby explosions at a place, and where most of it comes from.
+/// Light of nearby explosions and lamps at a place, and where most of it comes from.
 fn blast_light(pos: vec3<f32>) -> Blast {
   var color = vec3<f32>(0.0);
   var source = vec3<f32>(0.0, 1e-4, 0.0);
-  for (var i = 0u; i < min(u32(round(frame.pbrParams.w)), 16u); i++) {
-    let lamp = frame.pointLights[i];
-    let to = lamp.xyz - pos;
+  let cell = light_cell(pos);
+  let first = cell & 0xffffffu;
+  for (var i = 0u; i < (cell >> 24u); i++) {
+    let light = lights[lightCells[first + i]];
+    let to = light.posRadius.xyz - pos;
     let d = length(to);
-    let falloff = clamp(1.0 - d / max(lamp.w, 0.1), 0.0, 1.0);
-    let strength = frame.pointColors[i].w * falloff * falloff / (1.0 + d * d * 0.045);
-    color += frame.pointColors[i].rgb * strength;
+    let falloff = clamp(1.0 - d / light.posRadius.w, 0.0, 1.0);
+    let strength = light.color.w * falloff * falloff / (1.0 + d * d * 0.045) * cone_share(light, to / max(d, 1e-4));
+    color += light.color.rgb * strength;
     source += to / max(d, 0.5) * strength;
   }
   return Blast(color * 0.32, normalize(source));

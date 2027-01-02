@@ -1,7 +1,7 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
 import { looseBody, stepBody } from './bodies';
-import { DECK_MESH_BASE, bridgeLevelAt, buildDeckScene, inTunnel, markTunnelUnits, pickBridge } from './decks';
+import { DECK_MESH_BASE, bridgeFooting, bridgeLevelAt, buildDeckScene, inTunnel, markTunnelUnits, pickBridge } from './decks';
 import type { MapDeck } from './layers';
 import { UNIT_VERTEX_FLOATS, buildUnitLodSet, type UnitMeshGeometry } from './meshes';
 import { applyNetCommand, type CommandSim } from './net_commands';
@@ -113,6 +113,14 @@ describe('what is drawn of them', () => {
     const scene = buildDeckScene([{ ...SPAN, standing: false }, { ...TUNNEL, standing: false }], () => 0);
     expect([scene.props.length, scene.slabs.length, scene.cleared.length]).toEqual([0, 0, 0]);
   });
+});
+
+test('feet on a ramp reach for the roadway, beside it for the ground', () => {
+  const field = { heights: new Float32Array(41 * 21), gridWidth: 41, gridDepth: 21, cellSize: 1, originX: -20, originZ: -10, waterLevel: -Infinity, obstacles: new Float32Array(0) };
+  const heights = bridgeFooting([RAMP, SPAN], field);
+  const at = (x: number, z: number): number => heights[(z + 10) * 41 + x + 20]!;
+  expect([at(-20, 0), at(-16, 2), at(-16, 4), at(10, 0), at(-16, 6)]).toEqual([0, 1, 1, 5, 0]);
+  expect(field.heights.every((h) => h === 0)).toBe(true);
 });
 
 test('a wreck comes to rest on the bridge, and falls when the bridge does', () => {

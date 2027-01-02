@@ -6,7 +6,7 @@
  * Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
  * Bump whenever uniform layouts or bind groups change so downstream games can assert sync parity.
  */
-export const SHADER_ABI_VERSION = 12;
+export const SHADER_ABI_VERSION = 14;
 
 export type Rgb3 = readonly [number, number, number];
 export type BiomeThemeName = 'temperate' | 'arid' | 'arctic' | 'ash';
@@ -65,7 +65,7 @@ export interface BiomeTheme {
 }
 
 /** Float offset into `FrameUniforms` where the 16 biome `vec4<f32>` entries begin. */
-export const THEME_UNIFORM_OFFSET = 220;
+export const THEME_UNIFORM_OFFSET = 112;
 /** Number of floats written for theme uniforms (16 x `vec4<f32>`). */
 export const THEME_UNIFORM_FLOATS = 64;
 

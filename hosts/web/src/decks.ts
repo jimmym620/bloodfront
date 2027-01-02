@@ -5,9 +5,13 @@ import type { GroundHeight, LooseBody } from './bodies';
 import { createBridgeGeometry, createDeckJointGeometry, createTunnelPortalGeometry } from './deck_meshes';
 import type { MapDeck } from './layers';
 import type { UnitMeshGeometry } from './meshes';
+import type { PropField } from './props';
 import type { StaticPropInstance } from './renderer';
 import type { ShapeList } from './shapes';
 import { OBSTACLE_STRIDE_FLOATS } from './wasm';
+
+/** Flag of a static prop that rain and snow treat like the ground. The same as in tactical.wgsl. */
+const STATIC_PROP_GROUND = 64;
 
 type Vec3 = [number, number, number];
 
@@ -113,6 +117,8 @@ export interface DeckScene {
   props: StaticPropInstance[];
   /** Ground that scattered rocks and plants keep clear of, laid out like the boxes of obstacles. */
   cleared: Float32Array;
+  /** Those of the decks that are bridges and stand, for `bridgeFooting`. */
+  bridges: readonly MapDeck[];
   /** The roadways, for wrecks to come to rest on. */
   slabs: Pick<LooseBody, 'x' | 'y' | 'z' | 'hx' | 'hy' | 'hz' | 'turn'>[];
 }
@@ -124,12 +130,12 @@ export interface DeckScene {
  * the origin and faces +Z, drawn at each end that opens on the ground.
  */
 export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight): DeckScene {
-  const scene: DeckScene = { meshes: [], props: [], cleared: new Float32Array(0), slabs: [] };
+  const scene: DeckScene = { meshes: [], props: [], cleared: new Float32Array(0), bridges: decks.filter(isBridge), slabs: [] };
   const cleared: number[] = [];
   const draw = (geometry: UnitMeshGeometry, x: number, y: number, z: number, yaw = 0): void => {
     const id = DECK_MESH_BASE + scene.meshes.length;
     scene.meshes.push({ id, geometry });
-    scene.props.push({ meshId: id, x, y, z, yaw, primary: CONCRETE });
+    scene.props.push({ meshId: id, x, y, z, yaw, primary: CONCRETE, flags: STATIC_PROP_GROUND });
   };
   const clear = (x: number, z: number, size: number): void => {
     cleared.push(x, 0, z, size, 1, size, ...new Array<number>(OBSTACLE_STRIDE_FLOATS - 6).fill(0));
@@ -154,7 +160,7 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
         const facing = Math.atan2(way.x * out, way.z * out);
         clear(x, z, d.width + 4);
         if (d.mesh !== 0) {
-          scene.props.push({ meshId: d.mesh, x, y, z, yaw: facing });
+          scene.props.push({ meshId: d.mesh, x, y, z, yaw: facing, flags: STATIC_PROP_GROUND });
           continue;
         }
         // The portal stands before the slope rather than in it: the ground rises through anything inside.
@@ -189,7 +195,7 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
       }
     }
     if (d.mesh !== 0) {
-      scene.props.push({ meshId: d.mesh, x: middle[0], y: middle[1], z: middle[2], yaw, turn: tilt });
+      scene.props.push({ meshId: d.mesh, x: middle[0], y: middle[1], z: middle[2], yaw, turn: tilt, flags: STATIC_PROP_GROUND });
     } else {
       draw(
         createBridgeGeometry({
@@ -213,6 +219,39 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
   });
   scene.cleared = Float32Array.from(cleared);
   return scene;
+}
+
+/**
+ * The heights of `field` with those under bridges raised to the roadway: what the feet of the units on
+ * them reach for. Where the two are far apart, units under the bridge find no ground near and keep their
+ * feet as they are.
+ */
+export function bridgeFooting(bridges: readonly MapDeck[], field: PropField): Float32Array {
+  const { gridWidth, gridDepth, cellSize, originX, originZ } = field;
+  const heights = field.heights.slice();
+  for (const d of bridges) {
+    const way = wayOf(d);
+    // A cell wider, so that the heights between two samples do not fall off at the edge
+    const side = d.width / 2 + cellSize;
+    const cells = (from: number, to: number, origin: number, count: number): [number, number] => [
+      Math.max(0, Math.floor((Math.min(from, to) - side - origin) / cellSize)),
+      Math.min(count - 1, Math.ceil((Math.max(from, to) + side - origin) / cellSize)),
+    ];
+    const [x0, x1] = cells(d.from[0], d.to[0], originX, gridWidth);
+    const [z0, z1] = cells(d.from[2], d.to[2], originZ, gridDepth);
+    for (let iz = z0; iz <= z1; iz++) {
+      for (let ix = x0; ix <= x1; ix++) {
+        const dx = originX + ix * cellSize - d.from[0];
+        const dz = originZ + iz * cellSize - d.from[2];
+        const along = dx * way.x + dz * way.z;
+        const across = dz * way.x - dx * way.z;
+        if (along < 0 || along > way.length || Math.abs(across) > side) continue;
+        const at = iz * gridWidth + ix;
+        heights[at] = Math.max(heights[at]!, pointOn(d, way, along, across)[1]);
+      }
+    }
+  }
+  return heights;
 }
 
 /** Where two bridges meet at an angle, closes the wedge that is left open on the outside of the bend. */

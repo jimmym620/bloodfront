@@ -146,6 +146,7 @@ export {
 export {
   createSkinningScratch,
   evaluateSkinnedVertices,
+  loadGlbPbrAsset,
   parseGlbPbrAsset,
   sampleAnimationClip,
   type PbrMaterialData,
@@ -153,6 +154,7 @@ export {
   type SkinningScratch,
 } from './gltf_pbr';
 export { partIdForName } from './parts';
+export { WorldText, type LabelOptions, type PopupOptions, type TextHandle, type TextStyle } from './world_text';
 export { POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode, resolveUnitClip, selectUnitAnimation, type TurretMode } from './clips';
 export { PROP_INSTANCE_FLOATS, groundProps, sampleFieldHeight, scatterEnvironmentProps, type PropField, type PropKind, type PropSet } from './props';
 export {
@@ -210,4 +212,7 @@ export {
 } from './ground_paint';
 export { ShapeList, type DomeOptions, type ShapeColor, type ShapePoint } from './shapes';
 export { DEFAULT_CAMERA_LIMITS, type CameraLimits } from './camera';
+export { EFFECT_LIGHT_RESERVE, MAX_LIGHTS, type LightCone, type LightHandle, type LightSpec } from './lights';
+export { skyAt, type Atmosphere } from './sky';
+export { CLEAR_WEATHER, type Weather } from './weather';
 export type { QualityOverrides } from './quality';

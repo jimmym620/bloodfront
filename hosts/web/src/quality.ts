@@ -14,6 +14,10 @@ export interface GraphicsQualityProfile {
   lod0Dist: number;
   lod1Dist: number;
   maxParticles: number;
+  /** Point lights and spotlights drawn at once, the game's and those of battle effects, up to 1024. */
+  maxLights: number;
+  /** Drops or flakes drawn at a rain or snow of 1. */
+  maxPrecipitation: number;
   /** Hot air bends the view of what is behind it. */
   heatShimmer: boolean;
   /** Smooths outlines with 4x multisampling at full resolution. FXAA does it otherwise, which costs less. */
@@ -39,15 +43,15 @@ export const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>> 
 
 export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<GraphicsQualityProfile>>> = {
   low: {
-    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, heatShimmer: false, msaa: false,
+    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, maxLights: 64, maxPrecipitation: 4000, heatShimmer: false, msaa: false,
     ssaoEnabled: false, softShadows: false, groundPaintDetail: false, boulderDensity: 80 / 220, foliageDensity: 0,
   },
   medium: {
-    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, heatShimmer: true, msaa: false,
+    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, maxLights: 160, maxPrecipitation: 9000, heatShimmer: true, msaa: false,
     ssaoEnabled: true, softShadows: true, groundPaintDetail: true, boulderDensity: 0.5, foliageDensity: 0.5,
   },
   high: {
-    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, heatShimmer: true, msaa: true,
+    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
     ssaoEnabled: true, softShadows: true, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
   },
 };

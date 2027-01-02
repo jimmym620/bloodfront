@@ -568,7 +568,10 @@ export async function createGame(options: GameOptions) {
   const applyFrameUpdates = (frame: FramePacket): void => {
     unitPacketSeq++;
     turnBodies(frame);
-    if (frame.deaths) wrecks.noteDeaths(frame.deaths);
+    if (frame.deaths) {
+      wrecks.noteDeaths(frame.deaths);
+      renderer.text.noteDeaths(frame.deaths);
+    }
     if (frame.audioCueCount > 0) {
       audio.playCues(frame.audioCues, frame.audioCueCount, camera.eye, camera.getRightAxis());
       cuesSinceFrame += frame.audioCueCount;
@@ -661,6 +664,7 @@ export async function createGame(options: GameOptions) {
     collapses.clear();
     solids.clear();
     renderer.setDebris([]);
+    renderer.text.clear();
     syncTerrainFull(reframeOnWorld);
     call('onWorld', world);
   };
@@ -1274,6 +1278,7 @@ export async function createGame(options: GameOptions) {
     markTunnelUnits(renderer.shapes, sim.layers.decks, units, unitCount, RENDER_UNIT_STRIDE_FLOATS, camera);
     call('onDraw', { shapes: renderer.shapes, overlay: dragOverlay, dt, nowMs, unitInterp });
     const packStartMs = performance.now();
+    renderer.setUnitTime(sim.tick / SIM_HZ);
     renderer.uploadUnitsAndOverlays(
       units,
       unitCount,
@@ -1374,6 +1379,8 @@ export async function createGame(options: GameOptions) {
   const game = {
     canvas,
     renderer,
+    /** Names over units, damage numbers and labels on the map: `text.label` and `text.popup`. */
+    text: renderer.text,
     /** Paints ground layers on the terrain, for looks only (`ground_paint.ts`). */
     ground: renderer.groundPaint,
     sim,

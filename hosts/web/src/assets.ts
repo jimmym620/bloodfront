@@ -5,7 +5,8 @@
 // - Graceful fallback to procedural meshes, textures, and audio when external URIs fail or are offline
 // - Cache invalidation & live hot-reload hooks (`invalidate(uri)`, `reloadAll()`) for `DevBridgeClient`
 
-import { createGltfGpuTexture, parseGlbPbrAsset, type PbrMeshAsset } from './gltf_pbr';
+import { createGltfGpuTexture, loadGlbPbrAsset, type PbrMeshAsset } from './gltf_pbr';
+import { isKtx2, ktx2Size } from './ktx2';
 import {
   buildArtilleryCarrierMesh,
   buildEmplacementMesh,
@@ -581,7 +582,7 @@ export class AssetManager {
         const resp = await fetch(requestUrl, version > 0 ? { cache: 'no-store' } : undefined);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const buf = await resp.arrayBuffer();
-        const parsed = parseGlbPbrAsset(buf);
+        const parsed = await loadGlbPbrAsset(buf);
         const mesh: MeshAsset = { ...parsed, isFallback: false, lod };
         return mesh as AssetPayloadMap[K];
       } catch {
@@ -599,15 +600,17 @@ export class AssetManager {
         const arrayBuf = await resp.arrayBuffer();
         const bytes = new Uint8Array(arrayBuf);
         const blob = new Blob([bytes], { type: mimeType });
-        const bitmap = typeof createImageBitmap === 'function' ? await createImageBitmap(blob) : null;
+        // The browser cannot decode KTX2: only its GPU texture is there
+        const ktx2 = isKtx2(bytes) ? ktx2Size(bytes) : null;
+        const bitmap = !ktx2 && typeof createImageBitmap === 'function' ? await createImageBitmap(blob) : null;
         let gpuTexture: GPUTexture | undefined;
         if (this.gpuDevice) {
           gpuTexture = await createGltfGpuTexture(this.gpuDevice, bytes, mimeType);
         }
         const tex: TextureAsset = {
           bitmap,
-          width: bitmap?.width ?? 0,
-          height: bitmap?.height ?? 0,
+          width: ktx2?.width ?? bitmap?.width ?? 0,
+          height: ktx2?.height ?? bitmap?.height ?? 0,
           bytes,
           mimeType,
           gpuTexture,
