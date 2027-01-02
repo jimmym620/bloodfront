@@ -197,7 +197,7 @@ export class GamepadControls {
 
   /** The pad in use, moving to another when it is gone or idle while the other is used. */
   private choosePad(): Gamepad | null {
-    const pads = navigator.getGamepads();
+    const pads = navigator.getGamepads?.() ?? [];
     let current: Gamepad | null = null;
     let first: Gamepad | null = null;
     let busy: Gamepad | null = null;

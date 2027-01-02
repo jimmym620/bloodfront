@@ -1409,7 +1409,10 @@ export class WasmSim {
     const written = this.exports.bf_write_hud_json(this.handle, ptr, len);
     if (written <= 0) return null;
     const text = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, written));
-    return JSON.parse(text) as HudSnapshot;
+    const snapshot = JSON.parse(text) as HudSnapshot;
+    const gameWords = this.readGameWords();
+    if (gameWords.length > 0) snapshot.gameWords = gameWords;
+    return snapshot;
   }
 
   public audioSampleRate(): number {

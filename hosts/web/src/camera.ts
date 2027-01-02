@@ -510,6 +510,9 @@ export class TacticalCamera {
       distance: clamp(maxSpan * 0.96, 52, 230),
       ...this.limits.start,
     };
+    const { minPitch, maxPitch, minDistance, maxDistance } = this.limits;
+    this.defaultPose.pitch = clamp(this.defaultPose.pitch, minPitch, maxPitch);
+    this.defaultPose.distance = clamp(this.defaultPose.distance, minDistance, maxDistance);
 
     this.current = { ...this.defaultPose };
     this.desired = { ...this.defaultPose };

@@ -1,4 +1,4 @@
-// Bloodfront Engine Web SDK Barrel
+// Bloodfront Engine Web SDK Barrel: what `import ... from 'bloodfront'` gives a game.
 // Downstream games import reusable engine runtime modules from this single entry point so syncing
 // Bloodfront updates shaders, renderer pipelines, culling, interpolation, particles, wrecks, and
 // simulation transport together without hand-merging host files.
@@ -177,3 +177,25 @@ export {
 } from './controls';
 export { GamepadControls, padLabel } from './gamepad';
 export { TouchControls } from './touch';
+
+export {
+  DEFAULT_SEED,
+  GameStartError,
+  SIM_HZ,
+  SPEED_OPTIONS,
+  createGame,
+  type ArmedModes,
+  type DrawInfo,
+  type FrameInfo,
+  type Game,
+  type GameHooks,
+  type GameMeshes,
+  type GameOptions,
+  type GameView,
+  type GroundPoint,
+} from './game';
+export { attachTacticalHud, type TacticalHudOptions } from './game_hud';
+export { TacticalHud, type MinimapColors } from './hud';
+export { ShapeList, type DomeOptions, type ShapeColor, type ShapePoint } from './shapes';
+export { DEFAULT_CAMERA_LIMITS, type CameraLimits } from './camera';
+export type { QualityOverrides } from './quality';

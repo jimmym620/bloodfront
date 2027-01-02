@@ -53,7 +53,9 @@ export class DevBridgeClient {
 
   private reply(requestId: unknown, payload: Record<string, unknown>): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'reply', requestId, ...payload }));
+      // A HUD snapshot's game words are 64-bit, which JSON only holds as text.
+      const text = (_key: string, value: unknown) => (typeof value === 'bigint' ? value.toString() : value);
+      this.ws.send(JSON.stringify({ type: 'reply', requestId, ...payload }, text));
     }
   }
 
