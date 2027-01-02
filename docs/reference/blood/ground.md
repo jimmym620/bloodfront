@@ -393,7 +393,8 @@ is not saved.
 fn bfground.Battle.put(mut b: Battle, i: u64, at: bfcore.Vec2)
 ```
 
-Puts unit `i`, which does not fly, at `at`, where `reach` said it can go, and on the level that leads to.
+Puts unit `i` at `at`, where `reach` said it can go, and on the level that leads to. Whoever flies over a
+bridge does not get on it.
 
 #### Battle.reach
 

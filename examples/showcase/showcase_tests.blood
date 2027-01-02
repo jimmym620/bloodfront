@@ -98,8 +98,35 @@ test "the bridge stands until it is blown, and both sides keep their strength" {
 test "the page's exports run the show's rules" {
     let h = bf_create(7)
     assert h != 0
-    assert bf_grid_width(h) == 241 && bf_custom_mesh_count(h) == 6
+    assert bf_grid_width(h) == 241 && bf_custom_mesh_count(h) == KINDS.to_u32()
     let _ = bf_step(h, 90)
     assert bf_tick(h) == 90 && bf_game_word_count(h) == 2
     assert bf_destroy(h) == 1
+}
+
+test "jets, flak guns and drones all take part" {
+    let b = build(3)
+    let count = [0u64; 10]
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) && b.world.faction[i] == 0 { count[b.world.archetype[i].to_u64()] += 1 }
+    }
+    assert count == MIX
+    let most: u64 = 0
+    let charges: u64 = 0
+    let bursts: u64 = 0
+    for _ in 0..450 {
+        b.step(rules())
+        let up: u64 = 0
+        for i in 0..b.world.capacity() {
+            if b.world.is_live_at(i) && b.world.archetype[i] == DRONE.index { up += 1 }
+        }
+        most = std.num.max(most, up)
+        for s in b.shots {
+            if s.age == 1 && s.damage == 260.0 { charges += 1 }
+            if s.age == 1 && s.cargo is .Flak { .. } { bursts += 1 }
+        }
+    }
+    assert most >= 4 && most <= 30
+    assert charges >= 3
+    assert bursts > 50
 }

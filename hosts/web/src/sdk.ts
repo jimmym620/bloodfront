@@ -59,6 +59,7 @@ export {
   VisualParticleSystem,
   blastShake,
   type GpuParticleFrame,
+  type ParticleEmitter,
 } from './particles';
 
 export {

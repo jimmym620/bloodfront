@@ -14,6 +14,10 @@ pub fn visuals() -> bfrender.VisualRegistry {
     let carrier = vr.add_custom_mesh("assets/units/carrier_lod0.glb")
     let howitzer = vr.add_custom_mesh("assets/units/howitzer_lod0.glb")
     let gunship = vr.add_custom_mesh("assets/units/gunship_lod0.glb")
+    let jet = vr.add_custom_mesh("assets/units/jet_lod0.glb")
+    let flak = vr.add_custom_mesh("assets/units/aa_gun_lod0.glb")
+    let operator = vr.add_custom_mesh("assets/units/drone_operator_lod0.glb")
+    let drone = vr.add_custom_mesh("assets/units/drone_lod0.glb")
     // `muzzle` is metres right of the middle, above the feet and ahead along the aim.
     vr.set_archetype(SOLDIER, bfrender.ArchetypeStyle { mesh: soldier, scale_bias: one, muzzle: .Some(v3(0.3, 1.8, 1.1)) })
     vr.set_archetype(ROCKETEER, bfrender.ArchetypeStyle { mesh: rocketeer, scale_bias: one, muzzle: .Some(v3(0.35, 2.3, 0.9)) })
@@ -22,6 +26,10 @@ pub fn visuals() -> bfrender.VisualRegistry {
     vr.set_archetype(HOWITZER, bfrender.ArchetypeStyle { mesh: howitzer, scale_bias: one, muzzle: .Some(v3(0.0, 4.0, 4.6)), lean: .Some(0.6) })
     // The x makes the rocket pods take turns.
     vr.set_archetype(GUNSHIP, bfrender.ArchetypeStyle { mesh: gunship, scale_bias: one, muzzle: .Some(v3(2.0, 1.2, 1.5)) })
+    vr.set_archetype(JET, bfrender.ArchetypeStyle { mesh: jet, scale_bias: one, muzzle: .Some(v3(2.6, 1.3, 3.0)) })
+    vr.set_archetype(FLAK, bfrender.ArchetypeStyle { mesh: flak, scale_bias: one, muzzle: .Some(v3(1.4, 3.6, 3.9)), lean: .Some(0.8) })
+    vr.set_archetype(OPERATOR, bfrender.ArchetypeStyle { mesh: operator, scale_bias: one })
+    vr.set_archetype(DRONE, bfrender.ArchetypeStyle { mesh: drone, scale_bias: one })
     vr.set_faction(AZURE, bfrender.FactionStyle {
         primary: bfrender.Rgb.new(0.16, 0.36, 0.72)
         secondary: bfrender.Rgb.new(0.30, 0.52, 0.86)
