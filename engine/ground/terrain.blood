@@ -53,6 +53,14 @@ pub struct Terrain {
     pub nav_version: u64
     /// Cells `set_footprints` closed.
     built: Vec<BuiltCell>
+    /// Where the ground changed since `edits_dropped` changes ago, oldest first, for
+    /// `FlowField.refresh`.
+    edits: Vec<CellRect>
+    /// Changes made before the first of `edits`.
+    edits_dropped: u64
+    /// `nav_version` after the last of `edits`. Anything else means that a caller changed the
+    /// ground by itself, and no one knows where.
+    edits_nav: u64
     priv dirty: Option<CellRect>
 }
 
@@ -73,6 +81,9 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         version: 0
         nav_version: 0
         built: []
+        edits: []
+        edits_dropped: 0
+        edits_nav: 0
         dirty: .None
     }
 }
@@ -218,11 +229,34 @@ pub fn Terrain.take_dirty(mut t: Terrain) -> Option<CellRect> {
     d
 }
 
+/// Changes of the ground kept for repairing flow fields; one that missed more is built anew. Heavy
+/// shelling makes some fifty a tick, and a field can wait many ticks for its turn.
+priv const MAX_EDITS: u64 = 4096
+
+/// Records that the height or cost of cells in `r` changed. `reroute` tells whether that can
+/// alter a route.
+priv fn Terrain.changed(mut t: Terrain, r: CellRect, reroute: bool) {
+    if t.edits_nav != t.nav_version {
+        // Counts as one more that no field accounts for.
+        t.edits_dropped += t.edits.len() + 1
+        t.edits.clear()
+    } else if t.edits.len() >= MAX_EDITS {
+        let half = MAX_EDITS / 2
+        for k in 0..half { t.edits[k] = t.edits[k + half] }
+        t.edits.truncate(half)
+        t.edits_dropped += half
+    }
+    t.edits.push(r)
+    if reroute { t.nav_version += 1 }
+    t.edits_nav = t.nav_version
+}
+
 pub fn Terrain.set_height(mut t: Terrain, ix: u64, iz: u64, height: f32) {
     t.heights[t.index(ix, iz)] = height
     t.version += 1
-    t.nav_version += 1
-    t.mark_dirty(CellRect { min_x: ix, min_z: iz, max_x: ix, max_z: iz })
+    let here = CellRect { min_x: ix, min_z: iz, max_x: ix, max_z: iz }
+    t.changed(here, true)
+    t.mark_dirty(here)
 }
 
 pub fn Terrain.set_cover(mut t: Terrain, ix: u64, iz: u64, percent: u8) {
@@ -236,7 +270,7 @@ pub fn Terrain.cover_at(t: Terrain, p: bfcore.Vec2) -> f32 {
 /// Sets the movement cost multiplier of a cell; 0 closes it.
 pub fn Terrain.set_cost(mut t: Terrain, ix: u64, iz: u64, cost: u8) {
     t.put_cost(t.index(ix, iz), cost)
-    t.nav_version += 1
+    t.changed(CellRect { min_x: ix, min_z: iz, max_x: ix, max_z: iz }, true)
 }
 
 /// Sets a cell's own cost. Under a structure that only shows once the structure is gone.
@@ -274,10 +308,10 @@ pub fn Terrain.footprint_open(t: Terrain, f: Footprint) -> bool {
 
 /// Closes the ground under `footprints` and gives back what the previous call closed.
 pub fn Terrain.set_footprints(mut t: Terrain, footprints: Vec<Footprint>) {
-    for b in t.built {
+    let before = std.mem.take(mut t.built)
+    for b in before {
         t.cost[b.cell] = b.cost
     }
-    t.built.clear()
     for f in footprints {
         for cell in t.footprint_cells(f) {
             if t.cost[cell] != 0 {
@@ -286,7 +320,23 @@ pub fn Terrain.set_footprints(mut t: Terrain, footprints: Vec<Footprint>) {
             }
         }
     }
+    // Most structures stand where they stood: only the cells that opened or closed changed.
+    for b in before {
+        if t.cost[b.cell] != 0 { t.changed(t.only(b.cell), false) }
+    }
+    for k in 0..t.built.len() {
+        let cell = t.built[k].cell
+        let stood = before.any() { b => b.cell == cell }
+        if !stood { t.changed(t.only(cell), false) }
+    }
     t.nav_version += 1
+    t.edits_nav = t.nav_version
+}
+
+priv fn Terrain.only(t: Terrain, cell: u64) -> CellRect {
+    let x = cell % t.width
+    let z = cell / t.width
+    CellRect { min_x: x, min_z: z, max_x: x, max_z: z }
 }
 
 /// Adds a rigid box and closes every cell whose sample lies inside its footprint.
@@ -301,7 +351,9 @@ pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb) {
             }
         }
     }
-    t.nav_version += 1
+    let lo = t.cell_at(bfcore.Vec2 { x: bounds.min.x, y: bounds.min.z })
+    let hi = t.cell_at(bfcore.Vec2 { x: bounds.max.x, y: bounds.max.z })
+    t.changed(CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 }, true)
 }
 
 priv fn Terrain.too_steep(t: Terrain, a: u64, b: u64) -> bool {
@@ -380,8 +432,9 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
     }
     if moved > 0 {
         t.version += 1
-        t.mark_dirty(CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 })
-        if t.steep_count(around) != steep_before { t.nav_version += 1 }
+        let dug = CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 }
+        t.mark_dirty(dug)
+        t.changed(dug, t.steep_count(around) != steep_before)
     }
     moved
 }

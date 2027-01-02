@@ -1127,65 +1127,86 @@ priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2) -> bfcore.Vec2 {
     goal
 }
 
+/// Index into `flows` of the field leading to `cell`, however old, if there is one.
+priv fn Battle.cached_flow(b: Battle, cell: u64) -> Option<u64> {
+    if cell >= b.flow_at.len() { return .None }
+    let k = b.flow_at[cell]
+    if k >= b.flows.len() || b.flows[k].goal != cell { .None } else { .Some(k) }
+}
+
 /// Index into `flows` of the usable field leading to `cell`, if there is one.
 /// With `flow_refresh_budget > 0`, slightly stale fields remain usable while `refresh_stale_flows`
 /// updates a bounded number each tick; `FlowField.next_cell` checks current step walkability live.
 priv fn Battle.find_flow(b: Battle, cell: u64) -> Option<u64> {
-    if cell >= b.flow_at.len() { return .None }
-    let k = b.flow_at[cell]
-    if k >= b.flows.len() || b.flows[k].goal != cell { return .None }
+    let k = b.cached_flow(cell)?
     if b.config.flow_refresh_budget == 0 && b.flows[k].nav_version != b.terrain.nav_version { return .None }
     .Some(k)
 }
 
-/// Picks up to `flow_refresh_budget` stale cached flow fields in deterministic slot order.
+/// Picks the up to `flow_refresh_budget` cached flow fields that are furthest out of date. Under
+/// constant shelling the ground changes every tick, and any fixed order would leave some of them
+/// behind for good.
 priv fn Battle.collect_stale_flows(mut b: Battle) {
     b.stale_flows.clear()
     let budget = b.config.flow_refresh_budget
-    if budget == 0 { return }
-    for k in 0..b.flows.len() {
-        if b.flows[k].nav_version != b.terrain.nav_version {
-            b.stale_flows.push(k)
-            if b.stale_flows.len() >= budget { return }
+    while b.stale_flows.len() < budget {
+        let oldest: Option<u64> = .None
+        for k in 0..b.flows.len() {
+            let age = b.flows[k].nav_version
+            if age != b.terrain.nav_version && (oldest is .None || age < b.flows[oldest ?? 0].nav_version)
+                && !b.stale_flows.contains(k)
+            {
+                oldest = .Some(k)
+            }
         }
+        let .Some(k) = oldest else { return }
+        b.stale_flows.push(k)
     }
 }
 
 /// Refreshes up to `flow_refresh_budget` stale cached flow fields serially.
 priv fn Battle.refresh_stale_flows(mut b: Battle) {
     b.collect_stale_flows()
-    for q in 0..b.stale_flows.len() {
-        let k = b.stale_flows[q]
-        let cell = b.flows[k].goal
-        b.flows[k] = FlowField.build(b.terrain, b.terrain.cell_center(cell))
-        b.step_flow_rebuilds += 1
-        b.step_move_flows += 1
+    for k in b.stale_flows {
+        b.flows[k].refresh(b.terrain)
+    }
+    b.step_flow_rebuilds += b.stale_flows.len().to_u32()
+    b.step_move_flows += b.stale_flows.len().to_u32()
+}
+
+/// Parallel twin of `refresh_stale_flows`.
+priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tasks } {
+    b.collect_stale_flows()
+    let goals: Vec<u64> = []
+    for k in b.stale_flows {
+        goals.push(b.flows[k].goal)
+    }
+    b.grow_flows_parallel(goals)
+    b.step_flow_rebuilds += goals.len().to_u32()
+    b.step_move_flows += goals.len().to_u32()
+}
+
+/// `grow_flow` for each of `cells`, which are all different, on all threads.
+priv fn Battle.grow_flows_parallel(mut b: Battle, cells: [u64]) needs { std.tasks.Tasks } {
+    if cells.len() == 0 { return }
+    let fields: Vec<FlowField> = []
+    for cell in cells {
+        // One without costs is built from nothing.
+        let blank = FlowField { goal: cell, nav_version: 0, cost: [] }
+        fields.push(if b.cached_flow(cell) is .Some(k) { std.mem.replace(mut b.flows[k], move blank) } else { blank })
+    }
+    std.tasks.par_for_chunks_mut(mut fields, 1) { _, mut field => field[0].refresh(b.terrain) }
+    for field in move fields {
+        b.keep_flow(move field)
     }
 }
 
-/// Parallel twin of `refresh_stale_flows`: refreshes the exact same indices in slot order.
-priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tasks } {
-    b.collect_stale_flows()
-    if b.stale_flows.len() == 0 { return }
-    if b.stale_flows.len() == 1 {
-        let k = b.stale_flows[0]
-        let cell = b.flows[k].goal
-        b.flows[k] = FlowField.build(b.terrain, b.terrain.cell_center(cell))
-        b.step_flow_rebuilds += 1
-        b.step_move_flows += 1
-        return
-    }
-    let goals: Vec<u64> = []
-    for q in 0..b.stale_flows.len() {
-        goals.push(b.flows[b.stale_flows[q]].goal)
-    }
-    let built = std.tasks.par_map(goals) { cell => FlowField.build(b.terrain, b.terrain.cell_center(cell)) }
-    let q: u64 = 0
-    for field in move built {
-        b.flows[b.stale_flows[q]] = move field
-        b.step_flow_rebuilds += 1
-        b.step_move_flows += 1
-        q += 1
+/// Makes sure of an up-to-date field leading to `cell`, from an older one if there is one.
+priv fn Battle.grow_flow(mut b: Battle, cell: u64) {
+    if b.cached_flow(cell) is .Some(k) {
+        b.flows[k].refresh(b.terrain)
+    } else {
+        b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
     }
 }
 
@@ -1300,7 +1321,7 @@ priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfc
         if capped && b.step_move_flows >= cap {
             return .Moving
         }
-        b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
+        b.grow_flow(cell)
         b.step_flow_rebuilds += 1
         if capped { b.step_move_flows += 1 }
         stride = b.stride(i, def, goal, arrive)
@@ -1396,7 +1417,7 @@ priv fn Battle.plan_moves_serial(mut b: Battle, mut lanes: Vec<Lane>) {
     let built_n = b.flows_wanted.len().to_u32()
     for q in 0..b.flows_wanted.len() {
         let cell = b.flows_wanted[q]
-        b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
+        b.grow_flow(cell)
     }
     b.step_flow_rebuilds += built_n
     b.step_move_flows += built_n
@@ -1419,11 +1440,12 @@ priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks
         }
     }
     if b.flows_wanted.len() == 0 { return }
-    let built = std.tasks.par_map(b.flows_wanted) { cell => FlowField.build(b.terrain, b.terrain.cell_center(cell)) }
     let built_n = b.flows_wanted.len().to_u32()
+    let wanted = std.mem.take(mut b.flows_wanted)
+    b.grow_flows_parallel(wanted)
+    b.flows_wanted = move wanted
     b.step_flow_rebuilds += built_n
     b.step_move_flows += built_n
-    for field in move built { b.keep_flow(move field) }
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.plan_lane(k, mut lane[0], true) }
 }
 

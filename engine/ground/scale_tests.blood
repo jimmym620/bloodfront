@@ -805,3 +805,35 @@ test "spawn_with_supply and sync_supply_used track and reclaim starting army sup
     b.run(30)
     assert b.alive(0) == 1 && b.rts.economies[0].supply_used == 2
 }
+
+test "constant shelling leaves no cached flow field behind" {
+    let serial = sc_battle(109, 24)
+    let parallel = sc_battle(109, 24)
+    for i in 0u64..10 {
+        let z = -36.0 + i.to_f32() * 8.0
+        let a = sc_place(mut serial, SC_WALKER, SC_US, -40.0, z)
+        let b = sc_place(mut parallel, SC_WALKER, SC_US, -40.0, z)
+        serial.command(0, .Move { unit: a, to: sc_v2(36.0, z) })
+        parallel.command(0, .Move { unit: b, to: sc_v2(36.0, z) })
+    }
+    serial.terrain.max_climb = 1.5
+    parallel.terrain.max_climb = 1.5
+    serial.step()
+    provide { std.tasks.PoolTasks } { parallel.step_parallel() }
+    let first = serial.terrain.nav_version
+    let cached = serial.flow_count()
+    assert cached >= 6
+    // The ground changes every tick, far from anyone's way.
+    for t in 0u64..cached {
+        let at = sc_v2(-20.0 + (t % 8).to_f32() * 6.0, 44.0)
+        assert serial.terrain.crater(at, 4.0, 6.0) > 0 && parallel.terrain.crater(at, 4.0, 6.0) > 0
+        serial.step()
+        provide { std.tasks.PoolTasks } { parallel.step_parallel() }
+        assert serial.state_hash() == parallel.state_hash()
+    }
+    assert serial.terrain.nav_version >= first + cached / 2
+    for k in 0..cached {
+        assert serial.flows[k].nav_version > first
+        assert serial.flows[k].cost == parallel.flows[k].cost
+    }
+}

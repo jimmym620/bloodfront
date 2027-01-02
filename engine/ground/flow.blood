@@ -10,6 +10,9 @@ pub struct FlowField {
     /// `Terrain.nav_version` the field was built for.
     pub nav_version: u64
     pub cost: Vec<u32>
+    /// Changes of the ground the costs account for, counted like `Terrain.edit_count`. The
+    /// default is for a field whose ground is not known.
+    edits: u64 = std.u64.MAX
 }
 
 priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
@@ -22,7 +25,7 @@ priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 
 pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
     let goal_cell = t.index_at(goal)
     let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
-    if t.cost[goal_cell] == 0 { return FlowField { goal: goal_cell, nav_version: t.nav_version, cost } }
+    if t.cost[goal_cell] == 0 { return FlowField { goal: goal_cell, nav_version: t.nav_version, cost, edits: t.edit_count() } }
     // Steps are small whole numbers, so the open cells can be kept by cost in a ring of
     // buckets, one longer than the dearest step.
     let dearest: u8 = 1
@@ -67,7 +70,180 @@ pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
         }
         here += 1
     }
-    FlowField { goal: goal_cell, nav_version: t.nav_version, cost }
+    FlowField { goal: goal_cell, nav_version: t.nav_version, cost, edits: t.edit_count() }
+}
+
+/// Changes of the ground so far.
+fn Terrain.edit_count(t: Terrain) -> u64 { t.edits_dropped + t.edits.len() }
+
+/// Cells waiting to be looked at, cheapest first: `seeds` from anywhere, and a ring of buckets
+/// for those that come up on the way, each at most one step dearer than the cell before it.
+priv struct Front {
+    /// Cost above cell index, dearest first.
+    seeds: Vec<u64>
+    ring: Vec<Vec<u64>>
+    pending: u64
+    here: u32
+}
+
+/// One bucket more than the dearest step there can be.
+priv const FRONT_RING: u64 = 14 * 255 + 1
+
+priv fn Front.new() -> Front {
+    let ring: Vec<Vec<u64>> = Vec.with_capacity(FRONT_RING)
+    for _ in 0..FRONT_RING {
+        ring.push([])
+    }
+    Front { seeds: [], ring, pending: 0, here: 0 }
+}
+
+/// Starts over from `seeds`, in any order.
+priv fn Front.start(mut f: Front, move seeds: Vec<u64>) {
+    seeds.sort()
+    seeds.reverse()
+    f.seeds = move seeds
+    f.here = 0
+}
+
+@overflow(wrap)
+priv fn Front.push(mut f: Front, cell: u64, cost: u32) {
+    f.ring[cost.to_u64() % FRONT_RING].push(cell)
+    f.pending += 1
+}
+
+/// The cheapest cell left, with the cost it was added at. A cell can come up more than once.
+@overflow(wrap)
+priv fn Front.next(mut f: Front) -> Option<(u64, u32)> {
+    loop {
+        if f.pending == 0 {
+            if f.seeds.len() == 0 { return .None }
+            f.here = (f.seeds[f.seeds.len() - 1] >> 32).to_u32()
+        }
+        while f.seeds.len() > 0 && (f.seeds[f.seeds.len() - 1] >> 32).to_u32() == f.here {
+            f.push(f.seeds[f.seeds.len() - 1] & 0xffff_ffff, f.here)
+            f.seeds.truncate(f.seeds.len() - 1)
+        }
+        let slot = f.here.to_u64() % FRONT_RING
+        let waiting = f.ring[slot].len()
+        if waiting > 0 {
+            let cell = f.ring[slot][waiting - 1]
+            f.ring[slot].truncate(waiting - 1)
+            f.pending -= 1
+            return .Some((cell, f.here))
+        }
+        f.here += 1
+    }
+}
+
+priv fn seed(cell: u64, cost: u32) -> u64 { (cost.to_u64() << 32) | cell }
+
+/// The cheapest way on from `cell` by the costs of its neighbours, `UNREACHABLE` without one.
+@overflow(wrap)
+priv fn FlowField.cheapest(f: FlowField, t: Terrain, cell: u64) -> u32 {
+    let best = UNREACHABLE
+    let x = cell % t.width
+    let z = cell / t.width
+    for n in 0u64..8 {
+        if t.beside(x, z, n) is .Some(to) {
+            let onward = f.cost[to.cell]
+            if onward < best && t.step_over(cell, to.cell, to.diagonal, to.beside_to, to.beside_from) is .Some(step) {
+                best = std.num.min(best, onward + step)
+            }
+        }
+    }
+    best
+}
+
+/// Brings a field up to date with the ground. The costs come out as `FlowField.build` finds
+/// them, but where little changed only the cells whose way led through it are worked out again.
+pub fn FlowField.refresh(mut f: FlowField, t: Terrain) {
+    if !f.repair(t) {
+        let fresh = FlowField.build(t, t.cell_center(f.goal))
+        f.cost = std.mem.take(mut fresh.cost)
+    }
+    f.nav_version = t.nav_version
+    f.edits = t.edit_count()
+}
+
+/// `refresh` from the changes of the ground. False, with the costs in disorder, when they are
+/// not known or reach too far for this to be quicker.
+@overflow(wrap)
+fn FlowField.repair(mut f: FlowField, t: Terrain) -> bool {
+    if f.edits < t.edits_dropped || f.edits > t.edit_count() || t.edits_nav != t.nav_version { return false }
+    if t.cost[f.goal] == 0 || f.cost[f.goal] != 0 { return false }
+    let front = Front.new()
+    // Only steps out of cells in or beside the changed ground can have opened, closed or
+    // changed their cost.
+    let doubtful: Vec<u64> = []
+    let cheaper: Vec<u64> = []
+    for k in (f.edits - t.edits_dropped)..t.edits.len() {
+        let r = t.edits[k]
+        for z in (if r.min_z > 0 { r.min_z - 1 } else { 0u64 })..=std.num.min(r.max_z + 1, t.depth - 1) {
+            for x in (if r.min_x > 0 { r.min_x - 1 } else { 0u64 })..=std.num.min(r.max_x + 1, t.width - 1) {
+                let cell = z * t.width + x
+                if cell != f.goal && f.cheapest(t, cell) != f.cost[cell] {
+                    if f.cost[cell] == UNREACHABLE { cheaper.push(cell) } else { doubtful.push(seed(cell, f.cost[cell])) }
+                }
+            }
+        }
+    }
+    // Drop every cell whose way is gone. Ways lead to cheaper cells, so going from cheap to
+    // dear, all that a cell could lean on is settled before it.
+    let lost: Vec<u64> = []
+    let most = f.cost.len() / 4
+    front.start(move doubtful)
+    while front.next() is .Some(next) {
+        let (cell, was) = next
+        if f.cost[cell] != was { continue }
+        let way = f.cheapest(t, cell)
+        if way == was { continue }
+        if way < was {
+            cheaper.push(cell)
+            continue
+        }
+        f.cost[cell] = UNREACHABLE
+        lost.push(cell)
+        if lost.len() > most { return false }
+        let x = cell % t.width
+        let z = cell / t.width
+        for n in 0u64..8 {
+            if t.beside(x, z, n) is .Some(from) {
+                let leaned = was + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                if f.cost[from.cell] == leaned && from.cell != f.goal { front.push(from.cell, leaned) }
+            }
+        }
+    }
+    // Then spread the cheapest ways again from the cells around them.
+    let seeds: Vec<u64> = []
+    for cell in lost {
+        cheaper.push(cell)
+    }
+    for cell in cheaper {
+        let way = f.cheapest(t, cell)
+        if way < f.cost[cell] {
+            f.cost[cell] = way
+            seeds.push(seed(cell, way))
+        }
+    }
+    front.start(move seeds)
+    while front.next() is .Some(next) {
+        let (cell, here) = next
+        if f.cost[cell] != here || t.cost[cell] == 0 { continue }
+        let x = cell % t.width
+        let z = cell / t.width
+        for n in 0u64..8 {
+            if t.beside(x, z, n) is .Some(from) {
+                let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                if total < f.cost[from.cell]
+                    && t.step_over(from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
+                {
+                    f.cost[from.cell] = total
+                    front.push(from.cell, total)
+                }
+            }
+        }
+    }
+    true
 }
 
 /// A neighbour of a cell, with the two cells a diagonal between them passes: `beside_from` in
