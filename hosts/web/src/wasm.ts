@@ -47,6 +47,12 @@ export interface BloodWasmExports {
   bf_save_snapshot_len?: (handle: bigint) => number;
   bf_write_snapshot?: (handle: bigint, ptr: number, len: number) => number;
   bf_load_snapshot?: (handle: bigint, ptr: number, len: number) => number;
+  // Maps (optional for older WASMs)
+  bf_load_map?: (handle: bigint, ptr: number, len: number) => number;
+  bf_map_json_len?: (handle: bigint, ptr: number, len: number) => number;
+  bf_map_bytes_len?: (handle: bigint) => number;
+  bf_write_map_json?: (handle: bigint, ptr: number, len: number) => number;
+  bf_set_heights?: (handle: bigint, x0: number, z0: number, x1: number, z1: number, ptr: number, len: number) => number;
   // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
   bf_selected_count?: (handle: bigint) => number;
   bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
@@ -604,18 +610,34 @@ function growU8(current: Uint8Array<ArrayBuffer>, needed: number): Uint8Array<Ar
   return new Uint8Array(next);
 }
 
+/** Why a map was refused: the place in the file, and what is wrong there. */
+export type MapRefusal = [path: string, reason: string];
+
+/** The ground's grid. It changes only when the whole world is replaced. */
+export interface GridShape {
+  gridWidth: number;
+  gridDepth: number;
+  cellSize: number;
+  originX: number;
+  originZ: number;
+  worldWidth: number;
+  worldDepth: number;
+}
+
+const OLD_EXPORTS = 'This WASM build cannot load maps: its exports are from an older engine. Generate them again and rebuild.';
+
 export class WasmSim {
   private readonly exports: BloodWasmExports;
   private handle: bigint;
   private seed: bigint;
 
-  public readonly gridWidth: number;
-  public readonly gridDepth: number;
-  public readonly cellSize: number;
-  public readonly originX: number;
-  public readonly originZ: number;
-  public readonly worldWidth: number;
-  public readonly worldDepth: number;
+  public readonly gridWidth!: number;
+  public readonly gridDepth!: number;
+  public readonly cellSize!: number;
+  public readonly originX!: number;
+  public readonly originZ!: number;
+  public readonly worldWidth!: number;
+  public readonly worldDepth!: number;
 
   // WASM-side linear memory scratch arenas
   private readonly scratchF32: ScratchBuf = { ptr: 0, bytes: 0 };
@@ -649,23 +671,30 @@ export class WasmSim {
       throw new Error(`bf_create(${seed.toString()}) returned null handle (0).`);
     }
 
-    this.gridWidth = this.exports.bf_grid_width(this.handle);
-    this.gridDepth = this.exports.bf_grid_depth(this.handle);
-    if (this.gridWidth < 2 || this.gridDepth < 2) {
-      throw new Error(`Invalid heightfield dimensions ${this.gridWidth} x ${this.gridDepth}.`);
-    }
-    this.cellSize = this.exports.bf_cell_size(this.handle);
-    this.originX = this.exports.bf_origin_x(this.handle);
-    this.originZ = this.exports.bf_origin_z(this.handle);
-    this.worldWidth = (this.gridWidth - 1) * this.cellSize;
-    this.worldDepth = (this.gridDepth - 1) * this.cellSize;
-
-    this.visionScratch = new Uint8Array(this.gridWidth * this.gridDepth);
-    this.visionScratch.fill(255);
-    this.losScratch = new Uint8Array(this.gridWidth * this.gridDepth);
-
+    this.readGrid();
     this.ensureScratch(this.matBuf, 16 * 4);
     this.ensureScratch(this.scratchU32, 16 * 4);
+  }
+
+  private readGrid(): void {
+    const width = this.exports.bf_grid_width(this.handle);
+    const depth = this.exports.bf_grid_depth(this.handle);
+    if (width < 2 || depth < 2) {
+      throw new Error(`Invalid heightfield dimensions ${width} x ${depth}.`);
+    }
+    const cellSize = this.exports.bf_cell_size(this.handle);
+    const grid: GridShape = {
+      gridWidth: width,
+      gridDepth: depth,
+      cellSize,
+      originX: this.exports.bf_origin_x(this.handle),
+      originZ: this.exports.bf_origin_z(this.handle),
+      worldWidth: (width - 1) * cellSize,
+      worldDepth: (depth - 1) * cellSize,
+    };
+    Object.assign(this, grid);
+    this.visionScratch = new Uint8Array(width * depth).fill(255);
+    this.losScratch = new Uint8Array(width * depth);
   }
 
   public static async load(url = '/bloodfront_sim.wasm', seed = 0x51a7_c0de_2026n): Promise<WasmSim> {
@@ -774,6 +803,7 @@ export class WasmSim {
     if (this.handle === 0n) {
       throw new Error(`bf_create(${targetSeed.toString()}) failed during reset.`);
     }
+    this.readGrid();
   }
 
   public readHeights(): Float32Array {
@@ -1361,6 +1391,48 @@ export class WasmSim {
     const ptr = this.ensureScratch(this.scratchU8, bytes.length);
     new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
     return this.exports.bf_load_snapshot(this.handle, ptr, bytes.length) !== 0;
+  }
+
+  /** Replaces the battle with a map file's text. Returns why it was refused, leaving the battle alone. */
+  public loadMap(text: string): MapRefusal | null {
+    const { bf_load_map: load, bf_map_bytes_len: length } = this.exports;
+    if (!load || !length) throw new Error(OLD_EXPORTS);
+    const [ptr, len] = this.passText(text);
+    if (load(this.handle, ptr, len) === 0) {
+      return JSON.parse(this.readMapText(length(this.handle))) as MapRefusal;
+    }
+    this.readGrid();
+    return null;
+  }
+
+  /** The running battle as a map file named `name`. */
+  public writeMap(name: string): string {
+    const write = this.exports.bf_map_json_len;
+    if (!write) throw new Error(OLD_EXPORTS);
+    const [ptr, len] = this.passText(name);
+    return this.readMapText(write(this.handle, ptr, len));
+  }
+
+  /** Sets the grid points from `(x0, z0)` up to `(x1, z1)`, row by row. Returns how many changed. */
+  public setHeights(x0: number, z0: number, x1: number, z1: number, values: Float32Array): number {
+    const set = this.exports.bf_set_heights;
+    if (!set) throw new Error(OLD_EXPORTS);
+    const ptr = this.ensureScratch(this.scratchF32, values.length * 4);
+    new Float32Array(this.exports.memory.buffer, ptr, values.length).set(values);
+    return set(this.handle, x0, z0, x1, z1, ptr, values.length);
+  }
+
+  private passText(text: string): [ptr: number, len: number] {
+    const bytes = this.encoder.encode(text);
+    const ptr = this.ensureScratch(this.scratchU8, bytes.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return [ptr, bytes.length];
+  }
+
+  private readMapText(len: number): string {
+    const ptr = this.ensureScratch(this.scratchU8, len);
+    const written = this.exports.bf_write_map_json?.(this.handle, ptr, len) ?? 0;
+    return this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, written));
   }
 
   public setPlayerFaction(faction: number): void {

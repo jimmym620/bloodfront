@@ -11,6 +11,7 @@
 //     executed in the order they were issued.
 
 import { type MapLayers, NO_LAYERS, decodeLayers } from './layers';
+import { MapError } from './map_editor/map_file';
 import { type MatchGuard, SHARED_STATE_CALLS } from './match_guard';
 import { EMPTY_TICK_PROFILE, TICK_PROFILE_U32S, decodeTickProfile } from './profiler';
 import {
@@ -19,6 +20,9 @@ import {
   FRAME_STREAMS,
   type FramePacket,
   type FrameStream,
+  gridOf,
+  type MapReply,
+  sameGrid,
   type RecycledBuffer,
   SIM_API,
   type SimApi,
@@ -34,6 +38,7 @@ import {
   AUDIO_CUE_FLOATS,
   type GalaxySnapshot,
   type HudSnapshot,
+  type MapRefusal,
   OVERLAY_LINE_FLOATS,
   RENDER_UNIT_STRIDE_FLOATS,
   SPECTATOR_FACTION,
@@ -52,7 +57,8 @@ type AsyncSimApi = {
 };
 
 /** Calls whose reply replaces the cached world, so `SimClient` wraps them itself. */
-type WorldMethod = 'reset' | 'loadSnapshot';
+type WorldMethod = 'reset' | 'loadSnapshot' | 'loadMap';
+const WORLD_METHODS: ReadonlySet<SimMethod> = new Set<WorldMethod>(['reset', 'loadSnapshot', 'loadMap']);
 
 export type SimThreadMode = 'native' | 'worker' | 'main';
 
@@ -147,8 +153,11 @@ export class SimClient {
 
   /** Called for every completed tick, after the cached state below has been updated. */
   public onFrame: ((frame: FramePacket) => void) | null = null;
-  /** Called after a reset or snapshot restore replaced the whole world. */
-  public onWorld: ((world: WorldPacket) => void) | null = null;
+  /**
+   * Called after a reset, snapshot restore or map load replaced the world. `rebuilt` is false when
+   * the grid stayed and the packet holds only the chunks that differ.
+   */
+  public onWorld: ((world: WorldPacket, rebuilt: boolean) => void) | null = null;
   /** Called once if the simulation dies; no further ticks run after that. */
   public onError: ((message: string) => void) | null = null;
 
@@ -224,7 +233,7 @@ export class SimClient {
 
     const methods = this as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
     for (const name of Object.keys(SIM_API) as SimMethod[]) {
-      if (name !== 'reset' && name !== 'loadSnapshot') {
+      if (!WORLD_METHODS.has(name)) {
         methods[name] = (...args) => this.call(name, args);
       }
     }
@@ -367,6 +376,18 @@ export class SimClient {
   }
 
   /**
+   * Replaces the battle with a map file's text, at tick 0. Rejects with a `MapError`, leaving the
+   * battle alone, if the map is refused.
+   */
+  public async loadMap(text: string): Promise<WorldPacket> {
+    const reply = (await this.call('loadMap', [text])) as MapReply | null;
+    if (!reply) throw new Error('Loading a map is refused during a lockstep match.');
+    if ('refused' in reply) throw new MapError(...reply.refused);
+    this.replaceWorld(reply.world, reply.rebuilt);
+    return reply.world;
+  }
+
+  /**
    * The cached terrain in the shape `WebGpuRenderer.initTerrainChunks` / `syncDirtyTerrainChunks`
    * read from a `WasmSim`: only chunks received since the last `releaseChunks` are present.
    */
@@ -417,7 +438,7 @@ export class SimClient {
     const guarded = SHARED_STATE_CALLS[method];
     if (guarded && this.guard && !this.guard.allow(guarded)) {
       // A refused order changed nothing. A refused reset or restore leaves no new world.
-      return Promise.resolve(method === 'reset' || method === 'loadSnapshot' ? null : method === 'spawnUnit' ? 0n : 0);
+      return Promise.resolve(WORLD_METHODS.has(method) ? null : method === 'spawnUnit' ? 0n : 0);
     }
     this.frameStale = true;
     if (!this.host) return this.post((id) => ({ type: 'call', id, method, args }));
@@ -448,10 +469,15 @@ export class SimClient {
     this.onFrame?.(frame);
   }
 
-  private replaceWorld(world: WorldPacket): void {
-    this.freshChunks.clear();
+  private replaceWorld(world: WorldPacket, rebuilt = true): void {
+    if (rebuilt) {
+      this.freshChunks.clear();
+      // Fog of another grid would not fit this one
+      if (world.grid && !sameGrid(this, world.grid)) this.visionBytes = null;
+    }
+    if (world.grid) Object.assign(this, world.grid);
     this.ingest(world);
-    this.onWorld?.(world);
+    this.onWorld?.(world, rebuilt);
   }
 
   private ingest(frame: FramePacket): void {
@@ -541,6 +567,7 @@ export const NATIVE_CMD = {
   setParam: 34,
   gameCommandFor: 35,
   selectUnits: 36,
+  setHeights: 37,
 } as const;
 
 /** `OP_QUERY` subqueries. */
@@ -562,6 +589,8 @@ export const NATIVE_QUERY = {
   readLos: 15,
   readVision: 16,
   stateHash: 17,
+  loadMap: 18,
+  writeMap: 19,
 } as const;
 
 /** The seed `WasmSim.load` starts from, so that every mode boots the same battle. */
@@ -597,6 +626,13 @@ export class ByteWriter {
 
   public f32(...values: number[]): this {
     for (const value of values) this.reserve(4).setFloat32(this.length - 4, value, true);
+    return this;
+  }
+
+  /** Any number of them: `f32` takes them as arguments, which a large array cannot be. */
+  public floats(values: Float32Array): this {
+    this.u32(values.length);
+    for (const value of values) this.f32(value);
     return this;
   }
 
@@ -1062,6 +1098,22 @@ class NativeSim {
       const loaded = (await this.query(NATIVE_QUERY.loadSnapshot, (w) => w.blob(bytes))).u8();
       return loaded ? this.world() : null;
     },
+    loadMap: async (text): Promise<MapReply> => {
+      const r = await this.query(NATIVE_QUERY.loadMap, (w) => w.string(text));
+      if (!r.u8()) return { refused: JSON.parse(r.string()) as MapRefusal };
+      const [gridWidth, gridDepth, cellSize, originX, originZ, chunkCount] = [r.u32(), r.u32(), r.f32(), r.f32(), r.f32(), r.u32()];
+      const grid = gridOf({
+        gridWidth, gridDepth, cellSize, originX, originZ,
+        worldWidth: (gridWidth - 1) * cellSize, worldDepth: (gridDepth - 1) * cellSize, chunkCount,
+      });
+      // The server says so, since only it knows the grid the battle had
+      const rebuilt = r.u8() !== 0;
+      const world = rebuilt ? await this.world() : ((await this.tick(NATIVE_WORLD_REQUEST)) as WorldPacket);
+      return { world: { ...world, grid }, rebuilt };
+    },
+    setHeights: (x0, z0, x1, z1, values) =>
+      this.count('setHeights', (w) => w.u32(x0, z0, x1, z1).floats(values)),
+    writeMap: async (name) => (await this.query(NATIVE_QUERY.writeMap, (w) => w.string(name))).string(),
   };
 }
 

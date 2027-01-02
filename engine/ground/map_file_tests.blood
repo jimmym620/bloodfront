@@ -1,0 +1,238 @@
+namespace bfground
+
+// Map files: a battle written and read back, exact placement, water and decks, every refusal, a damaged
+// file, and keeping the ground.
+
+/// A 5 x 5 field of 2 m cells centred on the origin, as the files below describe it.
+priv fn mf_running() -> Battle { sc_battle(5, 11) }
+
+priv fn mf_load(running: Battle, text: str) -> Battle fails { bfsim.LoadError } {
+    load_map_json(text, running, 99, bforbital.OrbitalTheater.new())?
+}
+
+priv const MF_FILE: str = """
+{
+"bfmap": 1,
+"armors": [{"name":"plate","front":10,"side":8,"rear":6,"top":4}],
+"weapons": [],
+"archetypes": [
+{"name":"walker","locomotion":"foot","max_health":50,"speed":4,"turn_rate":3,"radius":0.5,"hull_height":1,"eye_height":1.6,"size":[1,1.8,1],"sight_range":40,"armor":"plate"},
+{"name":"barge","locomotion":"ship","max_health":300,"speed":6,"turn_rate":1,"radius":1,"hull_height":2,"eye_height":3,"size":[2,3,4],"sight_range":50,"armor":"plate","draught":1.5}
+],
+"factions": [{"name":"red","alliance":0},{"name":"blue","alliance":1}],
+"resources": [{"name":"ore","starting":100}],
+"techs": [{"name":"first","research_ticks":10}],
+"structures": [{"name":"yard","max_health":500,"build_ticks":100,"radius":1,"supply_grant":5,"costs":{"ore":500},"prereq_tech":"first"}],
+"game_rules": {"victory":"points"},
+"map": {
+"name": "crossing",
+"terrain": {"width":5,"depth":5,"cell_size":2,"origin_x":-4,"origin_z":-4,"heights":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="},
+"water": null,
+"spawn_zones": [1],
+"objects": [
+{"kind":"unit","id":"u1","archetype":"walker","faction":"red","x":-1.3,"z":0.7,"yaw":1.5},
+{"kind":"unit","id":"u2","archetype":"barge","faction":"blue","x":3,"z":3,"yaw":-1},
+{"kind":"structure","id":"s1","structure":"yard","faction":"blue","x":2,"z":-2},
+{"kind":"obstacle","id":"o1","x":-3,"z":-3,"size":[1,2,1]},
+{"kind":"prop","id":"p1","model":"tree","x":1,"lift":0,"z":1,"yaw":0,"scale":1},
+{"kind":"bridge","id":"b1","from":[-4,0,4],"to":[4,0,4],"width":2,"thickness":0.5,"headroom":0,"max_health":900,"model":"stone"},
+{"kind":"tunnel","id":"t1","from":[-4,0,-4],"to":[4,0,-4],"width":2,"thickness":0,"headroom":3,"max_health":0,"model":null}
+]
+}
+}
+"""
+
+test "a map file makes a battle with everything it names" {
+    let b = mf_load(mf_running(), MF_FILE)?
+    assert b.world.tick == 0 && b.world.live_count() == 2
+    assert b.registry.archetype_names == ["walker", "barge"] && b.registry.faction_names == ["red", "blue"]
+    assert b.terrain.water.is_none() && b.terrain.obstacles.len() == 1
+    assert b.terrain.decks.len() == 2 && b.terrain.decks[1].is_tunnel() && b.terrain.decks[0].open_from
+    // Units stand exactly where the file says, the ship on dry land too, which nothing else would allow.
+    assert b.world.pos_x[0] == -1.3 && b.world.pos_z[0] == 0.7 && b.world.yaw[0] == 1.5
+    assert b.world.pos_x[1] == 3.0 && b.world.pos_z[1] == 3.0 && b.world.pos_y[1] == 0.0
+    assert b.world.leash_anchor[1].x == 3.0 && b.world.level[0] == 0
+    // A structure stands finished, though its faction could neither pay for it nor has the research.
+    assert b.rts.structures.len() == 1 && b.rts.structures[0].build_remaining == 0 && b.rts.balance(1, 0) == 100.0
+    assert b.rts.economies[1].supply_cap == b.rts.base_supply_cap + 5
+    assert b.state_hash() == mf_load(mf_running(), MF_FILE)?.state_hash()
+    // The running battle gives what a file does not hold.
+    assert b.config.acquire_ticks == mf_running().config.acquire_ticks && b.world.dt == mf_running().world.dt
+    b.run(30)
+}
+
+test "water and bridges come from the file" {
+    let text = MF_FILE.replace("\"water\": null", "\"water\": 1.25")
+    let b = mf_load(mf_running(), text)?
+    assert b.terrain.water == .Some(1.25)
+    // The ship floats where it was put.
+    assert b.world.pos_y[1] == 1.25
+    assert b.terrain.decks[0].from.x == -4.0 && b.terrain.decks[0].max_health == 900.0 && b.terrain.decks[0].health == 900.0
+    assert b.terrain.decks[1].headroom == 3.0
+}
+
+/// A battle of everything a map holds, with numbers no decimal writes short.
+priv fn mf_battle(seed: u64) -> Battle {
+    let rng = bfcore.Rng.new(seed)
+    let t = Terrain.flat(33, 25, 1.5, sc_v2(-24.1, -18.0), 0.0)
+    for iz in 0u64..25 {
+        for ix in 0u64..33 { t.set_height(ix, iz, rng.range_f32(-0.3, 0.3)) }
+    }
+    t.set_height(3, 3, -0.0)
+    t.set_water(.Some(-0.1))
+    let _ = t.add_deck(Deck.bridge(bfcore.Vec3 { x: -10.0, y: 0.0, z: 5.0 }, bfcore.Vec3 { x: 10.0, y: 0.0, z: 5.0 }, 3.3, 100.0))
+    let _ = t.add_deck(Deck.tunnel(bfcore.Vec3 { x: -10.0, y: 0.0, z: -5.0 }, bfcore.Vec3 { x: 10.0, y: 0.0, z: -5.0 }, 3.0, 2.7))
+    let _ = t.add_deck(Deck { mesh: 7, ..Deck.bridge(bfcore.Vec3 { x: 12.0, y: 2.0, z: 0.0 }, bfcore.Vec3 { x: 12.0, y: 2.0, z: 9.0 }, 2.0) })
+    for _ in 0u64..40 {
+        let at = sc_v2(rng.range_f32(-20.0, 20.0), rng.range_f32(-15.0, 15.0))
+        let size = bfcore.Vec3 { x: rng.range_f32(0.1, 5.0), y: rng.range_f32(0.1, 7.0), z: rng.range_f32(0.1, 5.0) }
+        t.add_obstacle(bfcore.Aabb {
+            min: bfcore.Vec3 { x: at.x - size.x / 3.0, y: 0.0, z: at.y - size.z / 3.0 }
+            max: bfcore.Vec3 { x: at.x + size.x * 0.7, y: size.y, z: at.y + size.z * 0.7 }
+        })
+    }
+    let b = Battle.new(sc_registry(), move t, bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, Config.default())
+    let ore = b.rts.add_resource("ore \"raw\"", 120.5, 900.0)
+    let tech = b.rts.add_tech(bfsim.TechDef {
+        name: "first", costs: [bfsim.ResourceCost { resource: ore.index, amount: 0.1 }], research_ticks: 9, prereq: .None
+        damage_mult: 1.1, armor_mult: 1.0, speed_mult: 0.9, income_mult: 1.0
+    })
+    let yard = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "yard\\", max_health: 400.0, build_ticks: 50, radius: 2.5, supply_grant: 8
+        costs: [bfsim.ResourceCost { resource: ore.index, amount: 10.0 }]
+        recipes: [bfsim.TrainRecipe { archetype: SC_RIFLE, costs: [], train_ticks: 30, supply_cost: 2, prereq_tech: .Some(tech) }]
+        prereq_tech: .None
+    })
+    let _ = b.rts.place_structure(1, yard, sc_v2(8.3, -9.7), true)
+    for k in 0u64..30 {
+        let kind = [SC_TANK, SC_RIFLE, SC_WALKER, SC_MORTAR][k % 4]
+        let at = sc_v2(rng.range_f32(-20.0, 20.0), rng.range_f32(-15.0, 15.0))
+        let unit = sc_place(mut b, kind, if k % 2 == 0 { SC_US } else { SC_THEM }, at.x, at.y)
+        b.world.yaw[unit.index.to_u64()] = rng.range_f32(-3.0, 3.0)
+        // A gap in the slots, and one the writer must skip.
+        if k == 4 { let _ = b.world.despawn(unit) }
+    }
+    b
+}
+
+test "a battle written as a map and read back writes the same map" (seed: u64) {
+    let b = mf_battle(seed)
+    let first = b.map_json("round \"trip\"")
+    let loaded = mf_load(b, first)?
+    assert loaded.map_json("round \"trip\"") == first
+    assert loaded.world.live_count() == b.world.live_count() && loaded.terrain.decks.len() == 3
+    assert loaded.terrain.decks[2].mesh == 7 && loaded.rts.structures.len() == 1
+    for i in 0..b.terrain.heights.len() { assert loaded.terrain.heights[i].to_bits() == b.terrain.heights[i].to_bits() }
+    let n: u64 = 0
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) { continue }
+        assert loaded.world.pos_x[n] == b.world.pos_x[i] && loaded.world.pos_z[n] == b.world.pos_z[i]
+        assert loaded.world.yaw[n] == b.world.yaw[i] && loaded.world.archetype[n] == b.world.archetype[i]
+        n += 1
+    }
+    // And a battle that came from a file comes back with the same hash.
+    assert mf_load(loaded, loaded.map_json("again"))?.state_hash() == mf_load(b, first)?.state_hash()
+}
+
+priv fn mf_refusal(running: Battle, text: str) -> str {
+    match (try mf_load(running, text)) {
+        .Ok(_) => "",
+        .Err(e) => "${e.path}: ${e.reason}",
+    }
+}
+
+test "each kind of broken map is refused with the place it is broken at" {
+    let running = mf_running()
+    let cases: [(str, str, str)] = [
+        ("\"bfmap\": 1,", "", "bfmap: missing"),
+        ("\"bfmap\": 1,", "\"bfmap\": 2,", "bfmap: the map is of version 2, made by a newer editor (this one reads 1)"),
+        ("\"map\": {", "\"nap\": {", "map: missing"),
+        ("\"name\": \"crossing\"", "\"name\": 3", "map.name: expected a string"),
+        ("\"width\":5", "\"width\":4098", "map.terrain.width: expected a whole number from 2 to 4097"),
+        ("\"depth\":5", "\"depth\":2.5", "map.terrain.depth: expected a whole number from 2 to 4097"),
+        ("\"width\":5", "\"width\":6", "map.terrain.heights: expected 30 heights for 6 x 5 points, and there are 25"),
+        ("\"cell_size\":2", "\"cell_size\":0", "map.terrain.cell_size: must be positive"),
+        ("\"cell_size\":2", "\"cell_size\":1e20", "map.terrain.cell_size: the field is too large"),
+        ("\"origin_x\":-4,", "", "map.terrain.origin_x: missing"),
+        ("\"heights\":\"", "\"heights\":\"*", "map.terrain.heights: not base64"),
+        ("\"water\": null", "\"water\": \"high\"", "map.water: expected a finite number"),
+        ("\"objects\": [", "\"objects\": 4, \"was\": [", "map.objects: expected an array"),
+        ("\"kind\":\"unit\",\"id\":\"u1\"", "\"kind\":\"ghost\",\"id\":\"u1\"", "map.objects[0].kind: unknown kind `ghost`"),
+        ("\"id\":\"u2\"", "\"id\":\"u1\"", "map.objects[1].id: `u1` is already used"),
+        ("\"id\":\"u2\"", "\"id\":\"\"", "map.objects[1].id: must not be empty"),
+        ("\"archetype\":\"barge\"", "\"archetype\":\"gone\"", "map.objects[1].archetype: `gone` is not defined"),
+        ("\"faction\":\"red\"", "\"faction\":\"green\"", "map.objects[0].faction: `green` is not defined"),
+        ("\"x\":-1.3", "\"x\":-40", "map.objects[0].x: is outside the terrain"),
+        ("\"yaw\":1.5", "\"yaw\":\"north\"", "map.objects[0].yaw: expected a finite number"),
+        (",\"yaw\":1.5", "", "map.objects[0].yaw: missing"),
+        ("\"structure\":\"yard\"", "\"structure\":\"keep\"", "map.objects[2].structure: `keep` is not defined"),
+        ("\"size\":[1,2,1]", "\"size\":[1,2]", "map.objects[3].size: expected 3 numbers"),
+        ("\"size\":[1,2,1]", "\"size\":[1,0,1]", "map.objects[3].size: must be positive"),
+        ("\"scale\":1", "\"scale\":[]", "map.objects[4].scale: expected a finite number"),
+        ("\"to\":[4,0,4]", "\"to\":[-4,1,4]", "map.objects[5].to: needs a length: both ends are at the same place"),
+        ("\"to\":[4,0,4]", "\"to\":[40,0,4]", "map.objects[5].to: is outside the terrain"),
+        ("\"width\":2,\"thickness\":0.5", "\"width\":0,\"thickness\":0.5", "map.objects[5].width: must be positive"),
+        ("\"headroom\":3", "\"headroom\":0", "map.objects[6].headroom: must be positive"),
+        ("\"max_health\":900", "\"max_health\":null", "map.objects[5].max_health: expected a finite number"),
+        ("\"model\":\"stone\"", "\"model\":7", "map.objects[5].model: expected a string"),
+        ("\"alliance\":1", "\"alliance\":-1", "factions[1].alliance: expected a whole number from 0 to 4294967295"),
+        ("\"prereq_tech\":\"first\"", "\"prereq_tech\":\"last\"", "structures[0].prereq_tech: `last` is not defined")
+    ]
+    for (from, to, wanted) in cases {
+        let text = MF_FILE.replace(from, to)
+        assert text != MF_FILE
+        let got = mf_refusal(running, text)
+        let _ = if got != wanted { dbg("$from: $got") } else { "" }
+        assert got == wanted
+    }
+    assert mf_refusal(running, "[]") == ": expected an object"
+    assert mf_refusal(running, "") != ""
+    // Nothing of the running battle was touched.
+    assert running.state_hash() == mf_running().state_hash()
+}
+
+test "a damaged map file is refused or read, and never stops the program" (seed: u64) {
+    let running = mf_running()
+    let whole = std.bytes.of_str(MF_FILE)
+    // Cut short anywhere.
+    let cut: u64 = 0
+    while cut < whole.len() - 4 {
+        assert mf_refusal(running, mf_text(whole.view_of()[0..cut])) != ""
+        cut += 7
+    }
+    // A character changed anywhere; some changes still leave a map.
+    let rng = bfcore.Rng.new(seed)
+    let marks = std.bytes.of_str("0123456789-+.eE\"{}[],:azA=/ ")
+    for _ in 0u64..3000 {
+        let bytes = std.bytes.of_str(MF_FILE)
+        for _ in 0u64..1 + rng.next_u64() % 3 {
+            let at = rng.next_u64() % bytes.len()
+            bytes[at] = marks[rng.next_u64() % marks.len()]
+        }
+        // Either way it comes back: refused, or a battle that runs.
+        match (try mf_load(running, mf_text(bytes.view_of()))) {
+            .Ok(b) => {
+                b.run(1)
+                assert b.world.tick == 1
+            },
+            .Err(e) => assert !e.reason.is_empty(),
+        }
+    }
+}
+
+/// The cuts and changed characters of the test above keep the file in ASCII.
+priv fn mf_text(bytes: [u8]) -> str {
+    let assert .Ok(text) = (try std.text.from_utf8_slice(bytes))
+    text
+}
+
+test "a file without heights keeps the ground the battle stands on" {
+    let running = mf_running()
+    running.terrain.set_height(2, 2, 3.5)
+    running.terrain.max_climb = 2.5
+    let text = MF_FILE.replace(",\"heights\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"", "")
+    let b = mf_load(running, text)?
+    assert b.terrain.heights[b.terrain.index(2, 2)] == 3.5 && b.terrain.max_climb == 2.5
+    // Only a field of the same shape.
+    assert mf_refusal(running, text.replace("\"cell_size\":2", "\"cell_size\":3")) == "map.terrain.heights: missing"
+}

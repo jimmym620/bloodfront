@@ -1,0 +1,145 @@
+// What a map file holds. It is one JSON document: the sections `engine/sim/loader.blood` reads (`data`
+// here, at the top level of the file) next to `map`, so that a game can read its rules and its map from
+// the same file. Large grids are base64 inside it.
+
+import { type GroundLayer } from '../ground_paint';
+import { type Weather } from '../weather';
+
+export const MAP_VERSION = 1;
+
+/** Unique within one map, and never used again after its object is deleted. */
+export type ObjectId = string;
+export type Vec3 = readonly [x: number, y: number, z: number];
+
+export interface MapTerrain {
+  /** Grid points, not cells. */
+  width: number;
+  depth: number;
+  /** Metres between two points. */
+  cellSize: number;
+  originX: number;
+  originZ: number;
+  /** `width * depth` metres, row by row along x. Base64 of little-endian f32 in the file. */
+  heights: Float32Array;
+}
+
+export interface MapUnit {
+  kind: 'unit';
+  id: ObjectId;
+  /** By name, so that reordering `data.archetypes` breaks nothing. */
+  archetype: string;
+  faction: string;
+  x: number;
+  z: number;
+  /** Radians. */
+  yaw: number;
+}
+
+export interface MapStructure {
+  kind: 'structure';
+  id: ObjectId;
+  structure: string;
+  faction: string;
+  x: number;
+  z: number;
+}
+
+/** A box that blocks movement, sight and shells, standing on the ground. */
+export interface MapObstacle {
+  kind: 'obstacle';
+  id: ObjectId;
+  x: number;
+  z: number;
+  size: Vec3;
+}
+
+/** A model that is only drawn. */
+export interface MapProp {
+  kind: 'prop';
+  id: ObjectId;
+  /** Key of the game's asset list. */
+  model: string;
+  x: number;
+  /** Metres above the ground. */
+  lift: number;
+  z: number;
+  yaw: number;
+  scale: number;
+}
+
+/** A bridge or a tunnel. Several that share an end make a bend or a fork. */
+export interface MapDeck {
+  kind: 'bridge' | 'tunnel';
+  id: ObjectId;
+  from: Vec3;
+  to: Vec3;
+  width: number;
+  /** Bridges: how thick the slab is. */
+  thickness: number;
+  /** Tunnels: from floor to ceiling. 0 for a bridge. */
+  headroom: number;
+  /** 0 for one that nothing can destroy. */
+  maxHealth: number;
+  /** Key of the game's asset list, or `null` for the engine's own look. */
+  model: string | null;
+}
+
+export type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck;
+
+/** The fields of `T`, one kind at a time, without `K`. `Omit` of the union would keep only what all share. */
+export type ObjectWithout<K extends string, T = MapObject> = T extends MapObject ? Omit<T, K> : never;
+
+export type ObjectFieldType = 'text' | 'model' | 'number' | 'vec3';
+const AT = { x: 'number', z: 'number' } as const;
+const DECK = { from: 'vec3', to: 'vec3', width: 'number', thickness: 'number', headroom: 'number', maxHealth: 'number', model: 'model' } as const;
+/** The fields of each kind besides `kind` and `id`, in the order a file keeps them. `model` is text or `null`. */
+export const OBJECT_FIELDS: Record<MapObject['kind'], Readonly<Record<string, ObjectFieldType>>> = {
+  unit: { archetype: 'text', faction: 'text', ...AT, yaw: 'number' },
+  structure: { structure: 'text', faction: 'text', ...AT },
+  obstacle: { ...AT, size: 'vec3' },
+  prop: { model: 'text', x: 'number', lift: 'number', z: 'number', yaw: 'number', scale: 'number' },
+  bridge: DECK,
+  tunnel: DECK,
+};
+
+export interface MapEnvironment {
+  /** 0 to 24, or `null` for the theme's fixed sun. */
+  hours: number | null;
+  weather: Weather;
+}
+
+/** One entry of a data section, with the loader's own field names. */
+export type DataEntry = Record<string, unknown> & { name: string };
+export const DATA_SECTIONS = ['armors', 'weapons', 'archetypes', 'factions', 'resources', 'techs', 'structures'] as const;
+export type DataSection = (typeof DATA_SECTIONS)[number];
+export type MapData = Record<DataSection, readonly DataEntry[]>;
+
+/** A file the map brings along, so that it can be passed on as one file. */
+export interface MapFile {
+  /** What objects name; unique among the map's own and the game's. */
+  key: string;
+  name: string;
+  kind: 'model' | 'texture';
+  bytes: Uint8Array;
+}
+
+/** Never changed in place: an edit makes a new document that shares what it did not touch. */
+export interface MapDocument {
+  readonly name: string;
+  readonly terrain: Readonly<MapTerrain>;
+  /** Height of the water's surface, or `null` for a dry map. */
+  readonly water: number | null;
+  readonly objects: readonly Readonly<MapObject>[];
+  /** What `GroundPaint.save` gave, or `null` for unpainted ground. */
+  readonly paint: Uint8Array | null;
+  /** Layers of the map's own; `null` for the game's. */
+  readonly groundLayers: readonly GroundLayer[] | null;
+  readonly environment: Readonly<MapEnvironment>;
+  readonly data: MapData;
+  /** Left out for none. In the file: `"assets": [ { "key", "name", "kind", "base64" } ]` of `map`. */
+  readonly assets?: readonly MapFile[];
+  /** Keys of the file's `map` that this version does not know, to be written back. */
+  readonly mapExtra?: Readonly<Record<string, unknown>>;
+  /** Top-level sections of the file that are neither data nor the map, e.g. a game's own rules. */
+  readonly fileExtra?: Readonly<Record<string, unknown>>;
+}

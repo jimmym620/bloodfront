@@ -230,6 +230,8 @@ export class TacticalCamera {
   private heightSampler: ((x: number, z: number) => number) | null = null;
   private overhead: ((origin: [number, number, number], dir: [number, number, number]) => [number, number, number] | null) | null = null;
   private inputMap: InputActionMap | null = null;
+  /** Keys that do something else for now, such as a tool's shortcuts. */
+  public ignoreKey: ((e: KeyboardEvent) => boolean) | null = null;
 
   private readonly keys = new Set<string>();
   // Analog input set by a controller with `steer`, each in `-1..1`.
@@ -298,21 +300,8 @@ export class TacticalCamera {
     this.onPointerDownBound = (e) => {
       // Middle-mouse drag: pan (or Shift+MMB = orbit). Alt+LMB drag = orbit.
       // LMB and RMB stay free for RTS selection & tactical commands!
-      if (e.button === 1) {
-        e.preventDefault();
-        this.stopCinematic();
-        this.dragMode = e.shiftKey ? 'orbit' : 'pan';
-        this.lastPointerX = e.clientX;
-        this.lastPointerY = e.clientY;
-        this.canvas.setPointerCapture(e.pointerId);
-      } else if (e.button === 0 && e.altKey) {
-        e.preventDefault();
-        this.stopCinematic();
-        this.dragMode = 'orbit';
-        this.lastPointerX = e.clientX;
-        this.lastPointerY = e.clientY;
-        this.canvas.setPointerCapture(e.pointerId);
-      }
+      if (e.button === 1) this.startDrag(e.shiftKey ? 'orbit' : 'pan', e);
+      else if (e.button === 0 && e.altKey) this.startDrag('orbit', e);
     };
     this.onPointerMoveBound = (e) => {
       const [nx, ny] = this.clientToNdc(e.clientX, e.clientY);
@@ -372,6 +361,7 @@ export class TacticalCamera {
   }
 
   public onKeyDown(e: KeyboardEvent): void {
+    if (this.ignoreKey?.(e)) return;
     if (
       (typeof HTMLInputElement !== 'undefined' && e.target instanceof HTMLInputElement) ||
       (typeof HTMLTextAreaElement !== 'undefined' && e.target instanceof HTMLTextAreaElement)
@@ -385,6 +375,16 @@ export class TacticalCamera {
 
   public onKeyUp(e: KeyboardEvent): void {
     this.keys.delete(e.code);
+  }
+
+  /** Pans or orbits with the pointer of `e` until it is released. */
+  public startDrag(mode: 'pan' | 'orbit', e: PointerEvent): void {
+    e.preventDefault();
+    this.stopCinematic();
+    this.dragMode = mode;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.canvas.setPointerCapture(e.pointerId);
   }
 
   /**
@@ -528,6 +528,27 @@ export class TacticalCamera {
   public reset(): void {
     this.stopCinematic();
     this.desired = { ...this.defaultPose };
+  }
+
+  /** Changes some limits and returns what they were. */
+  public setLimits(patch: Partial<CameraLimits>): Partial<CameraLimits> {
+    const before = Object.fromEntries(Object.keys(patch).map((key) => [key, this.limits[key as keyof CameraLimits]]));
+    Object.assign(this.limits, patch);
+    return before;
+  }
+
+  /** Looks at the whole of an area, from the south and high above. */
+  public showArea(centerX: number, centerY: number, centerZ: number, spanX: number, spanZ: number): void {
+    this.stopCinematic();
+    const pitch = clamp(1.05, this.limits.minPitch, this.limits.maxPitch);
+    const tall = Math.tan((this.limits.fovDegrees * Math.PI) / 360);
+    // The near corners are the last to come into view
+    const near = (spanZ / 2) * Math.cos(pitch);
+    const distance = 1.06 * (near + Math.max(spanX / 2 / (tall * this.aspect), ((spanZ / 2) * Math.sin(pitch)) / tall));
+    this.desired = {
+      targetX: centerX, targetY: centerY, targetZ: centerZ, yaw: 0, pitch,
+      distance: clamp(distance, this.limits.minDistance, this.limits.maxDistance),
+    };
   }
 
   public focusWorld(x: number, y: number, z: number, zoomDistance?: number): void {

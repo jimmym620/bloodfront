@@ -288,6 +288,23 @@ pub fn bf_sculpt_terrain(handle: u64, x: f32, z: f32, radius: f32, delta_h: f32,
     bfweb.sculpt_terrain(handle, x, z, radius, delta_h, mode)
 }
 
+@export("bf_load_map")
+pub fn bf_load_map(handle: u64, text: [u8]) -> u32 { bfweb.load_map(handle, text) }
+
+@export("bf_map_json_len")
+pub fn bf_map_json_len(handle: u64, name: [u8]) -> u32 { bfweb.map_json_len(handle, name) }
+
+@export("bf_map_bytes_len")
+pub fn bf_map_bytes_len(handle: u64) -> u32 { bfweb.map_bytes_len(handle) }
+
+@export("bf_write_map_json")
+pub fn bf_write_map_json(handle: u64, mut out: [u8]) -> u32 { bfweb.write_map_json(handle, mut out) }
+
+@export("bf_set_heights")
+pub fn bf_set_heights(handle: u64, x0: u32, z0: u32, x1: u32, z1: u32, values: [f32]) -> u32 {
+    bfweb.set_heights(handle, x0, z0, x1, z1, values)
+}
+
 @export("bf_add_obstacle")
 pub fn bf_add_obstacle(handle: u64, cx: f32, cz: f32, sx: f32, sy: f32, sz: f32) -> u32 {
     bfweb.add_obstacle(handle, cx, cz, sx, sy, sz)

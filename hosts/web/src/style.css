@@ -381,6 +381,11 @@ kbd {
   gap: 7px;
 }
 
+/* While the map editor plays, the panel above it is not there */
+.bfe-viewport .panel-rts {
+  top: 12px;
+}
+
 .rts-header {
   display: flex;
   justify-content: space-between;
@@ -1601,7 +1606,7 @@ kbd {
   padding-top: 4px;
 }
 
-/* Collapsible Map Editor & Rigging Studio Drawers */
+/* Collapsible Rigging Studio and FX drawers */
 .panel-drawer {
   position: absolute;
   top: 56px;
@@ -1615,8 +1620,12 @@ kbd {
   z-index: 14;
 }
 
-.panel-editor {
-  border-right-color: var(--accent-paused);
+/* In the map editor's inspector a drawer fills its place */
+.bfe-slot-host > div > .panel-drawer {
+  position: static;
+  width: 100%;
+  max-height: none;
+  border: 0;
 }
 
 .panel-rig {

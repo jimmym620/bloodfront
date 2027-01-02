@@ -28,7 +28,7 @@ pub struct LoadError {
     pub reason: str
 }
 
-priv fn parse_object(text: str) -> std.json.Doc fails { LoadError } {
+pub fn parse_object(text: str) -> std.json.Doc fails { LoadError } {
     let doc = std.json.Doc.parse(text) catch {
         e => fail LoadError { path: "", reason: e.format() }
     }
@@ -37,7 +37,7 @@ priv fn parse_object(text: str) -> std.json.Doc fails { LoadError } {
 }
 
 /// The array under `key`, or `.None` when the key is absent.
-priv fn section(n: std.json.DocNode, key: str, path: str) -> Option<std.json.DocNode> from { n } fails { LoadError } {
+pub fn section(n: std.json.DocNode, key: str, path: str) -> Option<std.json.DocNode> from { n } fails { LoadError } {
     let .Some(list) = n.get(key) else { return .None }
     if !list.is_array() { fail LoadError { path: "$path$key", reason: "expected an array" } }
     .Some(list)
@@ -58,51 +58,51 @@ priv fn check_entry(n: std.json.DocNode, path: str, known: [str]) fails { LoadEr
     }
 }
 
-priv fn required(n: std.json.DocNode, key: str, path: str) -> std.json.DocNode from { n } fails { LoadError } {
+pub fn required(n: std.json.DocNode, key: str, path: str) -> std.json.DocNode from { n } fails { LoadError } {
     let .Some(v) = n.get(key) else { fail LoadError { path: "$path.$key", reason: "missing" } }
     v
 }
 
-priv fn to_number(v: std.json.DocNode, path: str) -> f32 fails { LoadError } {
+pub fn to_number(v: std.json.DocNode, path: str) -> f32 fails { LoadError } {
     let x = (v.as_f64() ?? std.f64.NAN).to_f32()
     if !x.is_finite() { fail LoadError { path: path.clone(), reason: "expected a finite number" } }
     x
 }
 
-priv fn to_count(v: std.json.DocNode, path: str) -> u32 fails { LoadError } {
+pub fn to_count(v: std.json.DocNode, path: str) -> u32 fails { LoadError } {
     let x = v.as_u64() ?? std.u64.MAX
     if x > std.u32.MAX.to_u64() { fail LoadError { path: path.clone(), reason: "expected a whole number from 0 to 4294967295" } }
     x.to_u32()
 }
 
-priv fn to_text(v: std.json.DocNode, path: str) -> str fails { LoadError } {
+pub fn to_text(v: std.json.DocNode, path: str) -> str fails { LoadError } {
     let .Some(s) = v.as_str() else { fail LoadError { path: path.clone(), reason: "expected a string" } }
     s
 }
 
-priv fn number(n: std.json.DocNode, key: str, path: str) -> f32 fails { LoadError } {
+pub fn number(n: std.json.DocNode, key: str, path: str) -> f32 fails { LoadError } {
     to_number(required(n, key, path)?, "$path.$key")?
 }
 
-priv fn number_or(n: std.json.DocNode, key: str, path: str, fallback: f32) -> f32 fails { LoadError } {
+pub fn number_or(n: std.json.DocNode, key: str, path: str, fallback: f32) -> f32 fails { LoadError } {
     let .Some(v) = n.get(key) else { return fallback }
     to_number(v, "$path.$key")?
 }
 
-priv fn count(n: std.json.DocNode, key: str, path: str) -> u32 fails { LoadError } {
+pub fn count(n: std.json.DocNode, key: str, path: str) -> u32 fails { LoadError } {
     to_count(required(n, key, path)?, "$path.$key")?
 }
 
-priv fn count_or(n: std.json.DocNode, key: str, path: str, fallback: u32) -> u32 fails { LoadError } {
+pub fn count_or(n: std.json.DocNode, key: str, path: str, fallback: u32) -> u32 fails { LoadError } {
     let .Some(v) = n.get(key) else { return fallback }
     to_count(v, "$path.$key")?
 }
 
-priv fn text_of(n: std.json.DocNode, key: str, path: str) -> str fails { LoadError } {
+pub fn text_of(n: std.json.DocNode, key: str, path: str) -> str fails { LoadError } {
     to_text(required(n, key, path)?, "$path.$key")?
 }
 
-priv fn position_of(names: Vec<str>, name: str) -> Option<u32> {
+pub fn position_of(names: Vec<str>, name: str) -> Option<u32> {
     for i in 0..names.len() {
         if names[i] == name { return .Some(i.to_u32()) }
     }
@@ -223,7 +223,11 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
 /// missing or unknown fields, unknown or repeated names, and anything `Registry.problems` finds.
 pub fn load_registry_json(text: str) -> Registry fails { LoadError } {
     let doc = parse_object(text)?
-    let root = doc.root()
+    read_registry(doc.root())?
+}
+
+/// `load_registry_json` of a document already parsed.
+pub fn read_registry(root: std.json.DocNode) -> Registry fails { LoadError } {
     let r = Registry.new()
     if section(root, "armors", "")? is .Some(list) {
         let it = list.elems()
@@ -372,7 +376,11 @@ priv fn read_structure_def(
 /// On failure `rts` is unchanged.
 pub fn load_rts_defs_json(mut rts: RtsState, text: str) -> () fails { LoadError } {
     let doc = parse_object(text)?
-    let root = doc.root()
+    read_rts_defs(mut rts, doc.root())?
+}
+
+/// `load_rts_defs_json` of a document already parsed.
+pub fn read_rts_defs(mut rts: RtsState, root: std.json.DocNode) -> () fails { LoadError } {
     let units = archetype_names(root)?
 
     let resource_names = [d.name.clone() for d in rts.resource_defs]

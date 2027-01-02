@@ -8,7 +8,7 @@
 // before that tick, and replies come back in the order the requests were made.
 
 import { EMPTY_TICK_PROFILE, type TickProfileCounters } from './profiler';
-import { type ChunkInfo, type HudSnapshot, WasmSim } from './wasm';
+import { type ChunkInfo, type GridShape, type HudSnapshot, type MapRefusal, WasmSim } from './wasm';
 
 /** One unit of work for the render loop's pipelined tick. `steps: 0` only refreshes the frame. */
 export interface TickRequest {
@@ -72,6 +72,8 @@ export interface FramePacket {
 
 /** A frame with the complete terrain, for boot, reset and snapshot restore. */
 export interface WorldPacket extends FramePacket {
+  /** The grid of this world, which need not be the last one's. */
+  grid?: GridShape & { chunkCount: number };
   stateHash: bigint;
   chunks: ChunkPacket[];
   heights: Float32Array;
@@ -94,6 +96,23 @@ export interface BootPacket {
   initialChunks: ChunkPacket[];
   obstacles: Float32Array;
   initialFrame: WorldPacket;
+}
+
+/**
+ * A loaded map, or why it was refused. With `rebuilt` the grid changed and `world` holds all of its
+ * terrain; otherwise only the chunks that differ from the battle before.
+ */
+export type MapReply = { refused: MapRefusal } | { world: WorldPacket; rebuilt: boolean };
+
+export function sameGrid(a: GridShape, b: GridShape): boolean {
+  return a.gridWidth === b.gridWidth && a.gridDepth === b.gridDepth && a.cellSize === b.cellSize
+    && a.originX === b.originX && a.originZ === b.originZ;
+}
+
+export function gridOf(sim: GridShape & { chunkCount: number | (() => number) }): NonNullable<WorldPacket['grid']> {
+  const { gridWidth, gridDepth, cellSize, originX, originZ, worldWidth, worldDepth } = sim;
+  const chunkCount = typeof sim.chunkCount === 'function' ? sim.chunkCount() : sim.chunkCount;
+  return { gridWidth, gridDepth, cellSize, originX, originZ, worldWidth, worldDepth, chunkCount };
 }
 
 export interface SavedSnapshot {
@@ -296,7 +315,19 @@ export class SimHost {
       heights: this.sim.readHeights(),
       layers: readLayers(this.sim),
       obstacles: frame.obstacles ?? new Float32Array(0),
+      grid: gridOf(this.sim),
     };
+  }
+
+  public loadMap(text: string): MapReply {
+    const before = gridOf(this.sim);
+    const refused = this.sim.loadMap(text);
+    if (refused) return { refused };
+    const grid = gridOf(this.sim);
+    if (!sameGrid(before, grid)) return { world: this.world(), rebuilt: true };
+    // Versions that never match, so that the packet brings heights, obstacles and the dirty chunks.
+    const frame = this.tick({ ...WORLD_REQUEST, terrainVersionKnown: -1n });
+    return { world: { ...frame, grid } as WorldPacket, rebuilt: false };
   }
 
   public readAllChunks(): ChunkPacket[] {
@@ -451,6 +482,9 @@ export const SIM_API = {
   setParam: (h: SimHost, kv: string) => h.sim.setParam(kv),
   sculptTerrain: (h: SimHost, x: number, z: number, radius: number, deltaH: number, mode: 0 | 1) =>
     h.sim.sculptTerrain(x, z, radius, deltaH, mode),
+  setHeights: (h: SimHost, x0: number, z0: number, x1: number, z1: number, values: Float32Array) =>
+    h.sim.setHeights(x0, z0, x1, z1, values),
+  writeMap: (h: SimHost, name: string) => h.sim.writeMap(name),
   addObstacle: (h: SimHost, cx: number, cz: number, sx: number, sy: number, sz: number) =>
     h.sim.addObstacle(cx, cz, sx, sy, sz),
   spawnUnit: (h: SimHost, archetype: number, faction: number, x: number, z: number, yaw: number) =>
@@ -494,6 +528,7 @@ export const SIM_API = {
   /** Replies `null`, leaving the battle alone, when the snapshot is refused. */
   loadSnapshot: (h: SimHost, bytes: Uint8Array): WorldPacket | null =>
     h.sim.loadSnapshot(bytes) ? h.world() : null,
+  loadMap: (h: SimHost, text: string): MapReply => h.loadMap(text),
 };
 
 export type SimApi = typeof SIM_API;
