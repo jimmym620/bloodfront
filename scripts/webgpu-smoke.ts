@@ -765,6 +765,47 @@ await check('every particle look');
   assert(sparkle < 4 && brightness > 100, `engraved gold far away keeps still as it moves (${sparkle.toFixed(1)} of 255, brightness ${brightness.toFixed(0)})`);
   await check('textured units');
 
+  // A pixel that is not a number becomes a black square in the bloom. Here every pixel faces
+  // the camera as exactly as rounding allows. Part 1 is the one that does not bob with the engine
+  const scan = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code: `
+    @group(0) @binding(0) var scene: texture_2d<f32>;
+    @group(0) @binding(1) var<storage, read_write> broken: atomic<u32>;
+    @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3<u32>) {
+      if (any(at.xy >= textureDimensions(scene))) { return; }
+      let bits = bitcast<vec4<u32>>(textureLoad(scene, at.xy, 0)) & vec4<u32>(0x7f800000u);
+      if (any(bits == vec4<u32>(0x7f800000u))) { atomicAdd(&broken, 1u); }
+    }` }) } });
+  const broken = device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const facing = { vertices: [] as number[], indices: [] as number[] };
+  const cells = 32;
+  for (let i = 0; i <= cells; i++) {
+    for (let j = 0; j <= cells; j++) {
+      const [x, z] = [j / cells - 0.5, i / cells - 0.5];
+      const toEye = [camera.eye[0]! - at[0] - x * 12, camera.eye[1]! - at[1], camera.eye[2]! - at[2] - z * 12] as const;
+      const length = Math.hypot(...toEye);
+      facing.vertices.push(x, 0, z, ...toEye.map((v) => v / length), 0, 0, 1);
+      const k = i * (cells + 1) + j;
+      if (i < cells && j < cells) facing.indices.push(k + cells + 1, k + 1, k, k + cells + 1, k + cells + 2, k + 1);
+    }
+  }
+  renderer.registerUnitMesh(30, { vertices: new Float32Array(facing.vertices), indices: new Uint32Array(facing.indices) });
+  for (let i = 0; i < 20; i++) {
+    const unit = new Float32Array([at[0] + i * 1e-4, at[1], at[2], 0, 12, 12, 12, 1, ...RED, 30, 0.9, 0.7, 0.2, 0, 0, 0, 0, 0]);
+    renderer.uploadUnitsAndOverlays(unit, 1, new Float32Array(0), 0);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    const scene = (renderer as unknown as { hdrTexture: GPUTexture }).hdrTexture;
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(scan);
+    pass.setBindGroup(0, device.createBindGroup({ layout: scan.getBindGroupLayout(0), entries: [{ binding: 0, resource: scene.createView() }, { binding: 1, resource: { buffer: broken } }] }));
+    pass.dispatchWorkgroups(Math.ceil(scene.width / 8), Math.ceil(scene.height / 8));
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  }
+  const [brokenPixels] = await readU32(broken, 4);
+  assert(brokenPixels === 0, `a unit facing the camera has no broken pixels in 20 frames (${brokenPixels})`);
+  await check('a unit facing the camera');
+
   // A leaning pole half a pixel wide falls between the middles of many pixels. MSAA must leave hardly any gaps there
   const [half, tall] = [0.0065, 3];
   const pole = { vertices: new Float32Array([[-half, 0], [half, 0], [half + 0.4, tall], [-half + 0.4, tall]].flatMap(([x, y]) => [x!, y!, 0, 0, 0, 1, 0, 0, 0])), indices: new Uint32Array([0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0]) };
