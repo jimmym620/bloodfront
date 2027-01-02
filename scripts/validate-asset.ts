@@ -2,7 +2,7 @@
 /**
  * Bloodfront glTF 2.0 / GLB Static Asset Ingestion Validator.
  * Checks binary container validity, triangle budget, vertex/normal attributes,
- * finite coordinates, physical scale bounds, and Y-up grounding sanity.
+ * finite coordinates, physical scale bounds, Y-up grounding sanity, and the team colour marking.
  *
  * Usage: bun scripts/validate-asset.ts <file.glb> [--max-tris N] [--json]
  */
@@ -24,6 +24,29 @@ interface ValidationReport {
   bounds: { min: [number, number, number]; max: [number, number, number]; size: [number, number, number] };
   warnings: string[];
   errors: string[];
+}
+
+interface MaterialJson {
+  name?: string;
+  pbrMetallicRoughness?: { baseColorTexture?: { index: number } };
+  extras?: { teamColor?: unknown };
+}
+
+/** Warns about an `extras.teamColor` that the engine ignores, or that colours the whole material by mistake. */
+function teamColorWarnings(doc: Record<string, unknown>): string[] {
+  const textures = (doc.textures as Array<{ source?: number }> | undefined) ?? [];
+  const images = (doc.images as Array<{ mimeType?: string }> | undefined) ?? [];
+  return ((doc.materials as MaterialJson[] | undefined) ?? []).flatMap((material, i) => {
+    const mark = material.extras?.teamColor;
+    if (mark === undefined || [true, false, 1, 0].includes(mark as never)) return [];
+    const name = `Material ${material.name ?? i}`;
+    if (mark !== 'alpha') return [`${name}: extras.teamColor is ${JSON.stringify(mark)}; only true and "alpha" do anything`];
+    const texture = material.pbrMetallicRoughness?.baseColorTexture;
+    if (!texture) return [`${name}: extras.teamColor is "alpha" but there is no base colour texture to read it from`];
+    return images[textures[texture.index]?.source ?? -1]?.mimeType === 'image/jpeg'
+      ? [`${name}: extras.teamColor is "alpha" but its base colour is a JPEG, which has none: all of it takes the team's colour`]
+      : [];
+  });
 }
 
 function validateGlb(filePath: string, maxTris: number): ValidationReport {
@@ -65,6 +88,7 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
     if (!jsonDoc || !binView) {
       errors.push('Missing JSON or BIN chunk');
     } else {
+      warnings.push(...teamColorWarnings(jsonDoc));
       const meshes = (jsonDoc.meshes as Array<{ primitives?: Array<{ attributes?: Record<string, number> }> }>) ?? [];
       const accessors = (jsonDoc.accessors as Array<{ bufferView?: number; byteOffset?: number; count: number }>) ?? [];
       const bufferViews = (jsonDoc.bufferViews as Array<{ byteOffset?: number; byteStride?: number }>) ?? [];

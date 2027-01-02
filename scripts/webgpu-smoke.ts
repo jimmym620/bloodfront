@@ -658,18 +658,19 @@ await check('every particle look');
     const { pixels, width } = source as unknown as { pixels: Uint8Array<ArrayBuffer>; width: number };
     device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4 }, { width, height: width });
   };
-  const image = (rgb: Rgb): Uint8Array => Uint8Array.from({ length: 16 }, (_, i) => (i % 4 === 3 ? 255 : rgb[i % 4]!));
+  const image = (rgb: Rgb, alpha = 255): Uint8Array => Uint8Array.from({ length: 16 }, (_, i) => (i % 4 === 3 ? alpha : rgb[i % 4]!));
   const normalImage = (n: Rgb): Uint8Array => image([n[0] * 127.5 + 127.5, n[1] * 127.5 + 127.5, n[2] * 127.5 + 127.5]);
 
   /** A level plate whose `u` runs along +x (or -x when `mirrored`) and `v` along +z. */
-  interface Plate { part?: number; normal?: Rgb; mirrored?: boolean; albedo?: Rgb; normalMap?: Rgb; flatColor?: Rgb }
-  const plateAsset = ({ part = 0, normal = [0, 1, 0], mirrored = false, albedo, normalMap, flatColor }: Plate) => ({
+  interface Plate { part?: number; normal?: Rgb; mirrored?: boolean; albedo?: Rgb; normalMap?: Rgb; flatColor?: Rgb; alpha?: number; teamColor?: true | 'alpha' }
+  const plateAsset = ({ part = 0, normal = [0, 1, 0], mirrored = false, albedo, normalMap, flatColor, alpha, teamColor }: Plate) => ({
     vertices: new Float32Array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].flatMap(([x, z]) =>
       [x!, 0.25, z!, ...normal, mirrored ? 0.5 - x! : 0.5 + x!, 0.5 + z!, part])),
     indices: new Uint32Array([2, 1, 0, 3, 2, 0]),
     material: {
       baseColorFactor: [...(flatColor ?? [1, 1, 1]), 1], metallicFactor: 0, roughnessFactor: 0.6, emissiveFactor: [0, 0, 0],
-      albedoImageBytes: albedo && image(albedo),
+      albedoImageBytes: albedo && image(albedo, alpha),
+      teamColor,
       normalImageBytes: normalMap && normalImage(normalMap),
     },
     animations: [], hasUvs: true, skins: [], nodeCount: 1,
@@ -707,6 +708,20 @@ await check('every particle look');
       let worst = apart(plain, await colorOf({ albedo }, BLUE, { asProp }));
       for (const part of [1, 1.25, 2, 3]) worst = Math.max(worst, apart(plain, await colorOf({ albedo, part }, BLUE, { asProp, firing: true })));
       assert(worst < 1, `a textured ${kind} of colour ${albedo} looks the same on every team and part (off by ${worst.toFixed(1)}, at ${plain.map(Math.round)})`);
+    }
+    // Marked parts take the team's colour in the texture's brightness, the rest stays as it was painted
+    const grey: Rgb = [200, 200, 200];
+    const team = async (plate: Plate, color: Rgb) => colorOf({ albedo: grey, ...plate }, color, { asProp });
+    const painted = await team({}, RED);
+    for (const teamColor of [true, 'alpha'] as const) {
+      const [red, blue] = [await team({ teamColor }, RED), await team({ teamColor }, BLUE)];
+      assert(red[0]! > red[2]! + 40 && blue[2]! > blue[0]! + 40, `a ${kind} marked ${teamColor} takes its team's colour (red ${red.map(Math.round)}, blue ${blue.map(Math.round)})`);
+      const dark = await team({ teamColor, albedo: [90, 90, 90] }, RED);
+      assert(dark[0]! < red[0]! - 20, `and keeps the texture's shading (${dark.map(Math.round)} where it is darker)`);
+    }
+    for (const plate of [{ teamColor: 'alpha', alpha: 0 }, { alpha: 0 }] as const) {
+      const off = Math.max(apart(painted, await team(plate, RED)), apart(painted, await team(plate, BLUE)));
+      assert(off < 1, `${'teamColor' in plate ? 'where the mask is empty' : 'without the mark'} the alpha of a textured ${kind} changes nothing (off by ${off.toFixed(1)})`);
     }
     for (const part of [0, 1, 2]) {
       const change = apart(await colorOf({ part }, RED, { asProp }), await colorOf({ part }, BLUE, { asProp }));

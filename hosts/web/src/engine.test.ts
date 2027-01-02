@@ -1090,7 +1090,7 @@ describe('5. TacticalCamera: InputActionMap integration & trauma decay', () => {
 
   test('a blast shakes the camera as much at any frame rate', () => {
     const vfx = (kind: number, alpha: number, radius: number): number[] => [0, 0, 0, 0, 1, 0, 1, 1, 1, alpha, radius, kind];
-    const shake = (...effects: number[][]): number => blastShake(new Float32Array(effects.flat()), effects.length);
+    const shake = (...effects: number[][]): number => blastShake(new Float32Array(effects.flat()), effects.length, [0, 0, 0]);
     expect(shake()).toBe(0);
     // Too small, faded, and not a blast at all
     expect(shake(vfx(VFX_EXPLOSION, 0.9, 1.5), vfx(VFX_EXPLOSION, 0.8, 4), vfx(VFX_SKY_BEAM, 0.8, 1), vfx(VFX_TRACER, 1, 4))).toBe(0);
@@ -1111,6 +1111,18 @@ describe('5. TacticalCamera: InputActionMap integration & trauma decay', () => {
     expect(after(30)).toBeGreaterThan(0.5);
     expect(after(60)).toBeCloseTo(after(30), 5);
     expect(after(240)).toBeCloseTo(after(30), 5);
+  });
+
+  test('a blast shakes the camera less the farther away it is', () => {
+    const at = (x: number, kind = VFX_EXPLOSION): number[] => [x, 0, 0, 0, 1, 0, 1, 1, 1, 0.9, 4, kind];
+    const shake = (...effects: number[][]): number => blastShake(new Float32Array(effects.flat()), effects.length, [100, 0, 0]);
+    expect(shake(at(240))).toBe(shake(at(100)));
+    expect(shake(at(375))).toBeCloseTo(shake(at(100)) / 2, 5);
+    expect([shake(at(500)), shake(at(5000)), shake(at(500, VFX_SKY_BEAM))]).toEqual([0, 0, 0]);
+    // The strongest one counts, in any order: here a blast close by over an orbital strike far away
+    const near = at(100);
+    const far = at(450, VFX_SKY_BEAM);
+    expect([shake(near, far), shake(far, near)]).toEqual([shake(near), shake(near)]);
   });
 
   test('a scorch mark has room for every terrain cell it can touch', () => {
@@ -2404,6 +2416,17 @@ describe('multi-material GLB', () => {
     }
   });
 
+  test('reads what takes the team\'s colour, and exports it again', () => {
+    const textured = { pbrMetallicRoughness: { baseColorTexture: { index: 0 } } };
+    const marks = [undefined, true, 1, 'alpha', false, 'red'];
+    const materials = [...marks.map((teamColor) => ({ ...textured, extras: { teamColor } })), { extras: { teamColor: 'alpha' } }];
+    const asset = parseGlbPbrAsset(buildMaterialGlb(materials.map((_, i) => i), materials, [IMAGE]));
+    const read = (a: typeof asset) => a.submeshes!.map((s) => s.material.teamColor);
+    // The last has no texture, so there is no alpha to go by
+    expect(read(asset)).toEqual([undefined, true, true, 'alpha', undefined, undefined, undefined]);
+    expect(read(roundTrip(asset))).toEqual(read(asset));
+  });
+
   test('a single material stays a single draw', () => {
     const asset = parseGlbPbrAsset(buildMaterialGlb([0, 0], MATERIALS.slice(0, 1)));
     expect(asset.submeshes?.length ?? 1).toBe(1);
@@ -3235,7 +3258,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(8);
+    expect(SHADER_ABI_VERSION).toBe(9);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3442,7 +3465,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(8);
+    expect(sdk.SHADER_ABI_VERSION).toBe(9);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

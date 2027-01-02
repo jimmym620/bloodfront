@@ -1944,7 +1944,7 @@ async function boot(): Promise<void> {
 
     // Heavy explosions & orbital sky beams shake the camera, and drive dynamic audio tension.
     // No shake during a benchmark: every machine must draw the same view.
-    if (!benchRunner) camera.addTrauma(blastShake(vfx, vfxCount) * dt);
+    if (!benchRunner) camera.addTrauma(blastShake(vfx, vfxCount, camera.eye) * dt);
 
     const targetIntensity = Math.min(1, vfxCount / 18 + cuesSinceFrame / 10);
     cuesSinceFrame = 0;
