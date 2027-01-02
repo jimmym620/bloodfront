@@ -4,6 +4,8 @@ A battle over a river valley, from dawn to night: about 3,000 units, a bridge th
 It shows what the engine draws and simulates when a game brings its own models and textures. Like the
 other examples it is not a game; unlike them it is made to be looked at.
 
+**[Watch it in the browser](https://jimmym620.github.io/bloodfront/)**, or run it yourself:
+
 ```sh
 ./scripts/showcase.sh          # builds it and opens it in the browser
 ./scripts/showcase.sh --build  # writes the page to examples/showcase/page/dist, for any web server

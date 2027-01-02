@@ -1,0 +1,58 @@
+# Builds the showcase and puts it on GitHub Pages: https://jimmym620.github.io/bloodfront/
+name: Showcase page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "engine/**"
+      - "examples/showcase/**"
+      - "hosts/web/**"
+      - "scripts/**"
+      - "workspace.blood"
+      - ".github/workflows/showcase.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: showcase-page
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_REPO_URL: https://github.com/anomalyco/blood/releases/download
+  BLOOD_INSTALLER_URL: https://raw.githubusercontent.com/anomalyco/blood
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: ./.github/actions/setup-blood
+
+      - run: ./scripts/showcase.sh --build
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: examples/showcase/page/dist
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -10,8 +10,8 @@ and rules are yours.
 
 ![A battle over a bridge: tanks and soldiers on both banks, explosions, gunships overhead](docs/media/showcase.jpg)
 
-*The [showcase](examples/showcase/README.md): about 3,000 simulated units in the browser. Run it with
-`./scripts/showcase.sh`.*
+*The [showcase](examples/showcase/README.md): about 3,000 simulated units in the browser.
+**[Watch it here](https://jimmym620.github.io/bloodfront/)**, in a browser with WebGPU.*
 
 ## Try it
 
