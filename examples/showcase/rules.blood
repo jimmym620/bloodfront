@@ -3,8 +3,15 @@ namespace showcase
 // The show's own rules: who stands where, the assaults, replacements, the gunships, and the bridge.
 // Everything they remember is in `b.game`, and everything random comes from `b.world.rng`.
 
-/// Kind of the one command: blow the bridge now.
+/// Kinds of the viewer's commands: blow the bridge now, and shells on the point clicked.
 pub const BLOW_BRIDGE: u32 = 1
+pub const STRIKE: u32 = 2
+/// Shells of a strike, metres they scatter over, how fast they fall, and metres one is above the one before it.
+const SALVO: u64 = 14
+const SALVO_SPREAD: f32 = 26.0
+const SHELL_SPEED: f32 = 95.0
+const SHELL_HEIGHT: f32 = 70.0
+const SHELL_GAP: f32 = 14.0
 /// The tick the bridge is blown at: 110 s into the show.
 pub const BLOW_TICK: u64 = 3300
 
@@ -359,7 +366,39 @@ priv fn blow(mut b: bfground.Battle) {
     }
 }
 
+/// A howitzer of `faction`, which gets the credit for a strike.
+priv fn gunner(b: bfground.Battle, faction: u32) -> bfcore.EntityId {
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) && b.world.faction[i] == faction && b.world.archetype[i] == HOWITZER.index { return b.world.id_at(i) }
+    }
+    bfground.NO_SHOOTER
+}
+
+/// Shells out of the sky around `at`, one after another. A shell hurts the enemies of the side it belongs to, so
+/// every other one is Azure's and the rest are Ember's: a strike spares nobody.
+priv fn strike(mut b: bfground.Battle, at: bfcore.Vec2) {
+    let guns = [gunner(b, 0u32), gunner(b, 1u32)]
+    for k in 0..SALVO {
+        // One of each side's lands where the viewer clicked
+        let off = if k < 2 { v2(0.0, 0.0) } else {
+            v2(b.world.rng.range_f32(-0.5, 0.5) * SALVO_SPREAD, b.world.rng.range_f32(-0.5, 0.5) * SALVO_SPREAD)
+        }
+        let ground = b.terrain.on_surface(b.terrain.clamp(at.add(off)))
+        let up = SHELL_HEIGHT + k.to_f32() * SHELL_GAP
+        b.shots.push(bfground.Shot {
+            pos: bfcore.Vec3 { x: ground.x - up * 0.25, y: ground.y + up, z: ground.z }
+            vel: bfcore.Vec3 { x: SHELL_SPEED * 0.25, y: 0.0 - SHELL_SPEED, z: 0.0 }
+            faction: (k % 2).to_u32(), damage: 420.0, penetration: 90.0, blast_radius: 14.0, shooter: guns[k % 2]
+            crater_radius: 4.5, crater_depth: 0.7, cargo: .Shell, age: 0, knockback: 9.0
+        })
+    }
+}
+
 priv fn on_command(mut b: bfground.Battle, call: bfsim.GameCommand) -> bool {
+    if call.kind == STRIKE {
+        strike(mut b, call.at)
+        return true
+    }
     if call.kind != BLOW_BRIDGE || blown(b) { return false }
     blow(mut b)
     true

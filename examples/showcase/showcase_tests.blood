@@ -57,6 +57,23 @@ test "a battle saved with the bridge down goes on as it would have" {
     }
 }
 
+test "a strike kills units of either side, whoever calls it" {
+    for side in 0u32..2 {
+        let struck = small(2)
+        let soldier: u64 = 0
+        while struck.world.faction[soldier] != side { soldier += 1 }
+        let at = struck.world.position(soldier).ground()
+        struck.command(5, .Game { call: bfsim.GameCommand { faction: AZURE.index, kind: STRIKE, unit: bfcore.EntityId.none(), arg: 0, at } })
+        // Newcomers take the places of the fallen within a second, so what counts is the worst moment.
+        let fewest = SMALL
+        for _ in 0..100 {
+            struck.step(rules())
+            fewest = std.num.min(fewest, struck.alive(side))
+        }
+        assert fewest < SMALL
+    }
+}
+
 test "the bridge stands until it is blown, and both sides keep their strength" {
     let b = small(1)
     let least = SMALL * 8 / 10
