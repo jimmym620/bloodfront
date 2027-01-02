@@ -130,16 +130,16 @@ pub fn Terrain.contains(t: Terrain, p: bfcore.Vec2) -> bool {
     p.x >= t.origin.x && p.x <= far.x && p.y >= t.origin.y && p.y <= far.y
 }
 
-priv fn nearest(v: f32, origin: f32, cell: f32, count: u64) -> u64 {
+@inline(always) priv fn nearest(v: f32, origin: f32, cell: f32, count: u64) -> u64 {
     std.num.min(std.f32.max(0.0, (v - origin) / cell + 0.5).to_u64(), count - 1)
 }
 
 /// Grid coordinates of the sample nearest to `p`; points off the field snap to its edge.
-pub fn Terrain.cell_at(t: Terrain, p: bfcore.Vec2) -> (u64, u64) {
+@inline(always) pub fn Terrain.cell_at(t: Terrain, p: bfcore.Vec2) -> (u64, u64) {
     (nearest(p.x, t.origin.x, t.cell, t.width), nearest(p.y, t.origin.y, t.cell, t.depth))
 }
 
-pub fn Terrain.index_at(t: Terrain, p: bfcore.Vec2) -> u64 {
+@inline(always) pub fn Terrain.index_at(t: Terrain, p: bfcore.Vec2) -> u64 {
     let c = t.cell_at(p)
     t.index(c.0, c.1)
 }
