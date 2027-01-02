@@ -267,7 +267,7 @@ interface GameOptions {
   map?: MapDocument | string;
   /** Draw units between ticks. True by default. */
   interpolate?: boolean;
-  /** Shake the camera for nearby blasts. True by default. */
+  /** Shake the camera for nearby blasts; it gets used to a barrage. True by default. */
   cameraShake?: boolean;
   /** The element that shows the selection box; one is made if left out. */
   marquee?: HTMLElement;

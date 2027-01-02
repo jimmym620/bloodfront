@@ -437,8 +437,7 @@ function blastShake(vfxData: Float32Array, vfxCount: number, eye: ArrayLike<numb
 ```
 
 Camera trauma per second that the effects in `vfxData` cause now, for a camera at `eye`: that of the
-strongest one, where distance weakens each. Give `TacticalCamera.addTrauma` this times the length of
-the frame, so that the same blast shakes the view as much at any frame rate.
+strongest one, where distance weakens each. Give it to `TacticalCamera.addBlast` once a frame.
 
 ## effectFromJson
 

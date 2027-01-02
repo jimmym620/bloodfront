@@ -56,6 +56,10 @@ export const DEFAULT_CAMERA_LIMITS: Readonly<CameraLimits> = {
 
 const DAMPING = 14;
 const EDGE_SCROLL_THRESHOLD = 0.92;
+/** Times what `blastShake` returns: the most trauma a blast gives, 0.44 for a heavy explosion. */
+const BLAST_TRAUMA_SEC = 0.021;
+/** How fast the camera forgets a blast it has shaken for: 5 s after a heavy one it kicks in full again. */
+const BLAST_RECOVERY_PER_SEC = 0.09;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
@@ -247,6 +251,8 @@ export class TacticalCamera {
 
   // Screen shake (trauma-based quadratic decay)
   private trauma = 0;
+  /** How much of the shaking a blast may cause is used up, see `addBlast`. */
+  private blastSpent = 0;
   private shakeClock = 0;
 
   // Toggleable mouse edge-scroll
@@ -437,6 +443,18 @@ export class TacticalCamera {
     this.current.targetX = this.desired.targetX;
     this.current.targetZ = this.desired.targetZ;
     this.compose(0, 0, 0);
+  }
+
+  /**
+   * Shakes the camera for the blasts of this frame: `perSec` is what `blastShake` returns, `dt` the length
+   * of the frame. A blast after a quiet spell gives a short kick. The camera gets used to a barrage, so a
+   * battle where something always explodes does not shake it all the time. Call it every frame, also
+   * without a blast: that is when it recovers.
+   */
+  public addBlast(perSec: number, dt: number): void {
+    const amount = clamp(perSec * BLAST_TRAUMA_SEC - this.blastSpent, 0, perSec * dt);
+    this.addTrauma(amount);
+    this.blastSpent = Math.max(0, this.blastSpent + amount - BLAST_RECOVERY_PER_SEC * dt);
   }
 
   /** Adds explosion/impact camera trauma (`0..1`), decaying quadratically over time. */

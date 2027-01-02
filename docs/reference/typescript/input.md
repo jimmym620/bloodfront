@@ -186,6 +186,13 @@ class TacticalCamera {
    * under `to`, with the camera turned by `yaw` radians and its distance multiplied by `zoom`.
    */
   gesture(fromX: number, fromY: number, toX: number, toY: number, zoom = 1, yaw = 0): void;
+  /**
+   * Shakes the camera for the blasts of this frame: `perSec` is what `blastShake` returns, `dt` the length
+   * of the frame. A blast after a quiet spell gives a short kick. The camera gets used to a barrage, so a
+   * battle where something always explodes does not shake it all the time. Call it every frame, also
+   * without a blast: that is when it recovers.
+   */
+  addBlast(perSec: number, dt: number): void;
   /** Adds explosion/impact camera trauma (`0..1`), decaying quadratically over time. */
   addTrauma(amount: number): void;
   getTrauma(): number;
