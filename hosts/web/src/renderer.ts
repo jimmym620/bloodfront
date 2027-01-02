@@ -1,3 +1,5 @@
+import { WorldText } from './world_text';
+import { analyzeGait, footReach, type Gait, groundWeight, legShare, STRIDE_POSES } from './gait';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode } from './clips';
 import { barrelPartId, isGpuSkinnable, PART_BARREL, SKINNED_UNIT_VERTEX_FLOATS } from './parts';
 import {
@@ -20,6 +22,9 @@ import {
   type PbrMaterialData,
   type PbrMeshAsset,
   type SkinningScratch,
+  type GltfAnimationClip,
+  MAX_SKIN_JOINTS,
+  computeGpuJointMatrices,
   computeNodeWorldMatrices,
   createGltfGpuTexture,
   createSkinningScratch,
@@ -223,6 +228,8 @@ interface UnitMeshEntry {
   clipSlots: readonly number[];
   /** Clip every unit plays regardless of what it is doing, or null to choose per unit. */
   overrideClip: number | null;
+  /** How the mesh walks, if it is skinned and has legs that do. */
+  gait?: Gait | null;
   animSpeed: number;
   skinScratch?: SkinningScratch;
   animVertices?: Float32Array;
@@ -331,11 +338,14 @@ const OVERLAY_VERTEX_FLOATS = 7;
 const ORDER_LINE_VERTICES = 2 + 10 * 2;
 /** Older unit records: without the lean, and without turret yaw, recoil, veterancy and suppression too. */
 const OLDER_UNIT_STRIDES = [20, 16];
-const MAX_SKIN_JOINTS = 64;
 const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
 /** `SkinPalette` in `tactical.wgsl`: 64 joints for each of 16 pose banks (64 KB), then where each has the turret bone. */
 const SKIN_TURRETS_AT = POSE_BANKS * POSE_BANK_FLOATS;
-const SKIN_PALETTE_FLOATS = SKIN_TURRETS_AT + POSE_BANKS * 4;
+/** Then `gait` and `ground`, and the fixed poses of one walk and one run cycle with their turret bones. */
+const SKIN_GAIT_AT = SKIN_TURRETS_AT + POSE_BANKS * 4;
+const SKIN_STRIDE_AT = SKIN_GAIT_AT + 8;
+const SKIN_STRIDE_TURRETS_AT = SKIN_STRIDE_AT + 2 * STRIDE_POSES * POSE_BANK_FLOATS;
+const SKIN_PALETTE_FLOATS = SKIN_STRIDE_TURRETS_AT + 2 * STRIDE_POSES * 4;
 const MAX_POINT_LIGHTS = 16;
 const CULL_WORKGROUP_SIZE = 64; // matches `cull_cs`
 const CULL_STATS_BYTES = 8; // visible and culled units, u32 each
@@ -767,17 +777,20 @@ function buildProportionedImpostor(base: PbrMeshAsset): UnitMeshGeometry {
   return buildLod2ImpostorMesh(0.88 * spans[0] / longest, 0.86 * spans[1] / longest, 0.96 * spans[2] / longest);
 }
 
-function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
+function packSkinnedVertices(asset: PbrMeshAsset, gait: Gait | null): Float32Array {
   const useRawBind = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
   const src = useRawBind ? asset.rawBindVertices! : asset.vertices;
   const vCount = Math.floor(src.length / UNIT_VERTEX_FLOATS);
   const packed = new Float32Array(vCount * SKINNED_UNIT_VERTEX_FLOATS);
   const joints = asset.skinning?.joints;
   const weights = asset.skinning?.weights;
+  // Heights of the normalized vertices in the model's skinned space, where its longest side is 1
+  const heightScale = (asset.normScale?.[1] ?? 1) / Math.max(...(asset.normScale ?? [1]), 1e-4);
 
   for (let i = 0; i < vCount; i++) {
     const sOff = i * UNIT_VERTEX_FLOATS;
     const dOff = i * SKINNED_UNIT_VERTEX_FLOATS;
+    if (gait) packed[dOff + 17] = groundWeight(gait, asset.vertices[sOff + 1]! * heightScale, legShare(gait, asset, i));
     const jOff = i * 4;
     packed[dOff] = src[sOff]!;
     packed[dOff + 1] = src[sOff + 1]!;
@@ -812,69 +825,6 @@ function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
 }
 
 /**
- * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning,
- * writing from float `outBase` on.
- * Returns the number of populated joints (`<= MAX_SKIN_JOINTS`).
- */
-function computeGpuJointMatrices(
-  asset: PbrMeshAsset,
-  worlds: Float32Array,
-  outJointMats: Float32Array,
-  outBase = 0,
-): number {
-  const skin = asset.skins[0];
-  if (!skin || skin.joints.length === 0) return 0;
-
-  const nodeCount = Math.max(asset.nodeCount, 1);
-  const jointCount = Math.min(skin.joints.length, MAX_SKIN_JOINTS);
-  const ibms = skin.inverseBindMatrices;
-  const useNorm = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
-  // Uniform aspect-preserving normalization so rigged humanoids/mechs/ships keep exact 3D proportions
-  const uniformSpan = useNorm
-    ? Math.max(asset.normScale![0], asset.normScale![1], asset.normScale![2], 1e-4)
-    : 1;
-  const invSpan = useNorm ? 1 / uniformSpan : 1;
-  const tx = useNorm ? -asset.normOffset![0] * invSpan : 0;
-  const ty = useNorm ? -asset.normOffset![1] * invSpan : 0;
-  const tz = useNorm ? -asset.normOffset![2] * invSpan : 0;
-
-  for (let j = 0; j < jointCount; j++) {
-    const nodeIdx = skin.joints[j]!;
-    const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
-    const aOff = clampedNode * 16;
-    const bOff = j * 16;
-    const oOff = outBase + j * 16;
-
-    const a0 = worlds[aOff]!, a1 = worlds[aOff + 1]!, a2 = worlds[aOff + 2]!, a3 = worlds[aOff + 3]!;
-    const a4 = worlds[aOff + 4]!, a5 = worlds[aOff + 5]!, a6 = worlds[aOff + 6]!, a7 = worlds[aOff + 7]!;
-    const a8 = worlds[aOff + 8]!, a9 = worlds[aOff + 9]!, a10 = worlds[aOff + 10]!, a11 = worlds[aOff + 11]!;
-    const a12 = worlds[aOff + 12]!, a13 = worlds[aOff + 13]!, a14 = worlds[aOff + 14]!, a15 = worlds[aOff + 15]!;
-
-    for (let c = 0; c < 4; c++) {
-      const bc = bOff + c * 4;
-      const b0 = ibms[bc]!, b1 = ibms[bc + 1]!, b2 = ibms[bc + 2]!, b3 = ibms[bc + 3]!;
-      const m0 = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
-      const m1 = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
-      const m2 = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
-      const m3 = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
-      const oc = oOff + c * 4;
-      if (useNorm) {
-        outJointMats[oc] = m0 * invSpan + tx * m3;
-        outJointMats[oc + 1] = m1 * invSpan + ty * m3;
-        outJointMats[oc + 2] = m2 * invSpan + tz * m3;
-        outJointMats[oc + 3] = m3;
-      } else {
-        outJointMats[oc] = m0;
-        outJointMats[oc + 1] = m1;
-        outJointMats[oc + 2] = m2;
-        outJointMats[oc + 3] = m3;
-      }
-    }
-  }
-  return jointCount;
-}
-
-/**
  * Fills all 16 pose banks (`clip * 4 + phase`, see `anim_bank` in `tactical.wgsl`) for one
  * skinned mesh. Phase buckets start a quarter of the clip apart. A pinned `overrideClip` puts the same
  * pose in every bank, so a previewed clip plays in step with its skeleton gizmo. Where each pose has the
@@ -902,15 +852,47 @@ export function evaluatePoseBanks(
       continue;
     }
     const clip = asset.animations[overrideClip ?? clipIdx];
-    if (clip) sampleAnimationClip(clip, timeSec + (phase / ANIM_PHASES) * clip.duration, scratch.trsPose);
-    const worlds = computeNodeWorldMatrices(asset, scratch.trsPose, scratch.worldMatrices);
-    computeGpuJointMatrices(asset, worlds, out, bank * POSE_BANK_FLOATS);
-    if (turretMode > 0) {
-      const longest = Math.max(...(asset.normScale ?? [1]), 1e-4);
-      for (let k = 0; k < 3; k++) out[turretAt + k] = (worlds[asset.turretNode! * 16 + 12 + k]! - (asset.normOffset?.[k] ?? 0)) / longest;
-      out[turretAt + 3] = turretMode;
-    }
+    const time = clip ? timeSec + (phase / ANIM_PHASES) * clip.duration : 0;
+    writePose(asset, scratch, clip, time, out, bank * POSE_BANK_FLOATS, turretAt, turretMode);
   }
+}
+
+/**
+ * Writes the joint matrices of `clip` at `timeSec` from float `at` on, and where the turret bone is then
+ * from `turretAt` on.
+ */
+function writePose(
+  asset: PbrMeshAsset,
+  scratch: SkinningScratch,
+  clip: GltfAnimationClip | undefined,
+  timeSec: number,
+  out: Float32Array,
+  at: number,
+  turretAt: number,
+  turretMode: number,
+): void {
+  if (clip) sampleAnimationClip(clip, timeSec, scratch.trsPose);
+  const worlds = computeNodeWorldMatrices(asset, scratch.trsPose, scratch.worldMatrices);
+  computeGpuJointMatrices(asset, worlds, out, at);
+  if (turretMode > 0) {
+    const longest = Math.max(...(asset.normScale ?? [1]), 1e-4);
+    for (let k = 0; k < 3; k++) out[turretAt + k] = (worlds[asset.turretNode! * 16 + 12 + k]! - (asset.normOffset?.[k] ?? 0)) / longest;
+    out[turretAt + 3] = turretMode;
+  }
+}
+
+/** Writes the fixed poses of the walk and run cycles, which units go through by the distance they cover. */
+function writeStridePoses(asset: PbrMeshAsset, scratch: SkinningScratch, gait: Gait, out: Float32Array): void {
+  const turretMode = asset.turretNode === undefined ? 0 : resolveTurretMode(asset);
+  const sets = [[gait.walkClip, 0], [gait.runClip ?? gait.walkClip, gait.runShift]] as const;
+  sets.forEach(([clipIndex, shift], set) => {
+    const clip = asset.animations[clipIndex]!;
+    for (let k = 0; k < STRIDE_POSES; k++) {
+      const pose = set * STRIDE_POSES + k;
+      const time = ((k / STRIDE_POSES + shift) % 1) * clip.duration;
+      writePose(asset, scratch, clip, time, out, SKIN_STRIDE_AT + pose * POSE_BANK_FLOATS, SKIN_STRIDE_TURRETS_AT + pose * 4, turretMode);
+    }
+  });
 }
 
 type Texel = [number, number, number, number];
@@ -1088,6 +1070,9 @@ export class WebGpuRenderer {
 
   // Units, culled and sorted into LOD buckets on the GPU. The buffers grow with the battle.
   private readonly unitPacker = new UnitPacker();
+  private unitStride = RENDER_UNIT_STRIDE_FLOATS;
+  /** Names over units, damage numbers and labels on the map, drawn over the finished picture. */
+  public readonly text: WorldText;
   private readonly unitPlan = new UnitDrawPlan();
   private readonly hasMesh = new Uint8Array(MAX_MESH_SLOTS);
   private unitCount = 0;
@@ -1305,6 +1290,7 @@ export class WebGpuRenderer {
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
     this.skinBindGroupLayout = skinBindGroupLayout;
+    this.text = new WorldText(device, navigator.gpu.getPreferredCanvasFormat());
     this.unitBindGroupLayout = unitBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
@@ -1548,6 +1534,8 @@ export class WebGpuRenderer {
       entries: [
         { binding: 0, resource: { buffer: this.unitBuffer } },
         { binding: 1, resource: { buffer: this.prevUnitBuffer } },
+        // Legs are fitted to it; the one texel stand-in turns that off until there is a terrain
+        { binding: 2, resource: (this.decalTerrain ?? this.whiteTexture).createView() },
       ],
     });
   }
@@ -1737,9 +1725,12 @@ export class WebGpuRenderer {
     };
     const clipSlots = resolveCanonicalClipIndices(pbrAsset?.animations ?? []);
     const hasAuthoredLod2 = Boolean(extraLods.lod2);
+    this.unitPacker.strides.setMesh(meshCode, null);
 
     if (pbrAsset && isGpuSkinnable(pbrAsset)) {
-      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset, packSkinnedVertices(pbrAsset)), pbrAsset);
+      const skinScratch = createSkinningScratch(pbrAsset);
+      const gait = analyzeGait(pbrAsset, skinScratch, clipSlots[1]!);
+      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset, packSkinnedVertices(pbrAsset, gait)), pbrAsset);
       // LOD1 shares LOD0's joint matrices when its skeleton matches, otherwise it is rigid, like LOD2.
       const sharesSkeleton = extraLods.lod1
         && isGpuSkinnable(extraLods.lod1)
@@ -1748,7 +1739,7 @@ export class WebGpuRenderer {
         ? skinnedLod0
         : withSubmeshes(
             sharesSkeleton
-              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1, packSkinnedVertices(extraLods.lod1))
+              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1, packSkinnedVertices(extraLods.lod1, gait))
               : this.uploadSkinnedMesh(`Unit Mesh ${meshCode} LOD1`, extraLods.lod1, packRigidVertices(lodSet.lod1)),
             extraLods.lod1,
           );
@@ -1774,13 +1765,12 @@ export class WebGpuRenderer {
         entries: [{ binding: 0, resource: { buffer: jointBuffer } }],
       });
 
-      const skinScratch = createSkinningScratch(pbrAsset);
       const gpuJointMatrices = new Float32Array(SKIN_PALETTE_FLOATS);
       fillIdentityMatrices(gpuJointMatrices, POSE_BANKS * MAX_SKIN_JOINTS);
 
       // Initialize every bank so skinned meshes render cleanly immediately (with 0 clips, in bind pose)
       evaluatePoseBanks(pbrAsset, skinScratch, 0, clipSlots, null, gpuJointMatrices);
-      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, gpuJointMatrices.byteLength);
+      if (gait) writeStridePoses(pbrAsset, skinScratch, gait, gpuJointMatrices);
 
       this.meshes.set(meshCode, {
         lods: [skinnedLod0, lod1, lod2],
@@ -1800,7 +1790,10 @@ export class WebGpuRenderer {
         jointBuffer,
         skinBindGroup,
         gpuJointMatrices,
+        gait,
       });
+      this.applyGait(meshCode);
+      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, gpuJointMatrices.byteLength);
       return;
     }
 
@@ -2068,6 +2061,7 @@ export class WebGpuRenderer {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'unfilterable-float' } },
       ],
     });
 
@@ -2182,6 +2176,7 @@ export class WebGpuRenderer {
         { shaderLocation: 3, offset: 32, format: 'float32' },
         { shaderLocation: 9, offset: 36, format: 'float32x4' },
         { shaderLocation: 10, offset: 52, format: 'float32x4' },
+        { shaderLocation: 11, offset: 68, format: 'float32' },
       ],
     };
     /** A bucket's slice of `visibleIndices`: the unit each instance draws. */
@@ -3349,6 +3344,22 @@ export class WebGpuRenderer {
   }
 
   /**
+   * Tells the shader and the unit packer how a mesh walks. A pinned clip plays by the clock, but its
+   * feet still follow the ground.
+   */
+  private applyGait(meshCode: number): void {
+    const entry = this.meshes.get(meshCode)!;
+    const { gait, gpuJointMatrices: palette, jointBuffer } = entry;
+    if (!palette || !jointBuffer) return;
+    const walking = gait && entry.overrideClip === null ? gait : null;
+    this.unitPacker.strides.setMesh(meshCode, walking);
+    const header = palette.subarray(SKIN_GAIT_AT, SKIN_STRIDE_AT);
+    header.fill(0);
+    if (gait) header.set([gait.walkStride, gait.runStride, gait.turnRadius, walking ? 1 : 0, footReach(gait)]);
+    this.device.queue.writeBuffer(jointBuffer, SKIN_GAIT_AT * 4, palette.buffer as ArrayBuffer, SKIN_GAIT_AT * 4, header.byteLength);
+  }
+
+  /**
    * Pins every unit of a mesh code to one animation clip, at `speed`. `'auto'` goes back to choosing
    * the clip from what each unit is doing.
    */
@@ -3363,6 +3374,7 @@ export class WebGpuRenderer {
     if (!target) return;
     if (target === 'auto') {
       entry.overrideClip = null;
+      this.applyGait(meshCode);
       return;
     }
     let idx = anims.findIndex((c) => c.name.toLowerCase() === target);
@@ -3371,13 +3383,16 @@ export class WebGpuRenderer {
     }
     if (idx >= 0) {
       entry.overrideClip = idx;
+      this.applyGait(meshCode);
     }
   }
 
   /** Lets each unit of a mesh code play the clip that fits what it is doing again. */
   public clearClipOverrideForMesh(meshCode: number): void {
     const entry = this.meshes.get(meshCode);
-    if (entry) entry.overrideClip = null;
+    if (!entry) return;
+    entry.overrideClip = null;
+    this.applyGait(meshCode);
   }
 
   /** Returns the registered `PbrMeshAsset` for a mesh code (used by Rig Studio inspector). */
@@ -3427,6 +3442,11 @@ export class WebGpuRenderer {
     this.lastCameraEye[2] = cameraEye[2] ?? 0;
     this.hasCamera = true;
     extractFrustumPlanes(viewProj, this.shapePlanes);
+  }
+
+  /** The battle time of the units next uploaded, which tells how fast they walk. */
+  public setUnitTime(seconds: number): void {
+    this.unitPacker.seconds = seconds;
   }
 
   /** Returns live per-frame render telemetry for the profiler HUD. */
@@ -3608,6 +3628,7 @@ export class WebGpuRenderer {
     const terrain = this.particleGpu.getTerrain();
     if (terrain === this.decalTerrain) return;
     this.decalTerrain = terrain;
+    this.unitBindGroup = this.createUnitBindGroup();
     this.decalBindGroup = this.device.createBindGroup({
       label: 'Decal BG',
       layout: this.decalBgl,
@@ -3721,6 +3742,7 @@ export class WebGpuRenderer {
           ?? 16;
         for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
         this.unitPacker.packTick(unitData, unitCount, stride, this.hasMesh, interp);
+        this.unitStride = stride;
 
         const unitBytes = unitCount * PACKED_UNIT_BYTES;
         const prevBytes = unitCount * PACKED_PREV_BYTES;
@@ -3748,7 +3770,9 @@ export class WebGpuRenderer {
         this.unitBufferUploads++;
       }
       this.pushUnitRings(alpha);
+      this.text.trackUnits(unitData, this.unitCount, this.unitStride, !sameTick);
     } else {
+      this.text.trackUnits(unitData, 0, this.unitStride, true);
       this.uploadedUnitsRef = null;
       this.uploadedUnitsCount = 0;
       this.uploadedUnitsKey = -1;
@@ -4051,13 +4075,8 @@ export class WebGpuRenderer {
 
       if (entry.jointBuffer && entry.gpuJointMatrices && entry.skinScratch) {
         evaluatePoseBanks(asset, entry.skinScratch, animTime, entry.clipSlots, entry.overrideClip, entry.gpuJointMatrices);
-        this.device.queue.writeBuffer(
-          entry.jointBuffer,
-          0,
-          entry.gpuJointMatrices.buffer,
-          entry.gpuJointMatrices.byteOffset,
-          entry.gpuJointMatrices.byteLength,
-        );
+        // The stride poses behind them never change
+        this.device.queue.writeBuffer(entry.jointBuffer, 0, entry.gpuJointMatrices.buffer as ArrayBuffer, 0, SKIN_GAIT_AT * 4);
         continue;
       }
 
@@ -4658,8 +4677,25 @@ export class WebGpuRenderer {
     compPass.setPipeline(this.compositePipeline);
     compPass.setBindGroup(0, this.particleGpu.bendsView && this.profile.heatShimmer ? this.bgCompositeHeat! : this.bgComposite);
     compPass.draw(3);
-    compPass.end();
     drawCalls++;
+
+    // Text goes over the finished picture in the same pass, at the canvas's own resolution
+    if (this.text.active) {
+      drawCalls += this.text.draw(compPass, {
+        viewProj,
+        eye: this.lastCameraEye,
+        width: this.canvas.width,
+        height: this.canvas.height,
+        pixelRatio: this.canvas.clientWidth > 0 ? this.canvas.width / this.canvas.clientWidth : window.devicePixelRatio || 1,
+        time: timeSec,
+        projection: this.ssaoUniformData,
+        interpAlpha: this.unitInterpAlpha,
+        depth: this.depthTexture,
+        units: this.unitBuffer,
+        prevUnits: this.prevUnitBuffer,
+      });
+    }
+    compPass.end();
 
     this.frameStats.drawCalls = drawCalls;
     this.frameStats.visibleChunks = visibleChunks;
@@ -4671,6 +4707,7 @@ export class WebGpuRenderer {
 
   public destroy(): void {
     this.destroyed = true;
+    this.text.destroy();
     for (const chunk of this.terrainChunks) {
       chunk.vertexBuffer.destroy();
       chunk.indexBuffer.destroy();

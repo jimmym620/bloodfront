@@ -29,7 +29,7 @@ What used to need an edit, and what replaces it:
 | Camera pitch, distance, shake, trauma, start pose | `camera`, `cameraShake`, `camera.addTrauma` |
 | WASM somewhere else, own seed | `wasmUrl`, `seed` |
 | Own 3D marks (rings, lines, translucent triangles, domes) | `onDraw` with `shapes` |
-| Labels and icons over the world | `worldToClient` in `onFrame` |
+| Labels and damage numbers over the world | `game.text` (section 12); icons: `worldToClient` in `onFrame` |
 | Own effects or sounds from battle events | `onVfx`, `onPacket`, `particles`, `audio` |
 | Own HUD, menus, end screens | your HTML, filled in `onHud`; `setPaused` |
 | HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })` |
@@ -45,26 +45,28 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 12
+import { SHADER_ABI_VERSION } from './sdk'; // currently 13
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 12` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 13` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 12`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 13`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
-  - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
+  - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 13) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
-  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
+  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation; its last word is the unit's place in its stride since 13), binding 2 = `unitGround` (the terrain heights, new in 13).
+  - Skinned unit vertices are 18 floats: the last (`@location(11)`) is how much the vertex follows the ground, new in 13.
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
 - `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles, spawns those set off on the GPU and lays the ribbons. Both belong to `hosts/web/src/particle_gpu.ts` alone.
 - `postfx.wgsl`:
   - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4), `heatTex` (binding 5, new in 6; black without hot air).
+- `world_text.wgsl` (new file, used by `hosts/web/src/world_text.ts` alone): drawn into the composite pass after `postfx.wgsl`, with its own bind group.
 
 ## 2. Customizing Biomes Without Forking Shaders
 
@@ -285,3 +287,39 @@ game.ground.load(bytes);                                           // throws for
 - The LOW preset draws two layers a pixel in colour only (`groundPaintDetail`); the others draw three with normals, roughness and a second tiling that hides the repeat.
 - Movement is not affected. A game that wants mud to slow units sets `Terrain.set_cost` in its own Blood code, normally in the scenario's setup, so that replays and lockstep peers agree. `game.ground.sample` at each cell's centre tells it what is painted there.
 
+## 11. Feet That Grip the Ground (Skinned Units)
+
+Nothing to switch on. For a skinned model with legs the host does two things, in `hosts/web/src/gait.ts`:
+
+- **No sliding.** Walking advances with the distance a unit really moves and turns, not with time. The stride is measured from the walk clip (how fast the planted feet run backwards under the body). A glTF animation's `extras.stride` wins: how far one cycle takes the body, in the model's own units. With a second clip named `run`, `jog` or `sprint` that is faster than the walk, units blend to it by speed. A unit turning on the spot steps round.
+- **Feet on slopes.** Near the camera the legs are moved to the ground under each foot, up to 0.4 of the hip's height. It is on for two-legged models; `extras.groundFeet` on any node (`true` or `false`) decides otherwise.
+
+What follows for a game's models:
+
+- The cycle is now as fast as the ground speed asks: a walk clip with a short stride on a fast unit shows quick steps. Author the clip for the unit's speed, add a run clip, or give `extras.stride`.
+- `setActiveClipForMesh` still plays a pinned clip by the clock, at its `speed`.
+- A host that drives `WebGpuRenderer` itself calls `renderer.setUnitTime(seconds)` with the battle time before `uploadUnitsAndOverlays`; without it units never blend to a run.
+- Idle, fire and die still play from the 16 shared pose banks. Units that walk share the 32 fixed poses but each is at its own place in them.
+
+## 12. Text in the World
+
+`game.text` (`WorldText`, `hosts/web/src/world_text.ts`) draws names over units, damage numbers and labels on the map in one draw call over the finished picture, so colours are the ones asked for on every preset and render scale.
+
+```ts
+const name = game.text.label('Alpha', { unit: id, color: [1, 1, 1] }); // follows the unit
+name.set('Alpha (pinned)');
+name.remove();
+game.text.label('Hill 204', { at: [x, y, z], size: 2, sizeIn: 'metres', maxDistance: 400, occluded: 'fade' });
+game.text.popup('-37', { at: [x, y + 2, z], color: [1, 0.3, 0.3], rise: 1.5, seconds: 1.2, scale: [0.6, 1.4, 1, 1] });
+```
+
+- `size` is the font's height: CSS pixels (14 by default), or metres with `sizeIn: 'metres'`.
+- `offset` is metres from `at` or from the unit. A unit label without one stands just over the unit.
+- `outline` is a colour or `false`. `font` and `weight` are CSS; load web fonts before using them, as each glyph is drawn once and kept.
+- `occluded` says what terrain, buildings and units in front of the anchor do: `'hide'`, `'fade'` (default for a label at a place) or `'show'` (default for unit labels and popups).
+- A unit's label is hidden while the fog hides the unit, and is removed when the unit is seen to die. A unit that dies out of sight leaves a hidden label, and a new unit that reuses its slot would take it over: remove labels of units your game knows are gone.
+- A host that drives `WebGpuRenderer` itself gets the same on `renderer.text`.
+
+Glyphs are made at run time from the browser's fonts, so there are no font files, and accents, Greek, Cyrillic, CJK and so on work. Scripts whose letters join or reorder (Arabic, Hebrew, Indic, Thai) are drawn a whole line at a time: right, but each different line takes its own atlas space, and one wider than about 1,000 atlas pixels (some 20 characters) is not drawn. Colour emoji come out as one-colour shapes. There is no kerning and no line breaking. The atlas holds a few thousand characters; past that, new ones are left out.
+
+Cost of 2,000 labels and 2,000 popups at 1920 x 1080, on an Apple GPU: about 0.15 ms of CPU and 0.4 ms of GPU a frame. Nothing when there is no text.

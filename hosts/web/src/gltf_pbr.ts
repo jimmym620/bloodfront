@@ -50,6 +50,8 @@ export interface GltfAnimationClip {
   name: string;
   duration: number;
   tracks: GltfAnimationTrack[];
+  /** From `extras.stride`: how far one cycle takes the body, in the model's own units. */
+  stride?: number;
 }
 
 export interface NodeTrsTransform {
@@ -123,6 +125,8 @@ export interface PbrMeshAsset {
   turretNode?: number;
   /** How far its barrels recoil, in the model's own units. Absent without barrels. */
   recoilTravel?: number;
+  /** From `extras.groundFeet`: fits the legs to the ground, or never does. */
+  groundFeet?: boolean;
 }
 
 interface GltfAccessor {
@@ -170,8 +174,11 @@ interface GltfNode {
   rotation?: [number, number, number, number];
   scale?: [number, number, number];
   matrix?: number[];
-  /** `recoil` on any barrel: how far the barrels recoil, in the model's own units. */
-  extras?: { recoil?: number };
+  /**
+   * `recoil` on any barrel: how far the barrels recoil, in the model's own units. `groundFeet` on any
+   * node: whether the legs are fitted to the ground, instead of only on two-legged walkers.
+   */
+  extras?: { recoil?: number; groundFeet?: boolean | number };
 }
 
 interface GltfSkinDef {
@@ -209,6 +216,8 @@ interface GltfDoc {
   }>;
   animations?: Array<{
     name?: string;
+    /** `stride`: how far the body travels in one cycle of the clip, in the model's own units. */
+    extras?: { stride?: number };
     samplers: Array<{ input: number; output: number }>;
     channels: Array<{ sampler: number; target: { node?: number; path: string } }>;
   }>;
@@ -779,7 +788,13 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
       if (times.length > 0) duration = Math.max(duration, times[times.length - 1]!);
       tracks.push({ nodeIndex: ch.target.node, path: ch.target.path, times, values });
     }
-    animations.push({ name: anim.name ?? `clip_${animations.length}`, duration, tracks });
+    const stride = anim.extras?.stride;
+    animations.push({
+      name: anim.name ?? `clip_${animations.length}`,
+      duration,
+      tracks,
+      ...(typeof stride === 'number' && stride > 0 ? { stride } : {}),
+    });
   }
 
   const asset: PbrMeshAsset = {
@@ -800,6 +815,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     normOffset: [cx, minY, cz],
     normScale: [sx, sy, sz],
   };
+  const groundFeet = nodes.find((n) => n.extras?.groundFeet !== undefined)?.extras?.groundFeet;
+  // Blender writes a ticked box as `true` and a whole number as 1 or 0
+  if (groundFeet !== undefined) asset.groundFeet = Boolean(groundFeet);
   markAimedBones(asset, nodes.map((n) => n.name));
   setRecoilTravel(asset, nodes.find((n) => typeof n.extras?.recoil === 'number')?.extras?.recoil);
   return asset;
@@ -1438,4 +1456,70 @@ export async function createGltfGpuTexture(
   bitmap.close();
   if (mipLevelCount > 1) fillMipLevels(device, tex);
   return tex;
+}
+
+/** Most joints a skinned vertex can name: a pose bank in `tactical.wgsl` holds this many. */
+export const MAX_SKIN_JOINTS = 64;
+
+/**
+ * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning,
+ * writing from float `outBase` on.
+ * Returns the number of populated joints (`<= MAX_SKIN_JOINTS`).
+ */
+export function computeGpuJointMatrices(
+  asset: PbrMeshAsset,
+  worlds: Float32Array,
+  outJointMats: Float32Array,
+  outBase = 0,
+): number {
+  const skin = asset.skins[0];
+  if (!skin || skin.joints.length === 0) return 0;
+
+  const nodeCount = Math.max(asset.nodeCount, 1);
+  const jointCount = Math.min(skin.joints.length, MAX_SKIN_JOINTS);
+  const ibms = skin.inverseBindMatrices;
+  const useNorm = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
+  // Uniform aspect-preserving normalization so rigged humanoids/mechs/ships keep exact 3D proportions
+  const uniformSpan = useNorm
+    ? Math.max(asset.normScale![0], asset.normScale![1], asset.normScale![2], 1e-4)
+    : 1;
+  const invSpan = useNorm ? 1 / uniformSpan : 1;
+  const tx = useNorm ? -asset.normOffset![0] * invSpan : 0;
+  const ty = useNorm ? -asset.normOffset![1] * invSpan : 0;
+  const tz = useNorm ? -asset.normOffset![2] * invSpan : 0;
+
+  for (let j = 0; j < jointCount; j++) {
+    const nodeIdx = skin.joints[j]!;
+    const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
+    const aOff = clampedNode * 16;
+    const bOff = j * 16;
+    const oOff = outBase + j * 16;
+
+    const a0 = worlds[aOff]!, a1 = worlds[aOff + 1]!, a2 = worlds[aOff + 2]!, a3 = worlds[aOff + 3]!;
+    const a4 = worlds[aOff + 4]!, a5 = worlds[aOff + 5]!, a6 = worlds[aOff + 6]!, a7 = worlds[aOff + 7]!;
+    const a8 = worlds[aOff + 8]!, a9 = worlds[aOff + 9]!, a10 = worlds[aOff + 10]!, a11 = worlds[aOff + 11]!;
+    const a12 = worlds[aOff + 12]!, a13 = worlds[aOff + 13]!, a14 = worlds[aOff + 14]!, a15 = worlds[aOff + 15]!;
+
+    for (let c = 0; c < 4; c++) {
+      const bc = bOff + c * 4;
+      const b0 = ibms[bc]!, b1 = ibms[bc + 1]!, b2 = ibms[bc + 2]!, b3 = ibms[bc + 3]!;
+      const m0 = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+      const m1 = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+      const m2 = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+      const m3 = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+      const oc = oOff + c * 4;
+      if (useNorm) {
+        outJointMats[oc] = m0 * invSpan + tx * m3;
+        outJointMats[oc + 1] = m1 * invSpan + ty * m3;
+        outJointMats[oc + 2] = m2 * invSpan + tz * m3;
+        outJointMats[oc + 3] = m3;
+      } else {
+        outJointMats[oc] = m0;
+        outJointMats[oc + 1] = m1;
+        outJointMats[oc + 2] = m2;
+        outJointMats[oc + 3] = m3;
+      }
+    }
+  }
+  return jointCount;
 }

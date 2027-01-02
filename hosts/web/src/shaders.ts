@@ -6,3 +6,4 @@ export { default as particleBakeCode } from '../../../engine/render/shaders/part
 export { default as particlesCode } from '../../../engine/render/shaders/particles_compute.wgsl?raw';
 export { default as postfxCode } from '../../../engine/render/shaders/postfx.wgsl?raw';
 export { default as shaderCode } from '../../../engine/render/shaders/tactical.wgsl?raw';
+export { default as textCode } from '../../../engine/render/shaders/world_text.wgsl?raw';

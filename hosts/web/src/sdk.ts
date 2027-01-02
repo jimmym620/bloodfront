@@ -151,6 +151,7 @@ export {
   type SkinningScratch,
 } from './gltf_pbr';
 export { partIdForName } from './parts';
+export { WorldText, type LabelOptions, type PopupOptions, type TextHandle, type TextStyle } from './world_text';
 export { POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode, resolveUnitClip, selectUnitAnimation, type TurretMode } from './clips';
 export { PROP_INSTANCE_FLOATS, groundProps, sampleFieldHeight, scatterEnvironmentProps, type PropField, type PropKind, type PropSet } from './props';
 export {
