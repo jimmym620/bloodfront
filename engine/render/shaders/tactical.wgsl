@@ -84,6 +84,9 @@ struct Light {
 // How thick clouds are, in even shares from 0 to 1. `bakeCloudMap` in `hosts/web/src/clouds.ts` makes it.
 @group(0) @binding(7) var cloudMap: texture_2d<f32>;
 @group(0) @binding(8) var cloudSampler: sampler;
+// The sky blurred for each roughness, and last the light on a matte surface, drawn by `environment.wgsl`. One
+// texel with one level where there is none (`environment.ts`).
+@group(0) @binding(11) var envMap: texture_cube<f32>;
 
 @group(1) @binding(0) var texSampler: sampler;
 @group(1) @binding(1) var auxTexture: texture_2d<f32>;
@@ -426,9 +429,32 @@ fn antialiased_roughness(roughness: f32, normalSpread: f32, mapLength: f32) -> f
   return sqrt(sqrt(min(a * a + min(0.1 * normalSpread + 0.25 * mapSpread, 0.18), 1.0)));
 }
 
-// Light arriving from around `dir`, averaged over a lobe that widens with `roughness`: stands in for a
-// prefiltered sky cubemap, and at roughness 1 for its irradiance. `sunVis` shadows the sun's own glow.
+fn has_env_map() -> bool {
+  return textureNumLevels(envMap) > 1u;
+}
+
+// Level of `envMap` for roughness 1; the one after it holds the light on a matte surface
+const ENV_ROUGHEST: f32 = 4.0;
+
+// How much of the light from around a surface it mirrors, by the angle it is seen at and its roughness: Karis'
+// fit to the split-sum table, which is within a few hundredths of it and needs no texture. Light that a rough
+// surface would bounce twice is given back, so that rough metal does not lose brightness.
+fn env_brdf(f0: vec3<f32>, roughness: f32, ndv: f32) -> vec3<f32> {
+  let r = roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+  let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+  return (f0 * ab.x + vec3<f32>(ab.y)) * (vec3<f32>(1.0) + f0 * (1.0 / clamp(ab.x + ab.y, 0.05, 1.0) - 1.0));
+}
+
+// Light arriving from around `dir`, averaged over a lobe that widens with `roughness`, and at roughness 1 the
+// light on a matte surface. Read from `envMap` where there is one; else two colours of sky stand in for it, and
+// `sunVis` shadows the sun's own glow.
 fn eval_sky_ibl(dir: vec3<f32>, roughness: f32, sunVis: f32) -> vec3<f32> {
+  if (has_env_map()) {
+    let level = select(roughness * ENV_ROUGHEST, ENV_ROUGHEST + 1.0, roughness >= 1.0);
+    // Lightning is gone before the cube could be drawn again
+    return textureSampleLevel(envMap, cloudSampler, dir, level).rgb + vec3<f32>(0.5, 0.58, 0.8) * (0.3 * frame.flash.w);
+  }
   let sun = normalize(frame.sunDir.xyz);
   let blur = mix(0.05, 0.75, roughness);
 
@@ -646,7 +672,13 @@ fn eval_pbr_lighting(
   let envDiff = eval_sky_ibl(n, 1.0, 0.0);
   let envSpec = eval_sky_ibl(reflect(-viewDir, n), r, shadowVis);
   let envKd = (vec3<f32>(1.0) - envF) * (1.0 - metallic);
-  let ibl = (envKd * albedo * envDiff * 0.95 + envF * envSpec) * ao;
+  var mirrored = envF;
+  if (has_env_map()) {
+    // A rough matte surface keeps the sheen it had: the table takes most of it away at grazing angles, which
+    // darkens open ground seen from low down
+    mirrored = mix(env_brdf(f0, r, ndv), envF, smoothstep(0.35, 0.8, r) * (1.0 - metallic));
+  }
+  let ibl = (envKd * albedo * envDiff * 0.95 + mirrored * envSpec) * ao;
 
   var lit = direct + ibl;
   if (frame.flash.w > 0.0) {
@@ -1653,7 +1685,20 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir, baseN);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * max(waterF * submerge, min(waterF, 0.3) * puddle);
+  let mirrorShare = max(waterF * submerge, min(waterF, 0.3) * puddle);
+  let mirrorDir = reflect(-viewDir, n);
+  var mirrored = eval_sky_ibl(mirrorDir, 0.06, shadowVis);
+  // Water reflects what is on screen at every level, a puddle only at the highest, and softer: puddles
+  // cover so much of the screen that tracing them costs several times what the water does
+  let soft = submerge <= 0.0;
+  if (mirrorShare > 0.005 && reflections.params.z > select(0.5, 2.5, soft)) {
+    var mirrorAt = input.worldPos;
+    if (!soft) {
+      mirrorAt.y = waterLevel;
+    }
+    mirrored = reflected_light(mirrorAt, mirrorDir, shadowVis, input.clipPos.xy, select(0.0, 1.5, soft));
+  }
+  color += mirrored * mirrorShare;
 
   // `gridMode` is the same for every pixel, so derivatives are allowed inside
   let gridMode = frame.terrainParams.x;
@@ -1702,6 +1747,168 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   return vec4<f32>(color, 1.0);
 }
 
+// ============================================================================
+// Screen-space reflections. `hosts/web/src/reflections.ts` fills these: last frame's picture with its
+// depth, which the ray of a mirroring surface is marched through. Only the terrain and water pipelines use
+// them, and `reflection_copy_fs` makes the picture.
+// ============================================================================
+
+struct Reflections {
+  // xy: P10 and P14 of this frame's projection, z: 0 off or nothing to reflect yet, 1 and 2 water,
+  // 3 water and puddles, w: farthest metres
+  params: vec4<f32>,
+  // x: steps of the march, y: halvings after a hit, z: scene pixels along a side for one of the picture
+  march: vec4<f32>,
+  // The camera that drew `reflectionColor`
+  viewProj: mat4x4<f32>,
+}
+@group(3) @binding(3) var<uniform> reflections: Reflections;
+@group(3) @binding(4) var reflectionSampler: sampler;
+// `march.z` times smaller than the scene. rgb: its colour, a: metres from the camera plane, `REFLECTION_SKY` for the sky
+@group(3) @binding(5) var reflectionColor: texture_2d<f32>;
+
+const REFLECTION_SKY: f32 = 65000.0;
+// A ray this many metres above the water has passed over all that could show in it, aircraft included
+const REFLECTION_HEIGHT: f32 = 30.0;
+
+@group(0) @binding(9) var reflectionSceneColor: texture_2d<f32>;
+@group(0) @binding(10) var reflectionSceneDepth: texture_depth_2d;
+// The start of `Reflections`
+struct ReflectionSource {
+  params: vec4<f32>,
+  march: vec4<f32>,
+}
+@group(0) @binding(11) var<uniform> reflectionSource: ReflectionSource;
+
+@vertex
+fn reflection_copy_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(f32((vid << 1u) & 2u) * 2.0 - 1.0, f32(vid & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// One pixel of each block of the scene, colour and depth of the same one
+@fragment
+fn reflection_copy_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let by = u32(reflectionSource.march.z);
+  let at = min(vec2<u32>(pos.xy) * by + by / 2u, textureDimensions(reflectionSceneDepth) - 1u);
+  let depth = textureLoad(reflectionSceneDepth, at, 0);
+  var metres = REFLECTION_SKY;
+  if (depth < 1.0) {
+    metres = reflectionSource.params.y / min(depth + reflectionSource.params.x, -1e-7);
+  }
+  // A glint many times brighter than its surroundings would sparkle from frame to frame
+  return vec4<f32>(min(textureLoad(reflectionSceneColor, at, 0).rgb, vec3<f32>(12.0)), metres);
+}
+
+// How many metres a point `depth` metres from last frame's camera lies behind what that frame showed at
+// `uv`, negative before it. Far behind nothing for the sky.
+fn reflection_behind(uv: vec2<f32>, depth: f32) -> f32 {
+  let size = vec2<i32>(textureDimensions(reflectionColor));
+  let scene = textureLoad(reflectionColor, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1), 0).a;
+  if (scene >= REFLECTION_SKY) {
+    return -1e9;
+  }
+  return depth - scene;
+}
+
+// What the ray from `pos` toward `dir` meets on screen, and in `a` how far to trust that. `spread` blurs
+// it over that many pixels of the history picture.
+fn trace_reflection(pos: vec3<f32>, dir: vec3<f32>, pixel: vec2<f32>, spread: f32) -> vec4<f32> {
+  let none = vec4<f32>(0.0);
+  // What is behind the camera is on no picture, so rays that come back toward it fade out
+  let facing = 1.0 - smoothstep(0.35, 0.75, dot(dir, normalize(frame.cameraPos.xyz - pos)));
+  if (facing <= 0.0) {
+    return none;
+  }
+  let near = 0.5;
+  let start = reflections.viewProj * vec4<f32>(pos, 1.0);
+  let far = min(reflections.params.w, REFLECTION_HEIGHT / max(dir.y, 1e-3));
+  var end = reflections.viewProj * vec4<f32>(pos + dir * far, 1.0);
+  if (start.w < near) {
+    return none;
+  }
+  var reachWorld = 1.0;
+  if (end.w < near) {
+    reachWorld = (start.w - near) / (start.w - end.w);
+    end = mix(start, end, reachWorld);
+  }
+  // Steps are even on screen, over which position and one over the depth change linearly
+  let a = start.xy / start.w;
+  let delta = end.xy / end.w - a;
+  if (max(abs(a.x), abs(a.y)) > 1.0) {
+    return none;
+  }
+  let edges = (select(vec2<f32>(-1.0), vec2<f32>(1.0), delta > vec2<f32>(0.0)) - a) / select(delta, vec2<f32>(1e-6), abs(delta) < vec2<f32>(1e-6));
+  let reach = clamp(min(edges.x, edges.y), 0.0, 1.0);
+  let ka = 1.0 / start.w;
+  let kb = 1.0 / end.w;
+
+  // A step about every four pixels of the picture is enough, and a blurred reflection takes half as many:
+  // its edges are soft anyway
+  let span = length(delta * reach * 0.5 * vec2<f32>(textureDimensions(reflectionColor)));
+  let steps = i32(clamp(span * 0.25, 6.0, reflections.march.x)) / select(1, 2, spread > 0.0);
+  let jitter = interleaved_gradient_noise(pixel);
+  var before = 0.0;
+  var wasBehind = false;
+  for (var i = 0; i < steps; i++) {
+    let s = reach * pow((f32(i) + 0.7 + 0.3 * jitter) / f32(steps), 1.5);
+    let depth = 1.0 / mix(ka, kb, s);
+    let uv = (a + delta * s) * vec2<f32>(0.5, -0.5) + 0.5;
+    let behind = reflection_behind(uv, depth);
+    // Only what stands higher than the mirror shows in it. The mirror's own pixels would pass for a hit
+    // otherwise: one of the history's covers metres of water far away.
+    let rayHeight = pos.y + dir.y * far * reachWorld * s * kb / mix(ka, kb, s);
+    let sceneHeight = frame.cameraPos.y + (rayHeight - frame.cameraPos.y) * (depth - behind) / depth;
+    let isBehind = behind > 0.05 + depth * 0.001 && sceneHeight > pos.y + 0.15;
+    // Every step from before something to behind it is narrowed down, so that the jitter does not decide
+    // what is hit
+    if (isBehind && !wasBehind) {
+      var lo = before;
+      var hi = s;
+      for (var k = 0; k < i32(reflections.march.y); k++) {
+        let mid = 0.5 * (lo + hi);
+        let midUv = (a + delta * mid) * vec2<f32>(0.5, -0.5) + 0.5;
+        if (reflection_behind(midUv, 1.0 / mix(ka, kb, mid)) > 0.0) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      let hitDepth = 1.0 / mix(ka, kb, hi);
+      let hitUv = (a + delta * hi) * vec2<f32>(0.5, -0.5) + 0.5;
+      // Still far behind once narrowed down: the ray passes behind something nearer instead of into it
+      if (reflection_behind(hitUv, hitDepth) < max(1.0, hitDepth * 0.015)) {
+        let blur = vec2<f32>(spread) / vec2<f32>(textureDimensions(reflectionColor));
+        var color = textureSampleLevel(reflectionColor, reflectionSampler, hitUv, 0.0).rgb;
+        if (spread > 0.0) {
+          color = 0.2 * (color
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv + blur, 0.0).rgb
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv - blur, 0.0).rgb
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv + blur * vec2<f32>(-0.5, 2.0), 0.0).rgb
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv - blur * vec2<f32>(-0.5, 2.0), 0.0).rgb);
+        }
+        let inside = smoothstep(vec2<f32>(0.0), vec2<f32>(0.07), min(hitUv, 1.0 - hitUv));
+        let along = reachWorld * hi * kb / mix(ka, kb, hi);
+        let trust = facing * inside.x * inside.y * (1.0 - smoothstep(0.7, 1.0, along));
+        return vec4<f32>(color, trust);
+      }
+    }
+    before = s;
+    wasBehind = isBehind;
+  }
+  return none;
+}
+
+// The sky a surface mirrors along `dir`, with what stands between on screen laid over it
+fn reflected_light(pos: vec3<f32>, dir: vec3<f32>, sunVis: f32, pixel: vec2<f32>, spread: f32) -> vec3<f32> {
+  // The ripples bend the ray only part of the way from a still mirror's: at the full angle, which suits the
+  // smooth sky, banks and hulls would break into specks
+  let eye = normalize(frame.cameraPos.xyz - pos);
+  let bent = mix(vec3<f32>(-eye.x, eye.y, -eye.z), dir, 0.3);
+  // A ripple may turn the ray down into the surface it left
+  let hit = trace_reflection(pos, normalize(vec3<f32>(bent.x, max(bent.y, 0.03), bent.z)), pixel, spread);
+  return mix(eval_sky_ibl(dir, 0.06, sunVis), hit.rgb, hit.a);
+}
+
 // The surface of the simulation's water, drawn over the ground and all that stands in it: the ground's
 // own mesh laid flat at the water's level. Ground above the water hides it by depth.
 struct WaterVsOut {
@@ -1735,7 +1942,10 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
   var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, 1.0);
   color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir, vec3<f32>(0.0, 1.0, 0.0));
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * (1.0 - foam));
+  let mirrorShare = waterF * (1.0 - foam);
+  if (mirrorShare > 0.005) {
+    color += reflected_light(input.worldPos, reflect(-viewDir, n), shadowVis, input.clipPos.xy, 0.0) * mirrorShare;
+  }
   color = apply_fog_of_war(color, input.worldPos);
   color = through_air(color, input.worldPos, dist, 0.92);
 
