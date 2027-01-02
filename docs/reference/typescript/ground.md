@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`DEFAULT_GROUND_LAYERS`](#default_ground_layers) · [`GroundArea`](#groundarea) · [`GroundBrush`](#groundbrush) · [`GroundLayer`](#groundlayer) · [`GroundPaint`](#groundpaint) · [`GroundSnapshot`](#groundsnapshot) · [`MAX_GROUND_LAYERS`](#max_ground_layers) · [`MapDeck`](#mapdeck) · [`MapLayers`](#maplayers) · [`NO_LAYERS`](#no_layers) · [`bridgeLevelAt`](#bridgelevelat) · [`decodeLayers`](#decodelayers) · [`inTunnel`](#intunnel) · [`pickBridge`](#pickbridge)
+[`DEFAULT_GROUND_LAYERS`](#default_ground_layers) · [`GroundArea`](#groundarea) · [`GroundBrush`](#groundbrush) · [`GroundLayer`](#groundlayer) · [`GroundPaint`](#groundpaint) · [`GroundSnapshot`](#groundsnapshot) · [`MAX_GROUND_LAYERS`](#max_ground_layers) · [`MapDeck`](#mapdeck) · [`MapLayers`](#maplayers) · [`MapPiers`](#mappiers) · [`NO_LAYERS`](#no_layers) · [`bridgeLevelAt`](#bridgelevelat) · [`decodeLayers`](#decodelayers) · [`inTunnel`](#intunnel) · [`pickBridge`](#pickbridge)
 
 ## DEFAULT_GROUND_LAYERS
 
@@ -157,6 +157,8 @@ interface MapDeck {
   standing: boolean;
   /** Whether `from` and `to` meet the ground, rather than another deck. */
   open: readonly [boolean, boolean];
+  /** No rows for a tunnel. */
+  piers: MapPiers;
 }
 ```
 
@@ -172,6 +174,25 @@ interface MapLayers {
   decks: readonly MapDeck[];
 }
 ```
+
+## MapPiers
+
+```ts
+interface MapPiers {
+  /** Rows along the bridge: the first `first` metres from `from`, each next one `spacing` further. */
+  rows: number;
+  first: number;
+  spacing: number;
+  /** Columns in a row, the outer two `reach` metres to either side of the middle. */
+  columns: number;
+  reach: number;
+  /** A column's size across the bridge, and along it. */
+  width: number;
+  depth: number;
+}
+```
+
+Where the columns under a bridge stand, as `Piers` of `engine/ground/deck.blood` lays them out.
 
 ## NO_LAYERS
 

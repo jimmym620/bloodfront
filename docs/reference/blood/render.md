@@ -652,11 +652,12 @@ Quads per chunk along each axis (up to `CHUNK_CELLS + 1` vertices per side).
 ### DECK_FLOATS
 
 ```blood
-pub const DECK_FLOATS: u64 = 12
+pub const DECK_FLOATS: u64 = 19
 ```
 
 Floats per deck, in the order of their levels: `from` (3), `to` (3), width, thickness, headroom (0 for
-a bridge), the host's mesh, 1 if it stands, and which ends open on the ground (1 `from`, 2 `to`).
+a bridge), the host's mesh, 1 if it stands, which ends open on the ground (1 `from`, 2 `to`), and its
+`bfground.Piers`: rows, first, spacing, columns, reach, width, depth.
 
 ### FLAG_FIRING
 
