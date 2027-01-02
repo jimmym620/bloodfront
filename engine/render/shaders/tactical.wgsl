@@ -1296,8 +1296,10 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
   let majorInterval = minorInterval * 5.0;
-  // Level ground at the height of a line would be one line all over
-  let sloping = smoothstep(0.002, 0.02, length(input.worldNormal.xz));
+  // Level ground at the height of a line would be one line all over. The normal will not do to tell: it is
+  // smooth, so a level cell beside a slope leans a little too.
+  let face = cross(dpdx(input.worldPos), dpdy(input.worldPos));
+  let sloping = smoothstep(0.002, 0.02, length(face.xz) / max(length(face), 1e-12));
   let minorContour = line_factor(input.worldPos.y / minorInterval, 1.15) * sloping;
   let majorContour = line_factor(input.worldPos.y / majorInterval, 1.55) * sloping;
   let gridX = line_factor(input.worldPos.x / 10.0, 1.15);
@@ -2261,12 +2263,14 @@ fn vfx_fs(input: VfxVsOut) -> @location(0) vec4<f32> {
     col = mix(fireCol, vec3<f32>(5.0, 4.2, 2.8), core * (1.0 - along * 0.6)) * flicker;
     a = a * edge * trailFade;
   } else if (input.kind < 0.5) {
-    // VFX_TRACER (0): crisp ballistic tracer ribbon
-    let edge = 1.0 - smoothstep(0.15, 1.0, abs(input.uv.x));
-    let cap = 1.0 - smoothstep(0.75, 1.0, abs(input.uv.y));
-    let core = 1.0 - smoothstep(0.0, 0.45, abs(input.uv.x));
+    // VFX_TRACER (0): a bright head, and a tail that narrows and fades behind it
+    let along = input.uv.y * 0.5 + 0.5;
+    let ax = abs(input.uv.x) / mix(0.3, 1.0, along);
+    let edge = 1.0 - smoothstep(0.15, 1.0, ax);
+    let cap = 1.0 - smoothstep(0.9, 1.0, along);
+    let core = (1.0 - smoothstep(0.0, 0.45, ax)) * smoothstep(0.35, 0.9, along);
     col = mix(col, vec3<f32>(3.6, 3.4, 3.0), core * 0.65);
-    a = a * edge * cap;
+    a = a * edge * cap * along * along;
   } else if (input.kind > 3.5 && input.kind < 4.5) {
     let ring1 = 1.0 - smoothstep(0.0, 0.16, abs(r - 0.82));
     let ring2 = (1.0 - smoothstep(0.0, 0.12, abs(r - 0.52))) * 0.55;

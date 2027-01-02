@@ -366,6 +366,14 @@ pub struct Rgb {
 
 A colour, each channel 0 to 1.
 
+#### Rgb.hex
+
+```blood
+pub fn bfrender.Rgb.hex(c: Rgb) -> str
+```
+
+The colour as a page shows it, `#rrggbb`: much as it looks on a unit in daylight.
+
 #### Rgb.new
 
 ```blood
@@ -579,8 +587,9 @@ pub fn bfrender.write_order_lines_for_faction(
 ```
 
 Writes `OVERLAY_LINE_FLOATS` per active unit order line (`Move`, `AttackMove`, `Focus`, `Face`),
-leaving out units hidden from `player_faction` by the Fog of War and focus lines onto them.
-Returns lines written: at most `order_line_count`, which counts hidden units too.
+leaving out hostile units, whose plans are their own, units hidden from `player_faction` by the Fog of
+War, and focus lines onto hidden ones.
+Returns lines written: at most `order_line_count`, which counts the units left out too.
 
 ### write_structures
 

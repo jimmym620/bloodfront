@@ -1,6 +1,7 @@
 // In-memory EditorSession with a believable map, for editor-preview.html and unit tests.
 // Not exported from the package.
 
+import { factionHex } from '../../hud';
 import { CLEAR_WEATHER } from '../../weather';
 import {
   type DataEntry,
@@ -318,6 +319,7 @@ export function createFakeSession(): EditorSession & FakeSessionExtras {
 
   const session: EditorSession & FakeSessionExtras = {
     get document() { return doc; },
+    factionColor: (index) => factionHex(undefined, index),
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

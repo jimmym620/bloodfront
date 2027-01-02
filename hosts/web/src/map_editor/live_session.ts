@@ -3,6 +3,7 @@
 // While one call is under way later edits only wait, so a drag never builds up a queue.
 
 import { type GroundLayer, type GroundPaint, MAX_GROUND_LAYERS } from '../ground_paint';
+import { factionHex } from '../hud';
 import { readAsset, freeName } from './asset_import';
 import { Autosave, type Draft, type DraftStorage } from './autosave';
 import { findProblems } from './checks';
@@ -54,6 +55,8 @@ export interface LiveSessionOptions {
   controls: BattleControls;
   /** The game's ground, which painting changes at once. */
   ground?: GroundPaint;
+  /** The game's colour of the faction with a number, a CSS colour. */
+  factionColor?: (index: number) => string;
   /** Where drafts are kept; without it nothing is autosaved. */
   drafts?: DraftStorage;
   autosaveDelayMs?: number;
@@ -402,6 +405,7 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
     get document(): MapDocument {
       return history.document;
     },
+    factionColor: options.factionColor ?? ((index: number): string => factionHex(undefined, index)),
     subscribe(listener: (changes: ReadonlySet<SessionChange>) => void): () => void {
       listeners.add(listener);
       return () => listeners.delete(listener);

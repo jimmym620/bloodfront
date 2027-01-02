@@ -38,6 +38,7 @@ import { type FrameRenderStats } from './renderer';
 import { type SimThreadMode } from './sim_client';
 import {
   type AbilitySlotHud,
+  type FactionHud,
   type HudSnapshot,
   OBSTACLE_STRIDE_FLOATS,
   RENDER_UNIT_STRIDE_FLOATS,
@@ -135,8 +136,12 @@ class SegmentedRow<T extends string> {
 /** Total units added by each profiler stress button, split evenly between both sides. */
 const STRESS_WAVE_SIZES = [200, 1000] as const;
 
-/** A faction's colour in the HUD, by its number. */
-export const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
+/** What a faction is shown in where the game's own colours are not known, by its number. */
+const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
+
+/** A faction's colour in the HUD, by its number: that of its units. */
+export const factionHex = (factions: readonly FactionHud[] | undefined, index: number): string =>
+  factions?.find((f) => f.index === index)?.color || FACTION_HEX[index % FACTION_HEX.length]!;
 
 export const KEYBIND_ACTION_LABELS: Readonly<Record<InputAction, string>> = {
   panUp: 'Pan Up',
@@ -860,7 +865,7 @@ export class TacticalHud {
       for (const cp of snap.rts.capture_points) {
         const cx = cp.nx * cw;
         const cy = cp.nz * ch;
-        const col = cp.owner !== null ? FACTION_HEX[cp.owner % FACTION_HEX.length]! : '#9ab0c4';
+        const col = cp.owner !== null ? factionHex(snap.factions, cp.owner) : '#9ab0c4';
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.5;
         ctx.beginPath();
@@ -870,7 +875,7 @@ export class TacticalHud {
       for (const st of snap.rts.structures) {
         const sx = st.nx * cw;
         const sy = st.nz * ch;
-        ctx.fillStyle = FACTION_HEX[st.faction % FACTION_HEX.length]!;
+        ctx.fillStyle = factionHex(snap.factions, st.faction);
         ctx.fillRect(sx - 3, sy - 3, 6, 6);
         ctx.strokeStyle = 'rgba(255,255,255,0.65)';
         ctx.lineWidth = 0.8;
@@ -975,7 +980,7 @@ export class TacticalHud {
     for (const blip of snap.blips) {
       const px = blip.nx * cw;
       const py = blip.nz * ch;
-      const color = FACTION_HEX[blip.faction % FACTION_HEX.length]!;
+      const color = factionHex(snap.factions, blip.faction);
       ctx.fillStyle = color;
       const r = blip.on_foot ? 2.1 : 3.2;
       ctx.beginPath();
@@ -995,7 +1000,7 @@ export class TacticalHud {
     const html: string[] = [];
     for (const f of snap.factions) {
       const active = snap.player_faction === f.index;
-      const col = FACTION_HEX[f.index % FACTION_HEX.length]!;
+      const col = factionHex(snap.factions, f.index);
       html.push(
         `<button class="faction-chip ${active ? 'active' : ''}" data-faction="${f.index}" type="button">` +
           `<span class="faction-dot" style="background:${col}"></span>` +
@@ -1234,13 +1239,14 @@ export class TacticalHud {
       p.cooldown_total > 0
         ? Math.round((1 - p.cooldown_remaining / Math.max(1, p.cooldown_total)) * 100)
         : 100;
-    const fCol = FACTION_HEX[p.faction_index % FACTION_HEX.length]!;
+    const fCol = factionHex(snap.factions, p.faction_index);
     const countBadge = snap.selected_count > 1 ? `<span class="sel-count">×${snap.selected_count}</span>` : '';
     const coverText = p.cover_pct > 0 ? `COVER ${p.cover_pct}%` : 'OPEN';
     const liveStance = resolveHudStance(snap, this.activeStance);
     this.activeStance = liveStance;
+    const own = snap.player_faction === SPECTATOR_FACTION || snap.player_faction === p.faction_index;
 
-    const key = `${p.entity_raw}:${snap.selected_count}:${hpPct}:${cdPct}:${p.order}:${p.cover_pct}:${attackMoveArmed}:${liveStance}`;
+    const key = `${p.entity_raw}:${snap.selected_count}:${hpPct}:${cdPct}:${p.order}:${p.cover_pct}:${attackMoveArmed}:${liveStance}:${own}`;
     if (this.selectionCardEl.dataset.key === key) return;
     this.selectionCardEl.dataset.key = key;
 
@@ -1251,7 +1257,7 @@ export class TacticalHud {
           <span class="sel-name">${p.archetype.toUpperCase()}</span>
           ${countBadge}
         </div>
-        <span class="sel-order-pill">${p.order}</span>
+        ${own ? `<span class="sel-order-pill">${p.order}</span>` : ''}
       </div>
       <div class="sel-body">
         <div class="sel-bars">
@@ -1281,17 +1287,7 @@ export class TacticalHud {
           <div class="armor-cell armor-r"><span>R</span><b>${Math.round(p.armor_rear)}</b></div>
         </div>
       </div>
-      <div class="sel-stance-row">
-        <span class="sel-stance-label">STANCE</span>
-        <button class="stance-btn ${this.activeStance === 0 ? 'active' : ''}" data-stance="0" type="button">AGG</button>
-        <button class="stance-btn ${this.activeStance === 1 ? 'active' : ''}" data-stance="1" type="button">DEF</button>
-        <button class="stance-btn ${this.activeStance === 2 ? 'active' : ''}" data-stance="2" type="button">HOLD</button>
-      </div>
-      <div class="sel-actions">
-        <button id="act-amove" class="mini-btn ${attackMoveArmed ? 'armed' : ''}" type="button">ATK-MOVE <kbd>X</kbd></button>
-        <button id="act-stop" class="mini-btn" type="button">STOP <kbd>H</kbd></button>
-        <button id="act-focus" class="mini-btn" type="button">FOCUS <kbd>F</kbd></button>
-      </div>
+      ${own ? this.ordersMarkup(attackMoveArmed) : ''}
     `;
 
     this.selectionCardEl.querySelector('#act-amove')?.addEventListener('click', () => {
@@ -1312,7 +1308,28 @@ export class TacticalHud {
     });
   }
 
+  /** Stance and order buttons, which only units under the player's command have. */
+  private ordersMarkup(attackMoveArmed: boolean): string {
+    return `
+      <div class="sel-stance-row">
+        <span class="sel-stance-label">STANCE</span>
+        <button class="stance-btn ${this.activeStance === 0 ? 'active' : ''}" data-stance="0" type="button">AGG</button>
+        <button class="stance-btn ${this.activeStance === 1 ? 'active' : ''}" data-stance="1" type="button">DEF</button>
+        <button class="stance-btn ${this.activeStance === 2 ? 'active' : ''}" data-stance="2" type="button">HOLD</button>
+      </div>
+      <div class="sel-actions">
+        <button id="act-amove" class="mini-btn ${attackMoveArmed ? 'armed' : ''}" type="button">ATK-MOVE <kbd>X</kbd></button>
+        <button id="act-stop" class="mini-btn" type="button">STOP <kbd>H</kbd></button>
+        <button id="act-focus" class="mini-btn" type="button">FOCUS <kbd>F</kbd></button>
+      </div>
+    `;
+  }
+
   private renderAbilityBar(snap: HudSnapshot, armed: AbilitySlotHud | null): void {
+    // A game without orbital support has nothing to show here
+    const unused = snap.abilities.length === 0 && snap.factions.every((f) => f.orbital_dominance === 0);
+    this.abilityBarEl.parentElement?.classList.toggle('hidden', unused);
+    if (unused) return;
     const activeFaction = snap.player_faction === SPECTATOR_FACTION ? 0 : snap.player_faction;
     const fac = snap.factions.find((f) => f.index === activeFaction);
     const domPct = Math.round((fac?.orbital_dominance ?? 0) * 100);

@@ -55,6 +55,8 @@ pub struct FactionHud {
     pub name: str
     pub alive: u64
     pub orbital_dominance: f64
+    /// What its units are drawn in, `#rrggbb`. The host that draws them fills it in.
+    pub color: str
 }
 
 @derive(Copy, std.Json)
@@ -418,6 +420,7 @@ pub fn build_hud_snapshot(
             name: battle.registry.faction_names[f].clone()
             alive: battle.alive(f.to_u32())
             orbital_dominance: battle.theater.dominance(f.to_u32(), tick).to_f64()
+            color: ""
         })
     }
 

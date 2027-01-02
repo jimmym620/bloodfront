@@ -78,6 +78,8 @@ export type ObjectPatch = MapObject extends infer T ? T extends MapObject ? Part
 
 export interface EditorSession {
   readonly document: MapDocument;
+  /** What the faction at `index` of the map's factions is shown in, a CSS colour. */
+  factionColor(index: number): string;
   /** Calls back after each change. Returns what ends it. */
   subscribe(listener: (changes: ReadonlySet<SessionChange>) => void): () => void;
 

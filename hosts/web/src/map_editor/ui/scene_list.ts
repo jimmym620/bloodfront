@@ -2,7 +2,7 @@
 
 import { type MapObject } from '../map_document';
 import { type EditorSession, type SessionChange } from '../session';
-import { clear, el, factionColor, formatShortcut } from './dom';
+import { clear, el, formatShortcut, NO_FACTION } from './dom';
 import {
   computeVisibleRange,
   matchesSceneFilter,
@@ -152,7 +152,7 @@ export function createSceneList(session: EditorSession): SceneListHandle {
 
       const dot = el('span', 'bfe-faction-dot');
       const faction = objectFaction(obj);
-      dot.style.background = factionColor(faction ? factions.indexOf(faction) : -1);
+      dot.style.background = faction ? session.factionColor(factions.indexOf(faction)) : NO_FACTION;
       if (faction) dot.title = faction;
 
       const name = el('span', 'bfe-object-row-name');

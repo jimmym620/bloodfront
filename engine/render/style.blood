@@ -13,6 +13,15 @@ pub struct Rgb {
 
 pub fn Rgb.new(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
 
+/// The colour as a page shows it, `#rrggbb`: much as it looks on a unit in daylight.
+pub fn Rgb.hex(c: Rgb) -> str {
+    let bytes: Vec<u8> = []
+    for v in [c.r, c.g, c.b] {
+        bytes.push((std.f32.clamp(v, 0.0, 1.0).sqrt() * 255.0).round().to_u8())
+    }
+    "#${std.enc.hex_str(bytes)}"
+}
+
 /// Built-in procedural kitbash mesh families, plus `Custom` for game-supplied glTF/GLB assets.
 @derive(Copy, Eq, Show)
 pub enum MeshKind {

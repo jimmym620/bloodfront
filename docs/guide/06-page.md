@@ -17,6 +17,7 @@ clicks into orders. Your page listens through hooks and calls methods on the gam
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Hill War</title>
+    <link rel="icon" href="data:," />
     <style>
       #status { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 10;
                 font: 14px system-ui; color: white; text-shadow: 0 1px 2px black; pointer-events: none; }

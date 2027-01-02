@@ -10,7 +10,7 @@ export interface GraphicsQualityProfile {
   bloomEnabled: boolean;
   /** Cap on device pixels per CSS pixel. */
   maxDpr: number;
-  /** Units farther than this many metres draw LOD1, and past `lod1Dist` LOD2. */
+  /** Units farther than this many metres draw LOD1, and past `lod1Dist` LOD2; further with few units (`lodStretch`). */
   lod0Dist: number;
   lod1Dist: number;
   maxParticles: number;
@@ -203,3 +203,12 @@ export class DynamicScaleController {
     this.settledFrom = nowMs;
   }
 }
+
+/** Units from which on the presets' LOD distances hold as they are. */
+const LOD_FULL_COUNT = 500;
+
+/**
+ * How much further the near models reach with `units` on the map: a small battle has triangles to spare,
+ * and its units are looked at one by one. At most what `LOD_FULL_COUNT` units cost, and three times as far.
+ */
+export const lodStretch = (units: number): number => Math.min(3, Math.max(1, Math.sqrt(LOD_FULL_COUNT / Math.max(1, units))));

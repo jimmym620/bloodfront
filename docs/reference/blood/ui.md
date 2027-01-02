@@ -68,6 +68,8 @@ pub struct FactionHud {
     pub name: str
     pub alive: u64
     pub orbital_dominance: f64
+    /// What its units are drawn in, `#rrggbb`. The host that draws them fills it in.
+    pub color: str
 }
 ```
 

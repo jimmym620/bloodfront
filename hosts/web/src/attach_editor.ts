@@ -14,7 +14,7 @@ export type EditorGame = Pick<
   Game,
   'canvas' | 'camera' | 'sim' | 'ground' | 'guard' | 'on' | 'paused' | 'speed' | 'setPaused' | 'setSpeed' | 'step'
   | 'sampleHeight' | 'worldToClient'
-> & Partial<MapHost>;
+> & Partial<MapHost & Pick<Game, 'hud'>>;
 
 export interface EditorOptions {
   /** The FX editor and the rigging tool: elements of the page that the inspector shows. */

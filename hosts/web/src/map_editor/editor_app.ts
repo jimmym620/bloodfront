@@ -2,6 +2,7 @@
 // mouse and keys between them. Loaded on first use by `attachEditor`.
 
 import { type EditorGame, type EditorOptions } from '../attach_editor';
+import { factionHex } from '../hud';
 import { IndexedDbDrafts } from './autosave';
 import { DATA_FIELDS } from './checks';
 import { browserFiles } from './files';
@@ -73,6 +74,7 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
       step: () => game.step(),
     },
     ground: game.ground,
+    factionColor: (index) => factionHex(game.hud?.factions, index),
     drafts,
   });
   const tools = createViewportTools(session);

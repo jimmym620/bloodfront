@@ -295,6 +295,8 @@ interface FactionHud {
   name: string;
   alive: number;
   orbital_dominance: number;
+  /** What its units are drawn in, `#rrggbb`; missing from a WASM built before this. */
+  color?: string;
 }
 ```
 

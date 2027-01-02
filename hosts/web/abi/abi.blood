@@ -1190,8 +1190,11 @@ pub fn map_bytes_len(handle: u64) -> u32 {
 /// Refreshes the cached HUD JSON snapshot and returns its byte length.
 pub fn hud_json_len(handle: u64) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let json = bfui.hud_snapshot_json(s.battle, s.selection, s.ability_metas)
-        s.hud_bytes = std.bytes.of_str(json)
+        let snap = bfui.build_hud_snapshot(s.battle, s.selection, s.ability_metas)
+        for k in 0..snap.factions.len() {
+            snap.factions[k].color = s.render.visuals.faction_style(snap.factions[k].index).primary.hex()
+        }
+        s.hud_bytes = std.bytes.of_str(std.json.encode(snap))
         s.hud_bytes.len().to_u32()
     } ?? 0
 }

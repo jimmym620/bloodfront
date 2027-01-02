@@ -65,6 +65,7 @@ import {
   type GraphicsQuality,
   type GraphicsQualityProfile,
   type QualityOverrides,
+  lodStretch,
   scaledSceneSize,
 } from './quality';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
@@ -2880,11 +2881,12 @@ export class WebGpuRenderer {
    * How far away units change to LOD1 and LOD2, in metres. The preset's distances suit a full-size scene.
    * In a scaled-down one units cover fewer pixels, so LOD1 starts sooner, at the same size in pixels:
    * lowering the resolution alone would not help a GPU that is short of vertex work. LOD2 stays where it
-   * is, as it is not animated, which shows at any resolution.
+   * is, as it is not animated, which shows at any resolution. With few units both reach further.
    */
   public getLodDistances(): { lod0Dist: number; lod1Dist: number } {
     const { lod0Dist, lod1Dist } = this.profile;
-    return { lod0Dist: lod0Dist * this.renderScale, lod1Dist };
+    const stretch = lodStretch(this.unitCount);
+    return { lod0Dist: lod0Dist * this.renderScale * stretch, lod1Dist: lod1Dist * stretch };
   }
 
   /** The render scale in use, the size of the scene's textures in pixels, and whether MSAA is on. */
