@@ -129,6 +129,7 @@ export function planSteps(accumulatedSec: number, simDt: number, maxSteps: numbe
 
 export interface SimClient extends Omit<AsyncSimApi, WorldMethod> {}
 
+/** The page's side of the simulation, which runs in a worker (or natively on the desktop). Calls resolve in order. */
 export class SimClient {
   public readonly mode: SimThreadMode;
   /** CPU threads stepping the battle: 1 unless it runs natively. */

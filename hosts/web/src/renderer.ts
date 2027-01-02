@@ -965,6 +965,7 @@ function isUnderParticles(vfxKind: number): boolean {
 
 type ParticlePipelines = Pick<ParticleLayerDraw, 'particle' | 'flash' | 'depth' | 'solid'> & { heat: GPURenderPipeline };
 
+/** Draws the battlefield. `createGame` makes and feeds one: `game.renderer`. */
 export class WebGpuRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: GPUCanvasContext;

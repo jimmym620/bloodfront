@@ -265,6 +265,7 @@ export function blastShake(vfxData: Float32Array, vfxCount: number, eye: ArrayLi
   return shake;
 }
 
+/** Turns what happens in the battle into particles: `game.particles`. */
 export class VisualParticleSystem {
   /** The explosions that went off in the last `reactToSimVfx`, for `WreckManager.throwBy`. */
   public readonly blasts: Blast[] = [];

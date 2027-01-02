@@ -142,6 +142,7 @@ export function interpolatePose(
   pose[at + 7] = lerpAngle(prev.turret[slotTag]!, pose[at + 7]!, alpha);
 }
 
+/** Places units between ticks, so that they move smoothly at any frame rate. */
 export class UnitInterpolator {
   /** Time units take to glide from the previous tick to the latest one. */
   public intervalMs = 0;

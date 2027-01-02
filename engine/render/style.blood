@@ -3,6 +3,7 @@ namespace bfrender
 // Data-driven visual metadata supplied by games/examples. The render engine names no unit,
 // weapon, or faction: meshes and palettes come solely from this registry.
 
+/// A colour, each channel 0 to 1.
 @derive(Copy, Eq, Show)
 pub struct Rgb {
     pub r: f32
@@ -43,6 +44,7 @@ pub fn MeshKind.code(k: MeshKind) -> u32 {
     }
 }
 
+/// How one kind of unit is drawn.
 @derive(Copy)
 pub struct ArchetypeStyle {
     pub mesh: MeshKind
@@ -57,6 +59,7 @@ pub struct ArchetypeStyle {
     pub muzzle: Option<bfcore.Vec3> = .None
 }
 
+/// The colours of one side.
 @derive(Copy)
 pub struct FactionStyle {
     pub primary: Rgb
@@ -64,12 +67,14 @@ pub struct FactionStyle {
     pub accent: Rgb
 }
 
+/// What each unit type and faction looks like. Only for drawing; nothing here changes a battle.
 pub struct VisualRegistry {
     pub archetypes: Vec<ArchetypeStyle>
     pub factions: Vec<FactionStyle>
     pub custom_mesh_uris: Vec<str>
 }
 
+/// A registry with nothing set.
 pub fn VisualRegistry.new() -> VisualRegistry {
     VisualRegistry {
         archetypes: []
@@ -90,6 +95,7 @@ pub fn VisualRegistry.add_custom_mesh(mut vr: VisualRegistry, uri: str) -> MeshK
     .Custom { slot }
 }
 
+/// Sets how units of type `id` are drawn.
 pub fn VisualRegistry.set_archetype(mut vr: VisualRegistry, id: bfsim.ArchetypeId, style: ArchetypeStyle) {
     let idx = id.index.to_u64()
     if vr.archetypes.len() <= idx {
@@ -104,6 +110,7 @@ pub fn VisualRegistry.set_archetype(mut vr: VisualRegistry, id: bfsim.ArchetypeI
     vr.archetypes[idx] = style
 }
 
+/// Sets the colours of faction `id`.
 pub fn VisualRegistry.set_faction(mut vr: VisualRegistry, id: bfsim.FactionId, style: FactionStyle) {
     let idx = id.index.to_u64()
     if vr.factions.len() <= idx {

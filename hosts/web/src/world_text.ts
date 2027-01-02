@@ -133,6 +133,7 @@ function fourPoints(points: readonly number[]): [number, number, number, number]
   return [at(0), at(1 / 3), at(2 / 3), at(1)];
 }
 
+/** Names over units, damage numbers and labels on the map: `game.text`. */
 export class WorldText {
   private readonly atlas: GlyphAtlas;
   private readonly layouts = new Map<string, Layout>();

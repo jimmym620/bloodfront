@@ -33,6 +33,7 @@ pub struct Config {
     pub fall_damage: f32 = 0.1
 }
 
+/// The usual settings, with Fog of War off. Change fields of the result.
 pub fn Config.default() -> Config {
     Config {
         gravity: 9.81
@@ -385,6 +386,7 @@ pub struct Battle {
     priv max_radius: f32
 }
 
+/// A battle with no units yet. `dt` is the length of a tick in seconds.
 pub fn Battle.new(
     move registry: bfsim.Registry,
     move terrain: Terrain,
@@ -2280,6 +2282,7 @@ priv fn Battle.end_step(mut b: Battle, lanes: Vec<Lane>) {
     }
 }
 
+/// `step` as many times as `ticks`.
 pub fn Battle.run(mut b: Battle, ticks: u64, rules: GameRules = GameRules.none()) {
     for _ in 0..ticks {
         b.step(rules)

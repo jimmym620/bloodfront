@@ -35,6 +35,7 @@ pub struct ArmorDef {
     pub top: f32
 }
 
+/// A weapon. One shot leaves every `cooldown_ticks` at a hostile it can reach.
 @derive(Copy)
 pub struct WeaponDef {
     pub trajectory: Trajectory
@@ -62,6 +63,7 @@ pub struct WeaponDef {
     pub knockback: f32 = 0.0
 }
 
+/// A kind of unit: how it moves, what it takes to destroy it, what it sees and what it carries.
 @derive(Copy)
 pub struct ArchetypeDef {
     pub locomotion: Locomotion
@@ -103,12 +105,14 @@ pub struct ArchetypeDef {
     pub draught: f32 = 1.0
 }
 
+/// A side in the battle.
 @derive(Copy)
 pub struct FactionDef {
     /// Factions with different alliances are hostile to each other.
     pub alliance: u32
 }
 
+/// Everything a battle is made of, registered by the game. An id is the position something was added at.
 pub struct Registry {
     pub archetypes: Vec<ArchetypeDef>
     pub archetype_names: Vec<str>
@@ -120,6 +124,7 @@ pub struct Registry {
     pub faction_names: Vec<str>
 }
 
+/// An empty registry.
 pub fn Registry.new() -> Registry {
     Registry {
         archetypes: []
@@ -133,24 +138,28 @@ pub fn Registry.new() -> Registry {
     }
 }
 
+/// Registers armor for `ArchetypeDef.armor`.
 pub fn Registry.add_armor(mut r: Registry, name: str, def: ArmorDef) -> ArmorId {
     r.armors.push(def)
     r.armor_names.push(name.clone())
     ArmorId { index: (r.armors.len() - 1).to_u32() }
 }
 
+/// Registers a weapon for `ArchetypeDef.weapon`. The name is what `--set weapon.<name>.<field>` uses.
 pub fn Registry.add_weapon(mut r: Registry, name: str, def: WeaponDef) -> WeaponId {
     r.weapons.push(def)
     r.weapon_names.push(name.clone())
     WeaponId { index: (r.weapons.len() - 1).to_u32() }
 }
 
+/// Registers a kind of unit, to spawn with `Battle.spawn`.
 pub fn Registry.add_archetype(mut r: Registry, name: str, def: ArchetypeDef) -> ArchetypeId {
     r.archetypes.push(def)
     r.archetype_names.push(name.clone())
     ArchetypeId { index: (r.archetypes.len() - 1).to_u32() }
 }
 
+/// Registers a side. Register all of them before the battle is made.
 pub fn Registry.add_faction(mut r: Registry, name: str, def: FactionDef) -> FactionId {
     r.factions.push(def)
     r.faction_names.push(name.clone())

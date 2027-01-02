@@ -107,6 +107,7 @@ function checkLayers(layers: readonly GroundLayer[]): void {
   }
 }
 
+/** Layers painted on the ground, for looks only: `game.ground`. */
 export class GroundPaint {
   /** Weights of layers 0 to 3 and of 4 to 7, four bytes a texel; the rest of 255 is natural ground. */
   public planes: [Uint8Array, Uint8Array] = [new Uint8Array(0), new Uint8Array(0)];
