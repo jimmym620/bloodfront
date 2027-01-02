@@ -25,6 +25,8 @@ pub enum MeshKind {
     Emplacement
     /// Low-profile fast recon hull with dual sensor mast.
     ScoutVehicle
+    /// Patrol boat afloat, with a deckhouse and a gun on its foredeck.
+    Ship
     /// External static mesh slot (glTF/GLB) loaded by the host.
     Custom { slot: u32 }
 }
@@ -36,6 +38,7 @@ pub fn MeshKind.code(k: MeshKind) -> u32 {
         .ArtilleryCarrier => 2u32,
         .Emplacement => 3u32,
         .ScoutVehicle => 4u32,
+        .Ship => 5u32,
         .Custom { slot } => 16u32 + slot,
     }
 }
@@ -165,6 +168,8 @@ pub fn VisualRegistry.default_for(reg: bfsim.Registry) -> VisualRegistry {
             .SquadTrooper
         } else if def.locomotion == bfsim.Locomotion.Air {
             .ScoutVehicle
+        } else if def.locomotion == bfsim.Locomotion.Ship {
+            .Ship
         } else if def.speed <= 0.01 {
             .Emplacement
         } else if def.weapon is .Some(wid) {

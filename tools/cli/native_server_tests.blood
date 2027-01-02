@@ -40,6 +40,8 @@ priv fn read_frame(mut r: std.bytes.Reader) -> (u64, u64, u32) fails { BadReques
     }
     // Slot tags of the units the player saw die.
     for _ in 0..get_u32(mut r)? { let _ = get_u32(mut r)? }
+    // The map's layers come only with its ground.
+    if get_u32(mut r)? != 0 { fail BadRequest { reason: "unasked layers" } }
     if tick > 0 && prof_live != units { fail BadRequest { reason: "tick profile live count" } }
     if !r.is_empty() { fail BadRequest { reason: "bytes after the frame" } }
     (tick, hash, units)
@@ -85,6 +87,8 @@ test "serve-native answers a whole conversation and matches the serial battle" {
             let init = std.bytes.Reader.new(got[1])
             assert get_u8(mut init)? == 1 && get_u32(mut init)?.to_u64() == std.tasks.Tasks.width()
             assert get_u32(mut init)? == 16 && get_u32(mut init)? == 16 && get_f32(mut init)? == 2.0
+            // It ends with the map's layers: no water and no decks here.
+            assert got[1].view_of()[got[1].len() - 16..] == [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             let placed = std.bytes.Reader.new(got[2])
             assert get_u8(mut placed)? == 1 && get_u64(mut placed)? == 300
             let frame = std.bytes.Reader.new(got[3])

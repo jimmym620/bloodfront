@@ -58,6 +58,9 @@ jobs:
       - name: Verify defilade_fixture
         run: ./bloodfront verify examples/defilade_fixture --json
 
+      - name: Verify crossing_fixture
+        run: ./bloodfront verify examples/crossing_fixture --json
+
       - name: Verify skirmish_demo
         run: ./bloodfront verify examples/skirmish_demo --json
 

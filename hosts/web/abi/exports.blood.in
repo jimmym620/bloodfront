@@ -44,6 +44,12 @@ pub fn bf_write_heights(handle: u64, mut out: [f32]) -> u32 { bfweb.write_height
 @export("bf_write_instances")
 pub fn bf_write_instances(handle: u64, mut out: [f32]) -> u32 { bfweb.write_instances(handle, mut out) }
 
+@export("bf_layer_floats")
+pub fn bf_layer_floats(handle: u64) -> u32 { bfweb.layer_floats(handle) }
+
+@export("bf_write_layers")
+pub fn bf_write_layers(handle: u64, mut out: [f32]) -> u32 { bfweb.write_layers(handle, mut out) }
+
 @export("bf_chunk_count")
 pub fn bf_chunk_count(handle: u64) -> u32 { bfweb.chunk_count(handle) }
 
@@ -104,8 +110,8 @@ pub fn bf_control_group(handle: u64, group: u32, assign: u32, additive: u32) -> 
 pub fn bf_selection_center(handle: u64, mut out: [f32]) -> u32 { bfweb.selection_center(handle, mut out) }
 
 @export("bf_order_move")
-pub fn bf_order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
-    bfweb.order_move(handle, x, z, attack, has_facing, yaw)
+pub fn bf_order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32, level: u32) -> u32 {
+    bfweb.order_move(handle, x, z, attack, has_facing, yaw, level)
 }
 
 @export("bf_order_focus")
@@ -207,8 +213,8 @@ pub fn bf_game_word_count(handle: u64) -> u32 { bfweb.game_word_count(handle) }
 pub fn bf_write_game_words(handle: u64, mut out: [u64]) -> u32 { bfweb.write_game_words(handle, mut out) }
 
 @export("bf_order_move_units")
-pub fn bf_order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
-    bfweb.order_move_units(handle, units, x, z, attack, has_facing, yaw)
+pub fn bf_order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32, level: u32) -> u32 {
+    bfweb.order_move_units(handle, units, x, z, attack, has_facing, yaw, level)
 }
 
 @export("bf_order_focus_units")
@@ -249,8 +255,8 @@ pub fn bf_game_command_for(handle: u64, faction: u32, units: [u64], kind: u32, a
 }
 
 @export("bf_order_move_units_for")
-pub fn bf_order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
-    bfweb.order_move_units_for(handle, faction, units, x, z, attack, has_facing, yaw)
+pub fn bf_order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32, level: u32) -> u32 {
+    bfweb.order_move_units_for(handle, faction, units, x, z, attack, has_facing, yaw, level)
 }
 
 @export("bf_order_focus_units_for")

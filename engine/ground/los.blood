@@ -108,9 +108,25 @@ priv fn Terrain.obstacle_blocks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> b
     false
 }
 
-/// Where the segment first meets the ground or a rigid obstacle.
-pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
+/// Where the segment first meets the ground, a rigid obstacle, a bridge or, coming from above, the water.
+pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> { .Some(t.first_contact(a, b)?.at) }
+
+/// `first_hit`, and whether it is a bridge that is hit.
+fn Terrain.first_contact(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<Contact> {
+    if t.near_decks(a, b) { return t.contact_by_decks(a, b) }
+    .Some(Contact { at: t.plain_hit(a, b)?, level: 0 })
+}
+
+/// `first_hit` on a map without decks.
+fn Terrain.plain_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
     let best = t.ground_hit(a, b)
+    if t.water is .Some(level) {
+        // Where the ground stands above the water, the segment has met it before it gets this low.
+        if a.y >= level && b.y < level {
+            let at = (a.y - level) / (a.y - b.y)
+            if at < (best ?? 2.0) { best = .Some(at) }
+        }
+    }
     let around = sweep(a, b)
     for o in t.obstacles {
         if !near_box(around, o.bounds) { continue }
@@ -123,6 +139,7 @@ pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f
 
 /// True when nothing stands between the two points.
 pub fn Terrain.sight_clear(t: Terrain, from: bfcore.Vec3, to: bfcore.Vec3) -> bool {
+    if t.near_decks(from, to) { return t.contact_by_decks(from, to).is_none() }
     !t.obstacle_blocks(from, to) && !t.ground_blocks(from, to, to).1
 }
 
@@ -137,12 +154,16 @@ pub enum Exposure {
     Exposed
 }
 
-/// Classifies a target standing on the ground at `target`, seen from `eye`. The hull aim
+/// Classifies a target standing at `target`, seen from `eye`. The hull aim
 /// point is `hull_height` above the ground and the top of the target `eye_height` above it.
 pub fn Terrain.exposure(t: Terrain, eye: bfcore.Vec3, target: bfcore.Vec3, hull_height: f32, eye_height: f32) -> Exposure {
     let top = bfcore.Vec3 { x: target.x, y: target.y + eye_height, z: target.z }
-    if t.obstacle_blocks(eye, top) { return .Hidden }
     let hull = bfcore.Vec3 { x: target.x, y: target.y + hull_height, z: target.z }
+    if t.near_decks(eye, top) || t.near_decks(eye, hull) {
+        if t.contact_by_decks(eye, top).is_some() { return .Hidden }
+        return if t.contact_by_decks(eye, hull).is_some() { .HullDown } else { .Exposed }
+    }
+    if t.obstacle_blocks(eye, top) { return .Hidden }
     let ground = t.ground_blocks(eye, hull, top)
     if ground.1 { return .Hidden }
     if ground.0 || t.obstacle_blocks(eye, hull) { .HullDown } else { .Exposed }

@@ -305,7 +305,7 @@ priv fn sc_push_both(marks: Vec<Mark>, from: u64, count: u64, here: bfcore.Vec2,
         let m = marks[k]
         let mass: f32 = if mixed { 0.5 + (k % 7).to_f32() * 3.1 } else { 1.0 }
         let flies = mixed && k % 3 == 2
-        packed.put(from + k, m, mass, if flies { 1.0 } else { 0.0 })
+        packed.put(from + k, m, mass, if flies { AIR_LAYER } else { 0.0 })
         if m.slot != 0 && !flies {
             let yields = if mixed { 2.0 * mass / (2.7 + mass) } else { 1.0 }
             plain = plain.add(shove(0, m.slot.to_u64(), here.sub(sc_v2(m.x, m.z)), radius + m.radius, yields))

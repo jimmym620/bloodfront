@@ -16,6 +16,9 @@ export {
   type Rgb3,
 } from './theme';
 
+export { NO_LAYERS, decodeLayers, type MapDeck, type MapLayers } from './layers';
+export { bridgeLevelAt, inTunnel, pickBridge } from './decks';
+
 export {
   STATIC_PROP_INSTANCE_FLOATS,
   WebGpuRenderer,

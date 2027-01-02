@@ -71,6 +71,7 @@ import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PART
 import { cullCode, postfxCode, shaderCode } from './shaders';
 import { GroundPaintGpu, groundPaintLayout } from './ground_paint_gpu';
 import type { GroundPaint } from './ground_paint';
+import { bridgeFooting, type DeckScene } from './decks';
 import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
@@ -166,7 +167,7 @@ export interface FrameRenderStats {
 
 /** Everything drawn into the 3D scene pass, all for one number of samples per pixel. */
 type ScenePipelines = Record<
-  | 'skybox' | 'terrain' | 'terrainPainted' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
+  | 'skybox' | 'terrain' | 'terrainPainted' | 'water' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
   | 'overlay' | 'orderLine' | 'rigGizmo' | 'shapeTriangle' | 'precipitation',
   GPURenderPipeline
 >;
@@ -1134,6 +1135,12 @@ export class WebGpuRenderer {
   private staticPropBatches: StaticPropBatch[] = [];
   private landmarkProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
+  private deckProps: StaticPropInstance[] = [];
+  /** Boxes of `DeckScene.cleared`. */
+  private deckGround: Float32Array = new Float32Array(0);
+  private bridges: DeckScene['bridges'] = [];
+  /** Heights the legs are fitted to where there are bridges; `decalTerrain` without. */
+  private footingTerrain: GPUTexture | null = null;
   /** How each structure was drawn last, as a destroyed one may have left the props before its pieces are made. */
   private readonly structureLooks = new Map<string, StaticPropInstance>();
   private structureMeshMap: Readonly<Record<number, StructureMeshBinding>> = {};
@@ -1255,6 +1262,8 @@ export class WebGpuRenderer {
   private orderOverlayEnabled = true;
   private waterEnabled = true;
   private waterLevel = -1.8;
+  /** Surface of the simulation's own water, which takes the place of the theme's. */
+  private simWater: number | null = null;
 
   private cellSize = 2.0;
   private minHeight = 0.0;
@@ -1386,8 +1395,8 @@ export class WebGpuRenderer {
     this.fowTexture = this.createR8Texture('Fog of War Texture', 2, 2, 255);
     this.frameBindGroup = this.createFrameBindGroup();
 
-    // Built-in 3-tier LOD procedural kitbash meshes (codes 0..4)
-    for (let code = 0; code <= 4; code++) {
+    // Built-in 3-tier LOD procedural kitbash meshes (codes 0..5)
+    for (let code = 0; code <= 5; code++) {
       this.registerUnitLodSet(code, buildUnitLodSet(code));
     }
 
@@ -1572,7 +1581,7 @@ export class WebGpuRenderer {
         { binding: 0, resource: { buffer: this.unitBuffer } },
         { binding: 1, resource: { buffer: this.prevUnitBuffer } },
         // Legs are fitted to it; the one texel stand-in turns that off until there is a terrain
-        { binding: 2, resource: (this.decalTerrain ?? this.whiteTexture).createView() },
+        { binding: 2, resource: (this.footingTerrain ?? this.decalTerrain ?? this.whiteTexture).createView() },
       ],
     });
   }
@@ -2320,7 +2329,7 @@ export class WebGpuRenderer {
     const createScenePipelines = async (sampleCount: number): Promise<ScenePipelines> => {
       const make = (descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> =>
         device.createRenderPipelineAsync({ ...descriptor, multisample: { count: sampleCount } });
-      const [skybox, terrain, terrainPainted, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation] = await Promise.all([
+      const [skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation] = await Promise.all([
         make({
           label: 'Atmospheric Skybox Pipeline',
           layout: sharedLayout,
@@ -2343,6 +2352,15 @@ export class WebGpuRenderer {
           vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'terrain_painted_fs', targets: [{ format: hdrFormat }] },
           primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        make({
+          label: 'Water Surface Pipeline',
+          layout: sharedLayout,
+          vertex: { module: shaderModule, entryPoint: 'water_vs', buffers: [terrainVbLayout] },
+          fragment: { module: shaderModule, entryPoint: 'water_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
+          // Flattened, a steep bank may turn a triangle over.
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
         }),
         make({
@@ -2442,7 +2460,7 @@ export class WebGpuRenderer {
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
         }),
       ]);
-      return { skybox, terrain, terrainPainted, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation };
+      return { skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation };
     };
 
     const [
@@ -2926,6 +2944,13 @@ export class WebGpuRenderer {
     this.propsRefreshImmediate = true;
   }
 
+  /** Draws the water the simulation has (see `MapLayers.water`), or the theme's again for `null`. */
+  public setSimulatedWater(level: number | null): void {
+    if (level === this.simWater) return;
+    this.simWater = level;
+    this.setWaterEnabled(this.waterEnabled, this.waterLevel);
+  }
+
   /** Shows or hides the environment rocks and foliage. */
   public setEnvironmentPropsEnabled(enabled: boolean): void {
     this.propsEnabled = enabled;
@@ -3073,6 +3098,32 @@ export class WebGpuRenderer {
     }
   }
 
+  /** Draws the bridges and tunnels of `buildDeckScene`, in place of those before. */
+  public setDecks({ meshes, props, cleared, bridges }: DeckScene): void {
+    for (const { id, geometry } of meshes) this.registerStaticPropMesh(id, geometry);
+    this.deckProps = props;
+    this.deckGround = cleared;
+    this.bridges = bridges;
+    this.refreshPropObstacles();
+    this.syncFooting();
+    this.uploadCombinedStaticProps();
+  }
+
+  /** Scattered props keep clear of the structures and of the decks. */
+  private refreshPropObstacles(): void {
+    if (this.propField) this.propField.obstacles = this.propObstacles();
+    this.propsDirty = true;
+    this.propsRefreshImmediate = true;
+  }
+
+  private propObstacles(): Float32Array {
+    if (this.deckGround.length === 0) return this.obstacleBoxes;
+    const both = new Float32Array(this.obstacleBoxes.length + this.deckGround.length);
+    both.set(this.obstacleBoxes);
+    both.set(this.deckGround, this.obstacleBoxes.length);
+    return both;
+  }
+
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
   public setStaticProps(props: readonly StaticPropInstance[]): void {
     this.landmarkProps = props.slice();
@@ -3123,9 +3174,7 @@ export class WebGpuRenderer {
   }
 
   private uploadCombinedStaticProps(): void {
-    const combined = this.structureProps.length > 0
-      ? [...this.landmarkProps, ...this.structureProps]
-      : this.landmarkProps;
+    const combined = [...this.landmarkProps, ...this.structureProps, ...this.deckProps];
     this.noteStructureLooks();
     const packed = packStaticPropInstances(combined);
     this.staticPropBatches = packed.batches;
@@ -3340,8 +3389,26 @@ export class WebGpuRenderer {
     this.uploadPropBatch('foliage', foliage);
   }
 
+  /** The surface of the simulation's water, over every part of the ground that dips below it. */
+  private drawWater(pass: GPURenderPassEncoder): number {
+    const level = this.simWater;
+    if (level === null) return 0;
+    pass.setPipeline(this.scenePipelines.water);
+    pass.setBindGroup(0, this.frameBindGroup);
+    let draws = 0;
+    for (const chunk of this.terrainChunks) {
+      if (chunk.minY >= level) continue;
+      if (!isAabbInFrustum(this.renderFrustumPlanes, chunk.minX, level, chunk.minZ, chunk.maxX, level, chunk.maxZ)) continue;
+      pass.setVertexBuffer(0, chunk.vertexBuffer);
+      pass.setIndexBuffer(chunk.indexBuffer, 'uint32');
+      pass.drawIndexed(chunk.indexCount);
+      draws++;
+    }
+    return draws;
+  }
+
   private propWaterLevel(): number {
-    return this.waterEnabled ? this.waterLevel : Number.NEGATIVE_INFINITY;
+    return this.simWater ?? (this.waterEnabled ? this.waterLevel : Number.NEGATIVE_INFINITY);
   }
 
   private uploadPropBatch(kind: PropKind, data: Float32Array): void {
@@ -3614,7 +3681,7 @@ export class WebGpuRenderer {
       originX: this.originX,
       originZ: this.originZ,
       waterLevel: this.propWaterLevel(),
-      obstacles: this.obstacleBoxes,
+      obstacles: this.propObstacles(),
     };
     this.syncParticleTerrain();
     this.scatteredProps = scatterEnvironmentProps(this.propField);
@@ -3677,6 +3744,7 @@ export class WebGpuRenderer {
     if (!this.propField) return;
     const { heights, gridWidth, gridDepth, cellSize, originX, originZ } = this.propField;
     this.particleGpu.setTerrain(heights, gridWidth, gridDepth, cellSize, originX, originZ);
+    this.syncFooting();
     const terrain = this.particleGpu.getTerrain();
     if (terrain === this.decalTerrain) return;
     this.decalTerrain = terrain;
@@ -3686,6 +3754,29 @@ export class WebGpuRenderer {
       layout: this.decalBgl,
       entries: [{ binding: 0, resource: terrain.createView() }],
     });
+  }
+
+  /** Brings the heights that legs are fitted to up to date with the ground and the bridges. */
+  private syncFooting(): void {
+    if (!this.propField || this.bridges.length === 0) {
+      if (!this.footingTerrain) return;
+      this.footingTerrain.destroy();
+      this.footingTerrain = null;
+      this.unitBindGroup = this.createUnitBindGroup();
+      return;
+    }
+    const size = { width: this.propField.gridWidth, height: this.propField.gridDepth };
+    if (this.footingTerrain?.width !== size.width || this.footingTerrain.height !== size.height) {
+      this.footingTerrain?.destroy();
+      this.footingTerrain = this.device.createTexture({
+        label: 'Unit Footing Heights', size, format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.unitBindGroup = this.createUnitBindGroup();
+    }
+    const heights = bridgeFooting(this.bridges, this.propField);
+    this.device.queue.writeTexture(
+      { texture: this.footingTerrain }, heights as unknown as BufferSource, { bytesPerRow: size.width * 4, rowsPerImage: size.height }, size,
+    );
   }
 
   public uploadLosOverlay(bytes: Uint8Array, width: number, height: number): void {
@@ -3719,9 +3810,7 @@ export class WebGpuRenderer {
   public uploadObstacles(data: Float32Array): void {
     const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
     this.obstacleBoxes = data.slice(0, count * OBSTACLE_STRIDE_FLOATS);
-    if (this.propField) this.propField.obstacles = this.obstacleBoxes;
-    this.propsDirty = true;
-    this.propsRefreshImmediate = true;
+    this.refreshPropObstacles();
     this.uploadObstacleInstances();
   }
 
@@ -4457,8 +4546,8 @@ export class WebGpuRenderer {
     u[86] = this.fogOfWarEnabled ? 1.0 : 0.0;
     u[87] = this.lightCount;
 
-    u[88] = this.waterLevel;
-    u[89] = this.waterEnabled ? 1.0 : 0.0;
+    u[88] = this.simWater ?? this.waterLevel;
+    u[89] = this.simWater !== null ? 2.0 : this.waterEnabled ? 1.0 : 0.0;
     u[90] = this.ssaoUniformData[2]!;
     u[91] = this.ssaoUniformData[3]!;
 
@@ -4619,6 +4708,7 @@ export class WebGpuRenderer {
     drawCalls += this.drawProps(scenePass, 'foliage', this.scenePipelines.foliage);
 
     drawCalls += this.drawUnits(scenePass, 'camera');
+    drawCalls += this.drawWater(scenePass);
 
     if (precipitation.rain + precipitation.snow > 0) {
       scenePass.setPipeline(this.scenePipelines.precipitation);
@@ -4889,6 +4979,7 @@ export class WebGpuRenderer {
       entry.mesh.indexBuffer.destroy();
       for (const tex of entry.textures) tex.destroy();
     }
+    this.footingTerrain?.destroy();
     this.staticPropInstanceBuffer?.destroy();
     this.wreckInstanceBuffer?.destroy();
     this.debrisInstanceBuffer?.destroy();

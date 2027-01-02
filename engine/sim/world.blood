@@ -7,8 +7,9 @@ pub const NO_SQUAD: u32 = std.u32.MAX
 @derive(Copy, Eq, Show)
 pub enum Order {
     Idle
-    Move { to: bfcore.Vec2 }
-    AttackMove { to: bfcore.Vec2 }
+    /// `level` is that of `to`, like `World.level`.
+    Move { to: bfcore.Vec2, level: u32 = 0 }
+    AttackMove { to: bfcore.Vec2, level: u32 = 0 }
     Focus { target: bfcore.EntityId }
     Face { yaw: f32 }
 }
@@ -22,6 +23,8 @@ pub struct Spawn {
     pub yaw: f32
     /// `NO_SQUAD`, or an id from `World.new_squad`.
     pub squad: u32
+    /// See `World.level`.
+    pub level: u32 = 0
 }
 
 /// Entity state as parallel columns, one entry per slot. Slots keep their index for life, so
@@ -38,6 +41,9 @@ pub struct World {
     /// Ground height under the unit.
     pub pos_y: Vec<f32>
     pub pos_z: Vec<f32>
+    /// What the unit stands on: 0 for the ground (also in the air and on water), or else one more than
+    /// the index of a bridge or tunnel.
+    pub level: Vec<u32>
     /// Radians about +Y; 0 faces +Z.
     pub yaw: Vec<f32>
     /// Metres per second along its facing, backwards if negative. Only kept for archetypes with an
@@ -69,6 +75,7 @@ pub struct World {
     pub supply_cost: Vec<u32>
     /// Ground point a unit on a leash returns to; its spawn point until something moves it.
     pub leash_anchor: Vec<bfcore.Vec2>
+    pub leash_level: Vec<u32>
     priv next_squad: u32
 }
 
@@ -83,6 +90,7 @@ pub fn World.new(seed: u64, dt: f32) -> World {
         pos_x: []
         pos_y: []
         pos_z: []
+        level: []
         yaw: []
         turret_yaw: []
         speed: []
@@ -100,6 +108,7 @@ pub fn World.new(seed: u64, dt: f32) -> World {
         squad_slot: []
         supply_cost: []
         leash_anchor: []
+        leash_level: []
         next_squad: 0
     }
 }
@@ -155,6 +164,7 @@ priv fn World.push_row(mut w: World) {
     w.pos_x.push(0.0)
     w.pos_y.push(0.0)
     w.pos_z.push(0.0)
+    w.level.push(0)
     w.yaw.push(0.0)
     w.turret_yaw.push(0.0)
     w.speed.push(0.0)
@@ -172,6 +182,7 @@ priv fn World.push_row(mut w: World) {
     w.squad_slot.push(0)
     w.supply_cost.push(0)
     w.leash_anchor.push(bfcore.Vec2 { x: 0.0, y: 0.0 })
+    w.leash_level.push(0)
 }
 
 pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityId {
@@ -189,6 +200,7 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
     w.pos_x[i] = s.pos.x
     w.pos_y[i] = s.pos.y
     w.pos_z[i] = s.pos.z
+    w.level[i] = s.level
     let wrapped_yaw = bfcore.wrap_angle(s.yaw)
     w.yaw[i] = wrapped_yaw
     w.turret_yaw[i] = wrapped_yaw
@@ -207,6 +219,7 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
     w.squad_slot[i] = slot
     w.supply_cost[i] = 0
     w.leash_anchor[i] = s.pos.ground()
+    w.leash_level[i] = s.level
     id
 }
 
@@ -216,8 +229,8 @@ pub fn World.despawn(mut w: World, id: bfcore.EntityId) -> bool { w.slots.releas
 /// are not finite, or the command is not one the world can carry out (support calls, economy and game commands).
 pub fn World.apply(mut w: World, command: Command) -> bool {
     match command {
-        .Move { unit, to } => w.set_order(unit, .Move { to }, to.x.is_finite() && to.y.is_finite()),
-        .AttackMove { unit, to } => w.set_order(unit, .AttackMove { to }, to.x.is_finite() && to.y.is_finite()),
+        .Move { unit, to, level } => w.set_order(unit, .Move { to, level }, to.x.is_finite() && to.y.is_finite()),
+        .AttackMove { unit, to, level } => w.set_order(unit, .AttackMove { to, level }, to.x.is_finite() && to.y.is_finite()),
         .FocusTarget { unit, target } => w.set_order(unit, .Focus { target }, w.slots.is_live(target) && unit != target),
         .SetFacing { unit, yaw } => w.set_order(unit, .Face { yaw: bfcore.wrap_angle(yaw) }, yaw.is_finite()),
         .Stop { unit } => w.set_order(unit, .Idle, true),
@@ -230,9 +243,9 @@ pub fn World.apply(mut w: World, command: Command) -> bool {
                 false
             }
         },
-        .MoveFacing { unit, to, yaw, attack } => {
+        .MoveFacing { unit, to, yaw, attack, level } => {
             let valid = to.x.is_finite() && to.y.is_finite() && yaw.is_finite()
-            let ord = if attack { Order.AttackMove { to } } else { Order.Move { to } }
+            let ord = if attack { Order.AttackMove { to, level } } else { Order.Move { to, level } }
             if w.set_order(unit, ord, valid) {
                 w.arrive_facing[unit.index.to_u64()] = .Some(bfcore.wrap_angle(yaw))
                 true
@@ -257,8 +270,8 @@ priv fn World.set_order(mut w: World, unit: bfcore.EntityId, order: Order, valid
 priv fn mix_order(h: u64, order: Order) -> u64 {
     match order {
         .Idle => bfcore.mix_u64(h, 0),
-        .Move { to } => bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 1), to.x), to.y),
-        .AttackMove { to } => bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 2), to.x), to.y),
+        .Move { to, level } => mix_level(bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 1), to.x), to.y), level),
+        .AttackMove { to, level } => mix_level(bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, 2), to.x), to.y), level),
         .Focus { target } => bfcore.mix_u64(bfcore.mix_u64(h, 3), target.raw()),
         .Face { yaw } => bfcore.mix_f32(bfcore.mix_u64(h, 4), yaw),
     }
@@ -285,7 +298,7 @@ pub fn World.hash(w: World, seed: u64) -> u64 {
             h = bfcore.mix_u64(h, w.faction[i].to_u64())
             h = bfcore.mix_f32(h, w.pos_x[i])
             h = bfcore.mix_f32(h, w.pos_y[i])
-            h = bfcore.mix_f32(h, w.pos_z[i])
+            h = mix_level(bfcore.mix_f32(h, w.pos_z[i]), w.level[i])
             h = bfcore.mix_f32(h, w.yaw[i])
             h = bfcore.mix_f32(h, w.turret_yaw[i])
             h = bfcore.mix_f32(h, w.recoil[i])
@@ -305,6 +318,7 @@ pub fn World.hash(w: World, seed: u64) -> u64 {
             h = bfcore.mix_u64(h, w.squad_slot[i].to_u64())
             h = bfcore.mix_u64(h, w.supply_cost[i].to_u64())
             h = bfcore.mix_f32(bfcore.mix_f32(h, w.leash_anchor[i].x), w.leash_anchor[i].y)
+            h = mix_level(h, w.leash_level[i])
         }
     }
     h

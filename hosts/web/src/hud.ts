@@ -22,6 +22,7 @@ import {
 import { padLabel } from './gamepad';
 import { mountHudMarkup } from './hud_markup';
 import { isPadCode, DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
+import { type MapLayers, NO_LAYERS } from './layers';
 import { type LockstepStats } from './net';
 import { type ProfilerTelemetryView } from './profiler';
 import {
@@ -285,8 +286,12 @@ export interface MinimapColors {
   /** Ground colour at the lowest and the highest point, as RGB bytes. */
   low?: readonly [number, number, number];
   high?: readonly [number, number, number];
+  /** Colour of water over the lowest ground, as RGB bytes. */
+  water?: readonly [number, number, number];
   /** CSS colour of obstacle footprints. */
   obstacle?: string;
+  /** CSS colour of bridges. */
+  bridge?: string;
   /** Which of a faction's colours its units are drawn in. */
   units?: 'primary' | 'accent';
 }
@@ -294,7 +299,9 @@ export interface MinimapColors {
 const DEFAULT_MINIMAP_COLORS: Required<MinimapColors> = {
   low: [16, 28, 38],
   high: [72, 96, 96],
+  water: [22, 58, 96],
   obstacle: 'rgba(180, 198, 214, 0.55)',
+  bridge: 'rgb(150, 152, 150)',
   units: 'primary',
 };
 
@@ -631,6 +638,7 @@ export class TacticalHud {
     worldWidth: number,
     worldDepth: number,
     obstacles: Float32Array,
+    layers: MapLayers = NO_LAYERS,
   ): void {
     this.originX = originX;
     this.originZ = originZ;
@@ -663,8 +671,9 @@ export class TacticalHud {
         const band = Math.floor(n * 8) / 8;
         const t = n * 0.72 + band * 0.28;
         const idx = (py * cw + px) * 4;
-        const { low, high } = this.colors;
-        for (let c = 0; c < 3; c++) img.data[idx + c] = Math.round(low[c]! + t * (high[c]! - low[c]!));
+        const { low, high, water } = this.colors;
+        const flooded = layers.water !== null && h < layers.water;
+        for (let c = 0; c < 3; c++) img.data[idx + c] = flooded ? water[c]! : Math.round(low[c]! + t * (high[c]! - low[c]!));
         img.data[idx + 3] = 255;
       }
     }
@@ -684,6 +693,16 @@ export class TacticalHud {
       const rw = Math.max(2, (sx / worldWidth) * cw);
       const rh = Math.max(2, (sz / worldDepth) * ch);
       ctx.fillRect(x0, z0, rw, rh);
+    }
+
+    ctx.strokeStyle = this.colors.bridge;
+    for (const { from, to, width, headroom, standing } of layers.decks) {
+      if (headroom > 0 || !standing) continue;
+      ctx.lineWidth = Math.max(2, (width / worldWidth) * cw);
+      ctx.beginPath();
+      ctx.moveTo(((from[0] - originX) / worldWidth) * cw, ((from[2] - originZ) / worldDepth) * ch);
+      ctx.lineTo(((to[0] - originX) / worldWidth) * cw, ((to[2] - originZ) / worldDepth) * ch);
+      ctx.stroke();
     }
 
     this.terrainBgCanvas = off;

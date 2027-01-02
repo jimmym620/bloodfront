@@ -67,3 +67,19 @@ test "camera spec parses presets and explicit eye@target coordinates" {
     let c2 = CameraSpec.parse("10,20,30@0,2,0:50", t, 320, 200)?
     assert c2.eye.x == 10.0 && c2.target.y == 2.0 && c2.fov_deg == 50.0
 }
+
+test "a capture shows the water and the bridges over it" {
+    let b = sample_battle()
+    let vis = bfrender.VisualRegistry.default_for(b.registry)
+    let cam = CameraSpec.parse("overview", b.terrain, 160, 96)?
+    let dry = capture_frame(b, vis, cam)
+    b.terrain.set_water(.Some(1.0))
+    let _ = b.terrain.add_deck(bfground.Deck.bridge(v3(-20.0, 5.0, 12.0), v3(20.0, 5.0, 12.0), 5.0))
+    let wet = capture_frame(b, vis, cam)
+    let (flooded, bridged) = (0u32, 0u32)
+    for k in 0..wet.hit_kinds.len() {
+        if wet.hit_kinds[k] == HIT_TERRAIN && wet.world_pos[k].y == 1.0 { flooded += 1 }
+        if wet.hit_kinds[k] == HIT_OBSTACLE && dry.hit_kinds[k] == HIT_TERRAIN { bridged += 1 }
+    }
+    assert flooded > 500 && bridged > 50
+}

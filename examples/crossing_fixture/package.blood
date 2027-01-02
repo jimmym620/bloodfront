@@ -1,0 +1,16 @@
+Package {
+    name: "crossing_fixture"
+    entry: "crossing_fixture.main"
+    caps: [.Stdio, .Env, .Fs, .Scheduler]
+    test_caps: []
+    deps: [
+        Dep { name: "bfcore", caps: [] }
+        Dep { name: "bfsim", caps: [] }
+        Dep { name: "bforbital", caps: [] }
+        Dep { name: "bfground", caps: [] }
+        Dep { name: "bfqa", caps: [] }
+        Dep { name: "bfcli", caps: [.Stdio, .Fs] }
+        Dep { name: "bfweb", caps: [] }
+    ]
+    ffi: Ffi { symbols: ["bf_*"] }
+}
