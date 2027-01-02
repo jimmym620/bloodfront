@@ -1,7 +1,7 @@
 namespace crossing_fixture
 
-// A river between two sides, which exercises water: ships on it, a ford across it and amphibious
-// units through it. It is a test fixture, not a game: the units, weapons and factions below exist
+// A river between two sides, which exercises water, bridges and tunnels: ships on it, a ford across it,
+// amphibious units through it, a bridge over it that ships pass under, and a tunnel through a ridge. It is a test fixture, not a game: the units, weapons and factions below exist
 // only to drive the engine.
 
 pub const NAME: str = "crossing_fixture"
@@ -28,6 +28,21 @@ const FORD_BED: f32 = -1.35
 pub const RIDGE_X: f32 = 46.0
 const RIDGE_HALF_WIDTH: f32 = 20.0
 const RIDGE_HEIGHT: f32 = 13.0
+
+/// The bridge crosses at `z = 0`: a ramp up, the span over the water, and a ramp down.
+pub const SPAN_Y: f32 = 5.4
+const SPAN_END: f32 = 12.0
+const RAMP_END: f32 = 36.0
+/// Levels, in the order they are added.
+pub const RAMP_WEST: u32 = 1
+pub const SPAN: u32 = 2
+pub const RAMP_EAST: u32 = 3
+/// The tunnel runs through the ridge further south.
+pub const TUNNEL: u32 = 4
+pub const TUNNEL_Z: f32 = 44.0
+/// From the ridge's middle to the tunnel's ends. Further out, a cutting leads up to each.
+const TUNNEL_HALF: f32 = 11.0
+const CUTTING: f32 = 6.0
 
 pub const WEST: bfsim.FactionId = bfsim.FactionId { index: 0 }
 pub const EAST: bfsim.FactionId = bfsim.FactionId { index: 1 }
@@ -99,11 +114,18 @@ pub fn terrain() -> bfground.Terrain {
             // 0 on the banks, 1 over the river's flat bed.
             let dip = std.f32.clamp((RIVER_HALF_WIDTH - x.abs()) / BANK + 1.0, 0.0, 1.0)
             let bed = FORD_BED - 0.6 * std.f32.max(0.0, (z - FORD_Z).abs() - FORD_HALF_WIDTH)
-            t.set_height(ix, iz, LAND + std.f32.max(std.f32.max(bed, 0.0 - RIVER_DEPTH), 0.0 - RIVER_DEPTH * dip) + RIDGE_HEIGHT * bump(x - RIDGE_X, RIDGE_HALF_WIDTH))
+            let cut = (z - TUNNEL_Z).abs() <= CUTTING && (x - RIDGE_X).abs() > TUNNEL_HALF
+            t.set_height(ix, iz, LAND + std.f32.max(std.f32.max(bed, 0.0 - RIVER_DEPTH), 0.0 - RIVER_DEPTH * dip) + (if cut { 0.0 } else { RIDGE_HEIGHT * bump(x - RIDGE_X, RIDGE_HALF_WIDTH) }))
         }
     }
     t.max_climb = 2.6
     t.set_water(.Some(WATER))
+    let west = v3(0.0 - RAMP_END, LAND, 0.0)
+    let east = v3(RAMP_END, LAND, 0.0)
+    let _ = t.add_deck(bfground.Deck.bridge(west, v3(0.0 - SPAN_END, SPAN_Y, 0.0), 7.0, 900.0))
+    let _ = t.add_deck(bfground.Deck.bridge(v3(0.0 - SPAN_END, SPAN_Y, 0.0), v3(SPAN_END, SPAN_Y, 0.0), 7.0, 900.0))
+    let _ = t.add_deck(bfground.Deck.bridge(v3(SPAN_END, SPAN_Y, 0.0), east, 7.0, 900.0))
+    let _ = t.add_deck(bfground.Deck.tunnel(v3(RIDGE_X - TUNNEL_HALF - 1.0, LAND, TUNNEL_Z), v3(RIDGE_X + TUNNEL_HALF + 1.0, LAND, TUNNEL_Z), 6.0, 4.0))
     let _ = t.take_dirty()
     t
 }
@@ -131,12 +153,15 @@ pub fn build(seed: u64) -> bfground.Battle {
     let squad = b.world.new_squad()
     for k in 0u32..5 { let _ = b.spawn(RIFLEMAN, EAST, v2(24.0, 30.0).add(bfground.formation_offset(k, 5, 2.0)), west_facing, squad) }
 
+    // One tank stops on the bridge, over the boats, and one waits in the tunnel.
+    b.command(10, .Move { unit: west[2], to: v2(-2.0, 0.0), level: SPAN })
+    b.command(20, .Move { unit: east[3], to: v2(RIDGE_X, TUNNEL_Z), level: TUNNEL })
     // Two tanks take the ford; the swimmer goes straight across, and the boats meet midstream.
     for k in 0u64..2 { b.command(20 + k * 30, .Move { unit: west[k], to: v2(24.0, -40.0 + k.to_f32() * 8.0) }) }
     b.command(30, .Move { unit: swimmer, to: v2(26.0, 20.0) })
     b.command(40, .AttackMove { unit: boats[0], to: v2(-4.0, -20.0) })
     b.command(40, .Move { unit: boats[1], to: v2(4.0, 10.0) })
     b.command(60, .AttackMove { unit: patrol, to: v2(0.0, 40.0) })
-    for k in 0u64..4 { b.command(100 + k * 20, .AttackMove { unit: east[k], to: v2(28.0, -10.0 + k.to_f32() * 8.0) }) }
+    for k in 0u64..3 { b.command(100 + k * 20, .AttackMove { unit: east[k], to: v2(28.0, -10.0 + k.to_f32() * 8.0) }) }
     b
 }

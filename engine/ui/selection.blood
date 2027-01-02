@@ -179,7 +179,8 @@ pub fn pick_unit_ray_for_faction(
     player_faction: u32,
 ) -> Option<bfcore.EntityId> {
     let end = origin.add(dir.normalized().scale(max_dist))
-    let best_t: f32 = 2.0
+    // Whoever is under a bridge is not meant by a click on it.
+    let best_t = battle.terrain.bridge_on(origin, end) ?? 2.0
     let best_id: Option<bfcore.EntityId> = .None
     for i in 0..battle.world.capacity() {
         if battle.world.is_live_at(i) && battle.sees_unit(player_faction, i) {
@@ -293,6 +294,7 @@ pub fn SelectionState.build_move_commands(
     to: bfcore.Vec2,
     attack: bool,
     facing_override: Option<f32>,
+    level: u32 = 0,
 ) -> Vec<bfsim.Command> {
     let out: Vec<bfsim.Command> = []
     if !(to.x.is_finite() && to.y.is_finite()) { return out }
@@ -337,11 +339,11 @@ pub fn SelectionState.build_move_commands(
             goal
         }
         if facing_override is .Some(yaw) {
-            out.push(.MoveFacing { unit: leaders[k], to: spot, yaw, attack })
+            out.push(.MoveFacing { unit: leaders[k], to: spot, yaw, attack, level })
         } else if attack {
-            out.push(.AttackMove { unit: leaders[k], to: spot })
+            out.push(.AttackMove { unit: leaders[k], to: spot, level })
         } else {
-            out.push(.Move { unit: leaders[k], to: spot })
+            out.push(.Move { unit: leaders[k], to: spot, level })
         }
     }
     out

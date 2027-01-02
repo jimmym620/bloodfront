@@ -387,6 +387,35 @@ pub fn capture_frame(battle: bfground.Battle, visuals: bfrender.VisualRegistry, 
         }
     }
 
+    // The water over them, where the simulation has any, and the bridges, in short straight pieces.
+    if t.water is .Some(level) {
+        let lit = shade_surface(bfrender.Rgb.new(0.08, 0.26, 0.42), bfcore.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, sun)
+        for iz in 0..(t.depth - 1) {
+            for ix in 0..(t.width - 1) {
+                let at = iz * t.width + ix
+                let lowest = std.f32.min(std.f32.min(t.heights[at], t.heights[at + 1]), std.f32.min(t.heights[at + t.width], t.heights[at + t.width + 1]))
+                if lowest >= level { continue }
+                let (x0, x1, z0, z1) = (t.world_x(ix), t.world_x(ix + 1), t.world_z(iz), t.world_z(iz + 1))
+                let near = project(vp, bfcore.Vec3 { x: x0, y: level, z: z0 }, wf, hf)
+                let east = project(vp, bfcore.Vec3 { x: x1, y: level, z: z0 }, wf, hf)
+                let south = project(vp, bfcore.Vec3 { x: x0, y: level, z: z1 }, wf, hf)
+                let far = project(vp, bfcore.Vec3 { x: x1, y: level, z: z1 }, wf, hf)
+                rt.draw_tri(near, south, east, lit, lit, 0u64, HIT_TERRAIN)
+                rt.draw_tri(east, south, far, lit, lit, 0u64, HIT_TERRAIN)
+            }
+        }
+    }
+    for d in t.decks {
+        if d.is_tunnel() || !d.standing() { continue }
+        let pieces = (d.length() / 2.0).ceil().to_u64()
+        let half = bfcore.Vec3 { x: d.width * 0.5, y: d.thickness * 0.5, z: d.length() / pieces.to_f32() * 0.5 }
+        for k in 0..pieces {
+            let middle = d.from.lerp(d.to, (k.to_f32() + 0.5) / pieces.to_f32())
+            let center = bfcore.Vec3 { x: middle.x, y: middle.y - half.y, z: middle.z }
+            draw_oriented_box(mut rt, vp, sun, center, half, bfcore.yaw_of(d.to.ground().sub(d.from.ground())), bfrender.Rgb.new(0.47, 0.46, 0.43), 0u64, HIT_OBSTACLE)
+        }
+    }
+
     // 2. Rasterize rigid obstacles.
     for obs in t.obstacles {
         let b = obs.bounds

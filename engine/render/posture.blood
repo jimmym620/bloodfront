@@ -65,10 +65,16 @@ priv fn lean_share(style: ArchetypeStyle, def: bfsim.ArchetypeDef) -> f32 {
     style.lean ?? (if def.locomotion == bfsim.Locomotion.Foot { 0.0 } else { 1.0 })
 }
 
-/// Lays a hull of `def` on the ground at `at`, or on the water where it floats: where its up vector
+/// Height of what a unit at `p` stands on: its `deck`, or else the ground or the water.
+priv fn height_under(terrain: bfground.Terrain, deck: Option<bfground.Deck>, def: bfsim.ArchetypeDef, p: bfcore.Vec2) -> f32 {
+    if deck is .Some(d) { d.height_at(p) } else { bfground.unit_footing(terrain, def, p).y }
+}
+
+/// Lays the hull of unit `i` on the ground at `at`, its bridge, or the water where it floats: where its up vector
 /// points, and how far its middle stands above its footing when it bridges a dip.
-priv fn lie_on(terrain: bfground.Terrain, at: bfcore.Vec2, yaw: f32, def: bfsim.ArchetypeDef) -> (bfcore.Vec2, f32) {
+priv fn lie_on(battle: bfground.Battle, i: u64, at: bfcore.Vec2, yaw: f32, def: bfsim.ArchetypeDef) -> (bfcore.Vec2, f32) {
     let size = def.size
+    let deck = battle.terrain.deck(battle.world.level[i])
     // Tracks and wheels touch the ground a little inside the hull's edges
     let half_length = std.f32.max(size.z * 0.4, 0.2)
     let half_width = std.f32.max(size.x * 0.4, 0.2)
@@ -78,10 +84,10 @@ priv fn lie_on(terrain: bfground.Terrain, at: bfcore.Vec2, yaw: f32, def: bfsim.
     let back = at.sub(ahead.scale(half_length))
     let east = at.add(right.scale(half_width))
     let west = at.sub(right.scale(half_width))
-    let h_front = bfground.unit_footing(terrain, def, front).y
-    let h_back = bfground.unit_footing(terrain, def, back).y
-    let h_right = bfground.unit_footing(terrain, def, east).y
-    let h_left = bfground.unit_footing(terrain, def, west).y
+    let h_front = height_under(battle.terrain, deck, def, front)
+    let h_back = height_under(battle.terrain, deck, def, back)
+    let h_right = height_under(battle.terrain, deck, def, east)
+    let h_left = height_under(battle.terrain, deck, def, west)
     let climb = (h_front - h_back) / (2.0 * half_length)
     let bank = (h_right - h_left) / (2.0 * half_width)
     let down = bfcore.Vec2 {
@@ -89,7 +95,7 @@ priv fn lie_on(terrain: bfground.Terrain, at: bfcore.Vec2, yaw: f32, def: bfsim.
         y: 0.0 - (ahead.y * climb + right.y * bank)
     }
     let up = down.scale(1.0 / (1.0 + down.len_sq()).sqrt())
-    let bridge = (h_front + h_back + h_right + h_left) * 0.25 - bfground.unit_footing(terrain, def, at).y
+    let bridge = (h_front + h_back + h_right + h_left) * 0.25 - height_under(battle.terrain, deck, def, at)
     (up, std.f32.clamp(bridge, 0.0, size.y * 0.5))
 }
 
@@ -97,7 +103,7 @@ priv fn lie_on(terrain: bfground.Terrain, at: bfcore.Vec2, yaw: f32, def: bfsim.
 priv fn fresh_posture(battle: bfground.Battle, i: u64, def: bfsim.ArchetypeDef) -> Posture {
     let at = battle.world.ground_position(i)
     let flies = def.locomotion == bfsim.Locomotion.Air
-    let (slope, gap) = if flies { (LEVEL, 0.0f32) } else { lie_on(battle.terrain, at, battle.world.yaw[i], def) }
+    let (slope, gap) = if flies { (LEVEL, 0.0f32) } else { lie_on(battle, i, at, battle.world.yaw[i], def) }
     Posture {
         id: battle.world.id_at(i)
         at
@@ -128,7 +134,7 @@ priv fn next_posture(battle: bfground.Battle, i: u64, def: bfsim.ArchetypeDef, w
     let same_ground = at == was.at && yaw == was.yaw && battle.terrain.version == was.terrain_version
     if same_ground && was.velocity == LEVEL && was.rock == LEVEL && was.rest == was.slope && was.lift == was.gap { return was }
     let waits = !same_ground && !samples
-    let (slope, gap) = if same_ground || waits { (was.slope, was.gap) } else { lie_on(battle.terrain, at, yaw, def) }
+    let (slope, gap) = if same_ground || waits { (was.slope, was.gap) } else { lie_on(battle, i, at, yaw, def) }
     let blend = elapsed / (elapsed + SETTLE_SEC)
     // The hull hangs back when its tracks speed up, and dips forward when they stop
     let rock = was.rock

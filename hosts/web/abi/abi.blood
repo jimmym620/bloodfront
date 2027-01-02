@@ -347,7 +347,7 @@ pub fn layer_floats(handle: u64) -> u32 {
     std.hot.try_with_box<HostSession, u32>(handle) { s => bfrender.layer_floats(s.battle.terrain).to_u32() } ?? 0
 }
 
-/// Writes the map's water in the layout of `bfrender.write_layers`. It changes only together with
+/// Writes the map's water, bridges and tunnels in the layout of `bfrender.write_layers`. It changes only together with
 /// `terrain_version`. Returns floats written, or 0 when `out` is too short.
 pub fn write_layers(handle: u64, mut out: [f32]) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
@@ -772,9 +772,10 @@ priv fn stance_commands(chosen: bfui.SelectionState, battle: bfground.Battle, st
 }
 
 /// Issues `Move` or `AttackMove` commands for the current selection. Returns commands filed.
-pub fn order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+/// `level` is that of the bridge or tunnel meant, 0 for the ground.
+pub fn order_move(handle: u64, x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32, level: u32 = 0) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let cmds = s.selection.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
+        let cmds = s.selection.build_move_commands(s.battle, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw), level)
         s.order_all(cmds, .UiOrder, 0.62, true)
     } ?? 0
 }
@@ -854,20 +855,20 @@ priv fn commander(handle: u64, order: u32 -> u32) -> u32 {
 // ============================================================================
 
 /// `order_move` for the units with raw handles `units`. Dead handles and repeats are skipped.
-pub fn order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
-    order_move_units_for(handle, bfui.SPECTATOR, units, x, z, attack, has_facing, yaw)
+pub fn order_move_units(handle: u64, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32, level: u32 = 0) -> u32 {
+    order_move_units_for(handle, bfui.SPECTATOR, units, x, z, attack, has_facing, yaw, level)
 }
 
 /// `order_move_units` for only those of `units` that `faction` owns. Returns orders filed.
-pub fn order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32) -> u32 {
+pub fn order_move_units_for(handle: u64, faction: u32, units: [u64], x: f32, z: f32, attack: u32, has_facing: u32, yaw: f32, level: u32 = 0) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        s.move_units_for(faction, units, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw))
+        s.move_units_for(faction, units, bfcore.Vec2 { x, y: z }, attack != 0, optional_yaw(has_facing, yaw), level)
     } ?? 0
 }
 
-priv fn HostSession.move_units_for(mut s: HostSession, faction: u32, units: [u64], to: bfcore.Vec2, attack: bool, facing: Option<f32>) -> u32 {
+priv fn HostSession.move_units_for(mut s: HostSession, faction: u32, units: [u64], to: bfcore.Vec2, attack: bool, facing: Option<f32>, level: u32 = 0) -> u32 {
     let chosen = s.explicit_units(faction, units)
-    let cmds = chosen.build_move_commands(s.battle, to, attack, facing)
+    let cmds = chosen.build_move_commands(s.battle, to, attack, facing, level)
     s.order_all(cmds, .UiOrder, 0.62, s.hears_any(chosen))
 }
 
@@ -1200,8 +1201,7 @@ pub fn sculpt_terrain(handle: u64, x: f32, z: f32, radius: f32, delta_h: f32, mo
             let _ = s.render.chunks.sync_terrain(mut s.battle.terrain)
             for i in 0..s.battle.world.capacity() {
                 if s.battle.world.is_live_at(i) {
-                    let def = s.battle.registry.archetype(s.battle.world.archetype[i])
-                    s.battle.world.pos_y[i] = bfground.unit_footing(s.battle.terrain, def, s.battle.world.ground_position(i)).y
+                    s.battle.world.pos_y[i] = s.battle.footing(i).y
                 }
             }
         }

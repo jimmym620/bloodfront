@@ -333,7 +333,7 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
         2 => bfweb.set_player_faction(h, get_u32(mut r)?).to_u64(),
         3 => bfweb.set_fog_of_war(h, get_flag(mut r)?).to_u64(),
         4 => bfweb.control_group(h, get_u32(mut r)?, get_flag(mut r)?, get_flag(mut r)?).to_u64(),
-        5 => bfweb.order_move(h, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?).to_u64(),
+        5 => bfweb.order_move(h, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?, get_u32(mut r)?).to_u64(),
         6 => bfweb.order_focus(h, get_u64(mut r)?).to_u64(),
         7 => bfweb.order_facing(h, get_f32(mut r)?).to_u64(),
         8 => bfweb.order_stop(h).to_u64(),
@@ -343,7 +343,7 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
         12 => bfweb.start_research(h, get_u32(mut r)?).to_u64(),
         13 => bfweb.set_stance(h, get_u32(mut r)?).to_u64(),
         14 => bfweb.order_move_units_for(
-            h, get_u32(mut r)?, get_ids(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?
+            h, get_u32(mut r)?, get_ids(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_flag(mut r)?, get_flag(mut r)?, get_f32(mut r)?, get_u32(mut r)?
         ).to_u64(),
         15 => bfweb.order_focus_units_for(h, get_u32(mut r)?, get_ids(mut r)?, get_u64(mut r)?).to_u64(),
         16 => bfweb.order_facing_units_for(h, get_u32(mut r)?, get_ids(mut r)?, get_f32(mut r)?).to_u64(),

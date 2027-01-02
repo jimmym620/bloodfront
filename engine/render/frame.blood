@@ -506,7 +506,7 @@ pub fn RenderState.write_unit_instances_for_faction(
             if i == hovered_slot { flags = flags | FLAG_HOVERED }
             if def.locomotion == bfsim.Locomotion.Foot {
                 flags = flags | FLAG_ON_FOOT
-                if battle.terrain.cover_at(battle.world.ground_position(i)) >= 0.2 {
+                if battle.world.level[i] == 0 && battle.terrain.cover_at(battle.world.ground_position(i)) >= 0.2 {
                     flags = flags | FLAG_HULL_DOWN
                 }
             }
@@ -832,6 +832,12 @@ pub fn order_line_count(battle: bfground.Battle) -> u64 {
     n
 }
 
+/// Where the line of an order to go to `to` on `level` ends.
+priv fn order_end(terrain: bfground.Terrain, to: bfcore.Vec2, level: u32) -> bfcore.Vec3 {
+    let y = if terrain.deck(level) is .Some(d) { d.height_at(to) } else { terrain.on_surface(to).y }
+    bfcore.Vec3 { x: to.x, y: y + 0.5, z: to.y }
+}
+
 /// `write_order_lines_for_faction` for a viewer that sees everything.
 pub fn write_order_lines(battle: bfground.Battle, mut out: [f32]) -> u64 {
     write_order_lines_for_faction(battle, ALL_SEEING, mut out)
@@ -849,16 +855,16 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
             let start = bfcore.Vec3 { x: battle.world.pos_x[i], y: battle.world.pos_y[i] + 0.5, z: battle.world.pos_z[i] }
             match battle.world.order[i] {
                 .Idle => (),
-                .Move { to } => {
-                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.on_surface(to).y + 0.5, z: to.y }
+                .Move { to, level } => {
+                    let end = order_end(battle.terrain, to, level)
                     let at = written * OVERLAY_LINE_FLOATS
                     out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
                     out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
                     out[at + 6] = 0.30; out[at + 7] = 0.88; out[at + 8] = 0.58; out[at + 9] = 0.85
                     written += 1
                 },
-                .AttackMove { to } => {
-                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.on_surface(to).y + 0.5, z: to.y }
+                .AttackMove { to, level } => {
+                    let end = order_end(battle.terrain, to, level)
                     let at = written * OVERLAY_LINE_FLOATS
                     out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
                     out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z

@@ -25,7 +25,6 @@ priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 
 /// are, so the same terrain always yields the same field.
 /// A closed goal cell leaves the field unreachable (`Battle` snaps movement goals to
 /// `Terrain.nearest_open` before requesting a field).
-@overflow(wrap)
 pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2, class: u32 = 0) -> FlowField {
     FlowField.build_to(t, t.index_at(goal), class)
 }

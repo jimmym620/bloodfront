@@ -500,6 +500,11 @@ fn Terrain.bridge_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<Cont
     best
 }
 
+/// How far along the segment from `a` to `b` it first meets a bridge, 0 at `a` and 1 at `b`.
+pub fn Terrain.bridge_on(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
+    if t.bridge_hit(a, b) is .Some(c) { .Some(c.at) } else { .None }
+}
+
 /// How far past a tunnel's mouth a line is taken up again, so that it has surely left.
 priv const MOUTH_GAP: f32 = 0.05
 

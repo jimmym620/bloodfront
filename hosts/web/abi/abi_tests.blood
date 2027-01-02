@@ -715,7 +715,7 @@ test "the host learns of the water, and units put on the map keep to what they c
     b.step()
     let handle = adopt(b)
     let out: Vec<f32> = Vec.filled(layer_floats(handle).to_u64(), 0.0f32)
-    assert write_layers(handle, mut out) == 2 && out[0] == 1.0 && out[1] == 0.0
+    assert write_layers(handle, mut out) == 3 && out[0] == 1.0 && out[1] == 0.0
     assert write_layers(handle, mut out[0..1]) == 0 && layer_floats(0) == 0
     // Ordered ashore, the ship appears on the two cells of water there are.
     let id = spawn_unit(handle, 0, 1, 2.0, 4.0, 0.0)
@@ -724,5 +724,20 @@ test "the host learns of the water, and units put on the map keep to what they c
     let found = false
     for k in 0..n { if units[k * INSTANCE_STRIDE + 2] == -4.0 && units[k * INSTANCE_STRIDE + 1] == 0.0 { found = true } }
     assert id != 0 && found
+    assert destroy(handle) == 1
+}
+
+test "an order through the ABI is for the bridge or for the ground under it" {
+    let b = small(3)
+    let level = b.terrain.add_deck(bfground.Deck.bridge(bfcore.Vec3 { x: -6.0, y: 4.0, z: 0.0 }, bfcore.Vec3 { x: 6.0, y: 4.0, z: 0.0 }, 4.0))
+    b.step()
+    let unit = b.world.id_at(1).raw()
+    let side = b.world.faction[1]
+    let handle = adopt(b)
+    for wanted in [level, 0u32] {
+        assert order_move_units_for(handle, side, [unit], 1.0, 0.0, 0, 0, 0.0, wanted) == 1
+        let given = std.hot.try_with_box<HostSession, bfsim.Command>(handle) { s => s.battle.log.entries[s.battle.log.entries.len() - 1].command } ?? .Stop { unit: bfcore.EntityId.from_raw(unit) }
+        assert given is .Move { level: on, .. } && on == wanted
+    }
     assert destroy(handle) == 1
 }

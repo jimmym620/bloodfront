@@ -62,6 +62,7 @@ export interface BloodWasmExports {
     attack: number,
     hasFacing: number,
     yaw: number,
+    level: number,
   ) => number;
   bf_order_focus_units?: (handle: bigint, ptr: number, len: number, targetRaw: bigint) => number;
   bf_order_facing_units?: (handle: bigint, ptr: number, len: number, yaw: number) => number;
@@ -89,6 +90,7 @@ export interface BloodWasmExports {
     attack: number,
     hasFacing: number,
     yaw: number,
+    level: number,
   ) => number;
   bf_order_focus_units_for?: (
     handle: bigint,
@@ -204,6 +206,7 @@ export interface BloodWasmExports {
     attack: number,
     hasFacing: number,
     yaw: number,
+    level: number,
   ) => number;
   bf_order_focus: (handle: bigint, targetRaw: bigint) => number;
   bf_order_facing: (handle: bigint, yaw: number) => number;
@@ -1030,9 +1033,10 @@ export class WasmSim {
     z: number,
     attack: boolean,
     facingYaw?: number,
+    level = 0,
   ): number {
     if (typeof this.exports.bf_order_move_units !== 'function') {
-      return this.orderMove(x, z, attack, facingYaw);
+      return this.orderMove(x, z, attack, facingYaw, level);
     }
     if (ids.length === 0) return 0;
     const { ptr, len } = this.writeEntityIdsScratch(ids);
@@ -1046,6 +1050,7 @@ export class WasmSim {
       attack ? 1 : 0,
       hasFacing ? 1 : 0,
       hasFacing ? facingYaw! : 0,
+      level,
     );
   }
 
@@ -1092,9 +1097,10 @@ export class WasmSim {
     z: number,
     attack: boolean,
     facingYaw?: number,
+    level = 0,
   ): number {
     if (typeof this.exports.bf_order_move_units_for !== 'function') {
-      return this.orderMoveUnits(ids, x, z, attack, facingYaw);
+      return this.orderMoveUnits(ids, x, z, attack, facingYaw, level);
     }
     if (ids.length === 0) return 0;
     const { ptr, len } = this.writeEntityIdsScratch(ids);
@@ -1109,6 +1115,7 @@ export class WasmSim {
       attack ? 1 : 0,
       hasFacing ? 1 : 0,
       hasFacing ? facingYaw! : 0,
+      level,
     );
   }
 
@@ -1429,7 +1436,8 @@ export class WasmSim {
     return [v[0]!, v[1]!, v[2]!];
   }
 
-  public orderMove(x: number, z: number, attack: boolean, facingYaw?: number): number {
+  /** `level` is that of the bridge or tunnel meant (see `MapLayers.decks`), 0 for the ground. */
+  public orderMove(x: number, z: number, attack: boolean, facingYaw?: number, level = 0): number {
     const hasFacing = typeof facingYaw === 'number' && Number.isFinite(facingYaw);
     return this.exports.bf_order_move(
       this.handle,
@@ -1438,6 +1446,7 @@ export class WasmSim {
       attack ? 1 : 0,
       hasFacing ? 1 : 0,
       hasFacing ? facingYaw! : 0,
+      level,
     );
   }
 

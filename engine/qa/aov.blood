@@ -164,7 +164,7 @@ pub fn build_catalog(query: str) -> EngineCatalog {
         CatalogEntry { kind: "schema", name: "ArmorDef", summary: "front, side, rear, top armor plate thickness values" }
         CatalogEntry { kind: "schema", name: "SupportDef", summary: "payload (Strike|DropPod), delay_ticks, cooldown_ticks, min_dominance" }
         CatalogEntry { kind: "schema", name: "Command", summary: "Move | AttackMove | FocusTarget | SetFacing | Stop | CallSupport" }
-        CatalogEntry { kind: "schema", name: "VisualRegistry", summary: "ArchetypeStyle (MeshKind: TrackedArmor|SquadTrooper|ArtilleryCarrier|Emplacement|ScoutVehicle|Custom) and FactionStyle RGB palettes" }
+        CatalogEntry { kind: "schema", name: "VisualRegistry", summary: "ArchetypeStyle (MeshKind: TrackedArmor|SquadTrooper|ArtilleryCarrier|Emplacement|ScoutVehicle|Ship|Custom) and FactionStyle RGB palettes" }
     ]
 
     let modules: Vec<CatalogModule> = []

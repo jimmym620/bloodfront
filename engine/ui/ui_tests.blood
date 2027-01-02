@@ -163,3 +163,19 @@ test "selection pruning never leaves stale handles for any tape-chosen sequence"
         }
     }
 }
+
+test "a click on a bridge does not pick who is under it, and its orders are for the bridge" {
+    let b = ui_battle()
+    assert pick_unit_ray(b, v3(-8.0, 20.0, 0.0), v3(0.0, -1.0, 0.0), 50.0) == .Some(b.world.id_at(0))
+    let level = b.terrain.add_deck(bfground.Deck.bridge(v3(-18.0, 6.0, 0.0), v3(18.0, 6.0, 0.0), 6.0))
+    assert pick_unit_ray(b, v3(-8.0, 20.0, 0.0), v3(0.0, -1.0, 0.0), 50.0).is_none()
+    // From the side, under the slab, there is nothing in the way.
+    assert pick_unit_ray(b, v3(-30.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), 50.0) == .Some(b.world.id_at(0))
+    let above = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, v2(-8.0, 0.0), 0.0, bfsim.NO_SQUAD, level)
+    assert pick_unit_ray(b, v3(-8.0, 20.0, 0.0), v3(0.0, -1.0, 0.0), 50.0) == .Some(above)
+
+    let sel = SelectionState.new(0)
+    sel.selected.push(above)
+    assert sel.build_move_commands(b, v2(4.0, 0.0), false, .None, level) == [.Move { unit: above, to: v2(4.0, 0.0), level }]
+    assert sel.build_move_commands(b, v2(4.0, 0.0), true, .Some(1.0)) == [.MoveFacing { unit: above, to: v2(4.0, 0.0), yaw: 1.0, attack: true, level: 0 }]
+}

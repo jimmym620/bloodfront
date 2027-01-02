@@ -6,13 +6,33 @@ test "the fixture's data is valid" {
     assert b.alive(WEST.index) == 8 && b.alive(EAST.index) == 11
 }
 
+test "a tank stops on the bridge while a boat passes under it, and another drives into the tunnel" {
+    let b = bfground.Battle.new(registry(), terrain(), bforbital.OrbitalTheater.new(), 1, DT, bfground.Config.default())
+    let guard = b.spawn(TANK, WEST, v2(-46.0, 6.0), 0.0, bfsim.NO_SQUAD)
+    let boat = b.spawn(GUNBOAT, WEST, v2(1.0, 40.0), std.f32.PI, bfsim.NO_SQUAD)
+    let hidden = b.spawn(TANK, WEST, v2(10.0, 46.0), 0.0, bfsim.NO_SQUAD)
+    b.command(1, .Move { unit: guard, to: v2(1.0, 0.0), level: SPAN })
+    b.command(150, .Move { unit: boat, to: v2(1.0, -40.0) })
+    b.command(1, .Move { unit: hidden, to: v2(RIDGE_X, TUNNEL_Z), level: TUNNEL })
+    let over = false
+    for _ in 0..900 {
+        b.step()
+        if b.world.ground_position(0).dist(b.world.ground_position(1)) < 5.0 {
+            assert b.world.level[0] == SPAN && b.world.pos_y[0] == SPAN_Y && b.world.pos_y[1] == WATER
+            over = true
+        }
+    }
+    assert over && b.world.pos_z[1] < -35.0
+    assert b.world.level[2] == TUNNEL && b.world.pos_y[2] < b.terrain.height_at(b.world.pos_x[2], b.world.pos_z[2]) - 10.0
+}
+
 test "boats stay afloat, tanks take the ford and the swimmer crosses" {
     let b = build(1)
     let (forded, swam) = (false, false)
     for _ in 0..1200 {
         b.step()
         for i in 0..b.world.capacity() {
-            if !b.world.is_live_at(i) { continue }
+            if !b.world.is_live_at(i) || b.world.level[i] != 0 { continue }
             let at = b.world.ground_position(i)
             let depth = b.terrain.water_depth(at)
             let def = b.registry.archetype(b.world.archetype[i])
