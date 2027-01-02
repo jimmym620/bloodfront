@@ -404,3 +404,30 @@ test "a bridge full of units steps the same on every thread" {
     }
     assert serial.world.live_count() > 0
 }
+
+test "a damaged save with water, decks and routes is refused or loads, and never stops the program" {
+    let t = Terrain.flat(21, 21, 2.0, sc_v2(-20.0, -20.0), 0.0)
+    for iz in 0u64..21 {
+        for ix in 8u64..13 { t.set_height(ix, iz, -6.0) }
+    }
+    t.set_water(.Some(-0.5))
+    let span = t.add_deck(Deck.bridge(dk_v3(-8.0, 0.0, 0.0), dk_v3(8.0, 0.0, 0.0), 6.0, 500.0))
+    let b = dk_battle(move t)
+    let tank = b.spawn(SC_TANK, SC_US, sc_v2(-16.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    b.command(1, .Move { unit: tank, to: sc_v2(3.0, 0.0), level: span })
+    b.run(5)
+    let bytes = b.save_snapshot()
+    // The heights and costs of the cells are all alike, so a few of them do.
+    let cells_end = 60 + b.terrain.cost.len() * 6
+    let refused: u64 = 0
+    let k: u64 = 0
+    while k < bytes.len() {
+        for bad in [0xffu8, 0x80u8, 0x01u8] {
+            let broken = bytes.clone()
+            for n in k..std.num.min(k + 8, bytes.len()) { broken[n] = bad }
+            if (try Battle.load_snapshot(broken, b.registry.clone(), b.theater.clone())).is_err() { refused += 1 }
+        }
+        k += if k >= 60 && k + 97 < cells_end { 97 } else { 1 }
+    }
+    assert refused > 0
+}

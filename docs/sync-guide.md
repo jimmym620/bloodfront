@@ -189,7 +189,7 @@ Set `Terrain.set_water(.Some(level))` in your scenario (or `terrain.water=<level
 - Everything else follows: routes, formations, drop pods, training and `Battle.spawn` put each unit where it can be, a crater can let water in, and shells burst on the surface. Sight is not affected by water.
 - Kinds with different needs follow different routes. Each such class of movement costs one byte per cell and flow fields of its own. `Battle.move_class(archetype)` is what `Terrain.nearest_open` and `FlowField.build` take to answer for one kind.
 - **Your own `match` on `Locomotion` needs arms for `.Ship` and `.Amphibious`.** Everywhere the engine tells only flyers or infantry apart, both count as vehicles.
-- Your `web.blood` needs the two exports `bf_layer_floats` and `bf_write_layers` (see `tools/scaffold.ts`). The web host then draws a real surface at the simulated level (`renderer.setSimulatedWater(sim.layers.water)`) instead of the theme's water. A WASM without them is tolerated, and its water is not drawn.
+- Generate `abi_exports.blood` again (`bloodfront exports`) for the two exports `bf_layer_floats` and `bf_write_layers`. The web host then draws a real surface at the simulated level (`renderer.setSimulatedWater(sim.layers.water)`) instead of the theme's water. A WASM without them is tolerated, and its water is not drawn.
 - Bridges and tunnels: section 14.
 
 ### Blasts that shove

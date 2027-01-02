@@ -2352,9 +2352,9 @@ export class WebGpuRenderer {
           vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'terrain_painted_fs', targets: [{ format: hdrFormat }] },
           primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-            depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-          }),
-          make({
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        make({
           label: 'Water Surface Pipeline',
           layout: sharedLayout,
           vertex: { module: shaderModule, entryPoint: 'water_vs', buffers: [terrainVbLayout] },
