@@ -1,6 +1,6 @@
 {
   "name": "bloodfront",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "A game engine for large-scale RTS and simulation games: Blood simulation and a WebGPU web host.",
   "private": true,
   "license": "MIT",

@@ -21,7 +21,7 @@ copy of the engine and point the game at the file:
 
 ```sh skip
 bun pm pack --destination ..
-./bloodfront new ../hill_war --engine "file:../bloodfront-0.10.0.tgz"
+./bloodfront new ../hill_war --engine "file:../bloodfront-0.11.0.tgz"
 ```
 
 A relative `file:` path is read from the game's folder.
