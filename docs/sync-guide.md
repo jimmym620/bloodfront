@@ -46,14 +46,14 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 17
+import { SHADER_ABI_VERSION } from './sdk'; // currently 18
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 17` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 18` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 17`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 18`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights; the `w` of `cameraPos` is the theme's `unitRim`, new in 17), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15, and the `w` of eight others and of `lightGrid` clouds, mist and the land beyond the map, new in 16).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16) (shadow passes bind `@group(0) @binding(0)` uniform-only).
@@ -66,7 +66,8 @@ import { SHADER_ABI_VERSION } from './sdk'; // currently 17
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
 - `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles, spawns those set off on the GPU and lays the ribbons. Both belong to `hosts/web/src/particle_gpu.ts` alone.
 - `postfx.wgsl`:
-  - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4), `heatTex` (binding 5, new in 6; black without hot air).
+  - `@group(0)`: `params` (`vec4` × 3 since 18: `p1.w = renderScale`, `p2.x` = 1 with a colour table), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4), `heatTex` (binding 5, new in 6; black without hot air), `sunTex` (binding 6, new in 18: sun shafts, and contact shadows in alpha) and `toneTable` (binding 7, new in 18, a 3D texture). `hosts/web/src/bloom.ts` draws the `bloom_*` entries with a layout of its own.
+- `sun_pass.wgsl` (new in 18, used by `hosts/web/src/sun_pass.ts` alone) is compiled together with `tactical.wgsl`, whose `@group(0)` it shares; its `@group(1)` is the scene's depth, a texture to blur and a `SunPass` uniform.
 - `world_text.wgsl` (new file, used by `hosts/web/src/world_text.ts` alone): drawn into the composite pass after `postfx.wgsl`, with its own bind group.
 
 ## 2. Customizing Biomes Without Forking Shaders
@@ -400,6 +401,14 @@ game.renderer.setTimeOfDay(null); // back to the theme's fixed sun and sky
   ```
 
   Rain, snow and fog close the clouds, which then cast no shadows of their own. `level` is a world height: the water's for mist, the plain's for the horizon. Mist of 0.001 suits a map of 500 m; a larger one needs less. At 3840 x 2160 all three together take 0.2 to 1 ms on an Apple GPU.
+- With `mist`, the sun draws shafts through it where hills, trees and buildings stand in its way, on the `high` and `ultra` presets. `mist.shafts` is how strong they are: 1 if left out, 0 for none.
+- `grade` in the theme is how light becomes the screen's colours. Left out, nothing changes:
+
+  ```ts
+  theme: { ...BIOME_THEMES.temperate, grade: { curve: 'agx', exposure: 1.3, contrast: 1.3, saturation: 1.2 } }
+  ```
+
+  `aces`, the curve used otherwise, is contrasty and turns bright fire yellow. `agx` keeps its hue and fades to white as film does; it is flat by itself, so raise `contrast` and `saturation` with it. `tint` colours the whole picture. All of it is one table lookup a pixel, whatever you choose.
 - `waterShallow` and `waterDeep` in the theme colour the water over a shallow bed and a deep one. Left out, it is clear blue.
 
 ### Weather
@@ -430,9 +439,25 @@ beam.remove();
 ```
 
 - A light fades to nothing at its `radius`. Spotlights take a `cone`. **Lights cast no shadows**, spotlights included.
-- `maxLights` of the quality preset is how many are drawn: 64 (low), 160 (medium), 320 (high); `qualityProfiles` may raise it to 1024. Explosions and muzzle flashes share it. Your lights come first, and effects always have up to 16 places left for them; with more lights than room, the ones nearest the camera are drawn.
+- `maxLights` of the quality preset is how many are drawn: 64 (low), 160 (medium), 320 (high), 640 (ultra); `qualityProfiles` may raise it to 1024. Explosions and muzzle flashes share it. Your lights come first, and effects always have up to 16 places left for them; with more lights than room, the ones nearest the camera are drawn.
 - A pixel only reads the lights listed for its 1/64th by 1/64th of the field, up to 128 of them. The cost is in how much lights overlap, so prefer small radii.
 - `maxPrecipitation` of the preset is how many drops or flakes a `rain` or `snow` of 1 draws.
+
+### Shading and quality presets
+
+There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which is for strong graphics cards and for pictures. `qualityProfiles` in `createGame` replaces any value of any of them, so a game can turn each effect on or off by itself:
+
+| Field | Low | Medium | High | Ultra | What it does |
+|---|---|---|---|---|---|
+| `shadowTileSize` | 256 | 512 | 1024 | 2048 | Pixels along one side of each shadow map |
+| `ssaoEnabled` | no | yes | yes | yes | Ambient occlusion: creases and the ground under things get less light from the sky |
+| `aoSlices` | 1 | 1 | 2 | 3 | How carefully that is worked out |
+| `contactShadows` | no | no | yes | yes | Short sun shadows of what is too small for the shadow maps |
+| `shaftSteps` | 0 | 0 | 10 | 24 | Shafts of sunlight in `mist`; 0 for none |
+| `bloomEnabled` | no | yes | yes | yes | Bright light spills over what is around it |
+| `msaa` | no | no | yes | yes | Smooth outlines; FXAA otherwise |
+
+A game that lists the presets in its own menu should read `GRAPHICS_QUALITIES` and `GRAPHICS_QUALITY_LABELS`, since `ultra` is new.
 
 ## 14. Bridges and tunnels
 
