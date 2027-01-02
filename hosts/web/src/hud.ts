@@ -19,7 +19,9 @@ import {
   formatSimMode,
   formatSystemScale,
 } from './benchmark';
-import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
+import { padLabel } from './gamepad';
+import { mountHudMarkup } from './hud_markup';
+import { isPadCode, DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
 import { type ProfilerTelemetryView } from './profiler';
 import {
@@ -157,6 +159,13 @@ export const KEYBIND_ACTION_LABELS: Readonly<Record<InputAction, string>> = {
   ability2: 'Orbital Slot 2',
   ability3: 'Orbital Slot 3',
   ability4: 'Orbital Slot 4',
+  tiltUp: 'Tilt Toward Horizon',
+  tiltDown: 'Tilt Top-Down',
+  zoomIn: 'Zoom In',
+  zoomOut: 'Zoom Out',
+  cursorSelect: 'Controller Select',
+  cursorOrder: 'Controller Order',
+  cursorCancel: 'Controller Cancel',
 };
 
 const ALL_INPUT_ACTIONS = Object.keys(DEFAULT_INPUT_BINDINGS) as InputAction[];
@@ -173,6 +182,7 @@ const MODIFIER_CODES = new Set([
 ]);
 
 export function formatKeyCode(code: string): string {
+  if (isPadCode(code)) return padLabel(code);
   if (code.startsWith('Key')) return code.slice(3);
   if (code.startsWith('Digit')) return code.slice(5);
   if (code === 'ArrowUp') return '↑';
@@ -270,6 +280,27 @@ function stampBlip(
   }
 }
 
+/** How the radar is coloured. */
+export interface MinimapColors {
+  /** Ground colour at the lowest and the highest point, as RGB bytes. */
+  low?: readonly [number, number, number];
+  high?: readonly [number, number, number];
+  /** CSS colour of obstacle footprints. */
+  obstacle?: string;
+  /** Which of a faction's colours its units are drawn in. */
+  units?: 'primary' | 'accent';
+}
+
+const DEFAULT_MINIMAP_COLORS: Required<MinimapColors> = {
+  low: [16, 28, 38],
+  high: [72, 96, 96],
+  obstacle: 'rgba(180, 198, 214, 0.55)',
+  units: 'primary',
+};
+
+/** Floats from the start of a render unit to each of its faction's colours. */
+const UNIT_COLOR_OFFSET = { primary: 8, accent: 12 } as const;
+
 /**
  * Draws radar blips for `count` units of the render stream into `pixels`: selected units
  * get an outline underneath, and everyone is drawn in their faction's colour.
@@ -281,11 +312,13 @@ export function stampUnitBlips(
   units: Float32Array,
   count: number,
   world: { originX: number; originZ: number; worldWidth: number; worldDepth: number },
+  color: keyof typeof UNIT_COLOR_OFFSET = 'primary',
 ): void {
   const n = Math.min(count, Math.floor(units.length / RENDER_UNIT_STRIDE_FLOATS));
   const shrink = n > DENSE_BLIP_COUNT ? 1 : 0;
   const scaleX = width / world.worldWidth;
   const scaleZ = height / world.worldDepth;
+  const at = UNIT_COLOR_OFFSET[color];
   const radiusOf = (flags: number): number => (flags & UNIT_FLAG_ON_FOOT ? 2 : 3) - shrink;
 
   for (let i = 0; i < n; i++) {
@@ -304,10 +337,10 @@ export function stampUnitBlips(
   let pixel = 0;
   for (let i = 0; i < n; i++) {
     const b = i * RENDER_UNIT_STRIDE_FLOATS;
-    if (units[b + 8] !== r || units[b + 9] !== g || units[b + 10] !== bl) {
-      r = units[b + 8]!;
-      g = units[b + 9]!;
-      bl = units[b + 10]!;
+    if (units[b + at] !== r || units[b + at + 1] !== g || units[b + at + 2] !== bl) {
+      r = units[b + at]!;
+      g = units[b + at + 1]!;
+      bl = units[b + at + 2]!;
       pixel = packBlipPixel(r, g, bl);
     }
     const px = Math.floor((units[b]! - world.originX) * scaleX);
@@ -356,8 +389,13 @@ export class TacticalHud {
   private toastTimer = 0;
   private activeStance: 0 | 1 | 2 = 0;
 
-  constructor(callbacks: HudCallbacks) {
+  private readonly colors: Required<MinimapColors>;
+
+  /** Uses the page's HUD elements, and adds the engine's own where the page has none. */
+  constructor(callbacks: HudCallbacks, minimap: MinimapColors = {}) {
     this.callbacks = callbacks;
+    this.colors = { ...DEFAULT_MINIMAP_COLORS, ...minimap };
+    mountHudMarkup();
     this.minimapCanvas = document.getElementById('minimap-canvas') as HTMLCanvasElement;
     const ctx = this.minimapCanvas.getContext('2d');
     if (!ctx) throw new Error('Could not initialize 2D context for minimap canvas.');
@@ -625,9 +663,8 @@ export class TacticalHud {
         const band = Math.floor(n * 8) / 8;
         const t = n * 0.72 + band * 0.28;
         const idx = (py * cw + px) * 4;
-        img.data[idx] = Math.round(16 + t * 56);
-        img.data[idx + 1] = Math.round(28 + t * 68);
-        img.data[idx + 2] = Math.round(38 + t * 58);
+        const { low, high } = this.colors;
+        for (let c = 0; c < 3; c++) img.data[idx + c] = Math.round(low[c]! + t * (high[c]! - low[c]!));
         img.data[idx + 3] = 255;
       }
     }
@@ -635,7 +672,7 @@ export class TacticalHud {
 
     // Draw rigid obstacle footprints on radar
     const obsCount = Math.floor(obstacles.length / OBSTACLE_STRIDE_FLOATS);
-    ctx.fillStyle = 'rgba(180, 198, 214, 0.55)';
+    ctx.fillStyle = this.colors.obstacle;
     for (let i = 0; i < obsCount; i++) {
       const b = i * OBSTACLE_STRIDE_FLOATS;
       const cx = obstacles[b]!;
@@ -906,7 +943,7 @@ export class TacticalHud {
       originZ: this.originZ,
       worldWidth: this.worldWidth,
       worldDepth: this.worldDepth,
-    });
+    }, this.colors.units);
     this.blipCtx.putImageData(this.blipImage!, 0, 0);
     this.minimapCtx.drawImage(this.blipCtx.canvas, 0, 0);
   }

@@ -1,8 +1,9 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { FakeGpu } from './fake_gpu';
-import type { PbrMeshAsset } from './gltf_pbr';
+import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
 import { buildBoulderMesh } from './meshes';
+import { type RigPreset, generateRiggedPresetGlb } from './rigging';
 import { type StaticPropInstance, WebGpuRenderer, withoutMeshedStructures } from './renderer';
 import { UnitInterpolator } from './unit_interp';
 import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
@@ -34,6 +35,10 @@ function units(count: number, x = 0): Float32Array {
   return data;
 }
 
+function rigged(preset: RigPreset): PbrMeshAsset {
+  return parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb(preset)).buffer);
+}
+
 function props(count: number, meshId = 1): StaticPropInstance[] {
   return Array.from({ length: count }, (_, i) => ({ meshId, x: i, y: 0, z: 0 }));
 }
@@ -42,6 +47,15 @@ let frame = 0;
 function render(): void {
   renderer.render(identity, identity, eye, ++frame / 60);
 }
+
+test('only a unit with a skeleton and no turret bone can turn all of itself', async () => {
+  await renderer.registerPbrAsset(16, rigged('humanoid'));
+  await renderer.registerPbrAsset(17, rigged('tank'));
+  expect(renderer.turnsWholeBody(16)).toBe(true);
+  expect(renderer.turnsWholeBody(17)).toBe(false);
+  // A code with no mesh of its own draws as mesh 0, which is one of the engine's unrigged ones.
+  expect(renderer.turnsWholeBody(40)).toBe(false);
+});
 
 describe('buffers across sizes', () => {
   test('units draw at 1, 4 and past the first buffer', () => {

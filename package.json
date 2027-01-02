@@ -1,0 +1,51 @@
+{
+  "name": "bloodfront",
+  "version": "0.9.0",
+  "description": "A game engine for large-scale RTS and simulation games: Blood simulation and a WebGPU web host.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "repository": "github:jimmym620/bloodfront",
+  "bin": {
+    "bloodfront": "bloodfront"
+  },
+  "exports": {
+    ".": "./hosts/web/src/sdk.ts",
+    "./vite": {
+      "types": "./hosts/web/vite.d.ts",
+      "default": "./hosts/web/vite.js"
+    },
+    "./style.css": "./hosts/web/src/style.css",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "bloodfront",
+    "engine",
+    "hosts/native",
+    "hosts/web/abi",
+    "hosts/web/src",
+    "!hosts/web/src/*.test.ts",
+    "!hosts/web/src/fake_gpu.ts",
+    "hosts/web/tsconfig.json",
+    "hosts/web/vite.js",
+    "hosts/web/vite.d.ts",
+    "package.lock",
+    "scripts/BLOOD_VERSION",
+    "scripts/setup.sh",
+    "scripts/validate-asset.ts",
+    "skills",
+    "tools",
+    "!tools/**/*.test.ts",
+    "!tools/compress-fixtures.ts"
+  ],
+  "dependencies": {
+    "@webgpu/types": "^0.1.60",
+    "meshoptimizer": "^1.3.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

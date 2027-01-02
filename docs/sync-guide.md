@@ -2,6 +2,42 @@
 
 Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). Downstream games should vendor or sync Bloodfront cleanly **without forking `tactical.wgsl`, `postfx.wgsl`, or `renderer.ts`**. If the shaders live at another path in your repository, edit only `hosts/web/src/shaders.ts`.
 
+## Moving a Game From a Copied Engine to the Package
+
+The engine is now an installed dependency, so a game no longer copies or edits its files. The rest
+of this guide still applies to games that keep a copy.
+
+1. Add the dependency to the game's `package.json` (`"bloodfront": "github:<owner>/<repo>#vX.Y.Z"`,
+   `file:` or a packed tarball), with `vite` and `typescript`, and run `bun install`.
+2. Delete the copy (`vendor/bloodfront`, the copied web host) and run `bunx bloodfront sync`. It
+   points `workspace.blood` at `node_modules/bloodfront` and writes `abi_exports.blood`, the `bf_*`
+   forwarders. Then delete from your `web.blood` every export you had only copied: keep `bf_create`
+   and whatever you do your own way, and run `bunx bloodfront exports`. Keep `fn rules()` in a
+   `.blood` file of the package; the generated `bf_step` and `bf_step_fast` pass it.
+3. Add `plugins: [bloodfront()]` (`import bloodfront from 'bloodfront/vite'`) to `vite.config.ts`.
+4. Replace the copied `main.ts` with your own page over `createGame` (`bloodfront new` writes a small
+   one to start from). Your code imports from `bloodfront` and `bloodfront/style.css` only.
+5. Upgrade later with `bun run bloodfront upgrade [version]`.
+
+What used to need an edit, and what replaces it:
+
+| Edit in the copy | Hook or option |
+| --- | --- |
+| Own unit, obstacle, prop and structure meshes | `meshes` |
+| Own theme, particle effects | `theme`, `effects` |
+| Particle cap, LOD and other preset numbers | `qualityProfiles` |
+| Camera pitch, distance, shake, trauma, start pose | `camera`, `cameraShake`, `camera.addTrauma` |
+| WASM somewhere else, own seed | `wasmUrl`, `seed` |
+| Own 3D marks (rings, lines, translucent triangles, domes) | `onDraw` with `shapes` |
+| Labels and icons over the world | `worldToClient` in `onFrame` |
+| Own effects or sounds from battle events | `onVfx`, `onPacket`, `particles`, `audio` |
+| Own HUD, menus, end screens | your HTML, filled in `onHud`; `setPaused` |
+| HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })` |
+| Clicks, hover, hotkeys of your own | `onPointerDown`, `onPointerMove`, `onKeyDown` |
+| State your rules keep, shown on the page | `game.hud.gameWords` (your `Battle.game`) |
+| Orders your rules understand | `game.dispatch({ kind: 'Game', ... })`, section 7 |
+| Spectating | `setFaction` |
+
 ## 1. Shader / Host ABI Version (`SHADER_ABI_VERSION`)
 
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
@@ -175,3 +211,13 @@ pub fn rules() -> bfground.GameRules { bfground.GameRules { on_command, on_tick 
 - **Give orders with `Battle.apply`**, not `Battle.command`: a replay runs your rules again, so logged orders would be given twice. Draw randomness only from `world.rng`.
 - **From the browser** dispatch `{ kind: 'Game', code: PATROL, entityIds, x, z, arg }` through `applyNetCommand` or `LockstepClient.queueCommand`. It works offline, in lockstep and on the desktop host, and a player can only name their own units. Add the `bf_game_command_for` export to your `web.blood` (see `tools/scaffold.ts`).
 - `engine/ground/rules_tests.blood` has a complete patrol.
+
+## 8. Controllers and Touch
+
+`attachControls(canvas, camera, inputMap, host)` (from `sdk.ts`) adds both to a battlefield canvas. Call `controls.gamepad.poll(nowMs)` once a frame, before `camera.update`. `host` says whether something is armed (building, an ability, attack-move, editing), whether a dialog or another view blocks the battlefield, whether a lockstep match is on, and gives the sim (`ControlsHost` in `controls.ts`). Sync `controls.ts`, `gamepad.ts`, `touch.ts`, `camera.ts`, `input.ts` and `hud.ts` together, and copy the touch rules at the end of `style.css` (the controller cursor styles itself). A game built on `createGame` has all of this already.
+
+- Selecting and ordering reach the host as made-up mouse `pointerdown`, `pointermove` and `pointerup` events on the canvas, so the mouse's own handlers do the work. Handle `pointercancel` there too, by letting go of any drag without selecting or ordering.
+- **Controller** (standard mapping): the left stick pans, the right one orbits and tilts, the triggers zoom. A cursor stands in the middle of the screen: A selects (twice for the same kind, held for a box), X orders (held while panning to set facing), B cancels. `gamepad.deadZone` and `gamepad.curve` tune the sticks, `gamepad.rumble(strength, ms)` shakes the pad.
+- Buttons and stick halves are codes (`Pad0`, `PadAxis2+`) bound to `InputAction`s in the same `InputActionMap` as keys. Each press also goes out as a `keydown` with that `code`, so your own `inputMap.matches(...)` shortcuts work with a pad unchanged. `rebind` replaces only the bindings of the same device, and stored maps from before keep their keys and get the pad defaults.
+- **Touch:** drag to pan, pinch and twist to zoom and turn, two fingers side by side up or down to tilt. A tap on the ground orders the selection there, on a unit attacks it if hostile and selects it otherwise. A double tap selects the same kind, and a long press then drag draws a box. In a lockstep match a single tap on a unit is always an order, so select your own with a double tap or a box.
+- **Prompts:** `lastInputDevice` is `'mouse'`, `'gamepad'` or `'touch'`, `onInputDeviceChange(listener)` reports changes, and `formatKeyCode` / `padLabel` name a binding (`A`, `RT`, `LB`).

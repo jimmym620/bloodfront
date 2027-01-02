@@ -35,3 +35,6 @@ captures/
 
 # The Basis Universal transcoder is vendored, see THIRD_PARTY_NOTICES.md
 !hosts/web/src/vendor/basis/*.wasm
+
+# Local cache of the Serena code tool
+.serena/

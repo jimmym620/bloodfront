@@ -59,10 +59,12 @@ import {
   GRAPHICS_QUALITY_PROFILES,
   type GraphicsQuality,
   type GraphicsQualityProfile,
+  type QualityOverrides,
   scaledSceneSize,
 } from './quality';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode } from './shaders';
+import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
   OBSTACLE_STRIDE_FLOATS,
@@ -144,7 +146,7 @@ export interface FrameRenderStats {
 /** Everything drawn into the 3D scene pass, all for one number of samples per pixel. */
 type ScenePipelines = Record<
   | 'skybox' | 'terrain' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
-  | 'overlay' | 'orderLine' | 'rigGizmo',
+  | 'overlay' | 'orderLine' | 'rigGizmo' | 'shapeTriangle',
   GPURenderPipeline
 >;
 
@@ -990,6 +992,7 @@ export class WebGpuRenderer {
   private readonly unitMaterialBuffers = new Map<string, GPUBuffer>();
   private readonly defaultUnitMatBindGroup: GPUBindGroup;
 
+  private profileOverrides: QualityOverrides = {};
   private quality: GraphicsQuality = DEFAULT_GRAPHICS_QUALITY;
   private profile: GraphicsQualityProfile = GRAPHICS_QUALITY_PROFILES[DEFAULT_GRAPHICS_QUALITY];
   private shadowTexture: GPUTexture;
@@ -1193,6 +1196,14 @@ export class WebGpuRenderer {
 
   // Frustum & camera state for culling + LOD distance bucketing
   private readonly lastViewProj = new Float32Array(16);
+
+  private readonly shapePlanes = new Float32Array(24);
+  /** Lines, rings, triangles and domes of this frame. Call `shapes.clear()` before adding them. */
+  public readonly shapes = new ShapeList(
+    (x, y, z, radius) => !this.hasCamera || isSphereInFrustum(this.shapePlanes, x, y, z, radius),
+  );
+  private readonly shapeLines: { buffer: GPUBuffer | null } = { buffer: null };
+  private readonly shapeTriangles: { buffer: GPUBuffer | null } = { buffer: null };
   private readonly lastCameraEye = new Float32Array(3);
   private hasCamera = false;
   private readonly cullFrustumPlanes = new Float32Array(24);
@@ -2263,7 +2274,7 @@ export class WebGpuRenderer {
     const createScenePipelines = async (sampleCount: number): Promise<ScenePipelines> => {
       const make = (descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> =>
         device.createRenderPipelineAsync({ ...descriptor, multisample: { count: sampleCount } });
-      const [skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo] = await Promise.all([
+      const [skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle] = await Promise.all([
         make({
           label: 'Atmospheric Skybox Pipeline',
           layout: sharedLayout,
@@ -2360,8 +2371,16 @@ export class WebGpuRenderer {
           primitive: { topology: 'line-list' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
         }),
+        make({
+          label: 'Shape Triangle Pipeline',
+          layout: sharedLayout,
+          vertex: { module: shaderModule, entryPoint: 'overlay_vs', buffers: [overlayVbLayout] },
+          fragment: { module: shaderModule, entryPoint: 'overlay_fs', targets: [{ format: hdrFormat, blend: overlayBlend }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+        }),
       ]);
-      return { skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo };
+      return { skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle };
     };
 
     const [
@@ -2733,7 +2752,19 @@ export class WebGpuRenderer {
     if (quality === this.quality) return;
     const prevTileSize = this.profile.shadowTileSize;
     this.quality = quality;
-    this.profile = GRAPHICS_QUALITY_PROFILES[quality];
+    this.profile = { ...GRAPHICS_QUALITY_PROFILES[quality], ...this.profileOverrides[quality] };
+    this.applyProfile(prevTileSize);
+  }
+
+  /** Changes parts of the presets, such as the LOD distances a large map needs. */
+  public setProfileOverrides(overrides: QualityOverrides): void {
+    const prevTileSize = this.profile.shadowTileSize;
+    this.profileOverrides = overrides;
+    this.profile = { ...GRAPHICS_QUALITY_PROFILES[this.quality], ...overrides[this.quality] };
+    this.applyProfile(prevTileSize);
+  }
+
+  private applyProfile(prevTileSize: number): void {
     if (this.profile.shadowTileSize !== prevTileSize) {
       // Frames already submitted keep the old atlas alive until the GPU is done with them.
       this.shadowTexture.destroy();
@@ -3331,6 +3362,12 @@ export class WebGpuRenderer {
   }
 
   /** Returns the registered `PbrMeshAsset` for a mesh code (used by Rig Studio inspector). */
+  /** Whether units of `meshCode` have a skeleton and no turret bone, so only all of them can turn. */
+  public turnsWholeBody(meshCode: number): boolean {
+    const asset = (this.meshes.get(meshCode) ?? this.meshes.get(0))?.pbrAsset;
+    return asset !== undefined && asset.turretNode === undefined && isGpuSkinnable(asset);
+  }
+
   public getMeshAsset(meshCode: number): PbrMeshAsset | null {
     return this.meshes.get(meshCode)?.pbrAsset ?? null;
   }
@@ -3370,6 +3407,7 @@ export class WebGpuRenderer {
     this.lastCameraEye[1] = cameraEye[1] ?? 0;
     this.lastCameraEye[2] = cameraEye[2] ?? 0;
     this.hasCamera = true;
+    extractFrustumPlanes(viewProj, this.shapePlanes);
   }
 
   /** Returns live per-frame render telemetry for the profiler HUD. */
@@ -4092,6 +4130,31 @@ export class WebGpuRenderer {
   }
 
   /** Draws the buckets that `cull_cs` filled for one view. Returns the draw calls made. */
+  /** Uploads one kind of this frame's shapes and draws them. Returns the draw calls made. */
+  private drawShapes(
+    pass: GPURenderPassEncoder,
+    stream: { buffer: GPUBuffer | null },
+    vertices: ShapeVertices,
+    pipeline: GPURenderPipeline,
+  ): number {
+    if (vertices.count === 0) return 0;
+    const bytes = vertices.count * SHAPE_VERTEX_FLOATS * 4;
+    if (!stream.buffer || stream.buffer.size < bytes) {
+      stream.buffer?.destroy();
+      stream.buffer = this.device.createBuffer({
+        label: 'Shape Vertex Buffer',
+        size: Math.max(bytes * 2, 1024 * SHAPE_VERTEX_FLOATS * 4),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(stream.buffer, 0, vertices.data.buffer, 0, bytes);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.frameBindGroup);
+    pass.setVertexBuffer(0, stream.buffer);
+    pass.draw(vertices.count);
+    return 1;
+  }
+
   private drawUnits(pass: GPURenderPassEncoder, view: CullView): number {
     if (this.unitCount === 0) return 0;
     const isShadow = view !== 'camera';
@@ -4431,6 +4494,9 @@ export class WebGpuRenderer {
       drawCalls++;
     }
 
+    drawCalls += this.drawShapes(scenePass, this.shapeTriangles, this.shapes.triangles, this.scenePipelines.shapeTriangle);
+    drawCalls += this.drawShapes(scenePass, this.shapeLines, this.shapes.lines, this.scenePipelines.overlay);
+
     if (this.rigGizmoVertCount > 0) {
       scenePass.setPipeline(this.scenePipelines.rigGizmo);
       scenePass.setBindGroup(0, this.frameBindGroup);
@@ -4621,6 +4687,8 @@ export class WebGpuRenderer {
     this.decalInstanceBuffer.destroy();
     this.particleGpu.destroy();
     this.orderLineBuffer?.destroy();
+    this.shapeLines.buffer?.destroy();
+    this.shapeTriangles.buffer?.destroy();
     this.overlayVertexBuffer.destroy();
     this.rigGizmoVertexBuffer.destroy();
     this.whiteTexture.destroy();

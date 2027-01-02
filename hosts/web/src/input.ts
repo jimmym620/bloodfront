@@ -24,34 +24,55 @@ export type InputAction =
   | 'ability1'
   | 'ability2'
   | 'ability3'
-  | 'ability4';
+  | 'ability4'
+  | 'tiltUp'
+  | 'tiltDown'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'cursorSelect'
+  | 'cursorOrder'
+  | 'cursorCancel';
 
 export type InputBindingMap = Record<InputAction, string[]>;
 
+// `Pad<n>` is a button and `PadAxis<n>+`/`-` half a stick of a controller with the standard mapping
+// (see `gamepad.ts`). Keys and pad codes share an action, so both are rebound and stored alike.
 export const DEFAULT_INPUT_BINDINGS: Readonly<Record<InputAction, readonly string[]>> = {
-  panUp: ['KeyW', 'ArrowUp'],
-  panDown: ['KeyS', 'ArrowDown'],
-  panLeft: ['KeyA', 'ArrowLeft'],
-  panRight: ['KeyD', 'ArrowRight'],
-  orbitLeft: ['KeyQ'],
-  orbitRight: ['KeyE'],
-  pause: ['Space'],
+  panUp: ['KeyW', 'ArrowUp', 'PadAxis1-'],
+  panDown: ['KeyS', 'ArrowDown', 'PadAxis1+'],
+  panLeft: ['KeyA', 'ArrowLeft', 'PadAxis0-'],
+  panRight: ['KeyD', 'ArrowRight', 'PadAxis0+'],
+  orbitLeft: ['KeyQ', 'PadAxis2-'],
+  orbitRight: ['KeyE', 'PadAxis2+'],
+  pause: ['Space', 'Pad9'],
   step: ['Period'],
-  attackMove: ['KeyX'],
-  stop: ['KeyH'],
-  focus: ['KeyF'],
-  toggleLos: ['KeyL'],
-  toggleOrders: ['KeyO'],
+  attackMove: ['KeyX', 'Pad4'],
+  stop: ['KeyH', 'Pad5'],
+  focus: ['KeyF', 'Pad3'],
+  toggleLos: ['KeyL', 'Pad8'],
+  toggleOrders: ['KeyO', 'Pad10'],
   toggleFog: ['KeyG'],
   toggleProfiler: ['Backquote', 'F3'],
   toggleMute: ['KeyM'],
   saveSnapshot: ['F5'],
-  resetSim: ['KeyR'],
-  ability1: ['Digit1'],
-  ability2: ['Digit2'],
-  ability3: ['Digit3'],
-  ability4: ['Digit4'],
+  resetSim: ['KeyR', 'Pad11'],
+  ability1: ['Digit1', 'Pad12'],
+  ability2: ['Digit2', 'Pad15'],
+  ability3: ['Digit3', 'Pad13'],
+  ability4: ['Digit4', 'Pad14'],
+  tiltUp: ['PadAxis3-'],
+  tiltDown: ['PadAxis3+'],
+  zoomIn: ['Pad7'],
+  zoomOut: ['Pad6'],
+  cursorSelect: ['Pad0'],
+  cursorOrder: ['Pad2'],
+  cursorCancel: ['Pad1'],
 };
+
+/** Whether `code` is a controller button or stick rather than a keyboard key. */
+export function isPadCode(code: string): boolean {
+  return code.startsWith('Pad');
+}
 
 const ALL_ACTIONS = Object.keys(DEFAULT_INPUT_BINDINGS) as InputAction[];
 const ACTION_SET = new Set<string>(ALL_ACTIONS);
@@ -109,11 +130,17 @@ export class InputActionMap {
     }
   }
 
-  /** Rebinds an action to a single key code (or list of key codes). */
+  /**
+   * Rebinds an action to a single key code (or list of key codes). Key codes leave the action's pad
+   * codes in place and the other way round, so rebinding on one device never unbinds the other.
+   */
   public rebind(action: InputAction, code: string | string[]): void {
     const normalized = normalizeCodes(code);
     if (normalized.length === 0) return;
-    this.bindings[action] = normalized;
+    const pad = normalized.some(isPadCode);
+    const keys = normalized.some((c) => !isPadCode(c));
+    const kept = this.bindings[action].filter((c) => (isPadCode(c) ? !pad : !keys));
+    this.bindings[action] = [...normalized, ...kept];
     this.saveToStorage();
   }
 
@@ -186,6 +213,8 @@ export class InputActionMap {
         if (typeof raw === 'string' || Array.isArray(raw)) {
           const normalized = normalizeCodes(raw as string | string[]);
           if (normalized.length > 0) {
+            // A map from before controller support has no pad codes, and gets the default ones.
+            if (!normalized.some(isPadCode)) normalized.push(...next[action].filter(isPadCode));
             next[action] = normalized;
             appliedAny = true;
           }
