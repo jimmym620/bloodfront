@@ -178,6 +178,15 @@ process at the other end of stdin and stdout, under the game's `rules`. Returns 
 
 ## Constants
 
+### BOX_HEIGHT_TICKS
+
+```blood
+const BOX_HEIGHT_TICKS: u64 = 8
+```
+
+Ticks between responses that only tell how far buildings under construction have risen. Every other
+change of the boxes is sent at once. The same as in `sim_worker.ts`.
+
 ### MAX_BENCH_UNITS
 
 ```blood
