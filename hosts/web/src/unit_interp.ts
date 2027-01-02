@@ -5,7 +5,7 @@
 /** Where the flags float holds the unit's slot tag (`UNIT_SLOT_*` in `engine/render/frame.blood`). */
 const UNIT_SLOT_SHIFT = 8;
 const UNIT_SLOT_MASK = 0xffff;
-const SLOT_TAGS = UNIT_SLOT_MASK + 1;
+export const SLOT_TAGS = UNIT_SLOT_MASK + 1;
 
 /** Columns of a render unit. */
 const COL_YAW = 3;

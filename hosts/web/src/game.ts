@@ -4,6 +4,7 @@
 // `GameHooks`; nothing here needs any other element.
 
 import { AssetManager, manifestUrlForMesh } from './assets';
+import { BodyAim } from './body_aim';
 import { WebAudioRuntime } from './audio';
 import { type CameraLimits, TacticalCamera } from './camera';
 import { CollapseManager } from './collapse';
@@ -295,6 +296,12 @@ export async function createGame(options: GameOptions) {
   });
   // Draws units between ticks, at the display's refresh rate.
   const interpolator = new UnitInterpolator();
+  const bodyAim = new BodyAim();
+  const turnsWholeBody = (meshCode: number): boolean => renderer.turnsWholeBody(meshCode);
+  /** Runs once on the units of every packet, before anything reads them. */
+  const turnBodies = ({ units, unitCount, tick }: FramePacket): void => {
+    bodyAim.apply(units, unitCount, RENDER_UNIT_STRIDE_FLOATS, tick, turnsWholeBody);
+  };
   const interpEnabled = options.interpolate ?? true;
   const cameraShake = options.cameraShake ?? true;
   const profiler = new RuntimeProfiler();
@@ -534,6 +541,7 @@ export async function createGame(options: GameOptions) {
   // are drawn from `sim.latestFrame` by the render loop.
   const applyFrameUpdates = (frame: FramePacket): void => {
     unitPacketSeq++;
+    turnBodies(frame);
     if (frame.deaths) wrecks.noteDeaths(frame.deaths);
     if (frame.audioCueCount > 0) {
       audio.playCues(frame.audioCues, frame.audioCueCount, camera.eye, camera.getRightAxis());
@@ -611,6 +619,7 @@ export async function createGame(options: GameOptions) {
 
   sim.onWorld = (world) => {
     interpolator.reset();
+    bodyAim.reset();
     profiler.reset();
     terrainLosDirty = false;
     terrainFowDirty = false;
@@ -1049,6 +1058,7 @@ export async function createGame(options: GameOptions) {
   }, { signal });
 
   // Initial sync
+  turnBodies(sim.latestFrame);
   syncTerrainFull(true);
   const initialSnap = sim.hudSnapshot;
   if (initialSnap) {

@@ -14,7 +14,7 @@ export const POSE_BANKS = CANONICAL_CLIPS.length * ANIM_PHASES;
 
 /** Render unit flag bits (`engine/render/frame.blood`). */
 const FLAG_FIRING = 16;
-const FLAG_MOVING = 32;
+export const FLAG_MOVING = 32;
 const ANIM_PHASE_SHIFT = 6;
 
 /** Keywords per canonical clip, best match first. */
