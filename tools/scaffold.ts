@@ -42,7 +42,7 @@ if (existsSync(resolve(destDir, 'package.blood'))) {
 mkdirSync(resolve(destDir, 'scripts'), { recursive: true });
 mkdirSync(resolve(destDir, 'assets'), { recursive: true });
 
-// Vendor the lightweight Bloodfront Blood SDK into vendor/bloodfront/ so Blood 0.0.28's
+// Vendor the lightweight Bloodfront Blood SDK into vendor/bloodfront/ so Blood 0.0.30's
 // workspace rules are satisfied completely inside the external repo (zero symlinks, zero
 // edits to Bloodfront, works standalone & offline).
 const vendorRoot = resolve(destDir, 'vendor/bloodfront');
@@ -92,7 +92,7 @@ writeFileSync(
     members: [
 ${members.map((m) => `        "${m}"`).join('\n')}
     ]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
 `,
 );

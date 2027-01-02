@@ -33,7 +33,7 @@ bloodfront_setup() {
   clang="${BLOOD_CC:-clang}"
   wasm_ld="${BLOOD_WASM_LD:-wasm-ld}"
   if ! command -v "$clang" >/dev/null 2>&1 || ! command -v "$wasm_ld" >/dev/null 2>&1; then
-    echo "Need clang 16+ ($clang) and wasm-ld ($wasm_ld)." >&2
+    echo "Need clang 18+ ($clang) and wasm-ld ($wasm_ld)." >&2
     echo "  macOS: brew install llvm lld" >&2
     echo "  Debian/Ubuntu/WSL2: sudo apt install clang lld" >&2
     return 1

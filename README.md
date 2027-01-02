@@ -22,7 +22,7 @@ Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/
 ## Quick Start
 
 ```sh
-./scripts/setup.sh          # Verifies Blood 0.0.28 + wasm-ld
+./scripts/setup.sh          # Verifies Blood 0.0.30 + wasm-ld
 ./scripts/dag.sh            # Verifies strict acyclic layer DAG & engine purity
 blood check && blood lint && blood test
 ./bloodfront sim examples/skirmish_demo --ticks 1200 --metrics json

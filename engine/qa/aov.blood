@@ -190,7 +190,7 @@ pub fn build_catalog(query: str) -> EngineCatalog {
 
     EngineCatalog {
         engine: "bloodfront"
-        toolchain: "0.0.28"
+        toolchain: "0.0.30"
         query: query.clone()
         modules
         commands

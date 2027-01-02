@@ -1,6 +1,6 @@
 # Bloodfront Cross-Platform Setup Guide
 
-Pinned Blood toolchain: **`0.0.28`** (`scripts/BLOOD_VERSION` + `workspace.blood`).
+Pinned Blood toolchain: **`0.0.30`** (`scripts/BLOOD_VERSION` + `workspace.blood`).
 
 ## 1. macOS (Apple Silicon — arm64)
 
@@ -8,10 +8,10 @@ Pinned Blood toolchain: **`0.0.28`** (`scripts/BLOOD_VERSION` + `workspace.blood
 # Install Clang/LLD (for wasm32-unknown-unknown cdylib linking) and Bun (for hosts/web & MCP)
 brew install llvm lld oven-sh/bun/bun
 
-# Install Blood 0.0.28
+# Install Blood 0.0.30
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version   # expect 0.0.28
+blood --version   # expect 0.0.30
 
 # Verify workspace, DAG, tests, WASM, and WebGPU host
 ./scripts/dag.sh
@@ -47,7 +47,7 @@ sudo apt-get update && sudo apt-get install -y clang lld curl unzip
 # Install Bun
 curl -fsSL https://bun.sh/install | bash
 
-# Install Blood 0.0.28
+# Install Blood 0.0.30
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
