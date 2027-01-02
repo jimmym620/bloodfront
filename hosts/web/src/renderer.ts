@@ -2243,7 +2243,7 @@ export class WebGpuRenderer {
     const shadowUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, emptyBgl, unitBgl] });
     const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl, unitBgl] });
     const paintBgl = groundPaintLayout(device);
-    const reflections = new Reflections(device);
+    const reflections = new Reflections(device, shaderModule);
     // The pipelines that reflect read last frame's picture from `@group(3)`
     const terrainLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl, emptyBgl, reflections.layout] });
     const paintedTerrainLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl, paintBgl, reflections.layout] });
@@ -2771,8 +2771,7 @@ export class WebGpuRenderer {
       label: 'Depth Texture',
       size: { width: w, height: h },
       format: 'depth24plus',
-      // `reflections` keeps a copy of the depth and of the colour for the next frame
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const depthView = this.depthTexture.createView();
     this.particleGpu.resize(depthView, w, h);
@@ -2780,7 +2779,7 @@ export class WebGpuRenderer {
       label: 'HDR Scene Color',
       size: { width: w, height: h },
       format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const msaaPipelines = this.wantedMsaaPipelines();
     if (msaaPipelines) this.msaa = this.createMsaaTargets(msaaPipelines, w, h);
@@ -4966,7 +4965,8 @@ export class WebGpuRenderer {
     scenePass.draw(3);
     drawCalls++;
 
-    drawCalls += this.drawWater(scenePass);
+    const waterDraws = this.drawWater(scenePass);
+    drawCalls += waterDraws;
 
     if (precipitation.rain + precipitation.snow > 0) {
       scenePass.setPipeline(this.scenePipelines.precipitation);
@@ -5064,7 +5064,11 @@ export class WebGpuRenderer {
       vfxPass.end();
     }
 
-    this.reflections.capture(encoder, this.hdrTexture, this.depthTexture);
+    // Only if something in view can reflect it: the simulation's water, the theme's in a low basin, or puddles
+    const reflects = waterDraws > 0
+      || (this.simWater === null && this.waterEnabled && this.minHeight < this.waterLevel)
+      || (this.profile.reflections === 3 && weather.wetness > 0);
+    this.reflections.capture(encoder, this.hdrTexture, this.depthTexture, reflects);
 
     // PASS 3: Half-resolution ambient occlusion from the depth buffer, then a depth-aware blur
     if (this.ssaoTexture && this.ssaoBlurTexture && this.bgSsao && this.bgSsaoBlur) {

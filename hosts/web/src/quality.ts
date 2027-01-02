@@ -33,7 +33,7 @@ export interface GraphicsQualityProfile {
   shaftSteps: number;
   /** Rotates the shadow filter per pixel, which trades banding for fine grain. */
   softShadows: boolean;
-  /** Water mirrors what is on screen (1), and so do the puddles of wet ground, with more steps (2). */
+  /** Water mirrors what is on screen (1), with more steps (2), and so do the puddles of wet ground (3). */
   reflections: ReflectionLevel;
   /** Painted ground shows three layers a pixel with normals, roughness and anti-tiling; two in colour only otherwise. */
   groundPaintDetail: boolean;
@@ -76,7 +76,7 @@ export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonl
   /** For strong graphics cards, and for pictures. */
   ultra: {
     shadowTileSize: 2048, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 110, lod1Dist: 240, maxParticles: GPU_MAX_PARTICLES, maxLights: 640, maxPrecipitation: 24000, heatShimmer: true, msaa: true,
-    ssaoEnabled: true, aoSlices: 3, contactShadows: true, shaftSteps: 24, softShadows: true, reflections: 2, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
+    ssaoEnabled: true, aoSlices: 3, contactShadows: true, shaftSteps: 24, softShadows: true, reflections: 3, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
     ragdolls: 72, ragdollDistance: 160,
   },
 };

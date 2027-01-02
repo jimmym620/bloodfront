@@ -180,7 +180,7 @@ describe('MSAA', () => {
 
 describe('screen-space reflections', () => {
   let copies: number;
-  /** What the shader was last told to reflect: 0 nothing, 1 water, 2 water and puddles. */
+  /** What the shader was last told to reflect: 0 nothing, else the preset's level. */
   let mode: number;
 
   beforeEach(() => {
@@ -190,19 +190,21 @@ describe('screen-space reflections', () => {
     const { queue } = device;
     const write = queue.writeBuffer.bind(queue) as (...args: unknown[]) => undefined;
     queue.writeBuffer = (buffer: GPUBuffer, offset: number, data: BufferSource | SharedArrayBuffer) => {
-      if (buffer.label === 'Reflection Uniforms') mode = (data as Float32Array)[18]!;
+      if (buffer.label === 'Reflection Uniforms') mode = (data as Float32Array)[2]!;
       return write(buffer, offset, data);
     };
     const encoder = device.createCommandEncoder.bind(device);
     device.createCommandEncoder = (desc) => {
       const made = encoder(desc);
-      const copy = made.copyTextureToTexture.bind(made);
-      made.copyTextureToTexture = (...args) => {
-        copies++;
-        copy(...args);
+      const pass = made.beginRenderPass.bind(made);
+      made.beginRenderPass = (of) => {
+        if (of.label === 'Reflection History') copies++;
+        return pass(of);
       };
       return made;
     };
+    // A basin under the theme's water
+    renderer.setWaterEnabled(true, 1);
   });
 
   /** A camera at `x` that looks along -z. */
@@ -214,7 +216,7 @@ describe('screen-space reflections', () => {
   test('the first frame shows the sky, the next the frame before it', () => {
     view();
     expect(mode).toBe(0);
-    expect(copies).toBe(2);
+    expect(copies).toBe(1);
     view();
     expect(mode).toBe(2);
     view(1, 0.05);
@@ -231,6 +233,14 @@ describe('screen-space reflections', () => {
     expect(mode).toBe(0);
   });
 
+  test('with nothing in view that reflects, nothing is kept', () => {
+    renderer.setWaterEnabled(false);
+    view();
+    view();
+    expect(mode).toBe(0);
+    expect(copies).toBe(0);
+  });
+
   test('a new size starts over, with textures of that size', () => {
     view();
     view();
@@ -238,7 +248,8 @@ describe('screen-space reflections', () => {
     view();
     expect(mode).toBe(0);
     const history = gpu.live('Reflection History') as unknown as { height: number }[];
-    expect(history.map((t) => t.height)).toEqual([100, 100]);
+    // Half of the scene's 100
+    expect(history.map((t) => t.height)).toEqual([50]);
     view();
     expect(mode).toBe(2);
   });
@@ -258,9 +269,11 @@ describe('screen-space reflections', () => {
     expect(mode).toBe(0);
     view();
     expect(mode).toBe(1);
-    renderer.setGraphicsQuality('high');
+    renderer.setGraphicsQuality('ultra');
     view();
     expect(mode).toBe(0);
+    view();
+    expect(mode).toBe(3);
   });
 
   test('destroy releases every texture and buffer of theirs', () => {

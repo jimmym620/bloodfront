@@ -134,7 +134,7 @@ interface GraphicsQualityProfile {
   shaftSteps: number;
   /** Rotates the shadow filter per pixel, which trades banding for fine grain. */
   softShadows: boolean;
-  /** Water mirrors what is on screen (1), and so do the puddles of wet ground, with more steps (2). */
+  /** Water mirrors what is on screen (1), with more steps (2), and so do the puddles of wet ground (3). */
   reflections: ReflectionLevel;
   /** Painted ground shows three layers a pixel with normals, roughness and anti-tiling; two in colour only otherwise. */
   groundPaintDetail: boolean;

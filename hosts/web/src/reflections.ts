@@ -1,12 +1,17 @@
-// Screen-space reflections: last frame's picture and depth, and the camera they were drawn with.
-// The reflection block of `engine/render/shaders/tactical.wgsl` marches through them, in `@group(3)`
-// of the terrain and water pipelines.
+// Screen-space reflections: last frame's picture with its depth, and the camera it was drawn with.
+// The reflection block of `engine/render/shaders/tactical.wgsl` marches through it, in `@group(3)`
+// of the terrain and water pipelines. It is kept small, colour and metres of depth in one texture:
+// copying the scene as it is cost over 1 ms on a high-density screen.
 
-/** 0: no reflections, 1: on water, 2: on water and on the puddles of wet ground. */
-export type ReflectionLevel = 0 | 1 | 2;
+/** 0: no reflections, 1: on water, 2: on water with a finer march, 3: also on the puddles of wet ground. */
+export type ReflectionLevel = 0 | 1 | 2 | 3;
 
 /** Steps of the march and halvings after a hit, per level. */
-const MARCH: Readonly<Record<ReflectionLevel, readonly [number, number]>> = { 0: [0, 0], 1: [16, 4], 2: [40, 5] };
+const MARCH: Readonly<Record<ReflectionLevel, readonly [number, number]>> = { 0: [0, 0], 1: [16, 4], 2: [40, 5], 3: [40, 5] };
+/** Rows of the history about which its cost stops growing with the scene: it is at most half the scene's size. */
+const HISTORY_ROWS = 540;
+/** Scene pixels along a side for one pixel of the history. */
+const shrink = (height: number): number => Math.max(2, Math.round(height / HISTORY_ROWS));
 /** Farthest a ray is followed, in metres. */
 const MAX_DISTANCE = 120;
 
@@ -15,17 +20,15 @@ const CUT_METRES = 12;
 const CUT_COS = Math.cos((20 * Math.PI) / 180);
 const CUT_ZOOM = 1.2;
 
-/** `Reflections` in tactical.wgsl: a matrix and two `vec4`. */
+/** `Reflections` in tactical.wgsl: two `vec4` and a matrix. */
 const UNIFORM_FLOATS = 24;
 
 interface View {
   viewProj: Float32Array;
   eye: Float32Array;
-  /** P10 and P14 of the projection, as `writeProjectionTerms` recovers them. */
-  terms: Float32Array;
 }
 
-const emptyView = (): View => ({ viewProj: new Float32Array(16), eye: new Float32Array(3), terms: new Float32Array(2) });
+const emptyView = (): View => ({ viewProj: new Float32Array(16), eye: new Float32Array(3) });
 
 /** Row `r` of a column-major matrix, without its translation. */
 const row = (m: Float32Array, r: number): [number, number, number] => [m[r]!, m[r + 4]!, m[r + 8]!];
@@ -44,10 +47,10 @@ function isCut(from: View, to: View): boolean {
 }
 
 interface History {
+  /** Size of the scene it was made for. */
   width: number;
   height: number;
-  color: GPUTexture;
-  depth: GPUTexture;
+  texture: GPUTexture;
   bindGroup: GPUBindGroup;
 }
 
@@ -55,7 +58,11 @@ export class Reflections {
   public readonly layout: GPUBindGroupLayout;
   private readonly uniform: GPUBuffer;
   private readonly sampler: GPUSampler;
-  private readonly fallback: { color: GPUTexture; depth: GPUTexture; bindGroup: GPUBindGroup };
+  private readonly fallback: { texture: GPUTexture; bindGroup: GPUBindGroup };
+  /** The pass that makes `history` of the scene, and what it reads, made once per scene texture. */
+  private readonly copyLayout: GPUBindGroupLayout;
+  private readonly copyPipeline: GPURenderPipeline;
+  private source: { color: GPUTexture; bindGroup: GPUBindGroup } | null = null;
   private history: History | null = null;
   /** The camera of the picture in `history`, and of the one being drawn. */
   private last = emptyView();
@@ -65,15 +72,32 @@ export class Reflections {
   private level: ReflectionLevel = 0;
   private readonly data = new Float32Array(UNIFORM_FLOATS);
 
-  constructor(private readonly device: GPUDevice) {
+  /** `P10` and `P14` of this frame's projection, as `writeProjectionTerms` recovers them. */
+  private readonly terms = new Float32Array(2);
+
+  constructor(private readonly device: GPUDevice, shaderModule: GPUShaderModule) {
     this.layout = device.createBindGroupLayout({
       label: 'Reflection BGL',
       entries: [
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
       ],
+    });
+    this.copyLayout = device.createBindGroupLayout({
+      label: 'Reflection Copy BGL',
+      entries: [
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      ],
+    });
+    this.copyPipeline = device.createRenderPipeline({
+      label: 'Reflection Copy Pipeline',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.copyLayout] }),
+      vertex: { module: shaderModule, entryPoint: 'reflection_copy_vs' },
+      fragment: { module: shaderModule, entryPoint: 'reflection_copy_fs', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list' },
     });
     this.uniform = device.createBuffer({
       label: 'Reflection Uniforms',
@@ -81,9 +105,8 @@ export class Reflections {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.sampler = device.createSampler({ label: 'Reflection Sampler', magFilter: 'linear', minFilter: 'linear' });
-    const color = this.makeTexture('Reflection Fallback Color', 'rgba16float', 1, 1);
-    const depth = this.makeTexture('Reflection Fallback Depth', 'depth24plus', 1, 1);
-    this.fallback = { color, depth, bindGroup: this.makeBindGroup(color, depth) };
+    const texture = this.makeTexture('Reflection Fallback', 1, 1);
+    this.fallback = { texture, bindGroup: this.makeBindGroup(texture) };
   }
 
   /** For `@group(3)` of the pipelines that reflect, from `prepare` until the next one. */
@@ -112,69 +135,90 @@ export class Reflections {
     }
     if (this.history?.width !== width || this.history.height !== height) {
       this.release();
-      const color = this.makeTexture('Reflection History Color', 'rgba16float', width, height);
-      const depth = this.makeTexture('Reflection History Depth', 'depth24plus', width, height);
-      this.history = { width, height, color, depth, bindGroup: this.makeBindGroup(color, depth) };
+      const by = shrink(height);
+      const texture = this.makeTexture('Reflection History', Math.ceil(width / by), Math.ceil(height / by));
+      this.history = { width, height, texture, bindGroup: this.makeBindGroup(texture) };
     }
     this.next.viewProj.set(viewProj);
     this.next.eye.set([eye[0]!, eye[1]!, eye[2]!]);
-    this.next.terms.set([p10, p14]);
+    this.terms.set([p10, p14]);
     this.usable = this.captured && !isCut(this.last, this.next);
     this.write();
   }
 
-  /** After the scene and its effects are drawn: keeps them for the next frame. Nothing while off. */
-  public capture(encoder: GPUCommandEncoder, color: GPUTexture, depth: GPUTexture): void {
+  /**
+   * After the scene and its effects are drawn: keeps them for the next frame. Nothing while off, or when
+   * `wanted` says that nothing in view reflects.
+   */
+  public capture(encoder: GPUCommandEncoder, color: GPUTexture, depth: GPUTexture, wanted: boolean): void {
     const history = this.history;
-    if (!history) return;
-    const size = { width: history.width, height: history.height };
-    encoder.copyTextureToTexture({ texture: color }, { texture: history.color }, size);
-    encoder.copyTextureToTexture({ texture: depth }, { texture: history.depth }, size);
+    if (!history || !wanted) {
+      this.invalidate();
+      return;
+    }
+    if (this.source?.color !== color) {
+      const bindGroup = this.device.createBindGroup({
+        label: 'Reflection Copy BG',
+        layout: this.copyLayout,
+        entries: [
+          { binding: 9, resource: color.createView() },
+          { binding: 10, resource: depth.createView() },
+          { binding: 11, resource: { buffer: this.uniform } },
+        ],
+      });
+      this.source = { color, bindGroup };
+    }
+    const pass = encoder.beginRenderPass({
+      label: 'Reflection History',
+      colorAttachments: [{ view: history.texture.createView(), loadOp: 'clear', storeOp: 'store' }],
+    });
+    pass.setPipeline(this.copyPipeline);
+    pass.setBindGroup(0, this.source.bindGroup);
+    pass.draw(3);
+    pass.end();
     [this.last, this.next] = [this.next, this.last];
     this.captured = true;
   }
 
   public destroy(): void {
     this.release();
-    this.fallback.color.destroy();
-    this.fallback.depth.destroy();
+    this.fallback.texture.destroy();
     this.uniform.destroy();
   }
 
   private write(): void {
-    this.data.set(this.last.viewProj, 0);
-    this.data.set(this.last.terms, 16);
-    this.data[18] = this.usable ? this.level : 0;
-    this.data[19] = MAX_DISTANCE;
-    this.data.set(MARCH[this.level], 20);
+    this.data.set(this.terms, 0);
+    this.data[2] = this.usable ? this.level : 0;
+    this.data[3] = MAX_DISTANCE;
+    this.data.set(MARCH[this.level], 4);
+    this.data[6] = this.history ? shrink(this.history.height) : 2;
+    this.data.set(this.last.viewProj, 8);
     this.device.queue.writeBuffer(this.uniform, 0, this.data);
   }
 
   private release(): void {
-    this.history?.color.destroy();
-    this.history?.depth.destroy();
+    this.history?.texture.destroy();
     this.history = null;
     this.captured = false;
   }
 
-  private makeTexture(label: string, format: GPUTextureFormat, width: number, height: number): GPUTexture {
+  private makeTexture(label: string, width: number, height: number): GPUTexture {
     return this.device.createTexture({
       label,
       size: { width, height },
-      format,
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
   }
 
-  private makeBindGroup(color: GPUTexture, depth: GPUTexture): GPUBindGroup {
+  private makeBindGroup(texture: GPUTexture): GPUBindGroup {
     return this.device.createBindGroup({
       label: 'Reflection BG',
       layout: this.layout,
       entries: [
         { binding: 3, resource: { buffer: this.uniform } },
         { binding: 4, resource: this.sampler },
-        { binding: 5, resource: color.createView() },
-        { binding: 6, resource: depth.createView() },
+        { binding: 5, resource: texture.createView() },
       ],
     });
   }
