@@ -3,13 +3,13 @@ import { describe, expect, test } from 'bun:test';
 import { EMPTY_TICK_PROFILE } from './profiler';
 import { ByteReader, ByteWriter, decodeFrame } from './sim_client';
 import { SimHost, type TickRequest } from './sim_worker';
-import { WasmSim } from './wasm';
-import { WreckManager } from './wrecks';
+import { RENDER_UNIT_STRIDE_FLOATS, WasmSim } from './wasm';
+import { WreckManager, leanToTurn } from './wrecks';
 
 /** Units with the given slot tags, on foot. */
 function frame(...tags: number[]): [Float32Array, number] {
-  const data = new Float32Array(tags.length * 20);
-  tags.forEach((tag, i) => data.set([i, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, (tag << 8) | 8], i * 20));
+  const data = new Float32Array(tags.length * RENDER_UNIT_STRIDE_FLOATS);
+  tags.forEach((tag, i) => data.set([i, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, (tag << 8) | 8], i * RENDER_UNIT_STRIDE_FLOATS));
   return [data, tags.length];
 }
 
@@ -116,4 +116,17 @@ describe('death lists reach the host', () => {
     expect(Array.from(reply([3, 70000])!)).toEqual([3, 70000]);
     expect(reply(null)).toBeNull();
   });
+});
+
+test('a wreck keeps the lean of its unit', () => {
+  const wrecks = new WreckManager();
+  const [units, count] = frame(1);
+  units.set([0.3, -0.4], 20);
+  wrecks.ingestUnits(1, units, count);
+  wrecks.ingestUnits(2, ...frame());
+  const [x, y, z, w] = wrecks.step(0.01)[0]!.turn!;
+  // Where the quaternion takes straight up
+  const up = [2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)];
+  [0.3, Math.sqrt(0.75), -0.4].forEach((v, i) => expect(up[i]).toBeCloseTo(v, 6));
+  expect(leanToTurn(0, 0).map(Math.abs)).toEqual([0, 0, 0, 1]);
 });

@@ -70,7 +70,7 @@ export {
 export { ParticleEditor, effectFromJson, effectToJson, type ParticleEditorHooks } from './particle_editor';
 export { PARTICLE_TEXTURE_SIZE } from './particle_gpu';
 
-export { MAX_WRECKS, WreckManager } from './wrecks';
+export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';
 export { SimClient, planSteps, tauriInvoke, type SimClientOptions, type SimThreadMode } from './sim_client';
 export {

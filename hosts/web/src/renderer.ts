@@ -266,6 +266,8 @@ export interface StaticPropInstance {
   hpFrac?: number;
   flags?: number;
   emissiveBoost?: number;
+  /** Unit quaternion `[x, y, z, w]` that turns it about its origin, after `yaw`. */
+  turn?: readonly [number, number, number, number];
 }
 
 export interface StructureMeshBinding {
@@ -295,7 +297,7 @@ interface FrameReadback {
 
 // FrameUniforms layout (std140):
 // 4 mat4 (64) + 7 vec4 (28) + 16 pointLights vec4 (64) + 16 pointColors vec4 (64) + 16 theme vec4 (64) = 284 floats = 1136 bytes
-export const STATIC_PROP_INSTANCE_FLOATS = 16;
+export const STATIC_PROP_INSTANCE_FLOATS = 20;
 const UNIFORM_BUFFER_FLOATS = THEME_UNIFORM_OFFSET + THEME_UNIFORM_FLOATS;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
 const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
@@ -314,8 +316,8 @@ const OVERLAY_VERTEX_FLOATS = 7;
 /** Vertices `order_line_vs` makes of one order line: the line, and a ring of 10 sides at its end. */
 const ORDER_LINE_VERTICES = 2 + 10 * 2;
 const SKINNED_UNIT_VERTEX_FLOATS = 17;
-/** Units without the turret yaw, recoil, veterancy and suppression columns. */
-const LEGACY_UNIT_STRIDE_FLOATS = 16;
+/** Older unit records: without the lean, and without turret yaw, recoil, veterancy and suppression too. */
+const OLDER_UNIT_STRIDES = [20, 16];
 const MAX_SKIN_JOINTS = 64;
 const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
 /** `SkinPalette` in `tactical.wgsl`: 64 joints for each of 16 pose banks (64 KB), then where each has the turret bone. */
@@ -404,7 +406,9 @@ export function withoutMeshedStructures(data: Float32Array, hasMesh: (def: numbe
   return out === data ? data : out.subarray(0, kept);
 }
 
-/** Groups static world props by `meshId` and packs them into 64-byte GPU instances. */
+const NO_TURN = [0, 0, 0, 1] as const;
+
+/** Groups static world props by `meshId` and packs them into 80-byte GPU instances. */
 export function packStaticPropInstances(
   props: readonly StaticPropInstance[],
 ): { data: Float32Array; batches: StaticPropBatch[] } {
@@ -442,6 +446,7 @@ export function packStaticPropInstances(
       data[o + 13] = accent[1];
       data[o + 14] = accent[2];
       data[o + 15] = p.emissiveBoost ?? 0;
+      data.set(p.turn ?? NO_TURN, o + 16);
       cursor++;
     }
     batches.push({ meshId, firstInstance, count: list.length });
@@ -2158,6 +2163,7 @@ export class WebGpuRenderer {
         { shaderLocation: 5, offset: 16, format: 'float32x4' },
         { shaderLocation: 6, offset: 32, format: 'float32x4' },
         { shaderLocation: 7, offset: 48, format: 'float32x4' },
+        { shaderLocation: 8, offset: 64, format: 'float32x4' },
       ],
     };
     const vfxInstanceVbLayout: GPUVertexBufferLayout = {
@@ -3475,7 +3481,7 @@ export class WebGpuRenderer {
 
   /**
    * Packs and uploads the units, which `render` culls and sorts by LOD on the GPU, and the overlay lines.
-   * Accepts both the 20-float unit ABI and legacy 16-float buffers. When `unitBufferVersion` is passed
+   * Accepts both the unit record of this version and its older ones of 20 and 16 floats. When `unitBufferVersion` is passed
    * (incremented only on new sim packets, ~30 Hz), intermediate 144 Hz display frames skip re-packing
    * and re-uploading unit storage buffers completely and interpolate on the GPU via `interp.alpha`.
    */
@@ -3505,7 +3511,8 @@ export class WebGpuRenderer {
 
       if (!sameTick) {
         const stride = unitStrideFloats
-          ?? (unitData.length >= unitCount * RENDER_UNIT_STRIDE_FLOATS ? RENDER_UNIT_STRIDE_FLOATS : LEGACY_UNIT_STRIDE_FLOATS);
+          ?? [RENDER_UNIT_STRIDE_FLOATS, ...OLDER_UNIT_STRIDES].find((floats) => unitData.length >= unitCount * floats)
+          ?? 16;
         for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
         this.unitPacker.packTick(unitData, unitCount, stride, this.hasMesh, interp);
 

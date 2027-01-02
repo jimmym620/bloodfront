@@ -44,6 +44,9 @@ pub fn MeshKind.code(k: MeshKind) -> u32 {
 pub struct ArchetypeStyle {
     pub mesh: MeshKind
     pub scale_bias: bfcore.Vec3
+    /// How much of the lean is drawn: 1 lies flat on slopes, rocks and banks, 0 always stands level.
+    /// Left out, it is 1, and 0 for `Locomotion.Foot`. Walking machines look best with about 0.3.
+    pub lean: Option<f32> = .None
 }
 
 @derive(Copy)

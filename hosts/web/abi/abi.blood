@@ -15,7 +15,7 @@ namespace bfweb
 /// Legacy 8-float unit stride written by `write_instances`.
 pub const INSTANCE_STRIDE: u64 = 8
 
-/// Rich 20-float unit stride written by `write_render_units`.
+/// Floats per unit written by `write_render_units`.
 pub const RENDER_UNIT_STRIDE: u64 = bfrender.UNIT_INSTANCE_FLOATS
 
 /// Floats per cue written by `drain_audio_cues`.

@@ -221,8 +221,8 @@ export interface BloodWasmExports {
   bf_set_param?: (handle: bigint, ptr: number, len: number) => number;
 }
 
-/** 20-float (5 x vec4) unit instance layout including turret_yaw, recoil, vet_level, suppression. */
-export const RENDER_UNIT_STRIDE_FLOATS = 20;
+/** Floats per unit of `bf_write_render_units` (`UNIT_INSTANCE_FLOATS` in `engine/render/frame.blood`). */
+export const RENDER_UNIT_STRIDE_FLOATS = 22;
 export const TERRAIN_VERTEX_FLOATS = 9;
 export const OBSTACLE_STRIDE_FLOATS = 8;
 export const VFX_STRIDE_FLOATS = 12;

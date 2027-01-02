@@ -4,11 +4,12 @@ namespace bfrender
 // Projects `bfground.Battle` into tightly packed, WebGPU-aligned buffers consumed by
 // `hosts/web` (and `hosts/native` in Phase 3) with zero GPU dependencies inside Blood.
 
-/// Floats per unit instance (80 bytes = 5 x vec4<f32>):
+/// Floats per unit instance (88 bytes):
 /// `[x, y, z, yaw, sx, sy, sz, hp_frac, r, g, b, mesh_kind, acc_r, acc_g, acc_b, flags,
-///   turret_yaw, recoil, vet_level, suppression]`
-/// `turret_yaw` is a world azimuth like `yaw`, not an offset from the hull.
-pub const UNIT_INSTANCE_FLOATS: u64 = 20
+///   turret_yaw, recoil, vet_level, suppression, lean_x, lean_z]`
+/// `turret_yaw` is a world azimuth like `yaw`, not an offset from the hull. `lean_x` and `lean_z` are
+/// the world X and Z of the hull's up vector: both 0 for a unit that stands level.
+pub const UNIT_INSTANCE_FLOATS: u64 = 22
 
 /// Viewer that is no faction: sees everything, whatever the Fog of War.
 pub const ALL_SEEING: u32 = std.u32.MAX
@@ -94,12 +95,15 @@ pub struct RenderState {
     priv last_ground: Vec<bfcore.Vec2>
     priv moving: Vec<bool>
     priv motion_tick: u64
+    /// How each slot's unit leans, for those that do.
+    priv postures: Vec<Option<Posture>>
+    priv posture_round: u64
     priv tracked: Vec<Option<Tracked>>
     priv deaths: Vec<Death>
 }
 
 pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) -> RenderState {
-    RenderState {
+    let r = RenderState {
         visuals
         chunks: ChunkGrid.new(battle.terrain)
         emitters: []
@@ -107,9 +111,13 @@ pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) ->
         last_ground: ground_positions(battle.world)
         moving: Vec.filled(battle.world.capacity(), false)
         motion_tick: battle.world.tick
+        postures: []
+        posture_round: 0
         tracked: tracked_units(battle.world)
         deaths: []
     }
+    r.track_posture(battle, 0.0)
+    r
 }
 
 priv fn tracked_at(world: bfsim.World, i: u64) -> Option<Tracked> {
@@ -179,11 +187,13 @@ priv fn ground_positions(world: bfsim.World) -> Vec<bfcore.Vec2> {
 
 /// Works out who is moving from how far each unit got since the last call. The simulation keeps no
 /// velocity, and an order alone does not say whether its unit is under way, blocked or shooting.
-priv fn RenderState.track_motion(mut r: RenderState, world: bfsim.World) {
+priv fn RenderState.track_motion(mut r: RenderState, battle: bfground.Battle) {
+    let world = battle.world
     if world.tick == r.motion_tick { return }
     // A restored snapshot can be older than what was drawn last: then there is no distance to use.
     let comparable = world.tick > r.motion_tick
     let elapsed = if comparable { (world.tick - r.motion_tick).to_f32() * world.dt } else { 0.0 }
+    r.track_posture(battle, elapsed)
     let min_dist_sq = MOVING_SPEED_SQ * elapsed * elapsed
     let known = r.last_ground.len()
     for i in 0..world.capacity() {
@@ -212,7 +222,7 @@ priv fn RenderState.push_emitter(mut r: RenderState, e: VfxEmitter) {
 pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, events: [bfground.Event], dt_sec: f32) {
     let _ = r.chunks.sync_terrain(mut battle.terrain)
     r.track_deaths(battle.world)
-    r.track_motion(battle.world)
+    r.track_motion(battle)
 
     // Age and compact existing emitters.
     let kept: u64 = 0
@@ -484,7 +494,8 @@ pub fn RenderState.write_unit_instances_for_faction(
             let hp_frac = std.f32.clamp(battle.world.health[i] / def.max_health, 0.0, 1.0)
             let at = written * UNIT_INSTANCE_FLOATS
             out[at] = battle.world.pos_x[i]
-            out[at + 1] = battle.world.pos_y[i]
+            let lean = r.lean_of(i, a_style, def)
+            out[at + 1] = battle.world.pos_y[i] + lean.lift
             out[at + 2] = battle.world.pos_z[i]
             out[at + 3] = battle.world.yaw[i]
             out[at + 4] = def.size.x * a_style.scale_bias.x
@@ -503,6 +514,8 @@ pub fn RenderState.write_unit_instances_for_faction(
             out[at + 17] = battle.world.recoil[i]
             out[at + 18] = battle.world.veterancy_level(i).to_f32()
             out[at + 19] = battle.world.suppression[i]
+            out[at + 20] = lean.up.x
+            out[at + 21] = lean.up.y
             written += 1
         }
     }

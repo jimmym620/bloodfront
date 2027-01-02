@@ -1869,7 +1869,7 @@ interface FrameFixture {
 const writeFrame = (w: ByteWriter, f: FrameFixture = {}): ByteWriter => {
   const tick = f.tick ?? 0;
   w.u64(BigInt(tick), BigInt(tick) * 100n).u32(3).f32(1.5).u64(f.terrain ?? 0n).u32(1);
-  writeF32Vec(w, [tick, ...new Array<number>(19).fill(0)]);
+  writeF32Vec(w, [tick, ...new Array<number>(RENDER_UNIT_STRIDE_FLOATS - 1).fill(0)]);
   writeF32Vec(w, []);
   writeF32Vec(w, new Array<number>(10).fill(2));
   writeF32Vec(w, new Array<number>(6).fill(3));
@@ -2924,46 +2924,48 @@ describe('GPU unit packing and draw planning', () => {
   const unit = (over: Record<number, number> = {}): number[] => {
     const u = [
       1234.567, -3.25, 9876.543, 2.345678, 1.5, 2.25, 3.125, 0.73, 0.1, 0.5, 0.9, 17, 1, 0.25, 0,
-      1 | 8 | 32 | (3 << 6), -2.987654, 0.42, 3, 0.618,
+      1 | 8 | 32 | (3 << 6), -2.987654, 0.42, 3, 0.618, -0.31, 0.472,
     ];
     for (const [i, v] of Object.entries(over)) u[Number(i)] = v;
     return u;
   };
   const byte = (word: number, index: number): number => (word >>> (index * 8)) & 0xff;
 
-  test('a unit takes 48 bytes and keeps its transform exactly and the rest to 8 or 16 bits', () => {
+  test('a unit takes 48 bytes and keeps its transform exactly and the rest to 8 or 12 bits', () => {
     expect(PACKED_UNIT_BYTES).toBe(48);
     const src = new Float32Array([...unit({ 0: 5 }), ...unit()]);
     const packer = new UnitPacker();
-    packer.pack(src, 2, 20, allMeshes);
+    packer.pack(src, 2, RENDER_UNIT_STRIDE_FLOATS, allMeshes);
     const f = packer.f32.subarray(PACKED_UNIT_WORDS);
     const u = packer.u32.subarray(PACKED_UNIT_WORDS);
-    expect(Array.from(f.subarray(0, 8))).toEqual([0, 1, 2, 3, 4, 5, 6, 16].map((i) => src[20 + i]!));
+    expect(Array.from(f.subarray(0, 8))).toEqual([0, 1, 2, 3, 4, 5, 6, 16].map((i) => src[RENDER_UNIT_STRIDE_FLOATS + i]!));
     const channels: Array<[number, number, number]> = [
       [8, 0, 8], [8, 1, 9], [8, 2, 10], [8, 3, 7], [9, 0, 12], [9, 1, 13], [9, 2, 14], [9, 3, 17],
     ];
     for (const [word, index, column] of channels) {
-      expect(Math.abs(byte(u[word]!, index) / 255 - src[20 + column]!)).toBeLessThanOrEqual(0.5 / 255 + 1e-6);
+      expect(Math.abs(byte(u[word]!, index) / 255 - src[RENDER_UNIT_STRIDE_FLOATS + column]!)).toBeLessThanOrEqual(0.5 / 255 + 1e-6);
     }
     expect(u[10]! & 0xffff).toBe(17);
     expect(byte(u[10]!, 2)).toBe(1 | 8 | 32 | (3 << 6));
     expect(byte(u[10]!, 3)).toBe(3);
-    expect(Math.abs((u[11]! & 0xffff) / 65535 - 0.618)).toBeLessThan(1e-5);
+    expect(Math.abs(byte(u[11]!, 0) / 255 - 0.618)).toBeLessThan(0.5 / 255 + 1e-6);
+    // Read back the way `load_unit` does
+    expect([(u[11]! << 12) >> 20, (u[11]! | 0) >> 20]).toEqual([Math.round(-0.31 * 2047), Math.round(0.472 * 2047)]);
     expect(packer.meshCounts[17]).toBe(2);
   });
 
   test('every flag byte survives, out-of-range values clamp, and unknown meshes become mesh 0', () => {
     const packer = new UnitPacker();
     for (let flags = 0; flags < 256; flags++) {
-      packer.pack(new Float32Array(unit({ 15: flags })), 1, 20, allMeshes);
+      packer.pack(new Float32Array(unit({ 15: flags })), 1, RENDER_UNIT_STRIDE_FLOATS, allMeshes);
       expect(byte(packer.u32[10]!, 2)).toBe(flags);
     }
-    packer.pack(new Float32Array(unit({ 7: 1.7, 8: -2, 17: 4, 18: 999, 19: -1 })), 1, 20, allMeshes);
+    packer.pack(new Float32Array(unit({ 7: 1.7, 8: -2, 17: 4, 18: 999, 19: -1, 20: 0, 21: 7 })), 1, RENDER_UNIT_STRIDE_FLOATS, allMeshes);
     expect([byte(packer.u32[8]!, 3), byte(packer.u32[8]!, 0), byte(packer.u32[9]!, 3), byte(packer.u32[10]!, 3), packer.u32[11]])
-      .toEqual([255, 0, 255, 255, 0]);
+      .toEqual([255, 0, 255, 255, 0x7ff0_0000]);
     const hasMesh = new Uint8Array(64);
     hasMesh[0] = hasMesh[2] = 1;
-    packer.pack(new Float32Array([2, 5, -1, 64, 9999].flatMap((code) => unit({ 11: code }))), 5, 20, hasMesh);
+    packer.pack(new Float32Array([2, 5, -1, 64, 9999].flatMap((code) => unit({ 11: code }))), 5, RENDER_UNIT_STRIDE_FLOATS, hasMesh);
     expect([packer.meshCounts[0], packer.meshCounts[2]]).toEqual([4, 1]);
   });
 
@@ -2973,9 +2975,9 @@ describe('GPU unit packing and draw planning', () => {
     expect(packer.f32[7]).toBe(packer.f32[3]!);
     expect([byte(packer.u32[9]!, 3), byte(packer.u32[10]!, 3), packer.u32[11]]).toEqual([0, 0, 0]);
     const { buffer } = packer.f32;
-    packer.pack(new Float32Array(256 * 20), 256, 20, allMeshes);
+    packer.pack(new Float32Array(256 * RENDER_UNIT_STRIDE_FLOATS), 256, RENDER_UNIT_STRIDE_FLOATS, allMeshes);
     expect(packer.f32.buffer).toBe(buffer);
-    packer.pack(new Float32Array(257 * 20), 257, 20, allMeshes);
+    packer.pack(new Float32Array(257 * RENDER_UNIT_STRIDE_FLOATS), 257, RENDER_UNIT_STRIDE_FLOATS, allMeshes);
     expect(packer.f32.buffer).not.toBe(buffer);
     expect(packer.f32.length).toBe(514 * PACKED_UNIT_WORDS);
   });
@@ -3039,10 +3041,10 @@ describe('sub-tick unit interpolation', () => {
   const TICK_MS = 1000 / 30;
   const meshes = new Uint8Array(64).fill(1);
   interface TestUnit { tag: number; x?: number; y?: number; z?: number; yaw?: number; turret?: number; mesh?: number }
-  const pack20 = (...list: TestUnit[]): Float32Array => {
-    const out = new Float32Array(list.length * 20);
+  const packed = (...list: TestUnit[]): Float32Array => {
+    const out = new Float32Array(list.length * RENDER_UNIT_STRIDE_FLOATS);
     list.forEach((u, i) => {
-      const s = i * 20;
+      const s = i * RENDER_UNIT_STRIDE_FLOATS;
       out.set([u.x ?? 0, u.y ?? 0, u.z ?? 0, u.yaw ?? 0, 1, 1, 1, 1], s);
       out[s + 11] = u.mesh ?? 2;
       out[s + 15] = ((u.tag << 8) | 0xe3) >>> 0;
@@ -3053,15 +3055,15 @@ describe('sub-tick unit interpolation', () => {
   /** `[x, y, z, yaw, turretYaw]` of every unit as drawn `ms` after the latest tick. */
   const drawn = (interp: UnitInterpolator, units: Float32Array, nowMs: number): number[][] => {
     const packer = new UnitPacker();
-    const count = units.length / 20;
-    packer.pack(units, count, 20, meshes, interp.packView(interp.alpha(nowMs, false)));
+    const count = units.length / RENDER_UNIT_STRIDE_FLOATS;
+    packer.pack(units, count, RENDER_UNIT_STRIDE_FLOATS, meshes, interp.packView(interp.alpha(nowMs, false)));
     return Array.from({ length: count }, (_, i) => [0, 1, 2, 3, 7].map((k) => packer.f32[i * PACKED_UNIT_WORDS + k]!));
   };
   /** An interpolator that has seen `a` at 0 ms and `b` one tick later, and the units of `b`. */
   const twoTicks = (a: Float32Array, b: Float32Array): UnitInterpolator => {
     const interp = new UnitInterpolator();
-    interp.ingest(a, a.length / 20, 20, 10, 0, TICK_MS);
-    interp.ingest(b, b.length / 20, 20, 11, TICK_MS, TICK_MS);
+    interp.ingest(a, a.length / RENDER_UNIT_STRIDE_FLOATS, RENDER_UNIT_STRIDE_FLOATS, 10, 0, TICK_MS);
+    interp.ingest(b, b.length / RENDER_UNIT_STRIDE_FLOATS, RENDER_UNIT_STRIDE_FLOATS, 11, TICK_MS, TICK_MS);
     return interp;
   };
   const expectClose = (got: number[], want: number[]): void => {
@@ -3069,8 +3071,8 @@ describe('sub-tick unit interpolation', () => {
   };
 
   test('units glide in a straight line from one tick to the next, flags untouched', () => {
-    const a = pack20({ tag: 65535, x: 10, y: 1, z: -4, yaw: 0.2, turret: 1 });
-    const b = pack20({ tag: 65535, x: 12, y: 2, z: -8, yaw: 0.6, turret: 0.5 });
+    const a = packed({ tag: 65535, x: 10, y: 1, z: -4, yaw: 0.2, turret: 1 });
+    const b = packed({ tag: 65535, x: 12, y: 2, z: -8, yaw: 0.6, turret: 0.5 });
     const interp = twoTicks(a, b);
     for (const t of [0, 0.25, 0.5, 0.75, 1]) {
       const now = TICK_MS * (1 + t);
@@ -3084,14 +3086,14 @@ describe('sub-tick unit interpolation', () => {
     expect(interp.alpha(TICK_MS * 1.5, true)).toBe(1);
 
     const packer = new UnitPacker();
-    packer.pack(b, 1, 20, meshes, interp.packView(0.5));
+    packer.pack(b, 1, RENDER_UNIT_STRIDE_FLOATS, meshes, interp.packView(0.5));
     expect((packer.u32[10]! >>> 16) & 0xff).toBe(0xe3);
     expect(unitSlotTag(b[15]!)).toBe(65535);
   });
 
   test('hulls and turrets take the short way across +-pi, in both directions', () => {
-    const a = pack20({ tag: 1, yaw: 3.1, turret: -3.1 });
-    const b = pack20({ tag: 1, yaw: -3.1, turret: 3.1 });
+    const a = packed({ tag: 1, yaw: 3.1, turret: -3.1 });
+    const b = packed({ tag: 1, yaw: -3.1, turret: 3.1 });
     const interp = twoTicks(a, b);
     const gap = 2 * Math.PI - 6.2;
     for (const t of [0, 0.25, 0.5, 0.75]) {
@@ -3104,64 +3106,64 @@ describe('sub-tick unit interpolation', () => {
   });
 
   test('survivors keep gliding when a unit before them dies and the rows move up', () => {
-    const a = pack20({ tag: 1, x: 0 }, { tag: 2, x: 5 }, { tag: 3, x: 9 });
-    const b = pack20({ tag: 2, x: 6 }, { tag: 3, x: 8 });
+    const a = packed({ tag: 1, x: 0 }, { tag: 2, x: 5 }, { tag: 3, x: 9 });
+    const b = packed({ tag: 2, x: 6 }, { tag: 3, x: 8 });
     const at = drawn(twoTicks(a, b), b, TICK_MS * 1.5);
     expect(at.map((u) => u[0])).toEqual([5.5, 8.5]);
   });
 
   test('new units, teleports and reused slots appear in place', () => {
-    const a = pack20({ tag: 1, x: 0 }, { tag: 2, x: 0, mesh: 2 }, { tag: 4, x: 0 }, { tag: 5, x: 3 });
-    const b = pack20({ tag: 1, x: 18.5, yaw: 1 }, { tag: 2, x: 1, mesh: 3 }, { tag: 3, x: 7 }, { tag: 4, x: 17 });
+    const a = packed({ tag: 1, x: 0 }, { tag: 2, x: 0, mesh: 2 }, { tag: 4, x: 0 }, { tag: 5, x: 3 });
+    const b = packed({ tag: 1, x: 18.5, yaw: 1 }, { tag: 2, x: 1, mesh: 3 }, { tag: 3, x: 7 }, { tag: 4, x: 17 });
     const interp = twoTicks(a, b);
     expect(drawn(interp, b, TICK_MS * 1.5).map((u) => u[0])).toEqual([18.5, 1, 7, 8.5]);
     // A unit missing for one tick (fog of war) does not glide in from where it was last seen.
-    const c = pack20({ tag: 5, x: 4 });
-    interp.ingest(c, 1, 20, 12, TICK_MS * 2, TICK_MS);
+    const c = packed({ tag: 5, x: 4 });
+    interp.ingest(c, 1, RENDER_UNIT_STRIDE_FLOATS, 12, TICK_MS * 2, TICK_MS);
     expect(drawn(interp, c, TICK_MS * 2)[0]![0]).toBe(4);
   });
 
   test('a frame of the same tick changes nothing', () => {
-    const a = pack20({ tag: 1, x: 0 });
-    const b = pack20({ tag: 1, x: 2 });
+    const a = packed({ tag: 1, x: 0 });
+    const b = packed({ tag: 1, x: 2 });
     const interp = twoTicks(a, b);
-    interp.ingest(b, 1, 20, 11, TICK_MS * 1.5, TICK_MS);
+    interp.ingest(b, 1, RENDER_UNIT_STRIDE_FLOATS, 11, TICK_MS * 1.5, TICK_MS);
     expect(drawn(interp, b, TICK_MS * 1.5)[0]![0]).toBeCloseTo(1, 5);
   });
 
   test('going back in time, jumping far ahead and reset() show the new tick at once', () => {
-    const a = pack20({ tag: 1, x: 0 });
-    const b = pack20({ tag: 1, x: 2 });
-    const c = pack20({ tag: 1, x: 4 });
+    const a = packed({ tag: 1, x: 0 });
+    const b = packed({ tag: 1, x: 2 });
+    const c = packed({ tag: 1, x: 4 });
     const jump = (tick: number, reset = false): UnitInterpolator => {
       const interp = twoTicks(a, b);
       if (reset) interp.reset();
-      interp.ingest(c, 1, 20, tick, TICK_MS * 2, TICK_MS);
+      interp.ingest(c, 1, RENDER_UNIT_STRIDE_FLOATS, tick, TICK_MS * 2, TICK_MS);
       return interp;
     };
     for (const interp of [jump(3), jump(18), jump(12, true)]) {
       expect(interp.alpha(TICK_MS * 2, false)).toBe(1);
       expect(drawn(interp, c, TICK_MS * 2)[0]![0]).toBe(4);
       // and the tick after that glides again
-      interp.ingest(b, 1, 20, 1000, TICK_MS * 3, TICK_MS);
-      interp.ingest(c, 1, 20, 1001, TICK_MS * 4, TICK_MS);
+      interp.ingest(b, 1, RENDER_UNIT_STRIDE_FLOATS, 1000, TICK_MS * 3, TICK_MS);
+      interp.ingest(c, 1, RENDER_UNIT_STRIDE_FLOATS, 1001, TICK_MS * 4, TICK_MS);
       expect(drawn(interp, c, TICK_MS * 4.5)[0]![0]).toBeCloseTo(3, 4);
     }
     expect(drawn(jump(17), c, TICK_MS * 2)[0]![0]).toBe(2);
   });
 
   test('units without a slot tag, from older builds, pass through untouched', () => {
-    const a = pack20({ tag: 0, x: 0 }, { tag: 0, x: 1 });
-    const b = pack20({ tag: 0, x: 2, yaw: 1, turret: 2 }, { tag: 0, x: 3 });
+    const a = packed({ tag: 0, x: 0 }, { tag: 0, x: 1 });
+    const b = packed({ tag: 0, x: 2, yaw: 1, turret: 2 }, { tag: 0, x: 3 });
     const at = drawn(twoTicks(a, b), b, TICK_MS * 1.5);
     expect(at).toEqual([[2, 0, 0, 1, 2], [3, 0, 0, 0, 0]]);
   });
 
   test('the glide adapts to slow ticks and follows the game speed', () => {
-    const units = pack20({ tag: 1 });
+    const units = packed({ tag: 1 });
     const run = (arrivalMs: number, expectedMs: number, ticksPerPacket = 1): number => {
       const interp = new UnitInterpolator();
-      for (let i = 0; i < 40; i++) interp.ingest(units, 1, 20, i * ticksPerPacket, i * arrivalMs, expectedMs);
+      for (let i = 0; i < 40; i++) interp.ingest(units, 1, RENDER_UNIT_STRIDE_FLOATS, i * ticksPerPacket, i * arrivalMs, expectedMs);
       return interp.intervalMs;
     };
     expect(run(TICK_MS, TICK_MS)).toBeCloseTo(TICK_MS, 6);
@@ -3174,20 +3176,20 @@ describe('sub-tick unit interpolation', () => {
 
     // One slow tick widens the jitter buffer faster (0.40) than it tightens on recovery (0.12).
     const interp = new UnitInterpolator();
-    interp.ingest(units, 1, 20, 0, 0, TICK_MS);
-    interp.ingest(units, 1, 20, 1, 60, TICK_MS);
+    interp.ingest(units, 1, RENDER_UNIT_STRIDE_FLOATS, 0, 0, TICK_MS);
+    interp.ingest(units, 1, RENDER_UNIT_STRIDE_FLOATS, 1, 60, TICK_MS);
     expect(interp.intervalMs).toBeCloseTo(TICK_MS * 0.6 + 60 * 0.4, 4);
   });
 
   test('bakes the current visual pose on early tick arrival (C0 continuity, zero snap)', () => {
-    const a = pack20({ tag: 1, x: 0 });
-    const b = pack20({ tag: 1, x: 10 });
-    const c = pack20({ tag: 1, x: 20 });
+    const a = packed({ tag: 1, x: 0 });
+    const b = packed({ tag: 1, x: 10 });
+    const c = packed({ tag: 1, x: 20 });
     const interp = twoTicks(a, b);
     // Tick 12 arrives halfway through the glide from 0 -> 10 (drawn pose is at x=5).
     const arriveEarly = TICK_MS * 1.5;
     const beforeIngest = drawn(interp, b, arriveEarly)[0]![0]!;
-    interp.ingest(c, 1, 20, 12, arriveEarly, TICK_MS);
+    interp.ingest(c, 1, RENDER_UNIT_STRIDE_FLOATS, 12, arriveEarly, TICK_MS);
     const rightAfterIngest = drawn(interp, c, arriveEarly)[0]![0]!;
     expect(beforeIngest).toBeCloseTo(5, 4);
     expect(rightAfterIngest).toBeCloseTo(5, 4);
@@ -3209,7 +3211,7 @@ describe('sub-tick unit interpolation', () => {
   test('10,000 units ingest and pack without new buffers, and quickly', () => {
     const count = 10_000;
     const ticks = [0, 1].map((t) =>
-      pack20(...Array.from({ length: count }, (_, i) => ({ tag: i + 1, x: i + t, yaw: 3.1 - t * 6.2, turret: t }))));
+      packed(...Array.from({ length: count }, (_, i) => ({ tag: i + 1, x: i + t, yaw: 3.1 - t * 6.2, turret: t }))));
     const interp = new UnitInterpolator();
     const packer = new UnitPacker();
     const banks = new Set<unknown>();
@@ -3218,10 +3220,10 @@ describe('sub-tick unit interpolation', () => {
     const packMs: number[] = [];
     for (let tick = 0; tick < 200; tick++) {
       const units = ticks[tick % 2]!;
-      interp.ingest(units, count, 20, tick, tick * TICK_MS, TICK_MS);
+      interp.ingest(units, count, RENDER_UNIT_STRIDE_FLOATS, tick, tick * TICK_MS, TICK_MS);
       const view = interp.packView(0.5);
       const start = performance.now();
-      packer.pack(units, count, 20, meshes, view);
+      packer.pack(units, count, RENDER_UNIT_STRIDE_FLOATS, meshes, view);
       packMs.push(performance.now() - start);
       buffers.add(packer.f32.buffer);
       if (!view) continue;
@@ -3229,7 +3231,7 @@ describe('sub-tick unit interpolation', () => {
       for (const array of Object.values(view.prev)) banks.add(array.buffer);
     }
     expect(packer.f32[PACKED_UNIT_WORDS * 7]).toBe(7.5);
-    expect([views.size, buffers.size, banks.size]).toEqual([1, 1, 14]);
+    expect([views.size, buffers.size, banks.size]).toEqual([1, 1, 18]);
     packMs.sort((a, b) => a - b);
     expect(packMs[100]!).toBeLessThan(5); // well under 1 ms on a desktop; slack for shared CI
   });
@@ -3358,7 +3360,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(10);
+    expect(SHADER_ABI_VERSION).toBe(11);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3565,7 +3567,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(10);
+    expect(sdk.SHADER_ABI_VERSION).toBe(11);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');
@@ -3584,7 +3586,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
     hasMesh[0] = 1;
     hasMesh[1] = 1;
 
-    const makeRow = (x: number, z: number, yaw: number, turret: number, tag: number, flagsLow: number) => {
+    const makeRow = (x: number, z: number, yaw: number, turret: number, tag: number, flagsLow: number, lean = [0, 0]) => {
       const row = new Float32Array(RENDER_UNIT_STRIDE_FLOATS);
       row[0] = x;
       row[1] = 2;
@@ -3600,11 +3602,12 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
       row[11] = 0;
       row[15] = flagsLow | (tag << 8);
       row[16] = turret;
+      row.set(lean, 20);
       return row;
     };
 
     const t0 = new Float32Array(2 * RENDER_UNIT_STRIDE_FLOATS);
-    t0.set(makeRow(10, 20, 0.2, 0.5, 7, 1), 0); // selected
+    t0.set(makeRow(10, 20, 0.2, 0.5, 7, 1, [0.3, -0.2]), 0); // selected
     t0.set(makeRow(50, 60, 1.0, 1.2, 8, 0), RENDER_UNIT_STRIDE_FLOATS);
     const v0 = interp.tickVersion;
     interp.ingest(t0, 2, RENDER_UNIT_STRIDE_FLOATS, 1, 1000, 33.33);
@@ -3612,9 +3615,9 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
 
     // Tick 2: unit 7 moves +2m, unit 8 moves +4m, unit 9 spawns brand new (hovered)
     const t1 = new Float32Array(3 * RENDER_UNIT_STRIDE_FLOATS);
-    t1.set(makeRow(12, 20, 0.4, 0.8, 7, 1), 0);
+    t1.set(makeRow(12, 20, 0.4, 0.8, 7, 1, [0.4, -0.1]), 0);
     t1.set(makeRow(54, 60, 1.1, 1.3, 8, 0), RENDER_UNIT_STRIDE_FLOATS);
-    t1.set(makeRow(90, 90, 0.0, 0.0, 9, 2), 2 * RENDER_UNIT_STRIDE_FLOATS);
+    t1.set(makeRow(90, 90, 0.0, 0.0, 9, 2, [0.25, 0]), 2 * RENDER_UNIT_STRIDE_FLOATS);
     interp.ingest(t1, 3, RENDER_UNIT_STRIDE_FLOATS, 2, 1033.33, 33.33);
     expect(interp.tickVersion).toBe(v0 + 2);
 
@@ -3632,6 +3635,10 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
     expect(packer.prevF32[4]).toBeCloseTo(0.5, 5);
     expect(packer.prevF32[PACKED_PREV_WORDS]).toBeCloseTo(50, 5);
     expect(packer.prevF32[2 * PACKED_PREV_WORDS]).toBeCloseTo(90, 5);
+    // Leans come along: the new one packed small, the old one as floats, and its own for the new unit
+    expect((packer.u32[11]! | 0) >> 20).toBe(Math.round(-0.1 * 2047));
+    expect([5, 6].map((k) => packer.prevF32[k]!.toFixed(4))).toEqual(['0.3000', '-0.2000']);
+    expect(packer.prevF32[2 * PACKED_PREV_WORDS + 5]).toBeCloseTo(0.25, 5);
     // Only selected (0) and hovered (2) units are tracked in ringUnitIndices (O(selected))
     expect(packer.ringUnitIndices).toEqual([0, 2]);
   });

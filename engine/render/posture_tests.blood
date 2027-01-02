@@ -1,0 +1,115 @@
+namespace bfrender
+
+priv fn spot(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+
+/// A field that climbs by `grade` metres per metre towards +X, with one unit of `locomotion` in its middle.
+priv fn on_slope(grade: f32, locomotion: bfsim.Locomotion, yaw: f32) -> bfground.Battle {
+    let r = bfsim.Registry.new()
+    let skin = r.add_armor("skin", bfsim.ArmorDef { front: 1.0, side: 1.0, rear: 1.0, top: 1.0 })
+    let kind = r.add_archetype("kind", bfsim.ArchetypeDef {
+        locomotion, max_health: 10.0, speed: 8.0, reverse_speed: 2.0, turn_rate: 1.0, radius: 1.5
+        hull_height: 1.0, eye_height: 1.8, size: bfcore.Vec3 { x: 3.0, y: 2.0, z: 5.0 }, sight_range: 10.0
+        armor: skin, weapon: .None
+    })
+    let side = r.add_faction("side", bfsim.FactionDef { alliance: 0 })
+    let t = bfground.Terrain.flat(41, 41, 2.0, spot(-40.0, -40.0), 0.0)
+    for iz in 0..t.depth {
+        for ix in 0..t.width { t.set_height(ix, iz, t.world_x(ix) * grade) }
+    }
+    let b = bfground.Battle.new(move r, move t, bforbital.OrbitalTheater.new(), 5, 1.0 / 30.0, bfground.Config.default())
+    let _ = b.spawn(kind, side, spot(0.5, 0.5), yaw, bfsim.NO_SQUAD)
+    b
+}
+
+priv fn rendering(b: bfground.Battle, lean: Option<f32>) -> RenderState {
+    let vis = VisualRegistry.default_for(b.registry)
+    vis.archetypes[0].lean = lean
+    RenderState.new(b, move vis)
+}
+
+/// What is drawn of the only unit: its lean, and its height above the ground.
+priv fn drawn(rs: RenderState, b: bfground.Battle) -> (bfcore.Vec2, f32) {
+    let out = Vec.filled(UNIT_INSTANCE_FLOATS, 0.0f32)
+    assert rs.write_unit_instances(b, [], std.u64.MAX, mut out) == 1
+    (spot(out[20], out[21]), out[1] - b.terrain.height_at(out[0], out[2]))
+}
+
+priv fn play(mut rs: RenderState, mut b: bfground.Battle) {
+    b.step()
+    rs.advance(mut b, [], b.world.dt)
+}
+
+test "hulls lie on the slope whichever way they face, infantry and flyers do not" {
+    let tip: f32 = 0.0 - 0.3 / 1.09f32.sqrt()
+    for yaw in [0.0f32, 1.1, -2.5] {
+        let b = on_slope(0.3, .Vehicle, yaw)
+        let (up, lift) = drawn(rendering(b, .None), b)
+        assert (up.x - tip).abs() < 0.002 && up.y.abs() < 0.002 && lift.abs() < 0.001
+    }
+    let b = on_slope(0.3, .Vehicle, 0.0)
+    assert (drawn(rendering(b, .Some(0.5)), b).0.x - tip * 0.5).abs() < 0.002
+    assert drawn(rendering(b, .Some(0.0)), b).0 == spot(0.0, 0.0)
+    for kind in [bfsim.Locomotion.Foot, bfsim.Locomotion.Air] {
+        let b = on_slope(0.3, kind, 0.0)
+        assert drawn(rendering(b, .None), b).0 == spot(0.0, 0.0)
+    }
+    let b = on_slope(0.3, .Foot, 0.0)
+    assert (drawn(rendering(b, .Some(1.0)), b).0.x - tip).abs() < 0.002
+}
+
+test "a hull settles into a crater dug beside it, and bridges one under it" {
+    let b = on_slope(0.0, .Vehicle, 0.0)
+    let rs = rendering(b, .None)
+    assert b.terrain.crater(spot(4.0, 0.5), 3.5, 2.0) > 0
+    play(mut rs, mut b)
+    let first = drawn(rs, b).0.x
+    for _ in 0..30 { play(mut rs, mut b) }
+    let (up, _) = drawn(rs, b)
+    // Towards the hole, and not all at once
+    assert up.x > 0.05 && first > 0.0 && first < up.x * 0.6
+
+    let c = on_slope(0.0, .Vehicle, 0.0)
+    assert c.terrain.crater(spot(0.5, 0.5), 2.5, 1.0) > 0
+    c.step()
+    let (_, lift) = drawn(rendering(c, .None), c)
+    assert lift > 0.05 && lift < 1.0
+}
+
+test "a hull hangs back when it sets off, dips when it stops, and comes to rest" {
+    let b = on_slope(0.0, .Vehicle, 0.0)
+    let rs = rendering(b, .None)
+    b.command(0, .Move { unit: b.world.id_at(0), to: spot(0.5, 24.5) })
+    let back: f32 = 0.0
+    let forward: f32 = 0.0
+    for _ in 0..240 {
+        play(mut rs, mut b)
+        let (up, _) = drawn(rs, b)
+        assert up.x.abs() < 0.05 && up.y.is_finite()
+        if b.world.pos_z[0] < 5.0 { back = std.f32.min(back, up.y) }
+        if b.world.pos_z[0] > 20.0 { forward = std.f32.max(forward, up.y) }
+    }
+    assert b.world.pos_z[0] > 22.0
+    assert back < -0.03 && back > -0.15 && forward > 0.03 && forward < 0.15
+    assert drawn(rs, b).0.len() < 0.001
+}
+
+test "a flyer banks into its turn, and a long pause between frames shakes nothing" {
+    let b = on_slope(0.2, .Air, 0.0)
+    let rs = rendering(b, .None)
+    b.command(0, .Move { unit: b.world.id_at(0), to: spot(0.5, 30.5) })
+    for _ in 0..60 { play(mut rs, mut b) }
+    b.command(b.world.tick, .Move { unit: b.world.id_at(0), to: spot(30.5, b.world.pos_z[0]) })
+    let bank: f32 = 0.0
+    for _ in 0..30 {
+        play(mut rs, mut b)
+        bank = std.f32.max(bank, drawn(rs, b).0.x)
+    }
+    assert bank > 0.05 && bank < 0.55
+
+    let c = on_slope(0.0, .Vehicle, 0.0)
+    let paused = rendering(c, .None)
+    c.command(0, .Move { unit: c.world.id_at(0), to: spot(0.5, 24.5) })
+    c.run(40)
+    paused.advance(mut c, [], 40.0 / 30.0)
+    assert drawn(paused, c).0 == spot(0.0, 0.0)
+}

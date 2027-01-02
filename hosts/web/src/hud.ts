@@ -271,7 +271,7 @@ function stampBlip(
 }
 
 /**
- * Draws radar blips for `count` units of the 20-float render stream into `pixels`: selected units
+ * Draws radar blips for `count` units of the render stream into `pixels`: selected units
  * get an outline underneath, and everyone is drawn in their faction's colour.
  */
 export function stampUnitBlips(

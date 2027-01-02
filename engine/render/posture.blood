@@ -1,0 +1,197 @@
+namespace bfrender
+
+// How units lean: hulls lie on the slope under them and rock when they start, stop or turn, and
+// flyers bank. Only what is drawn: the simulation keeps its units level.
+
+/// How far a hull swings per m/s it suddenly gains or loses, in radians per second.
+const ROCK_KICK: f32 = 0.09
+/// Share of critical damping: low enough to swing back once or twice.
+const ROCK_DAMPING: f32 = 0.38
+/// Steepest a hull swings out of its rest, and the steepest anything leans at all.
+const MAX_ROCK: f32 = 0.14
+const MAX_LEAN: f32 = 0.7
+/// Seconds a hull takes to settle on new ground, and a flyer to bank.
+const SETTLE_SEC: f32 = 0.1
+const BANK_SEC: f32 = 0.35
+/// Steepest bank of a flyer.
+const MAX_BANK: f32 = 0.5
+/// Longest step of the swing, and the longest pause it is worked out across.
+const ROCK_STEP_SEC: f32 = 0.04
+const MAX_GAP_SEC: f32 = 0.5
+/// Square of the lean and swing that nobody sees.
+const STILL_SQ: f32 = 0.0000005
+
+/// Stands for a terrain version where the unit has moved on since its slope was worked out.
+const NOT_SAMPLED: u64 = std.u64.MAX
+
+const LEVEL: bfcore.Vec2 = bfcore.Vec2 { x: 0.0, y: 0.0 }
+
+/// What a unit leans like between two calls of `RenderState.advance`. Leans are the ground part of
+/// the hull's up vector: zero stands level, and `x: 0.1` tips it about 6 degrees towards +X.
+pub struct Posture {
+    id: bfcore.EntityId
+    at: bfcore.Vec2
+    yaw: f32
+    velocity: bfcore.Vec2
+    /// The slope under the unit, and how far its hull stands above the point below its centre, as
+    /// worked out at `terrain_version`, or `NOT_SAMPLED`.
+    slope: bfcore.Vec2
+    gap: f32
+    terrain_version: u64
+    /// What is drawn: `slope` and `gap` as far as it has settled, and the swing on top.
+    rest: bfcore.Vec2
+    lift: f32
+    rock: bfcore.Vec2
+    rock_speed: bfcore.Vec2
+}
+
+/// The lean drawn for a unit, and how far to raise it.
+@derive(Copy)
+pub struct Lean {
+    up: bfcore.Vec2
+    lift: f32
+}
+
+priv fn limited(v: bfcore.Vec2, most: f32) -> bfcore.Vec2 {
+    let l = v.len()
+    if l > most { v.scale(most / l) } else { v }
+}
+
+/// How much of the lean an archetype shows. Infantry stands upright unless its style says otherwise.
+priv fn lean_share(style: ArchetypeStyle, def: bfsim.ArchetypeDef) -> f32 {
+    style.lean ?? (if def.locomotion == bfsim.Locomotion.Foot { 0.0 } else { 1.0 })
+}
+
+/// Lays a hull of `size` on the ground at `at`: where its up vector points, and how far its middle
+/// stands above the ground when it bridges a dip.
+priv fn lie_on(terrain: bfground.Terrain, at: bfcore.Vec2, yaw: f32, size: bfcore.Vec3) -> (bfcore.Vec2, f32) {
+    // Tracks and wheels touch the ground a little inside the hull's edges
+    let half_length = std.f32.max(size.z * 0.4, 0.2)
+    let half_width = std.f32.max(size.x * 0.4, 0.2)
+    let ahead = bfcore.forward(yaw)
+    let right = bfcore.Vec2 { x: ahead.y, y: 0.0 - ahead.x }
+    let front = at.add(ahead.scale(half_length))
+    let back = at.sub(ahead.scale(half_length))
+    let east = at.add(right.scale(half_width))
+    let west = at.sub(right.scale(half_width))
+    let h_front = terrain.height_at(front.x, front.y)
+    let h_back = terrain.height_at(back.x, back.y)
+    let h_right = terrain.height_at(east.x, east.y)
+    let h_left = terrain.height_at(west.x, west.y)
+    let climb = (h_front - h_back) / (2.0 * half_length)
+    let bank = (h_right - h_left) / (2.0 * half_width)
+    let down = bfcore.Vec2 {
+        x: 0.0 - (ahead.x * climb + right.x * bank)
+        y: 0.0 - (ahead.y * climb + right.y * bank)
+    }
+    let up = down.scale(1.0 / (1.0 + down.len_sq()).sqrt())
+    let bridge = (h_front + h_back + h_right + h_left) * 0.25 - terrain.height_at(at.x, at.y)
+    (up, std.f32.clamp(bridge, 0.0, size.y * 0.5))
+}
+
+/// A unit that has just appeared: settled on its ground, not rocking.
+priv fn fresh_posture(battle: bfground.Battle, i: u64, def: bfsim.ArchetypeDef) -> Posture {
+    let at = battle.world.ground_position(i)
+    let flies = def.locomotion == bfsim.Locomotion.Air
+    let (slope, gap) = if flies { (LEVEL, 0.0f32) } else { lie_on(battle.terrain, at, battle.world.yaw[i], def.size) }
+    Posture {
+        id: battle.world.id_at(i)
+        at
+        yaw: battle.world.yaw[i]
+        velocity: LEVEL
+        slope
+        gap
+        terrain_version: battle.terrain.version
+        rest: slope
+        lift: gap
+        rock: LEVEL
+        rock_speed: LEVEL
+    }
+}
+
+/// `was`, `elapsed` seconds on. Without `samples` it keeps the slope it had, if it has moved since.
+priv fn next_posture(battle: bfground.Battle, i: u64, def: bfsim.ArchetypeDef, was: Posture, elapsed: f32, samples: bool) -> Posture {
+    let at = battle.world.ground_position(i)
+    let yaw = battle.world.yaw[i]
+    let velocity = at.sub(was.at).scale(1.0 / elapsed)
+    let change = velocity.sub(was.velocity)
+    if def.locomotion == bfsim.Locomotion.Air {
+        // A flyer's lift points where it is being pushed: into a turn, and forward as it speeds up
+        let bank = limited(change.scale(1.0 / (elapsed * std.f32.max(battle.config.gravity, 1.0))), MAX_BANK)
+        let blend = elapsed / (elapsed + BANK_SEC)
+        return Posture { at, yaw, velocity, rest: was.rest.add(bank.sub(was.rest).scale(blend)), ..was }
+    }
+    let same_ground = at == was.at && yaw == was.yaw && battle.terrain.version == was.terrain_version
+    if same_ground && was.velocity == LEVEL && was.rock == LEVEL && was.rest == was.slope && was.lift == was.gap { return was }
+    let waits = !same_ground && !samples
+    let (slope, gap) = if same_ground || waits { (was.slope, was.gap) } else { lie_on(battle.terrain, at, yaw, def.size) }
+    let blend = elapsed / (elapsed + SETTLE_SEC)
+    // The hull hangs back when its tracks speed up, and dips forward when they stop
+    let rock = was.rock
+    let rock_speed = was.rock_speed.sub(limited(change, 12.0).scale(ROCK_KICK))
+    // Long hulls swing slowly
+    let stiffness = std.f32.clamp(12.0 / std.f32.max(def.size.z, 1.0).sqrt(), 3.0, 9.0)
+    let steps = std.f32.max((elapsed / ROCK_STEP_SEC).ceil(), 1.0)
+    let dt = elapsed / steps
+    for _ in 0..steps.to_u64() {
+        rock_speed = rock_speed.sub(rock.scale(stiffness * stiffness * dt)).scale(1.0 / (1.0 + 2.0 * ROCK_DAMPING * stiffness * dt))
+        rock = limited(rock.add(rock_speed.scale(dt)), MAX_ROCK)
+    }
+    let rest = was.rest.add(slope.sub(was.rest).scale(blend))
+    let lift = was.lift + (gap - was.lift) * blend
+    // Close enough: at rest until something moves it again
+    if velocity == LEVEL && rock.len_sq() + rock_speed.len_sq() < STILL_SQ && rest.sub(slope).len_sq() < STILL_SQ && (lift - gap).abs() < 0.002 {
+        rock = LEVEL
+        rock_speed = LEVEL
+        rest = slope
+        lift = gap
+    }
+    Posture {
+        at
+        yaw
+        velocity
+        slope
+        gap
+        terrain_version: if waits { NOT_SAMPLED } else { battle.terrain.version }
+        rest
+        lift
+        rock
+        rock_speed
+        ..was
+    }
+}
+
+/// Moves the lean of every unit on by `elapsed` seconds of battle; 0 settles them all where they stand.
+pub fn RenderState.track_posture(mut r: RenderState, battle: bfground.Battle, elapsed: f32) {
+    r.posture_round += 1
+    for i in 0..battle.world.capacity() {
+        if i >= r.postures.len() { r.postures.push(.None) }
+        if !battle.world.is_live_at(i) {
+            r.postures[i] = .None
+            continue
+        }
+        let kind = battle.world.archetype[i]
+        let def = battle.registry.archetype(kind)
+        if lean_share(r.visuals.archetype_style(kind), def) == 0.0 {
+            r.postures[i] = .None
+            continue
+        }
+        r.postures[i] = .Some(match r.postures[i] {
+            .Some(was) if elapsed > 0.0 && elapsed <= MAX_GAP_SEC && was.id == battle.world.id_at(i) =>
+                // Half of the units at a time look at their ground, which nobody sees as it settles in anyway
+                next_posture(battle, i, def, was, elapsed, (i + r.posture_round) % 2 == 0),
+            _ => fresh_posture(battle, i, def),
+        })
+    }
+}
+
+/// How the unit in slot `i` is drawn.
+pub fn RenderState.lean_of(r: RenderState, i: u64, style: ArchetypeStyle, def: bfsim.ArchetypeDef) -> Lean {
+    if i < r.postures.len() {
+        if r.postures[i] is .Some(p) {
+            let share = lean_share(style, def)
+            return Lean { up: limited(p.rest.add(p.rock).scale(share), MAX_LEAN), lift: p.lift * std.f32.clamp(share, 0.0, 1.0) }
+        }
+    }
+    Lean { up: LEVEL, lift: 0.0 }
+}

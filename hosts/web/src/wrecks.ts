@@ -3,6 +3,7 @@
 
 import type { ParticleEmitter, VisualParticleSystem } from './particles';
 import type { StaticPropInstance } from './renderer';
+import { COL_LEAN_X, COL_LEAN_Z } from './unit_interp';
 import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 
 export const MAX_WRECKS = 256;
@@ -26,6 +27,8 @@ interface TrackedUnit {
   ar: number;
   ag: number;
   ab: number;
+  leanX: number;
+  leanZ: number;
   onFoot: boolean;
 }
 
@@ -40,6 +43,8 @@ interface WreckRecord {
   sz: number;
   primary: [number, number, number];
   accent: [number, number, number];
+  /** How it lies, as a quaternion. */
+  turn: [number, number, number, number];
   onFoot: boolean;
   age: number;
   life: number;
@@ -49,8 +54,15 @@ interface WreckRecord {
   fire?: ParticleEmitter;
 }
 
+/** The shortest turn that takes straight up to the up vector with this world x and z (`tip_over` in WGSL). */
+export function leanToTurn(leanX: number, leanZ: number): [number, number, number, number] {
+  const w = 1 + Math.sqrt(Math.max(0, 1 - leanX * leanX - leanZ * leanZ));
+  const length = Math.hypot(leanZ, leanX, w);
+  return [leanZ / length, 0, -leanX / length, w / length];
+}
+
 /**
- * Watches the live 20-float unit stream by stable 16-bit slot tag, spawns darkened fading corpses
+ * Watches the live unit stream by stable 16-bit slot tag, spawns darkened fading corpses
  * for fallen infantry and smoking charred wrecks for destroyed vehicles/aircraft, and sinks them
  * cleanly into the terrain as they expire.
  *
@@ -148,6 +160,8 @@ export class WreckManager {
         ar: units[o + 12]!,
         ag: units[o + 13]!,
         ab: units[o + 14]!,
+        leanX: stride > COL_LEAN_Z ? units[o + COL_LEAN_X]! : 0,
+        leanZ: stride > COL_LEAN_Z ? units[o + COL_LEAN_Z]! : 0,
         onFoot: (flags & FLAG_ON_FOOT) !== 0,
       });
     }
@@ -183,6 +197,7 @@ export class WreckManager {
         sz: u.sz * 1.15,
         primary: [u.r * 0.34, u.g * 0.32, u.b * 0.32],
         accent: [u.ar * 0.25, u.ag * 0.25, u.ab * 0.25],
+        turn: leanToTurn(u.leanX, u.leanZ),
         onFoot: true,
         age: 0,
         life: 11.0 + this.nextRand() * 4.0,
@@ -203,6 +218,7 @@ export class WreckManager {
       sz: u.sz,
       primary: [u.r * 0.22, u.g * 0.20, u.b * 0.19],
       accent: [0.18, 0.12, 0.08],
+      turn: leanToTurn(u.leanX, u.leanZ),
       onFoot: false,
       age: 0,
       life: 20.0 + this.nextRand() * 6.0,
@@ -252,6 +268,7 @@ export class WreckManager {
         hpFrac: 0.05,
         flags: 0,
         emissiveBoost: 0,
+        turn: w.turn,
       });
       this.wrecks[write++] = w;
     }
