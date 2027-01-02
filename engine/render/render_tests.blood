@@ -338,3 +338,33 @@ test "a destroyed structure leaves the list as an explosion goes off in the midd
     }
     assert found
 }
+
+test "a game can thin its shots, and leave out ripples and status outlines" {
+    let b = test_battle()
+    b.shots.push(bfground.Shot {
+        pos: v3(0.0, 12.0, 0.0), vel: v3(20.0, -4.0, 0.0), faction: 0u32
+        damage: 10.0, penetration: 10.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        cargo: .Shell, age: 1u16, shooter: b.world.id_at(0)
+    })
+    b.world.suppression[0] = 0.8
+    let hit: [bfground.Event; 1] = [.Impact { at: v3(0.0, 1.0, 0.0), normal: v3(0.0, 1.0, 0.0), faction: 0, blast_radius: 0.0, hit_unit: true, deflected: true }]
+    let widths: [f32; 2] = [0.0, 0.0]
+    for plain in 0u64..2 {
+        let vis = VisualRegistry.default_for(b.registry)
+        if plain == 1 {
+            vis.shot_scale = 0.5
+            vis.ricochet = .None
+            vis.status_glow = false
+        }
+        let rs = RenderState.new(b, move vis)
+        rs.advance(mut b, hit, 0.0)
+        let fx: Vec<f32> = Vec.filled(rs.vfx_count(b) * VFX_FLOATS, 0.0)
+        assert rs.write_vfx(b, mut fx) == 2
+        widths[plain] = fx[10]
+        assert fx[VFX_FLOATS + 11] == (if plain == 1 { VFX_EXPLOSION } else { VFX_SHIELD_RIPPLE })
+        let units: Vec<f32> = Vec.filled(b.world.live_count() * UNIT_INSTANCE_FLOATS, 0.0)
+        assert rs.write_unit_instances(b, [], std.u64.MAX, mut units) > 0
+        assert units[19] == (if plain == 1 { 0.0 } else { 0.8 })
+    }
+    assert widths[1] == widths[0] * 0.5
+}

@@ -1,0 +1,371 @@
+namespace showcase
+
+// A river valley, 480 x 480 m, and the two armies that fight over it. Everything the page needs to
+// paint the ground and place trees and houses is exported here as constants and small functions.
+// Units are metres: +x is east, +z is south, +y is up.
+
+pub const NAME: str = "showcase"
+pub const DT: f32 = 1.0 / 30.0
+
+/// Samples per side and metres per sample: the field spans `-HALF..HALF` on both axes.
+pub const GRID: u64 = 241
+pub const CELL: f32 = 2.0
+pub const HALF: f32 = 240.0
+
+/// Height of the plain; it rolls by `ROLLING` above and below it.
+pub const LAND: f32 = 1.0
+pub const ROLLING: f32 = 1.5
+/// Height of the water's surface, and of the river's flat bed.
+pub const WATER: f32 = -0.8
+pub const RIVER_BED: f32 = -5.0
+/// The banks slope from the plain, `RIVER_REACH` from the middle of the river, to the bed over
+/// `BANK_WIDTH`. The water is about 27 m wide.
+pub const RIVER_REACH: f32 = 17.0
+pub const BANK_WIDTH: f32 = 8.0
+
+/// The two fords: `z` of their middle, half their width, and the height of their bed.
+pub const FORD_NORTH_Z: f32 = -125.0
+pub const FORD_SOUTH_Z: f32 = 135.0
+pub const FORD_HALF_WIDTH: f32 = 14.0
+pub const FORD_BED: f32 = -0.95
+
+/// The bridge crosses the river at `z = 0` (the river runs through `x = 0` there): a ramp from
+/// `x = -RAMP_END` up to `-SPAN_END`, the span at `SPAN_Y`, and a ramp down to `RAMP_END`.
+pub const BRIDGE_Z: f32 = 0.0
+pub const RAMP_END: f32 = 46.0
+pub const SPAN_END: f32 = 18.0
+pub const SPAN_Y: f32 = 7.0
+pub const BRIDGE_WIDTH: f32 = 10.0
+/// Shells cannot bring it down: only the show's own rules do, at `BLOW_TICK`.
+const BRIDGE_HEALTH: f32 = 1.0e9
+/// Levels of the three decks, in the order they are added.
+pub const RAMP_WEST: u32 = 1
+pub const SPAN: u32 = 2
+pub const RAMP_EAST: u32 = 3
+
+/// The villages: centre and radius of the flat ground under each.
+pub const WEST_VILLAGE_X: f32 = -95.0
+pub const WEST_VILLAGE_Z: f32 = 20.0
+pub const WEST_VILLAGE_RADIUS: f32 = 30.0
+pub const EAST_HAMLET_X: f32 = 90.0
+pub const EAST_HAMLET_Z: f32 = -30.0
+pub const EAST_HAMLET_RADIUS: f32 = 24.0
+
+/// The wooded hills: centre, radius and height.
+pub const NE_HILL_X: f32 = 120.0
+pub const NE_HILL_Z: f32 = -130.0
+pub const NE_HILL_HEIGHT: f32 = 20.0
+pub const SW_HILL_X: f32 = -130.0
+pub const SW_HILL_Z: f32 = 140.0
+pub const SW_HILL_HEIGHT: f32 = 18.0
+pub const HILL_RADIUS: f32 = 75.0
+
+/// The rim: it starts about `RIM_START` from the middle (along x or z, whichever is further) and
+/// reaches its full height `RIM_RISE` further out, 26 to 50 m.
+pub const RIM_START: f32 = 205.0
+pub const RIM_RISE: f32 = 24.0
+
+/// Radius of the woods on the two hills, and of the groves by the river.
+pub const WOOD_RADIUS: f32 = 45.0
+pub const GROVE_RADIUS: f32 = 12.0
+/// `z` of the groves: one on each bank at each, `GROVE_OFFSET` from the middle of the river.
+pub const GROVES_Z: [f32; 4] = [-190.0, -75.0, 62.0, 190.0]
+pub const GROVE_OFFSET: f32 = 28.0
+
+/// The ploughed fields, `FIELD_HALF_X * 2` by `FIELD_HALF_Z * 2`.
+pub const FIELD_ONE_X: f32 = -120.0
+pub const FIELD_ONE_Z: f32 = -80.0
+pub const FIELD_TWO_X: f32 = -60.0
+pub const FIELD_TWO_Z: f32 = 90.0
+pub const FIELD_HALF_X: f32 = 25.0
+pub const FIELD_HALF_Z: f32 = 20.0
+
+/// Half the width of the road, and movement costs: the road is the cheapest ground.
+pub const ROAD_HALF_WIDTH: f32 = 4.0
+pub const COST_ROAD: u8 = 1
+pub const COST_OPEN: u8 = 2
+pub const COST_ROUGH: u8 = 3
+/// Percent of damage that soldiers shrug off.
+pub const COVER_WOODS: u8 = 40
+pub const COVER_FIELD: u8 = 15
+pub const COVER_VILLAGE: u8 = 25
+
+/// A building: the middle of its footprint, its size along x and z, and its height. They are solid.
+/// `page/src/scenery.ts` stands its models on the same spots.
+@derive(Copy)
+pub struct House {
+    pub x: f32
+    pub z: f32
+    pub width: f32
+    pub depth: f32
+    pub height: f32
+}
+
+pub fn houses() -> [House; 13] {
+    [
+        House { x: -118.0, z: 34.0, width: 10.0, depth: 8.5, height: 8.0 }
+        House { x: -97.0, z: 43.0, width: 17.0, depth: 9.0, height: 12.0 }
+        House { x: -79.0, z: 24.0, width: 10.0, depth: 8.5, height: 8.0 }
+        House { x: -65.0, z: 19.0, width: 10.0, depth: 8.5, height: 5.0 }
+        House { x: -127.0, z: 3.0, width: 16.5, depth: 10.5, height: 9.0 }
+        House { x: -106.0, z: -3.0, width: 10.0, depth: 8.5, height: 8.0 }
+        House { x: -90.0, z: -6.0, width: 10.0, depth: 8.5, height: 8.0 }
+        House { x: -74.0, z: -12.0, width: 10.0, depth: 8.0, height: 5.0 }
+        House { x: 78.0, z: -32.0, width: 10.0, depth: 8.5, height: 8.0 }
+        House { x: 97.0, z: -47.0, width: 16.5, depth: 10.5, height: 9.0 }
+        House { x: 101.0, z: -29.0, width: 10.0, depth: 8.5, height: 5.0 }
+        House { x: 85.0, z: 6.0, width: 10.0, depth: 8.5, height: 8.0 }
+        House { x: 106.0, z: 4.0, width: 10.0, depth: 8.0, height: 5.0 }
+    ]
+}
+
+pub const AZURE: bfsim.FactionId = bfsim.FactionId { index: 0 }
+pub const EMBER: bfsim.FactionId = bfsim.FactionId { index: 1 }
+
+/// Archetype ids in registration order.
+pub const SOLDIER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 0 }
+pub const ROCKETEER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 1 }
+pub const TANK: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 2 }
+pub const CARRIER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 3 }
+pub const HOWITZER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 4 }
+pub const GUNSHIP: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 5 }
+pub const KINDS: u64 = 6
+
+/// Units a side holds, and how many of each archetype make up that many.
+pub const ARMY: u64 = 1500
+pub const MIX: [u64; 6] = [1150, 236, 46, 40, 20, 8]
+
+pub fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
+priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+priv fn smooth(t: f32) -> f32 {
+    let q = std.f32.clamp(t, 0.0, 1.0)
+    q * q * (3.0 - 2.0 * q)
+}
+
+/// The middle of the river at `z`. It runs straight through the middle of the field, where the
+/// bridge is.
+pub fn river_x(z: f32) -> f32 {
+    16.0 * (z / 75.0).sin() * smooth((z.abs() - 35.0) / 35.0)
+}
+
+/// The road's corners, west to east.
+pub fn road() -> [bfcore.Vec2; 10] {
+    [
+        v2(-240.0, 40.0), v2(-160.0, 28.0), v2(-95.0, 14.0), v2(-60.0, 2.0), v2(-46.0, 0.0)
+        v2(46.0, 0.0), v2(60.0, -3.0), v2(90.0, -12.0), v2(150.0, -18.0), v2(240.0, -30.0)
+    ]
+}
+
+/// `z` of the road at `x`.
+pub fn road_z(x: f32) -> f32 {
+    let r = road()
+    for k in 1u64..10 {
+        if x <= r[k].x {
+            let part = std.f32.clamp((x - r[k - 1].x) / (r[k].x - r[k - 1].x), 0.0, 1.0)
+            return r[k - 1].y + (r[k].y - r[k - 1].y) * part
+        }
+    }
+    r[9].y
+}
+
+/// Metres from the road's middle.
+pub fn road_distance(p: bfcore.Vec2) -> f32 {
+    let r = road()
+    let best: f32 = 1000000.0
+    for k in 1u64..10 {
+        let along = r[k].sub(r[k - 1])
+        let from = p.sub(r[k - 1])
+        let len2 = along.x * along.x + along.y * along.y
+        let t = std.f32.clamp((from.x * along.x + from.y * along.y) / len2, 0.0, 1.0)
+        best = std.f32.min(best, p.dist(r[k - 1].add(along.scale(t))))
+    }
+    best
+}
+
+/// Whether `p` is in a wood or a grove.
+pub fn wooded(p: bfcore.Vec2) -> bool {
+    if p.dist(v2(NE_HILL_X, NE_HILL_Z)) < WOOD_RADIUS || p.dist(v2(SW_HILL_X, SW_HILL_Z)) < WOOD_RADIUS { return true }
+    for z in GROVES_Z {
+        let middle = river_x(z)
+        if p.dist(v2(middle - GROVE_OFFSET, z)) < GROVE_RADIUS || p.dist(v2(middle + GROVE_OFFSET, z)) < GROVE_RADIUS { return true }
+    }
+    false
+}
+
+pub fn ploughed(p: bfcore.Vec2) -> bool {
+    ((p.x - FIELD_ONE_X).abs() <= FIELD_HALF_X && (p.y - FIELD_ONE_Z).abs() <= FIELD_HALF_Z)
+        || ((p.x - FIELD_TWO_X).abs() <= FIELD_HALF_X && (p.y - FIELD_TWO_Z).abs() <= FIELD_HALF_Z)
+}
+
+priv fn in_village(p: bfcore.Vec2) -> bool {
+    p.dist(v2(WEST_VILLAGE_X, WEST_VILLAGE_Z)) < WEST_VILLAGE_RADIUS || p.dist(v2(EAST_HAMLET_X, EAST_HAMLET_Z)) < EAST_HAMLET_RADIUS
+}
+
+/// Smooth compact bump: 1 at `d = 0`, 0 once `d >= radius`.
+priv fn bump(d: f32, radius: f32) -> f32 {
+    let q = d / radius
+    let t = std.f32.max(0.0, 1.0 - q * q)
+    t * t
+}
+
+/// Ground height at `p`: rolling plain, flattened where people live and drive, hills, the river
+/// with its fords, and the rim.
+pub fn height(p: bfcore.Vec2) -> f32 {
+    let (x, z) = (p.x, p.y)
+    let rolling = LAND + 0.9 * (x / 31.0 + 1.3).sin() * (z / 43.0).sin() + 0.6 * ((x + z) / 23.0).sin()
+    let from_road = road_distance(p)
+    let flat = std.f32.max(
+        std.f32.max(1.0 - smooth((from_road - 6.0) / 8.0), 1.0 - smooth((x.abs() - 56.0) / 10.0) - smooth((z.abs() - 16.0) / 10.0))
+        std.f32.max(
+            1.0 - smooth((p.dist(v2(WEST_VILLAGE_X, WEST_VILLAGE_Z)) - WEST_VILLAGE_RADIUS) / 12.0)
+            1.0 - smooth((p.dist(v2(EAST_HAMLET_X, EAST_HAMLET_Z)) - EAST_HAMLET_RADIUS) / 12.0)
+        )
+    )
+    let h = rolling + (LAND - rolling) * std.f32.clamp(flat, 0.0, 1.0)
+    h += NE_HILL_HEIGHT * bump(p.dist(v2(NE_HILL_X, NE_HILL_Z)), HILL_RADIUS)
+    h += SW_HILL_HEIGHT * bump(p.dist(v2(SW_HILL_X, SW_HILL_Z)), HILL_RADIUS)
+
+    let from_river = (x - river_x(z)).abs()
+    let dip = smooth((RIVER_REACH - from_river) / BANK_WIDTH)
+    if dip > 0.0 {
+        h += (RIVER_BED - h) * dip
+        let north = (z - FORD_NORTH_Z).abs()
+        let south = (z - FORD_SOUTH_Z).abs()
+        // It slopes off into the deep along an uneven line.
+        let off = std.f32.min(north, south) - FORD_HALF_WIDTH - 1.5 * (x / 2.7).sin()
+        h = std.f32.max(h, FORD_BED - 0.24 * std.f32.max(0.0, off))
+    }
+
+    let out = std.f32.max(x.abs(), z.abs()) - (RIM_START + 3.0 * ((x / 13.0).sin() + (z / 17.0).sin()) + 2.5 * ((x + 2.0 * z) / 9.0).sin())
+    if out > 0.0 {
+        let tall = 38.0 + 8.0 * ((x - z) / 29.0).sin() + 4.0 * ((x + z) / 11.0).sin() + 3.0 * (x / 5.0).sin() * (z / 6.0).sin()
+        // Open where the river leaves, and a pass for the road.
+        let open = smooth((from_river - 18.0) / 22.0) * smooth((from_road - 7.0) / 16.0)
+        h += tall * open * smooth(out / RIM_RISE)
+    }
+    h
+}
+
+pub fn terrain() -> bfground.Terrain {
+    let t = bfground.Terrain.flat(GRID, GRID, CELL, v2(0.0 - HALF, 0.0 - HALF), 0.0)
+    let costs: Vec<u8> = Vec.with_capacity(GRID * GRID)
+    for iz in 0..GRID {
+        for ix in 0..GRID {
+            let p = v2(t.world_x(ix), t.world_z(iz))
+            t.set_height(ix, iz, height(p))
+            let road = road_distance(p) <= ROAD_HALF_WIDTH
+            let woods = wooded(p)
+            let field = ploughed(p)
+            costs.push(if road { COST_ROAD } else if woods || field { COST_ROUGH } else { COST_OPEN })
+            if woods { t.set_cover(ix, iz, COVER_WOODS) }
+            else if field { t.set_cover(ix, iz, COVER_FIELD) }
+            else if in_village(p) { t.set_cover(ix, iz, COVER_VILLAGE) }
+        }
+    }
+    t.set_costs(bfground.CellRect { min_x: 0, min_z: 0, max_x: GRID - 1, max_z: GRID - 1 }, costs.view_of())
+    t.max_climb = 2.6
+    for h in houses() {
+        t.add_obstacle(bfcore.Aabb {
+            min: v3(h.x - h.width * 0.5, 0.0, h.z - h.depth * 0.5)
+            max: v3(h.x + h.width * 0.5, LAND + h.height, h.z + h.depth * 0.5)
+        })
+    }
+    t.set_water(.Some(WATER))
+    let west = v3(0.0 - RAMP_END, LAND, BRIDGE_Z)
+    let east = v3(RAMP_END, LAND, BRIDGE_Z)
+    let _ = t.add_deck(bfground.Deck.bridge(west, v3(0.0 - SPAN_END, SPAN_Y, BRIDGE_Z), BRIDGE_WIDTH, BRIDGE_HEALTH))
+    let _ = t.add_deck(bfground.Deck.bridge(v3(0.0 - SPAN_END, SPAN_Y, BRIDGE_Z), v3(SPAN_END, SPAN_Y, BRIDGE_Z), BRIDGE_WIDTH, BRIDGE_HEALTH))
+    let _ = t.add_deck(bfground.Deck.bridge(v3(SPAN_END, SPAN_Y, BRIDGE_Z), east, BRIDGE_WIDTH, BRIDGE_HEALTH))
+    let _ = t.take_dirty()
+    t
+}
+
+pub fn registry() -> bfsim.Registry {
+    let r = bfsim.Registry.new()
+    let kit = r.add_armor("body armor", bfsim.ArmorDef { front: 3.0, side: 3.0, rear: 3.0, top: 3.0 })
+    let heavy = r.add_armor("composite", bfsim.ArmorDef { front: 90.0, side: 50.0, rear: 30.0, top: 20.0 })
+    let light = r.add_armor("light plate", bfsim.ArmorDef { front: 25.0, side: 18.0, rear: 12.0, top: 10.0 })
+
+    let rifle = r.add_weapon("rifle", bfsim.WeaponDef {
+        trajectory: .Direct, range: 48.0, min_range: 0.0, muzzle_speed: 140.0, cooldown_ticks: 55
+        damage: 5.0, penetration: 5.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.04, orbit_damage: 0.0
+    })
+    let launcher = r.add_weapon("rocket launcher", bfsim.WeaponDef {
+        trajectory: .Direct, range: 54.0, min_range: 0.0, muzzle_speed: 60.0, cooldown_ticks: 180
+        damage: 60.0, penetration: 75.0, blast_radius: 3.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.015, orbit_damage: 0.0, knockback: 4.0
+    })
+    let cannon = r.add_weapon("tank cannon", bfsim.WeaponDef {
+        trajectory: .Direct, range: 65.0, min_range: 0.0, muzzle_speed: 180.0, cooldown_ticks: 130
+        damage: 80.0, penetration: 95.0, blast_radius: 3.0, crater_radius: 1.8, crater_depth: 0.2
+        dispersion: 0.018, orbit_damage: 0.0, knockback: 8.0
+    })
+    let autocannon = r.add_weapon("autocannon", bfsim.WeaponDef {
+        trajectory: .Direct, range: 46.0, min_range: 0.0, muzzle_speed: 160.0, cooldown_ticks: 30
+        damage: 9.0, penetration: 24.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+        dispersion: 0.03, orbit_damage: 0.0
+    })
+    // A lobbed shell takes a while: muzzle speed a little above sqrt(9.81 * range).
+    let gun = r.add_weapon("howitzer", bfsim.WeaponDef {
+        trajectory: .Arcing, range: 170.0, min_range: 35.0, muzzle_speed: 45.0, cooldown_ticks: 300
+        damage: 45.0, penetration: 35.0, blast_radius: 7.0, crater_radius: 3.5, crater_depth: 0.4
+        dispersion: 0.04, orbit_damage: 0.0, knockback: 8.0
+    })
+    let pods = r.add_weapon("gunship rockets", bfsim.WeaponDef {
+        trajectory: .Direct, range: 55.0, min_range: 0.0, muzzle_speed: 75.0, cooldown_ticks: 60
+        damage: 28.0, penetration: 45.0, blast_radius: 3.5, crater_radius: 1.8, crater_depth: 0.15
+        dispersion: 0.04, orbit_damage: 0.0, knockback: 3.0
+    })
+
+    let _ = r.add_archetype("Soldier", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 120.0, speed: 4.8, reverse_speed: 0.0, turn_rate: 8.0, radius: 0.6
+        hull_height: 1.3, eye_height: 2.2, size: v3(1.0, 2.6, 1.0), sight_range: 65.0
+        armor: kit, weapon: .Some(rifle), acceleration: 10.0, mass: 1.0
+    })
+    let _ = r.add_archetype("Rocketeer", bfsim.ArchetypeDef {
+        locomotion: .Foot, max_health: 105.0, speed: 4.0, reverse_speed: 0.0, turn_rate: 7.0, radius: 0.6
+        hull_height: 1.3, eye_height: 2.3, size: v3(1.0, 2.6, 1.0), sight_range: 65.0
+        armor: kit, weapon: .Some(launcher), acceleration: 8.0, mass: 1.2
+    })
+    let _ = r.add_archetype("Tank", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 750.0, speed: 8.0, reverse_speed: 3.5, turn_rate: 1.4, radius: 2.4
+        hull_height: 1.5, eye_height: 2.6, size: v3(4.0, 3.0, 9.0), sight_range: 80.0
+        armor: heavy, weapon: .Some(cannon), acceleration: 3.0, mass: 60.0, slope_slowdown: 1.0
+    })
+    let _ = r.add_archetype("Carrier", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 380.0, speed: 10.0, reverse_speed: 4.5, turn_rate: 1.9, radius: 2.0
+        hull_height: 1.4, eye_height: 2.8, size: v3(3.4, 3.0, 7.5), sight_range: 70.0
+        armor: light, weapon: .Some(autocannon), acceleration: 5.0, mass: 30.0, slope_slowdown: 1.0
+    })
+    let _ = r.add_archetype("Howitzer", bfsim.ArchetypeDef {
+        locomotion: .Vehicle, max_health: 280.0, speed: 7.0, reverse_speed: 3.0, turn_rate: 1.1, radius: 2.4
+        hull_height: 1.5, eye_height: 3.2, size: v3(3.6, 3.4, 9.0), sight_range: 60.0
+        armor: light, weapon: .Some(gun), acceleration: 2.0, mass: 50.0, slope_slowdown: 1.0
+    })
+    let _ = r.add_archetype("Gunship", bfsim.ArchetypeDef {
+        locomotion: .Air, max_health: 600.0, speed: 18.0, reverse_speed: 0.0, turn_rate: 1.6, radius: 3.0
+        hull_height: 1.5, eye_height: 2.0, size: v3(9.0, 3.5, 11.0), sight_range: 80.0
+        armor: light, weapon: .Some(pods), acceleration: 6.0, mass: 30.0, cruise_altitude: 22.0
+    })
+
+    let _ = r.add_faction("Azure", bfsim.FactionDef { alliance: 0 })
+    let _ = r.add_faction("Ember", bfsim.FactionDef { alliance: 1 })
+    r
+}
+
+/// A battle where each side holds `army` units, split as `MIX`. The show's is `ARMY`; tests use less.
+pub fn build_sized(seed: u64, army: u64) -> bfground.Battle {
+    let config = bfground.Config.default()
+    // Enough cached routes for every place an army is sent to.
+    config.flow_cache = 192
+    // One route is brought up to date a tick: shells that fall in the river keep changing them.
+    config.flow_refresh_budget = 1
+    let b = bfground.Battle.new(registry(), terrain(), bforbital.OrbitalTheater.new(), seed, DT, config)
+    deploy(mut b, army)
+    b
+}
+
+/// The show. `seed` drives the shots and where reinforcements stand.
+pub fn build(seed: u64) -> bfground.Battle { build_sized(seed, ARMY) }

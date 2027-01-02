@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "assets": {
+    "soldier": {
+      "uri": "soldier_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "soldier_lod0.glb",
+        "lod1": "soldier_lod1.glb",
+        "lod2": "soldier_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 1
+    },
+    "rocketeer": {
+      "uri": "rocketeer_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "rocketeer_lod0.glb",
+        "lod1": "rocketeer_lod1.glb",
+        "lod2": "rocketeer_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 1
+    },
+    "tank": {
+      "uri": "tank_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "tank_lod0.glb",
+        "lod1": "tank_lod1.glb",
+        "lod2": "tank_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
+    },
+    "carrier": {
+      "uri": "carrier_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "carrier_lod0.glb",
+        "lod1": "carrier_lod1.glb",
+        "lod2": "carrier_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
+    },
+    "howitzer": {
+      "uri": "howitzer_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "howitzer_lod0.glb",
+        "lod1": "howitzer_lod1.glb",
+        "lod2": "howitzer_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
+    },
+    "gunship": {
+      "uri": "gunship_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "gunship_lod0.glb",
+        "lod1": "gunship_lod1.glb",
+        "lod2": "gunship_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
+    }
+  }
+}

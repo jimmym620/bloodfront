@@ -359,6 +359,37 @@ describe('real-world scene layouts', () => {
     expectClose(bounds(lod0), [0, 0, 0, 7, 4, 0], 3);
   });
 
+  test('turret and barrel stay parts that aim and recoil, in every LOD', () => {
+    const { report } = importGlb('tank_parts', buildGlb({
+      nodes: [
+        { name: 'tank_part_hull', mesh: 0, scale: [4, 1, 6] },
+        { name: 'tank_part_turret', mesh: 0, translation: [0, 1, 0] },
+        { name: 'part_weapon.001', mesh: 0, translation: [0, 1.5, 1], extras: { recoil: 0.5 } },
+      ],
+      roots: [0, 1, 2],
+    }));
+    for (const tier of ['lod0', 'lod1', 'lod2'] as const) {
+      const lod = parse(readFileSync(report[tier]));
+      const at = (part: number) => Array.from(lod.indices).filter((v) => Math.floor(lod.vertices[v * 9 + 8]!) === part).length;
+      // One triangle each; LOD1 and LOD2 of a model this small may drop some, but never join two parts
+      if (tier === 'lod0') expect([at(0), at(2), at(3), lod.recoilTravel]).toEqual([3, 3, 3, 0.5]);
+      else expect(at(0) + at(2) + at(3)).toBe(lod.indices.length);
+      expectClose(bounds(lod), [0, 0, 0, 4, 2.5, 1], 3);
+    }
+  });
+
+  test('bones keep their names, so that a turret bone still aims', () => {
+    const { lod0 } = importGlb('tank_bones', buildGlb({
+      nodes: [{ name: 'root', children: [1] }, { name: 'turret' }, { name: 'body', mesh: 1, skin: 0 }],
+      roots: [0, 2],
+      joints: [1],
+      ibms: [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]],
+      track: { node: 0, values: [0, 0, 0, 1, 0, 0] },
+    }));
+    expect(lod0.nodeNames).toContain('turret');
+    expect(lod0.nodeNames![lod0.turretNode!]).toBe('turret');
+  });
+
   test('parts moved by node animation become skinned and still move', () => {
     const { report, lod0 } = importGlb('cart', buildGlb({
       nodes: [{ mesh: 0 }, { mesh: 0, translation: [5, 0, 0] }],

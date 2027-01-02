@@ -1,0 +1,36 @@
+namespace showcase
+
+// How things look. Nothing here changes a battle.
+
+pub fn visuals() -> bfrender.VisualRegistry {
+    let vr = bfrender.VisualRegistry.new()
+    vr.shot_scale = 0.42
+    vr.ricochet = .None
+    vr.status_glow = false
+    let one = v3(1.0, 1.0, 1.0)
+    let soldier = vr.add_custom_mesh("assets/units/soldier_lod0.glb")
+    let rocketeer = vr.add_custom_mesh("assets/units/rocketeer_lod0.glb")
+    let tank = vr.add_custom_mesh("assets/units/tank_lod0.glb")
+    let carrier = vr.add_custom_mesh("assets/units/carrier_lod0.glb")
+    let howitzer = vr.add_custom_mesh("assets/units/howitzer_lod0.glb")
+    let gunship = vr.add_custom_mesh("assets/units/gunship_lod0.glb")
+    // `muzzle` is metres right of the middle, above the feet and ahead along the aim.
+    vr.set_archetype(SOLDIER, bfrender.ArchetypeStyle { mesh: soldier, scale_bias: one, muzzle: .Some(v3(0.3, 1.8, 1.1)) })
+    vr.set_archetype(ROCKETEER, bfrender.ArchetypeStyle { mesh: rocketeer, scale_bias: one, muzzle: .Some(v3(0.35, 2.3, 0.9)) })
+    vr.set_archetype(TANK, bfrender.ArchetypeStyle { mesh: tank, scale_bias: one, muzzle: .Some(v3(0.0, 2.3, 5.2)), lean: .Some(0.8) })
+    vr.set_archetype(CARRIER, bfrender.ArchetypeStyle { mesh: carrier, scale_bias: one, muzzle: .Some(v3(0.0, 2.8, 2.6)), lean: .Some(0.8) })
+    vr.set_archetype(HOWITZER, bfrender.ArchetypeStyle { mesh: howitzer, scale_bias: one, muzzle: .Some(v3(0.0, 4.0, 4.6)), lean: .Some(0.6) })
+    // The x makes the rocket pods take turns.
+    vr.set_archetype(GUNSHIP, bfrender.ArchetypeStyle { mesh: gunship, scale_bias: one, muzzle: .Some(v3(2.0, 1.2, 1.5)) })
+    vr.set_faction(AZURE, bfrender.FactionStyle {
+        primary: bfrender.Rgb.new(0.16, 0.36, 0.72)
+        secondary: bfrender.Rgb.new(0.30, 0.52, 0.86)
+        accent: bfrender.Rgb.new(0.62, 0.82, 1.0)
+    })
+    vr.set_faction(EMBER, bfrender.FactionStyle {
+        primary: bfrender.Rgb.new(0.78, 0.36, 0.10)
+        secondary: bfrender.Rgb.new(0.90, 0.50, 0.18)
+        accent: bfrender.Rgb.new(1.0, 0.76, 0.40)
+    })
+    vr
+}

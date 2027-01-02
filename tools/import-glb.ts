@@ -19,6 +19,7 @@ import {
   invertAffine,
   parseGlbPbrAsset,
 } from '../hosts/web/src/gltf_pbr';
+import { PART_BARREL } from '../hosts/web/src/parts';
 import {
   RIG_PRESETS,
   type RigPreset,
@@ -151,7 +152,7 @@ function withModelVertices(asset: PbrMeshAsset, verts: Float32Array): PbrMeshAss
 
 function makeStatic(asset: PbrMeshAsset, modelVertices: Float32Array): PbrMeshAsset {
   return withModelVertices(
-    { ...asset, animations: [], skins: [], skinning: undefined, vertexNodeIndices: undefined, hierarchy: undefined, nodeCount: 1 },
+    { ...asset, animations: [], skins: [], skinning: undefined, vertexNodeIndices: undefined, hierarchy: undefined, nodeCount: 1, nodeNames: undefined },
     modelVertices,
   );
 }
@@ -172,6 +173,8 @@ function prependIdentityNode(asset: PbrMeshAsset): PbrMeshAsset {
     ...asset,
     hierarchy,
     nodeCount: asset.nodeCount + 1,
+    nodeNames: asset.nodeNames && [undefined, ...asset.nodeNames],
+    turretNode: asset.turretNode === undefined ? undefined : asset.turretNode + 1,
     skins: asset.skins.map((s) => ({
       ...s,
       joints: s.joints.map(shift),
@@ -322,8 +325,8 @@ function withoutTextures(m: PbrMaterialData): PbrMaterialData {
 
 /**
  * Deterministic vertex-clustering decimation to at most `targetTris` triangles (or as near as the
- * shape allows). Vertices sharing a grid cell, and a dominant bone when skinned, collapse onto the
- * outermost of them. The bounding box, UVs, materials, skeleton and clips are preserved. `silhouette` drops
+ * shape allows). Vertices sharing a grid cell, and a dominant bone when skinned or a part (hull, turret,
+ * barrel) when not, collapse onto the outermost of them. The bounding box, UVs, materials, skeleton and clips are preserved. `silhouette` drops
  * skinning, clips and textures.
  */
 export function decimatePbrAsset(
@@ -356,7 +359,9 @@ export function decimatePbrAsset(
   for (let v = 0; v < vCount; v++) {
     const o = v * VERTEX_FLOATS;
     reach[v] = Math.hypot(model[o]! - center[0]!, model[o + 1]! - center[1]!, model[o + 2]! - center[2]!);
-    if (skinning) bone[v] = skinning.joints[v * 4 + dominantInfluence(skinning.weights, v)]!;
+    // Hull, turret and barrel stay apart. Part ids differ by a quarter at least, except barrels, which are one part
+    if (!skinning) bone[v] = Math.min(model[o + 8]!, PART_BARREL) * 4;
+    else bone[v] = skinning.joints[v * 4 + dominantInfluence(skinning.weights, v)]!;
   }
 
   interface Clustering {

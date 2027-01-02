@@ -402,6 +402,13 @@ pub struct VisualRegistry {
     pub archetypes: Vec<ArchetypeStyle>
     pub factions: Vec<FactionStyle>
     pub custom_mesh_uris: Vec<str>
+    /// Multiplies how thick shots in flight are drawn. Below 1 suits large battles of small units.
+    pub shot_scale: f32 = 1.0
+    /// Colour of the ripple where armour turns a shot away. With `.None` it ends in sparks, like any
+    /// other hit.
+    pub ricochet: Option<Rgb> = .Some(Rgb { r: 0.42, g: 0.92, b: 1.0 })
+    /// Whether soldiers in cover get an amber outline and suppressed units a red one.
+    pub status_glow: bool = true
 }
 ```
 

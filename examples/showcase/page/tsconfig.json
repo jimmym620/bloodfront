@@ -1,0 +1,7 @@
+{
+  "extends": "../../../hosts/web/tsconfig.json",
+  "compilerOptions": {
+    "types": ["../../../hosts/web/node_modules/@webgpu/types", "../../../hosts/web/node_modules/vite/client"]
+  },
+  "include": ["src"]
+}

@@ -168,6 +168,8 @@ class TacticalCamera {
   constructor(canvas: HTMLCanvasElement, inputMap?: InputActionMap, limits: Partial<CameraLimits> = {});
   setInputMap(map: InputActionMap | null): void;
   getPose(): CameraPose;
+  /** Cuts to a pose at once, without the glide of `focusWorld`. Call it every frame to fly a path of your own. */
+  setPose(pose: Partial<CameraPose>): void;
   onKeyDown(e: KeyboardEvent): void;
   onKeyUp(e: KeyboardEvent): void;
   /** Pans or orbits with the pointer of `e` until it is released. */

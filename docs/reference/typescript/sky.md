@@ -77,6 +77,9 @@ interface BiomeTheme {
   readonly waterEnabled: boolean;
   /** World Y height of the water plane when enabled. */
   readonly waterLevel: number;
+  /** Colour of the water over a shallow bed and over a deep one. Clear blue if left out. */
+  readonly waterShallow?: Rgb3;
+  readonly waterDeep?: Rgb3;
   /** Whether scattered boulders are shown for this biome. */
   readonly bouldersEnabled: boolean;
   /** Whether scattered wind-swaying foliage is shown for this biome. */
@@ -84,6 +87,8 @@ interface BiomeTheme {
   /** Optional explicit fog distance overrides (when undefined, derived from field size). */
   readonly fogStart?: number;
   readonly fogEnd?: number;
+  /** Multiplies the light of the night sky, for `setTimeOfDay`. 1 if left out; a theme with a bright sky needs less. */
+  readonly nightLight?: number;
 }
 ```
 
@@ -165,7 +170,7 @@ type Rgb3 = readonly [number, number, number];
 ## SHADER_ABI_VERSION
 
 ```ts
-const SHADER_ABI_VERSION = 14
+const SHADER_ABI_VERSION = 15
 ```
 
 Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.

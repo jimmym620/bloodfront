@@ -32,6 +32,12 @@ export function partIdForName(nodeName: string | undefined, meshName: string | u
   return 0;
 }
 
+/** The name `partIdForName` reads as part id `id`. */
+export function partName(id: number): string {
+  const kind = id >= PART_BARREL ? 'weapon' : Object.keys(PART_IDS).find((k) => PART_IDS[k] === id) ?? 'hull';
+  return `part_${kind}`;
+}
+
 /** One vertex of a mesh the GPU skins: the 9 of `PbrMeshAsset.vertices`, 4 joints, 4 weights and how much it follows the ground under it. */
 export const SKINNED_UNIT_VERTEX_FLOATS = 18;
 

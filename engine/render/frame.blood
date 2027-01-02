@@ -127,7 +127,7 @@ pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) ->
 }
 
 priv fn tracked_at(world: bfsim.World, i: u64) -> Option<Tracked> {
-    if world.is_live_at(i) { .Some(Tracked { id: world.id_at(i), faction: world.faction[i], level: world.level[i] }) } else { .None }
+    if world.is_live_at(i) { .Some(Tracked { id: world.id_at(i), faction: world.faction[i], level: world.level[i] }) } else { Option.None }
 }
 
 priv fn tracked_units(world: bfsim.World) -> Vec<Option<Tracked>> {
@@ -279,12 +279,13 @@ pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, even
             },
             .Impact { at, normal, faction, blast_radius, hit_unit, deflected } => {
                 let accent = r.visuals.faction_style(faction).accent
-                if deflected && hit_unit {
+                let ripple: Option<Rgb> = if deflected && hit_unit { r.visuals.ricochet } else { .None }
+                if ripple is .Some(color) {
                     // Deflected armor / shield ripple ring!
                     r.push_emitter(VfxEmitter {
                         a: at
                         b: at.add(normal)
-                        color: Rgb.new(0.42, 0.92, 1.0)
+                        color
                         start_radius: 0.6
                         end_radius: 3.4
                         kind: VFX_SHIELD_RIPPLE
@@ -506,7 +507,7 @@ pub fn RenderState.write_unit_instances_for_faction(
             if i == hovered_slot { flags = flags | FLAG_HOVERED }
             if def.locomotion == bfsim.Locomotion.Foot {
                 flags = flags | FLAG_ON_FOOT
-                if battle.world.level[i] == 0 && battle.terrain.cover_at(battle.world.ground_position(i)) >= 0.2 {
+                if r.visuals.status_glow && battle.world.level[i] == 0 && battle.terrain.cover_at(battle.world.ground_position(i)) >= 0.2 {
                     flags = flags | FLAG_HULL_DOWN
                 }
             }
@@ -543,7 +544,7 @@ pub fn RenderState.write_unit_instances_for_faction(
             out[at + 16] = battle.world.turret_yaw[i]
             out[at + 17] = battle.world.recoil[i]
             out[at + 18] = battle.world.veterancy_level(i).to_f32()
-            out[at + 19] = battle.world.suppression[i]
+            out[at + 19] = if r.visuals.status_glow { battle.world.suppression[i] } else { 0.0 }
             out[at + 20] = lean.up.x
             out[at + 21] = lean.up.y
             written += 1
@@ -746,7 +747,8 @@ pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle
             out[at + 7] = f_col.g * 0.92 + 0.08
             out[at + 8] = f_col.b * 0.92 + 0.08
             out[at + 9] = 0.96
-            out[at + 10] = if s.crater_radius > 0.0 { 0.56 } else if s.blast_radius > 0.0 { 0.42 } else { 0.22 }
+            let width: f32 = if s.crater_radius > 0.0 { 0.56 } else if s.blast_radius > 0.0 { 0.42 } else { 0.22 }
+            out[at + 10] = width * r.visuals.shot_scale
             out[at + 11] = VFX_TRACER + travel_fraction(travel)
         }
         written += 1

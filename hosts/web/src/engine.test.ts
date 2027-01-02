@@ -2855,6 +2855,19 @@ describe('environment prop scatter', () => {
   });
 });
 
+describe('camera cuts', () => {
+  test('setPose is there at once, keeps what it was not given and stays within the limits', () => {
+    const camera = new TacticalCamera(makeMockCanvas());
+    camera.startCinematic([{ targetX: 50, targetY: 0, targetZ: 50, yaw: 1, pitch: 1, distance: 50, duration: 5 }]);
+    const before = camera.getPose();
+    camera.setPose({ targetX: 30, yaw: 0.5, distance: 1 });
+    expect(camera.isCinematicActive()).toBe(false);
+    expect(camera.getPose()).toEqual({ ...before, targetX: 30, yaw: 0.5, distance: 18 });
+    camera.update(0.016, 1);
+    expect(camera.getPose().targetX).toBe(30);
+  });
+});
+
 describe('projection terms for depth reconstruction', () => {
   test('turn depth-buffer values back into metres from the camera', () => {
     const camera = new TacticalCamera(makeMockCanvas());
@@ -3395,7 +3408,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(14);
+    expect(SHADER_ABI_VERSION).toBe(15);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3424,6 +3437,13 @@ describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
     expect(uniforms[THEME_UNIFORM_OFFSET + 2]).toBeCloseTo(0.08, 5);
     // boulderDark.w carries boulderLichenStrength
     expect(uniforms[THEME_UNIFORM_OFFSET + 48 + 3]).toBeCloseTo(0.25, 5);
+    // The water's deep and shallow colours use the terrain's fourth values
+    const water = (theme: typeof custom) => {
+      writeThemeUniforms(theme, uniforms, THEME_UNIFORM_OFFSET);
+      return [24, 28, 32, 36, 40, 44].map((at) => Number(uniforms[THEME_UNIFORM_OFFSET + at + 3]!.toFixed(4)));
+    };
+    expect(water(custom)).toEqual([0.006, 0.024, 0.062, 0.03, 0.165, 0.175]);
+    expect(water({ ...custom, waterDeep: [0.1, 0.2, 0.3], waterShallow: [0.4, 0.5, 0.6] })).toEqual([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
     // foliageSecondary.rgb is the final vec4
     expect(uniforms[THEME_UNIFORM_OFFSET + 60]).toBeCloseTo(BIOME_THEMES.arid.foliageSecondary[0], 5);
   });
@@ -3602,7 +3622,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(14);
+    expect(sdk.SHADER_ABI_VERSION).toBe(15);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

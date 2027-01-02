@@ -68,6 +68,9 @@ jobs:
       - name: Verify skirmish_demo
         run: ./bloodfront verify examples/skirmish_demo --json
 
+      - name: Verify showcase
+        run: ./bloodfront verify examples/showcase --json
+
       - name: Check native replay hashes
         run: ./scripts/check-golden.sh
 
@@ -149,6 +152,11 @@ jobs:
           bun install --frozen-lockfile
           bun test
           bun run build
+
+      - name: Check and build the showcase
+        run: |
+          (cd hosts/web && bunx tsc -p ../../examples/showcase/page)
+          ./scripts/showcase.sh --build
 
       - name: Check the reference is up to date, and the links
         run: |

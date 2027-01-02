@@ -113,6 +113,8 @@ export interface PbrMeshAsset {
   /** Source scene node index per vertex (for rigid node TRS animation) */
   vertexNodeIndices?: Int32Array;
   nodeCount: number;
+  /** Names of the nodes, where they have one. */
+  nodeNames?: (string | undefined)[];
   /** Scene graph hierarchy and rest local TRS for parent->child world matrix propagation. */
   hierarchy?: GltfNodeHierarchy;
   /** Un-normalized mesh-local bind vertices (9 floats/vertex) for exact skinning/TRS before unit-box normalization. */
@@ -811,6 +813,7 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
       : undefined,
     vertexNodeIndices: new Int32Array(rawVertexNodes),
     nodeCount,
+    nodeNames: nodes.map((n) => n.name),
     hierarchy,
     rawBindVertices: new Float32Array(rawBindVerts),
     normOffset: [cx, minY, cz],

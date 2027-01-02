@@ -56,6 +56,13 @@ describe('the sky over a day', () => {
     expect(night.theme.sunRadiance[2]).toBeGreaterThan(night.theme.sunRadiance[0]);
   });
 
+  test('nightLight dims the night sky and leaves the day alone', () => {
+    const theme = BIOME_THEMES.temperate;
+    const dim = { ...theme, nightLight: 0.25 };
+    expect(luma(skyAt(dim, 0).theme.skyHorizon)).toBeCloseTo(luma(skyAt(theme, 0).theme.skyHorizon) * 0.25, 5);
+    expect(skyAt(dim, 12).theme.skyHorizon).toEqual(skyAt(theme, 12).theme.skyHorizon);
+  });
+
   test('biomes stay apart by day and by night', () => {
     for (const hours of [12, 18, 0]) {
       const arid = skyAt(BIOME_THEMES.arid, hours).theme.skyHorizon;
