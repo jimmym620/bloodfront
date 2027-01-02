@@ -1142,8 +1142,9 @@ priv fn HostSession.replace_battle(mut s: HostSession, move next: bfground.Battl
 /// 0 leaving the battle alone, with why in `write_map_json`.
 pub fn load_map(handle: u64, text: [u8]) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let source = std.text.from_utf8_slice(text) catch {
-            std.Malformed { .. } => "",
+        let .Ok(source) = (try std.text.from_utf8_slice(text)) else {
+            s.map_bytes = std.bytes.of_str("[\"\",\"not UTF-8 text\"]")
+            return 0u32
         }
         match (try bfground.load_map_json(source, s.battle, s.map_rng, s.map_theater.clone())) {
             .Ok(next) => {
@@ -1161,9 +1162,8 @@ pub fn load_map(handle: u64, text: [u8]) -> u32 {
 /// Writes the battle into the session as a map file named `name` and returns its byte length.
 pub fn map_json_len(handle: u64, name: [u8]) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
-        let title = std.text.from_utf8_slice(name) catch {
-            std.Malformed { .. } => "",
-        }
+        // A name that is not text cannot be written
+        let .Ok(title) = (try std.text.from_utf8_slice(name)) else { return 0u32 }
         s.map_bytes = std.bytes.of_str(s.battle.map_json(title))
         s.map_bytes.len().to_u32()
     } ?? 0

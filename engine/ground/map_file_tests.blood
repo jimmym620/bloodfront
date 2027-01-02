@@ -197,7 +197,7 @@ test "a damaged map file is refused or read, and never stops the program" (seed:
     // Cut short anywhere.
     let cut: u64 = 0
     while cut < whole.len() - 4 {
-        assert mf_refusal(running, std.text.from_utf8_slice(whole.view_of()[0..cut]) catch { std.Malformed { .. } => "" }) != ""
+        assert mf_refusal(running, mf_text(whole.view_of()[0..cut])) != ""
         cut += 7
     }
     // A character changed anywhere; some changes still leave a map.
@@ -209,10 +209,21 @@ test "a damaged map file is refused or read, and never stops the program" (seed:
             let at = rng.next_u64() % bytes.len()
             bytes[at] = marks[rng.next_u64() % marks.len()]
         }
-        if (try mf_load(running, std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => "" })) is .Ok(b) {
-            b.run(1)
+        // Either way it comes back: refused, or a battle that runs.
+        match (try mf_load(running, mf_text(bytes.view_of()))) {
+            .Ok(b) => {
+                b.run(1)
+                assert b.world.tick == 1
+            },
+            .Err(e) => assert !e.reason.is_empty(),
         }
     }
+}
+
+/// The cuts and changed characters of the test above keep the file in ASCII.
+priv fn mf_text(bytes: [u8]) -> str {
+    let assert .Ok(text) = (try std.text.from_utf8_slice(bytes))
+    text
 }
 
 test "a file without heights keeps the ground the battle stands on" {

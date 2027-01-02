@@ -19,7 +19,12 @@ priv fn map_of(handle: u64) -> str {
     let n = map_json_len(handle, name.view_of()).to_u64()
     let out: Vec<u8> = Vec.filled(n, 0u8)
     assert write_map_json(handle, mut out) == n.to_u32()
-    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }
+    text_of(out.view_of())
+}
+
+priv fn text_of(bytes: [u8]) -> str {
+    let assert .Ok(text) = (try std.text.from_utf8_slice(bytes))
+    text
 }
 
 priv fn load_text(handle: u64, text: str) -> u32 {
@@ -59,7 +64,7 @@ test "a battle loads a map and leaves nothing of the old one behind" {
     assert load_text(handle, text.replace("\"bfmap\": 1", "\"bfmap\": 9")) == 0 && state_hash(handle) == hash
     let why: Vec<u8> = Vec.filled(map_bytes_len(handle).to_u64(), 0u8)
     assert write_map_json(handle, mut why) > 0
-    assert (std.text.from_utf8_slice(why.view_of()) catch { std.Malformed { .. } => "" }).starts_with("[\"bfmap\",\"the map is of version 9")
+    assert text_of(why.view_of()).starts_with("[\"bfmap\",\"the map is of version 9")
     let junk: [u8; 3] = [255u8, 254u8, 0u8]
     assert load_map(handle, junk) == 0 && state_hash(handle) == hash
     assert destroy(handle) == 1 && destroy(from) == 1
