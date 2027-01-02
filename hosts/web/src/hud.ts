@@ -135,7 +135,8 @@ class SegmentedRow<T extends string> {
 /** Total units added by each profiler stress button, split evenly between both sides. */
 const STRESS_WAVE_SIZES = [200, 1000] as const;
 
-const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
+/** A faction's colour in the HUD, by its number. */
+export const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
 
 export const KEYBIND_ACTION_LABELS: Readonly<Record<InputAction, string>> = {
   panUp: 'Pan Up',

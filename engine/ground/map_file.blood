@@ -1,0 +1,483 @@
+namespace bfground
+
+// A whole map in one JSON document: the data sections `bfsim.load_registry_json` and
+// `bfsim.load_rts_defs_json` read, and under `"map"` the ground, water, bridges, tunnels, obstacles,
+// units and structures. The web editor writes it (the format is described in
+// `hosts/web/src/map_editor/map_file.ts`) and `Battle.map_json` writes a running battle as one.
+// Errors name the place in the file (`map.objects[3].archetype`), in the editor's words.
+
+/// `"bfmap"` of the files this reads and writes.
+pub const MAP_VERSION: u32 = 1
+/// Grid points along a side.
+pub const MAX_MAP_SIDE: u64 = 4097
+/// Metres along a side. Vision and the spatial grid are laid out over the whole field, so a damaged
+/// file must not be able to ask for one the size of a country.
+pub const MAX_MAP_SPAN: f32 = 32768.0
+
+priv const OBJECT_KINDS: [str; 6] = ["unit", "structure", "obstacle", "prop", "bridge", "tunnel"]
+
+priv fn refused(path: str, reason: str) -> bfsim.LoadError { bfsim.LoadError { path: path.clone(), reason: reason.clone() } }
+
+// --- Reading ---
+
+/// What is put on the ground once the ground is there.
+priv enum Placed {
+    Unit { at: bfcore.Vec2, yaw: f32, archetype: str, faction: str }
+    Structure { at: bfcore.Vec2, structure: str, faction: str }
+    Obstacle { at: bfcore.Vec2, size: bfcore.Vec3 }
+    Deck { deck: Deck, tunnel: bool }
+}
+
+priv struct Entry {
+    /// Index in `map.objects`, for errors found later.
+    index: u64
+    thing: Placed
+}
+
+priv fn vec3(n: std.json.DocNode, key: str, path: str) -> bfcore.Vec3 fails { bfsim.LoadError } {
+    let v = bfsim.required(n, key, path)?
+    let at = "$path.$key"
+    if !v.is_array() { fail refused(at, "expected an array") }
+    if v.len() == 3 {
+        if v.at(0) is .Some(x) && v.at(1) is .Some(y) && v.at(2) is .Some(z) {
+            return bfcore.Vec3 {
+                x: bfsim.to_number(x, "$at[0]")?, y: bfsim.to_number(y, "$at[1]")?, z: bfsim.to_number(z, "$at[2]")?
+            }
+        }
+    }
+    fail refused(at, "expected 3 numbers")
+}
+
+priv fn ground_spot(n: std.json.DocNode, path: str) -> bfcore.Vec2 fails { bfsim.LoadError } {
+    bfcore.Vec2 { x: bfsim.number(n, "x", path)?, y: bfsim.number(n, "z", path)? }
+}
+
+/// The keys of `map.objects[index]` in the order the editor checks them. `.None` for a prop, which the
+/// simulation has no part in.
+priv fn read_object(n: std.json.DocNode, path: str, mut ids: std.Set<str>, index: u64) -> Option<Placed> fails { bfsim.LoadError } {
+    if !n.is_object() { fail refused(path, "expected an object") }
+    let kind = bfsim.text_of(n, "kind", path)?
+    let known = false
+    for k in OBJECT_KINDS {
+        if k == kind { known = true }
+    }
+    if !known { fail refused("$path.kind", "unknown kind `$kind`") }
+    let id = bfsim.text_of(n, "id", path)?
+    if id.is_empty() { fail refused("$path.id", "must not be empty") }
+    let placed: Option<Placed> = match kind {
+        "unit" => {
+            let archetype = bfsim.text_of(n, "archetype", path)?
+            let faction = bfsim.text_of(n, "faction", path)?
+            let at = ground_spot(n, path)?
+            .Some(Placed.Unit { at, yaw: bfsim.number(n, "yaw", path)?, archetype, faction })
+        },
+        "structure" => {
+            let structure = bfsim.text_of(n, "structure", path)?
+            let faction = bfsim.text_of(n, "faction", path)?
+            .Some(Placed.Structure { at: ground_spot(n, path)?, structure, faction })
+        },
+        "obstacle" => {
+            let at = ground_spot(n, path)?
+            let size = vec3(n, "size", path)?
+            if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0) { fail refused("$path.size", "must be positive") }
+            .Some(Placed.Obstacle { at, size })
+        },
+        "prop" => {
+            let _ = bfsim.text_of(n, "model", path)?
+            for key in ["x", "lift", "z", "yaw", "scale"] { let _ = bfsim.number(n, key, path)? }
+            .None
+        },
+        _ => {
+            let from = vec3(n, "from", path)?
+            let to = vec3(n, "to", path)?
+            let width = bfsim.number(n, "width", path)?
+            let thickness = bfsim.number(n, "thickness", path)?
+            let headroom = bfsim.number(n, "headroom", path)?
+            let max_health = bfsim.number(n, "max_health", path)?
+            let model = bfsim.required(n, "model", path)?
+            if !model.is_null() { let _ = bfsim.to_text(model, "$path.model")? }
+            // Not in the format: a battle written by `map_json` keeps the look it had (`Deck.mesh`).
+            let mesh = bfsim.count_or(n, "mesh", path, 0)?
+            let tunnel = kind == "tunnel"
+            let deck = Deck {
+                from, to, width, thickness, headroom: if tunnel { headroom } else { 0.0 }, max_health, health: max_health, mesh
+            }
+            .Some(Placed.Deck { deck, tunnel })
+        },
+    }
+    if !ids.insert(id.clone()) { fail refused("$path.id", "`$id` is already used") }
+    placed
+}
+
+priv fn side(n: std.json.DocNode, key: str) -> u64 fails { bfsim.LoadError } {
+    let value = bfsim.number(n, key, "map.terrain")?
+    if !(value.floor() == value && value >= 2.0 && value <= MAX_MAP_SIDE.to_f32()) {
+        fail refused("map.terrain.$key", "expected a whole number from 2 to ${MAX_MAP_SIDE}")
+    }
+    value.to_u64()
+}
+
+/// The ground of `map.terrain`. Without `heights` the ground of `keep` stays, if it has the same shape.
+priv fn read_terrain(n: std.json.DocNode, keep: Terrain) -> Terrain fails { bfsim.LoadError } {
+    if !n.is_object() { fail refused("map.terrain", "expected an object") }
+    let width = side(n, "width")?
+    let depth = side(n, "depth")?
+    let cell = bfsim.number(n, "cell_size", "map.terrain")?
+    if !(cell > 0.0) { fail refused("map.terrain.cell_size", "must be positive") }
+    let origin = bfcore.Vec2 { x: bfsim.number(n, "origin_x", "map.terrain")?, y: bfsim.number(n, "origin_z", "map.terrain")? }
+    if !(std.num.max(width, depth).to_f32() * cell <= MAX_MAP_SPAN) { fail refused("map.terrain.cell_size", "the field is too large") }
+    let cells = width * depth
+    let heights: Vec<f32> = []
+    if n.get("heights") is .Some(v) {
+        let path = "map.terrain.heights"
+        let decoded = try std.enc.base64_decode_vec(bfsim.to_text(v, path)?, std.enc.Base64.Standard)
+        let .Ok(bytes) = decoded else { fail refused(path, "not base64") }
+        // Measured before the grid is made, which a damaged size could make huge.
+        if bytes.len() != cells * 4 {
+            fail refused(path, "expected $cells heights for $width x $depth points, and there are ${bytes.len() / 4}")
+        }
+        heights.reserve(cells)
+        for i in 0..cells {
+            let h = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+            if !h.is_finite() { fail refused("$path[$i]", "expected a finite number") }
+            heights.push(h)
+        }
+    } else {
+        if !(keep.width == width && keep.depth == depth && keep.cell == cell && keep.origin.x == origin.x && keep.origin.y == origin.y) {
+            fail refused("map.terrain.heights", "missing")
+        }
+        heights.reserve(cells)
+        for h in keep.heights { heights.push(h) }
+    }
+    let t = Terrain.flat(width, depth, cell, origin, 0.0)
+    t.heights = move heights
+    t.max_climb = keep.max_climb
+    t
+}
+
+priv fn index_of_name(names: Vec<str>, name: str, path: str) -> u32 fails { bfsim.LoadError } {
+    let .Some(i) = bfsim.position_of(names, name) else { fail refused(path, "`$name` is not defined") }
+    i
+}
+
+/// Where the sim's ground puts a box of `size` standing at `at`.
+priv fn box_on_ground(t: Terrain, at: bfcore.Vec2, size: bfcore.Vec3) -> bfcore.Aabb {
+    let ground = t.on_ground(at).y
+    bfcore.Aabb {
+        min: bfcore.Vec3 { x: at.x - size.x * 0.5, y: ground, z: at.y - size.z * 0.5 }
+        max: bfcore.Vec3 { x: at.x + size.x * 0.5, y: ground + size.y, z: at.y + size.z * 0.5 }
+    }
+}
+
+/// A new battle from a map file, at tick 0. The file gives the definitions (registry, resources,
+/// techs, structures), the ground, water, bridges, tunnels, obstacles, units and structures. `running`
+/// gives what a file does not hold: `Config`, the tick length, the steepest climb, the victory point
+/// target, the base supply cap and, if the file has no `heights`, the ground itself. `rng` is the
+/// random state to start from and `theater` the orbital theater overhead. Units stand exactly where the
+/// file says, on the ground; structures stand finished and cost nothing. The same arguments always
+/// give a battle with the same `state_hash`. Nothing changes when it fails.
+pub fn load_map_json(
+    text: str,
+    running: Battle,
+    rng: u64,
+    move theater: bforbital.OrbitalTheater,
+) -> Battle fails { bfsim.LoadError } {
+    let doc = bfsim.parse_object(text)?
+    let root = doc.root()
+    let .Some(version) = root.get("bfmap") else { fail refused("bfmap", "missing") }
+    let v = version.as_u64() ?? 0
+    if v < 1 { fail refused("bfmap", "expected a version number") }
+    if v > MAP_VERSION.to_u64() {
+        fail refused("bfmap", "the map is of version $v, made by a newer editor (this one reads ${MAP_VERSION})")
+    }
+    let registry = bfsim.read_registry(root)?
+    let rts = bfsim.RtsState.new(registry.factions.len())
+    bfsim.read_rts_defs(mut rts, root)?
+    rts.vp_target = running.rts.vp_target
+    rts.base_supply_cap = running.rts.base_supply_cap
+    rts.recompute_supply_caps()
+
+    let .Some(map) = root.get("map") else { fail refused("map", "missing") }
+    if !map.is_object() { fail refused("map", "expected an object") }
+    let list = bfsim.required(map, "objects", "map")?
+    if !list.is_array() { fail refused("map.objects", "expected an array") }
+    let objects: Vec<Entry> = []
+    let ids: std.Set<str> = std.Set.new()
+    let it = list.elems()
+    let index: u64 = 0
+    while it.next(list) is .Some(n) {
+        if read_object(n, "map.objects[$index]", mut ids, index)? is .Some(thing) { objects.push(Entry { index, thing: move thing }) }
+        index += 1
+    }
+    let _ = bfsim.text_of(map, "name", "map")?
+    let terrain = read_terrain(bfsim.required(map, "terrain", "map")?, running.terrain)?
+    if map.get("water") is .Some(w) {
+        if !w.is_null() { terrain.set_water(.Some(bfsim.to_number(w, "map.water")?)) }
+    }
+
+    // Names and places, then the ground's own parts, which units stand on and beside.
+    for e in objects {
+        let path = "map.objects[${e.index}]"
+        match e.thing {
+            .Unit { at, archetype, faction, .. } => {
+                let _ = index_of_name(registry.archetype_names, archetype, "$path.archetype")?
+                let _ = index_of_name(registry.faction_names, faction, "$path.faction")?
+                if !terrain.contains(at) { fail refused("$path.x", "is outside the terrain") }
+            },
+            .Structure { at, structure, faction } => {
+                if !(rts.structure_defs.any() { d => d.name == structure }) {
+                    fail refused("$path.structure", "`$structure` is not defined")
+                }
+                let _ = index_of_name(registry.faction_names, faction, "$path.faction")?
+                if !terrain.contains(at) { fail refused("$path.x", "is outside the terrain") }
+            },
+            .Obstacle { at, .. } => {
+                if !terrain.contains(at) { fail refused("$path.x", "is outside the terrain") }
+            },
+            .Deck { deck, tunnel } => {
+                if !terrain.contains(deck.from.ground()) { fail refused("$path.from", "is outside the terrain") }
+                if !terrain.contains(deck.to.ground()) { fail refused("$path.to", "is outside the terrain") }
+                if deck.from.x == deck.to.x && deck.from.z == deck.to.z {
+                    fail refused("$path.to", "needs a length: both ends are at the same place")
+                }
+                if !(deck.width > 0.0) { fail refused("$path.width", "must be positive") }
+                if tunnel && !(deck.headroom > 0.0) { fail refused("$path.headroom", "must be positive") }
+                let _ = terrain.add_deck(deck)
+            },
+        }
+    }
+    for e in objects {
+        if e.thing is .Obstacle { at, size } { terrain.add_obstacle(box_on_ground(terrain, at, size)) }
+    }
+
+    let b = Battle.new(move registry, move terrain, move theater, 0, running.world.dt, running.config)
+    b.world.rng = bfcore.Rng.from_raw_state(rng)
+    b.rts = move rts
+    for e in objects {
+        match e.thing {
+            .Unit { at, yaw, archetype, faction } => {
+                let a = bfsim.position_of(b.registry.archetype_names, archetype) ?? 0
+                let f = bfsim.position_of(b.registry.faction_names, faction) ?? 0
+                // Not `Battle.spawn`, which moves a unit off ground closed to it: a map says where each stands.
+                let _ = b.world.spawn(b.registry, bfsim.Spawn {
+                    archetype: bfsim.ArchetypeId { index: a }, faction: bfsim.FactionId { index: f }
+                    pos: unit_footing(b.terrain, b.registry.archetype(a), at), yaw, squad: bfsim.NO_SQUAD
+                })
+                b.engaged_until.push(0)
+            },
+            .Structure { at, structure, faction } => {
+                let f = bfsim.position_of(b.registry.faction_names, faction) ?? 0
+                for d in 0..b.rts.structure_defs.len() {
+                    if b.rts.structure_defs[d].name == structure {
+                        let _ = b.rts.place_structure(f, bfsim.StructureDefId { index: d.to_u32() }, at, true)
+                        break
+                    }
+                }
+            },
+            .Obstacle { .. } | .Deck { .. } => (),
+        }
+    }
+    if b.config.fog_of_war { b.refresh_vision() }
+    b
+}
+
+// --- Writing ---
+
+priv fn quoted(s: str) -> str { std.json.encode(s.clone()) }
+
+/// An array with one item a line, so that a diff shows what changed.
+priv fn lines(items: Vec<str>) -> str {
+    if items.len() == 0 { "[]" } else { "[\n${std.text.join(items, ",\n")}\n]" }
+}
+
+priv fn object(fields: Vec<str>) -> str { "{${std.text.join(fields, ",")}}" }
+
+priv fn costs_json(costs: [bfsim.ResourceCost], resources: Vec<bfsim.ResourceDef>) -> str {
+    let out: Vec<str> = []
+    for c in costs { out.push("${quoted(resources[c.resource.to_u64()].name)}:${c.amount}") }
+    object(out)
+}
+
+priv fn tech_field(mut out: Vec<str>, key: str, tech: Option<bfsim.TechId>, techs: Vec<bfsim.TechDef>) {
+    if tech is .Some(t) { out.push("\"$key\":${quoted(techs[t.index.to_u64()].name)}") }
+}
+
+priv fn trajectory_name(t: bfsim.Trajectory) -> str {
+    match t { .Direct => "direct", .Arcing => "arcing" }
+}
+
+priv fn locomotion_name(l: bfsim.Locomotion) -> str {
+    match l { .Foot => "foot", .Vehicle => "vehicle", .Air => "air", .Ship => "ship", .Amphibious => "amphibious" }
+}
+
+priv fn write_data(b: Battle) -> Vec<str> {
+    let r = b.registry
+    let rts = b.rts
+    let armors: Vec<str> = []
+    for i in 0..r.armors.len() {
+        let a = r.armors[i]
+        armors.push(object([
+            "\"name\":${quoted(r.armor_names[i])}", "\"front\":${a.front}", "\"side\":${a.side}", "\"rear\":${a.rear}", "\"top\":${a.top}"
+        ]))
+    }
+    let weapons: Vec<str> = []
+    for i in 0..r.weapons.len() {
+        let w = r.weapons[i]
+        weapons.push(object([
+            "\"name\":${quoted(r.weapon_names[i])}", "\"trajectory\":\"${trajectory_name(w.trajectory)}\""
+            "\"range\":${w.range}", "\"min_range\":${w.min_range}", "\"muzzle_speed\":${w.muzzle_speed}"
+            "\"cooldown_ticks\":${w.cooldown_ticks}", "\"damage\":${w.damage}", "\"penetration\":${w.penetration}"
+            "\"blast_radius\":${w.blast_radius}", "\"crater_radius\":${w.crater_radius}", "\"crater_depth\":${w.crater_depth}"
+            "\"dispersion\":${w.dispersion}", "\"orbit_damage\":${w.orbit_damage}", "\"knockback\":${w.knockback}"
+        ]))
+    }
+    let archetypes: Vec<str> = []
+    for i in 0..r.archetypes.len() {
+        let a = r.archetypes[i]
+        let fields: Vec<str> = [
+            "\"name\":${quoted(r.archetype_names[i])}", "\"locomotion\":\"${locomotion_name(a.locomotion)}\""
+            "\"max_health\":${a.max_health}", "\"speed\":${a.speed}", "\"reverse_speed\":${a.reverse_speed}"
+            "\"turn_rate\":${a.turn_rate}", "\"radius\":${a.radius}", "\"hull_height\":${a.hull_height}"
+            "\"eye_height\":${a.eye_height}", "\"size\":[${a.size.x},${a.size.y},${a.size.z}]"
+            "\"sight_range\":${a.sight_range}", "\"armor\":${quoted(r.armor_names[a.armor.index.to_u64()])}"
+            "\"cruise_altitude\":${a.cruise_altitude}", "\"acceleration\":${a.acceleration}", "\"mass\":${a.mass}"
+            "\"slope_slowdown\":${a.slope_slowdown}", "\"wade_depth\":${a.wade_depth}", "\"draught\":${a.draught}"
+        ]
+        if a.weapon is .Some(w) { fields.push("\"weapon\":${quoted(r.weapon_names[w.index.to_u64()])}") }
+        archetypes.push(object(fields))
+    }
+    let factions: Vec<str> = []
+    for i in 0..r.factions.len() {
+        factions.push(object(["\"name\":${quoted(r.faction_names[i])}", "\"alliance\":${r.factions[i].alliance}"]))
+    }
+    let resources: Vec<str> = []
+    for d in rts.resource_defs {
+        resources.push(object(["\"name\":${quoted(d.name)}", "\"starting\":${d.starting}", "\"max_storage\":${d.max_storage}"]))
+    }
+    let techs: Vec<str> = []
+    for d in rts.tech_defs {
+        let fields: Vec<str> = [
+            "\"name\":${quoted(d.name)}", "\"costs\":${costs_json(d.costs, rts.resource_defs)}", "\"research_ticks\":${d.research_ticks}"
+            "\"damage_mult\":${d.damage_mult}", "\"armor_mult\":${d.armor_mult}", "\"speed_mult\":${d.speed_mult}"
+            "\"income_mult\":${d.income_mult}"
+        ]
+        tech_field(mut fields, "prereq", d.prereq, rts.tech_defs)
+        techs.push(object(fields))
+    }
+    let structures: Vec<str> = []
+    for d in rts.structure_defs {
+        let recipes: Vec<str> = []
+        for recipe in d.recipes {
+            let unit = recipe.archetype.index.to_u64()
+            let archetype = if unit < r.archetype_names.len() { quoted(r.archetype_names[unit]) } else { "$unit" }
+            let fields: Vec<str> = [
+                "\"archetype\":$archetype", "\"costs\":${costs_json(recipe.costs, rts.resource_defs)}"
+                "\"train_ticks\":${recipe.train_ticks}", "\"supply_cost\":${recipe.supply_cost}"
+            ]
+            tech_field(mut fields, "prereq_tech", recipe.prereq_tech, rts.tech_defs)
+            recipes.push(object(fields))
+        }
+        let fields: Vec<str> = [
+            "\"name\":${quoted(d.name)}", "\"max_health\":${d.max_health}", "\"build_ticks\":${d.build_ticks}"
+            "\"radius\":${d.radius}", "\"supply_grant\":${d.supply_grant}", "\"costs\":${costs_json(d.costs, rts.resource_defs)}"
+            "\"recipes\":[${std.text.join(recipes, ",")}]"
+        ]
+        tech_field(mut fields, "prereq_tech", d.prereq_tech, rts.tech_defs)
+        structures.push(object(fields))
+    }
+    [
+        "\"armors\": ${lines(armors)}", "\"weapons\": ${lines(weapons)}", "\"archetypes\": ${lines(archetypes)}"
+        "\"factions\": ${lines(factions)}", "\"resources\": ${lines(resources)}", "\"techs\": ${lines(techs)}"
+        "\"structures\": ${lines(structures)}"
+    ]
+}
+
+/// A length along an axis as a file gives it, middle and size, that reads back to the same two numbers.
+/// The sim keeps the two ends, and rounding can move the middle between them by the last bit.
+priv fn middle_and_size(min: f32, max: f32) -> (f32, f32) {
+    let middle = (min + max) * 0.5
+    let size = max - min
+    for _ in 0..8 {
+        let low = middle - size * 0.5
+        let high = middle + size * 0.5
+        let (next_middle, next_size) = ((low + high) * 0.5, high - low)
+        if next_middle == middle && next_size == size { break }
+        middle = next_middle
+        size = next_size
+    }
+    (middle, size)
+}
+
+priv fn obstacle_json(t: Terrain, bounds: bfcore.Aabb, n: u64) -> str {
+    let (x, width) = middle_and_size(bounds.min.x, bounds.max.x)
+    let (z, length) = middle_and_size(bounds.min.z, bounds.max.z)
+    // The box is stood on the ground again when read.
+    let ground = t.on_ground(bfcore.Vec2 { x, y: z }).y
+    let height = bounds.max.y - bounds.min.y
+    for _ in 0..8 {
+        let next = (ground + height) - ground
+        if next == height { break }
+        height = next
+    }
+    object(["\"kind\":\"obstacle\"", "\"id\":\"o$n\"", "\"x\":$x", "\"z\":$z", "\"size\":[$width,$height,$length]"])
+}
+
+priv fn deck_json(d: Deck, n: u64) -> str {
+    let kind = if d.is_tunnel() { "tunnel" } else { "bridge" }
+    let fields: Vec<str> = [
+        "\"kind\":\"$kind\"", "\"id\":\"${if d.is_tunnel() { "t" } else { "b" }}$n\""
+        "\"from\":[${d.from.x},${d.from.y},${d.from.z}]", "\"to\":[${d.to.x},${d.to.y},${d.to.z}]"
+        "\"width\":${d.width}", "\"thickness\":${d.thickness}", "\"headroom\":${d.headroom}"
+        "\"max_health\":${d.max_health}", "\"model\":null"
+    ]
+    if d.mesh != 0 { fields.push("\"mesh\":${d.mesh}") }
+    object(fields)
+}
+
+/// The battle as a map file, for the editor: its definitions, ground, water, bridges and tunnels still
+/// standing, obstacles, live units and standing structures, as `load_map_json` reads them. Cover,
+/// movement costs and what is going on (orders, damage, economy) are not part of a map.
+pub fn Battle.map_json(b: Battle, name: str) -> str {
+    let t = b.terrain
+    let objects: Vec<str> = []
+    let decks: u64 = 0
+    for d in t.decks {
+        if !d.standing() { continue }
+        decks += 1
+        objects.push(deck_json(d, decks))
+    }
+    for k in 0..t.obstacles.len() { objects.push(obstacle_json(t, t.obstacles[k].bounds, k + 1)) }
+    let structures: u64 = 0
+    for s in b.rts.structures {
+        if !s.alive { continue }
+        structures += 1
+        objects.push(object([
+            "\"kind\":\"structure\"", "\"id\":\"s$structures\"", "\"structure\":${quoted(b.rts.structure_defs[s.def.to_u64()].name)}"
+            "\"faction\":${quoted(b.registry.faction_names[s.faction.to_u64()])}", "\"x\":${s.pos.x}", "\"z\":${s.pos.y}"
+        ]))
+    }
+    let units: u64 = 0
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) { continue }
+        units += 1
+        objects.push(object([
+            "\"kind\":\"unit\"", "\"id\":\"u$units\"", "\"archetype\":${quoted(b.registry.archetype_names[b.world.archetype[i].to_u64()])}"
+            "\"faction\":${quoted(b.registry.faction_names[b.world.faction[i].to_u64()])}"
+            "\"x\":${b.world.pos_x[i]}", "\"z\":${b.world.pos_z[i]}", "\"yaw\":${b.world.yaw[i]}"
+        ]))
+    }
+    let heights = std.bytes.Bytes.with_capacity(t.heights.len() * 4)
+    for h in t.heights { heights.push_u32_le(h.to_bits()) }
+    let grid = std.bytes.Bytes.into_vec(move heights)
+    let water = if t.water is .Some(level) { "$level" } else { "null" }
+    let map: Vec<str> = [
+        "\"name\": ${quoted(name)}"
+        "\"terrain\": {\"width\":${t.width},\"depth\":${t.depth},\"cell_size\":${t.cell},\"origin_x\":${t.origin.x},\"origin_z\":${t.origin.y},\"heights\":\"${std.enc.base64_str(grid, std.enc.Base64.Standard)}\"}"
+        "\"water\": $water"
+        "\"objects\": ${lines(objects)}"
+    ]
+    let file: Vec<str> = ["\"bfmap\": ${MAP_VERSION}"]
+    for section in write_data(b) { file.push(section.clone()) }
+    file.push("\"map\": {\n${std.text.join(map, ",\n")}\n}")
+    "{\n${std.text.join(file, ",\n")}\n}\n"
+}

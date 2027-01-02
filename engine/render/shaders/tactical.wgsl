@@ -1224,8 +1224,10 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
   let majorInterval = minorInterval * 5.0;
-  let minorContour = line_factor(input.worldPos.y / minorInterval, 1.15);
-  let majorContour = line_factor(input.worldPos.y / majorInterval, 1.55);
+  // Level ground at the height of a line would be one line all over
+  let sloping = smoothstep(0.002, 0.02, length(input.worldNormal.xz));
+  let minorContour = line_factor(input.worldPos.y / minorInterval, 1.15) * sloping;
+  let majorContour = line_factor(input.worldPos.y / majorInterval, 1.55) * sloping;
   let gridX = line_factor(input.worldPos.x / 10.0, 1.15);
   let gridZ = line_factor(input.worldPos.z / 10.0, 1.15);
   let tacticalGrid = max(gridX, gridZ);

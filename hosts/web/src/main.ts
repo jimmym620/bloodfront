@@ -1,6 +1,7 @@
 // The engine's demo page: the tactical HUD plus the map editor, rigging studio, particle editor,
 // space and galaxy theatres and hardware benchmark, all as a client of `createGame`.
 
+import { attachEditor } from './attach_editor';
 import {
   BENCHMARK_SEED,
   type BenchmarkReport,
@@ -12,7 +13,6 @@ import {
 } from './benchmark';
 import { DevBridgeClient } from './bridge';
 import { resolveTurretMode, resolveUnitClip } from './clips';
-import { MapEditorController } from './editor';
 import { type Game, type GameView, GameStartError, createGame } from './game';
 import { attachTacticalHud } from './game_hud';
 import { type PbrMeshAsset, loadGlbPbrAsset } from './gltf_pbr';
@@ -183,7 +183,6 @@ async function boot(): Promise<void> {
   const btnTheaterGalaxy = requireElement<HTMLButtonElement>('btn-theater-galaxy');
   const btnEditor = requireElement<HTMLButtonElement>('btn-editor');
   const btnRig = requireElement<HTMLButtonElement>('btn-rig');
-  const editorPanelEl = requireElement<HTMLElement>('editor-panel');
   const rigPanelEl = requireElement<HTMLElement>('rig-panel');
   const btnFx = requireElement<HTMLButtonElement>('btn-fx');
   const rigPresetSelect = requireElement<HTMLSelectElement>('rig-preset');
@@ -264,27 +263,6 @@ async function boot(): Promise<void> {
   let benchReport: BenchmarkReport | null = null;
   let benchBaseline: BenchmarkReport | null = null;
 
-  // Live Map & Scenario Editor controller
-  const editor = new MapEditorController(sim, editorPanelEl, {
-    // The edited terrain, obstacles and units themselves arrive with the next frame packet.
-    onWorldChanged: ({ terrainDirty, obstaclesDirty, unitsDirty }) => {
-      game.invalidate({
-        los: terrainDirty || obstaclesDirty,
-        fog: terrainDirty,
-        hud: unitsDirty,
-        hash: true,
-      });
-    },
-    onToast: (msg, ms) => hud.showToast(msg, ms),
-    onToolChanged: (tool, active) => {
-      if (active) {
-        hud.setModeBanner(`MAP EDITOR: ${tool.toUpperCase()} — LMB ON TERRAIN TO APPLY · ESC CLOSE`);
-      } else {
-        hud.setModeBanner(null);
-      }
-    },
-  }, game.ground);
-
   const fxEditor = new ParticleEditor(requireElement<HTMLElement>('fx-panel'), particles, {
     getSpot: () => {
       const { targetX, targetZ } = camera.getPose();
@@ -298,7 +276,6 @@ async function boot(): Promise<void> {
   const setFxDrawerOpen = (open: boolean): void => {
     if (open) {
       if (theater.getMode() !== 'ground') setTheaterMode('ground');
-      if (editor.isActive()) setEditorDrawerOpen(false);
       if (rigDrawerOpen) setRigDrawerOpen(false);
       if (tactical.profilerVisible) toggleProfiler();
     }
@@ -322,10 +299,6 @@ async function boot(): Promise<void> {
     }
     if (!isGround) {
       setFxDrawerOpen(false);
-      if (editor.isActive()) {
-        editor.setActive(false);
-        btnEditor.classList.remove('active');
-      }
       if (rigDrawerOpen) {
         rigDrawerOpen = false;
         rigPanelEl.classList.add('hidden');
@@ -353,20 +326,6 @@ async function boot(): Promise<void> {
     btnPerf.classList.remove('active');
   };
 
-  const setEditorDrawerOpen = (open: boolean): void => {
-    if (open && !guard.allow('THE MAP EDITOR')) return;
-    if (open && theater.getMode() !== 'ground') setTheaterMode('ground');
-    editor.setActive(open);
-    btnEditor.classList.toggle('active', open);
-    if (open) {
-      setFxDrawerOpen(false);
-      rigDrawerOpen = false;
-      rigPanelEl.classList.add('hidden');
-      btnRig.classList.remove('active');
-      closeProfiler();
-    }
-  };
-
   const setRigDrawerOpen = (open: boolean): void => {
     if (open && theater.getMode() !== 'ground') setTheaterMode('ground');
     rigDrawerOpen = open;
@@ -374,15 +333,28 @@ async function boot(): Promise<void> {
     btnRig.classList.toggle('active', open);
     if (open) {
       setFxDrawerOpen(false);
-      if (editor.isActive()) {
-        editor.setActive(false);
-        btnEditor.classList.remove('active');
-      }
       closeProfiler();
     }
   };
 
-  btnEditor.addEventListener('click', () => setEditorDrawerOpen(!editor.isActive()));
+  // The map editor shows the FX editor and the rigging tool in its own workspaces
+  const fxPanelEl = requireElement<HTMLElement>('fx-panel');
+  const mapEditor = attachEditor(game, {
+    slots: { fx: fxPanelEl, rigging: rigPanelEl },
+    playHud: groundHudSections,
+    onWorkspace: (workspace) => {
+      fxEditor.setOpen(workspace === 'fx');
+      rigDrawerOpen = workspace === 'rigging';
+      rigPanelEl.classList.toggle('hidden', !rigDrawerOpen);
+    },
+  });
+  btnEditor.addEventListener('click', () => {
+    setTheaterMode('ground');
+    setFxDrawerOpen(false);
+    setRigDrawerOpen(false);
+    closeProfiler();
+    mapEditor.open().catch((error: Error) => hud.showToast(error.message, 4000));
+  });
   btnRig.addEventListener('click', () => setRigDrawerOpen(!rigDrawerOpen));
 
   // Browser Rigging Studio drawer wiring
@@ -529,10 +501,6 @@ async function boot(): Promise<void> {
   const onProfilerToggled = (): void => {
     if (tactical.profilerVisible) {
       setFxDrawerOpen(false);
-      if (editor.isActive()) {
-        editor.setActive(false);
-        btnEditor.classList.remove('active');
-      }
       if (rigDrawerOpen) {
         rigDrawerOpen = false;
         rigPanelEl.classList.add('hidden');
@@ -616,7 +584,6 @@ async function boot(): Promise<void> {
   };
 
   const prepareBenchmark = async (): Promise<void> => {
-    if (editor.isActive()) setEditorDrawerOpen(false);
     if (rigDrawerOpen) setRigDrawerOpen(false);
     setFxDrawerOpen(false);
     game.clearArmed();
@@ -760,14 +727,14 @@ async function boot(): Promise<void> {
   // What the demo adds to the engine's controls
   // ============================================================================
 
-  let editorDragging = false;
-
   // Drag-and-drop custom `.glb` mesh or `.bfsnap` binary snapshot onto viewport!
   canvas.addEventListener('dragover', (e) => {
     e.preventDefault();
   });
   canvas.addEventListener('drop', async (e) => {
     e.preventDefault();
+    // The editor takes its own drops
+    if (mapEditor.isOpen) return;
     const file = e.dataTransfer?.files?.[0];
     if (!file) {
       hud.showToast('Drop a .glb mesh or .bfsnap snapshot file');
@@ -799,13 +766,7 @@ async function boot(): Promise<void> {
     }
   });
 
-  // The engine lets go of its own drags when a pointer is taken away; so does the editor.
-  canvas.addEventListener('pointercancel', () => {
-    editorDragging = false;
-  });
-
   game.on({
-    pointerArmed: () => editor.isActive(),
     pointerBlocked: () => benchRunner !== null || theater.getMode() !== 'ground',
     onStateChange: () => {
       syncHudControls();
@@ -815,31 +776,8 @@ async function boot(): Promise<void> {
     onFps: (fps) => {
       telFps.textContent = fps.toString();
     },
-    onPointerDown: (e, ground) => {
-      if (e.button !== 0 || !editor.isActive()) return false;
-      if (ground) {
-        void editor.applyAtWorld(ground[0], ground[2], false);
-        editorDragging = true;
-        canvas.setPointerCapture(e.pointerId);
-      }
-      return true;
-    },
-    onPointerMove: (_e, ground) => {
-      if (!editorDragging || !editor.isActive() || !ground) return false;
-      void editor.applyAtWorld(ground[0], ground[2], true);
-      return true;
-    },
-    onPointerUp: (e) => {
-      if (e.button !== 0 || !editorDragging) return false;
-      editorDragging = false;
-      return true;
-    },
     onKeyDown: (e) => {
       const noMods = !e.metaKey && !e.ctrlKey && !e.altKey;
-      if (e.code === 'Escape' && editor.isActive()) {
-        setEditorDrawerOpen(false);
-        return true;
-      }
       // Ctrl+S / Cmd+S or bound saveSnapshot key (F5)
       if (((e.ctrlKey || e.metaKey) && e.code === 'KeyS') || (noMods && inputMap.matches('saveSnapshot', e))) {
         e.preventDefault();
@@ -861,19 +799,7 @@ async function boot(): Promise<void> {
       return true;
     },
     onVfx: (_vfx, _count, dt) => fxEditor.step(dt),
-    onDraw: ({ overlay, nowMs, unitInterp }) => {
-      const hoverWorld = game.hoverWorld;
-      if (editor.isActive() && hoverWorld) {
-        overlay.targetReticle = hoverWorld;
-        overlay.targetRadius = editor.getBrushRadius();
-        overlay.targetColor =
-          editor.getTool() === 'lower'
-            ? [0.95, 0.42, 0.34]
-            : editor.getTool() === 'spawn'
-              ? [0.32, 0.92, 0.62]
-              : [0.96, 0.72, 0.3];
-      }
-
+    onDraw: ({ nowMs, unitInterp }) => {
       const { units, unitCount } = sim.latestFrame;
       // Live 3D Rig Studio skeleton gizmo overlay when SHOW BONES is toggled
       if (showRigBones) {
