@@ -22,7 +22,7 @@ const THEME = {
   fogStart: 220,
   fogEnd: 900,
   nightLight: 0.22,
-  clouds: 0.24,
+  clouds: 0.34,
   unitRim: 0.2,
   grade: { curve: 'agx', exposure: 1.35, contrast: 1.4, saturation: 1.35 },
   mist: { density: 0.00045, height: 26, level: -0.8 },

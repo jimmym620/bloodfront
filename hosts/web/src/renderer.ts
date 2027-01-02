@@ -5453,14 +5453,15 @@ export class WebGpuRenderer {
     const height = eye[1]! - (this.minHeight + this.maxHeight) * 0.5;
     const shown = 1 - smoothstep(PRECIPITATION_FADE[0], PRECIPITATION_FADE[1], height);
     u[99] = shown;
+    // Metres a pixel covers at one metre, which the sky reads too
+    const focal = Math.hypot(viewProj[1]!, viewProj[5]!, viewProj[9]!) || 1;
+    u[at + 3] = 2 / (focal * Math.max(this.sceneHeight, 1));
     if (shown <= 0 || rain + snow <= 0) return { rain: 0, snow: 0 };
     // Toward the middle of the view: the far plane's centre, unprojected
     const w = invViewProj[11]! + invViewProj[15]! || 1;
     const ahead = [0, 1, 2].map((k) => (invViewProj[8 + k]! + invViewProj[12 + k]!) / w - eye[k]!);
     const length = Math.hypot(...ahead) || 1;
     for (let k = 0; k < 3; k++) u[at + k] = eye[k]! + (ahead[k]! / length) * PRECIPITATION_AHEAD;
-    const focal = Math.hypot(viewProj[1]!, viewProj[5]!, viewProj[9]!) || 1;
-    u[at + 3] = 2 / (focal * Math.max(this.sceneHeight, 1));
     const count = (amount: number): number => Math.min(SNOW_INSTANCES, Math.round(this.profile.maxPrecipitation * amount));
     return { rain: count(rain), snow: count(snow) };
   }
