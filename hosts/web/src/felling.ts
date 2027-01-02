@@ -31,6 +31,8 @@ const WAVE_SECONDS = 0.35;
 const GRID_CELL = 8;
 const GRAVITY = 9.81;
 const BOUNCE = 0.18;
+/** Most clouds of dust in one step: dust covers the screen, which costs more than any number of falls. */
+const MAX_DUST = 2;
 /** A vehicle this wide and longer than it is tall enough knocks props over as it drives. */
 const CRUSHER_WIDTH = 1.6;
 const FLAG_ON_FOOT = 8;
@@ -40,7 +42,7 @@ const CRUSHER_CLEARANCE = 1.5;
 
 const DUST: ParticleEffect = [
   {
-    look: 'smoke', count: 5, maxCount: 8, spread: 1, height: [0.1, 0.8], outward: [0.4, 2], rise: [0.2, 1],
+    look: 'smoke', count: 2, maxCount: 3, spread: 1, height: [0.1, 0.8], outward: [0.4, 2], rise: [0.2, 1],
     size: [0.6, 2], life: [1.2, 2.4], color: [0.45, 0.4, 0.32], shade: 0.2, gravity: -0.05, drag: 1.6,
     opacityCurve: [[0, 0], [0.15, 0.4], [1, 0]],
   },
@@ -175,6 +177,7 @@ export class PropFelling {
     if (dt === 0) return moved;
     let moving = 0;
     let kept = 0;
+    let dust = 0;
     for (const fall of this.falls) {
       if (fall.wait > 0 || moving >= MAX_FALLING) {
         fall.wait = Math.max(0, fall.wait - dt);
@@ -185,7 +188,7 @@ export class PropFelling {
       if (fall.prop.breakable!.gone) {
         this.broken.set(fall.prop, null);
         this.dirtyStumps = true;
-        particles?.emit(DUST, fall.foot[0], fall.foot[1], fall.foot[2], { scale: Math.min(2, 0.4 + fall.length / 6) });
+        if (dust++ < MAX_DUST) particles?.emit(DUST, fall.foot[0], fall.foot[1], fall.foot[2], { scale: Math.min(2, 0.4 + fall.length / 6) });
         moved.push(fall.prop);
         continue;
       }
@@ -195,7 +198,7 @@ export class PropFelling {
       let lies = false;
       if (fall.angle >= fall.rest) {
         fall.angle = fall.rest;
-        if (fall.speed > 0.9) {
+        if (fall.speed > 0.9 && dust++ < MAX_DUST) {
           particles?.emit(
             DUST, fall.foot[0] + fall.dx * fall.length * 0.7, fall.foot[1], fall.foot[2] + fall.dz * fall.length * 0.7,
             { scale: Math.min(2.2, 0.4 + fall.length / 6) },

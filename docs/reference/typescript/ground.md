@@ -173,8 +173,11 @@ class GroundScars {
   constructor(private readonly ground: GroundPaint, private readonly options: GroundScarOptions = {});
   /** Takes the blasts of a frame, such as `particles.blasts`: those near the ground will scar it. */
   note(blasts: readonly Blast[], height: GroundHeight): void;
-  /** Paints what is waiting, at most four times a second. */
-  step(dtSec: number): void;
+  /**
+   * Paints one of the waiting blasts: call it once a frame. One at a time keeps what is sent to the GPU
+   * to the ground around it.
+   */
+  step(): void;
   /** Takes the scars away, as when another battle starts. Paint of the game's own over them goes too. */
   clear(): void;
 }

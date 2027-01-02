@@ -503,6 +503,32 @@ function inOnePart({ vertices, indices }: UnitMeshGeometry): UnitMeshGeometry {
 /** Broken concrete, for buildings drawn with an obstacle mesh. */
 const RUBBLE_COLOR = [0.45, 0.435, 0.4] as const;
 
+/** A prop that is no longer there keeps its place in the buffer, at no size. */
+const gone = (p: StaticPropInstance): StaticPropInstance => ({ ...p, sx: 0, sy: 0, sz: 0 });
+
+/** One prop as the GPU reads it, written at float `o`. */
+function writeStaticPropInstance(p: StaticPropInstance, data: Float32Array, o: number): void {
+  const primary = p.primary ?? [1, 1, 1];
+  const accent = p.accent ?? primary;
+  data[o] = p.x;
+  data[o + 1] = p.y;
+  data[o + 2] = p.z;
+  data[o + 3] = p.yaw ?? 0;
+  data[o + 4] = p.sx ?? 1;
+  data[o + 5] = p.sy ?? 1;
+  data[o + 6] = p.sz ?? 1;
+  data[o + 7] = p.hpFrac ?? 1;
+  data[o + 8] = primary[0];
+  data[o + 9] = primary[1];
+  data[o + 10] = primary[2];
+  data[o + 11] = p.flags ?? 0;
+  data[o + 12] = accent[0];
+  data[o + 13] = accent[1];
+  data[o + 14] = accent[2];
+  data[o + 15] = p.emissiveBoost ?? 0;
+  data.set(p.turn ?? NO_TURN, o + 16);
+}
+
 /** Groups static world props by `meshId` and packs them into 80-byte GPU instances. */
 export function packStaticPropInstances(
   props: readonly StaticPropInstance[],
@@ -522,26 +548,7 @@ export function packStaticPropInstances(
   for (const [meshId, list] of byMesh) {
     const firstInstance = cursor;
     for (const p of list) {
-      const o = cursor * STATIC_PROP_INSTANCE_FLOATS;
-      const primary = p.primary ?? [1, 1, 1];
-      const accent = p.accent ?? primary;
-      data[o] = p.x;
-      data[o + 1] = p.y;
-      data[o + 2] = p.z;
-      data[o + 3] = p.yaw ?? 0;
-      data[o + 4] = p.sx ?? 1;
-      data[o + 5] = p.sy ?? 1;
-      data[o + 6] = p.sz ?? 1;
-      data[o + 7] = p.hpFrac ?? 1;
-      data[o + 8] = primary[0];
-      data[o + 9] = primary[1];
-      data[o + 10] = primary[2];
-      data[o + 11] = p.flags ?? 0;
-      data[o + 12] = accent[0];
-      data[o + 13] = accent[1];
-      data[o + 14] = accent[2];
-      data[o + 15] = p.emissiveBoost ?? 0;
-      data.set(p.turn ?? NO_TURN, o + 16);
+      writeStaticPropInstance(p, data, cursor * STATIC_PROP_INSTANCE_FLOATS);
       cursor++;
     }
     batches.push({ meshId, firstInstance, count: list.length });
@@ -1193,8 +1200,10 @@ export class WebGpuRenderer {
   private staticPropInstanceBuffer: GPUBuffer | null = null;
   private staticPropBatches: StaticPropBatch[] = [];
   private readonly felling = new PropFelling((meshId) => this.propShape(meshId));
-  /** Where each breakable prop sits in the instance buffer. */
-  private readonly breakableSlots = new Map<StaticPropInstance, number>();
+  /** The props in the instance buffer, and where each breakable one sits: found when one first moves. */
+  private uploadedProps: readonly StaticPropInstance[] = [];
+  private breakableSlots: Map<StaticPropInstance, number> | null = null;
+  private readonly movedProp = new Float32Array(STATIC_PROP_INSTANCE_FLOATS);
   private readonly propShapes = new WeakMap<UnitMeshGeometry, PropShape>();
   private stumpInstanceBuffer: GPUBuffer | null = null;
   private stumpBatches: StaticPropBatch[] = [];
@@ -3388,23 +3397,15 @@ export class WebGpuRenderer {
     const combined = [...this.landmarkProps, ...this.mapProps, ...this.structureProps, ...this.deckProps]
       .filter((p) => p.obstacle === undefined || this.fallenObstacles.has(p.obstacle) === (p.afterFall ?? false));
     this.noteStructureLooks();
-    const drawn: StaticPropInstance[] = [];
-    const breakable: Array<[StaticPropInstance, number, number]> = [];
-    const ofMesh = new Map<number, number>();
-    for (const prop of combined) {
-      // A prop that is gone keeps its place, at no size
-      const as = prop.breakable ? this.felling.drawn(prop) ?? { ...prop, sx: 0, sy: 0, sz: 0 } : prop;
-      const nth = ofMesh.get(as.meshId) ?? 0;
-      ofMesh.set(as.meshId, nth + 1);
-      if (prop.breakable) breakable.push([prop, as.meshId, nth]);
-      drawn.push(as);
-    }
+    // Until something breaks, props that can are drawn like any other
+    const drawn = this.felling.brokenCount === 0
+      ? combined
+      : combined.map((p) => (p.breakable ? this.felling.drawn(p) ?? gone(p) : p));
     const packed = packStaticPropInstances(drawn);
     this.staticPropBatches = packed.batches;
     this.staticPropData = packed.data;
-    this.breakableSlots.clear();
-    const first = new Map(packed.batches.map((b) => [b.meshId, b.firstInstance]));
-    for (const [prop, meshId, nth] of breakable) this.breakableSlots.set(prop, first.get(meshId)! + nth);
+    this.uploadedProps = combined;
+    this.breakableSlots = null;
     this.uploadStumps();
     if (packed.data.length === 0) return;
     const bytes = packed.data.byteLength;
@@ -3464,14 +3465,13 @@ export class WebGpuRenderer {
     if (units && dtSec > 0) this.felling.crush(units, unitCount, ground);
     const moved = this.felling.step(dtSec, particles);
     for (const prop of moved) {
-      const slot = this.breakableSlots.get(prop);
+      const slot = (this.breakableSlots ??= this.findBreakableSlots()).get(prop);
       if (slot === undefined) continue;
-      const { data } = packStaticPropInstances([this.felling.drawn(prop) ?? { ...prop, sx: 0, sy: 0, sz: 0 }]);
-      this.device.queue.writeBuffer(this.staticPropInstanceBuffer!, slot * STATIC_PROP_INSTANCE_FLOATS * 4, data.buffer, data.byteOffset, data.byteLength);
+      writeStaticPropInstance(this.felling.drawn(prop) ?? gone(prop), this.movedProp, 0);
+      this.device.queue.writeBuffer(this.staticPropInstanceBuffer!, slot * STATIC_PROP_INSTANCE_FLOATS * 4, this.movedProp);
       // Lamps pick what casts a shadow from here
-      this.staticPropData.set(data, slot * STATIC_PROP_INSTANCE_FLOATS);
+      this.staticPropData.set(this.movedProp, slot * STATIC_PROP_INSTANCE_FLOATS);
     }
-    if (moved.length > 0 && this.felling.fallingCount === 0) this.farShadowDirty = true;
     this.uploadStumps();
   }
 
@@ -3483,6 +3483,18 @@ export class WebGpuRenderer {
   /** Props broken so far, and those still on their way down. */
   public getBrokenPropCounts(): { broken: number; falling: number } {
     return { broken: this.felling.brokenCount, falling: this.felling.fallingCount };
+  }
+
+  /** `packStaticPropInstances` keeps the props of a mesh in their order. */
+  private findBreakableSlots(): Map<StaticPropInstance, number> {
+    const next = new Map(this.staticPropBatches.map((b) => [b.meshId, b.firstInstance]));
+    const slots = new Map<StaticPropInstance, number>();
+    for (const prop of this.uploadedProps) {
+      const slot = next.get(prop.meshId)!;
+      next.set(prop.meshId, slot + 1);
+      if (prop.breakable) slots.set(prop, slot);
+    }
+    return slots;
   }
 
   private uploadStumps(): void {
@@ -3697,7 +3709,8 @@ export class WebGpuRenderer {
 
   private drawStaticProps(pass: GPURenderPassEncoder, isShadow: boolean): number {
     return this.drawPropList(pass, isShadow, this.staticPropInstanceBuffer, this.staticPropBatches)
-      + this.drawPropList(pass, isShadow, this.stumpInstanceBuffer, this.stumpBatches);
+      // Stumps are too low for their shadows to be worth drawing
+      + (isShadow ? 0 : this.drawPropList(pass, isShadow, this.stumpInstanceBuffer, this.stumpBatches));
   }
 
   private drawPropList(

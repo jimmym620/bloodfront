@@ -593,7 +593,7 @@ renderer.setStaticProps([
 - `layer` has to be one of the ground's layers; the engine's own have `mud`.
 - A map without paint works: it changes to the painted shader at its first scar, so from then on it costs what painted ground costs. Before that, and with the option off, nothing changes.
 - The paint is the game's own `game.ground`, so `sample` and `save` see the scars. Another battle restores the paint as it was before the first scar, in squares of 32 texels: paint of yours made in such a square afterwards goes too.
-- Painting runs at most four times a second; 64 blasts take about 1 ms. A page with its own loop uses `new GroundScars(game.ground)`: `note(particles.blasts, sampleHeight)`, `step(dt)`, `clear()`.
+- One blast is painted each frame (about 0.01 ms, and a small upload), and blasts beyond 64 waiting are dropped. A page with its own loop uses `new GroundScars(game.ground)`: `note(particles.blasts, sampleHeight)`, `step()` once a frame, `clear()`.
 - **Action for a game:** none unless you use these. Sync the web files; no shader or ABI change.
 
 ## 18. Coming From v0.8.0 With a Web Host of Your Own

@@ -21,12 +21,12 @@ describe('ground scars', () => {
     const scars = new GroundScars(ground);
     const blast = { x: 0, y: 0.2, z: 0, radius: 6 };
     scars.note([blast], flat);
-    scars.step(0.3);
+    scars.step();
     const once = mud(ground, 0.5, 0.5);
     expect(once).toBeGreaterThan(0.25);
     for (let i = 0; i < 6; i++) {
       scars.note([blast], flat);
-      scars.step(0.3);
+      scars.step();
     }
     expect(mud(ground, 0.5, 0.5)).toBeGreaterThan(0.9);
     expect(mud(ground, 20, 20)).toBe(0);
@@ -38,7 +38,7 @@ describe('ground scars', () => {
     const ground = painted();
     const scars = new GroundScars(ground);
     scars.note([{ x: 0, y: 30, z: 0, radius: 6 }, { x: 0, y: 0, z: 0, radius: 0.5 }], flat);
-    scars.step(1);
+    scars.step();
     expect(ground.active).toBe(false);
   });
 
@@ -46,7 +46,7 @@ describe('ground scars', () => {
     const ground = painted();
     const scars = new GroundScars(ground, { layer: 'ash' });
     scars.note([{ x: 0, y: 0, z: 0, radius: 6 }], flat);
-    scars.step(1);
+    scars.step();
     expect(ground.active).toBe(false);
   });
 });

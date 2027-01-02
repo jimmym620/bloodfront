@@ -392,6 +392,7 @@ export async function createGame(options: GameOptions) {
   let newSimMs: number | null = null;
   // Incremented on every arrived FramePacket so renderer skips per-frame unit packing between ticks.
   let unitPacketSeq = 0;
+  let crushedSeq = -1;
   let reframeOnWorld = false;
   let destroyed = false;
   let selectedCount = 0;
@@ -1398,9 +1399,12 @@ export async function createGame(options: GameOptions) {
     call('onVfx', vfx, vfxCount, dt);
     particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight, camera.eye);
     if (!exactView) {
-      renderer.stepProps(paused ? 0 : dt, particles.blasts, sampleHeight, units, unitCount, particles);
+      // Vehicles move only when a tick lands, so that is when they are looked at
+      const driven = crushedSeq !== unitPacketSeq ? units : undefined;
+      crushedSeq = unitPacketSeq;
+      renderer.stepProps(paused ? 0 : dt, particles.blasts, sampleHeight, driven, unitCount, particles);
       scars?.note(particles.blasts, sampleHeight);
-      scars?.step(paused ? 0 : dt);
+      scars?.step();
     }
     const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount, unitAlpha);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
