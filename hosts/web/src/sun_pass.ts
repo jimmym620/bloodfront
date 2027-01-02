@@ -27,6 +27,10 @@ export function writeSunParams(out: Float32Array, theme: BiomeTheme, profile: Pi
   return out[0] > 0 || out[3] > 0;
 }
 
+/** Whether the preset has either effect. */
+export const sunPassWanted = (profile: Pick<GraphicsQualityProfile, 'contactShadows' | 'shaftSteps'>): boolean =>
+  profile.contactShadows || profile.shaftSteps > 0;
+
 export class SunPass {
   private readonly layout: GPUBindGroupLayout;
   private readonly params: GPUBuffer;
@@ -34,8 +38,8 @@ export class SunPass {
   private raw: GPUTexture | null = null;
   private blurred: GPUTexture | null = null;
   private groups: readonly [GPUBindGroup, GPUBindGroup] | null = null;
-  /** Whether the last `encode` drew something, and the composite is to use it. */
-  public active = false;
+  /** Whether `blurred` says that nothing is darkened and nothing added, as it must while there is nothing to draw. */
+  private blank = false;
 
   private constructor(private readonly device: GPUDevice, layout: GPUBindGroupLayout, private readonly pipelines: readonly [GPURenderPipeline, GPURenderPipeline]) {
     this.layout = layout;
@@ -67,8 +71,8 @@ export class SunPass {
     this.raw?.destroy();
     this.blurred?.destroy();
     this.raw = this.blurred = this.groups = null;
-    this.active = false;
-    if (!profile.contactShadows && profile.shaftSteps === 0) return;
+    this.blank = false;
+    if (!sunPassWanted(profile)) return;
     const make = (label: string): GPUTexture =>
       this.device.createTexture({
         label,
@@ -98,21 +102,30 @@ export class SunPass {
 
   /** Draws both effects as the preset and the theme want them, and returns the draw calls. */
   public encode(encoder: GPUCommandEncoder, frame: GPUBindGroup, theme: BiomeTheme, profile: GraphicsQualityProfile, shadows: number): number {
-    this.active = this.groups !== null && writeSunParams(this.data, theme, profile, shadows);
-    if (!this.active) return 0;
+    if (!this.groups) return 0;
+    if (!writeSunParams(this.data, theme, profile, shadows)) {
+      if (!this.blank) encoder.beginRenderPass({ label: 'Sun Pass Blank', colorAttachments: [this.attachment(this.blurred!)] }).end();
+      this.blank = true;
+      return 0;
+    }
+    this.blank = false;
     this.device.queue.writeBuffer(this.params, 0, this.data);
     for (const [i, target] of [this.raw!, this.blurred!].entries()) {
       const pass = encoder.beginRenderPass({
         label: i === 0 ? 'Contact Shadows + Sun Shafts' : 'Sun Pass Blur',
-        colorAttachments: [{ view: target.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+        colorAttachments: [this.attachment(target)],
       });
       pass.setPipeline(this.pipelines[i]!);
       pass.setBindGroup(0, frame);
-      pass.setBindGroup(1, this.groups![i]!);
+      pass.setBindGroup(1, this.groups[i]!);
       pass.draw(3);
       pass.end();
     }
     return 2;
+  }
+
+  private attachment(target: GPUTexture): GPURenderPassColorAttachment {
+    return { view: target.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' };
   }
 
   public destroy(): void {

@@ -457,3 +457,26 @@ test('a dead soldier with a skeleton is drawn as a ragdoll, in the scene and in 
   render();
   expect(draws.mock.results.every((r: { value: unknown }) => r.value === 0)).toBe(true);
 });
+
+test('a change of preset gives the picture the buffers that preset needs, and no more', () => {
+  const inside = renderer as unknown as { ssaoTexture: unknown; bloom: unknown; sunPass: { view: unknown } };
+  const has = (): boolean[] => [inside.ssaoTexture, inside.bloom, inside.sunPass.view].map(Boolean);
+  renderer.setGraphicsQuality('high');
+  renderer.resize();
+  render();
+  expect(has()).toEqual([true, true, true]);
+  // Straight to medium, which has bloom and occlusion but would be black under a sun pass nobody draws
+  renderer.setGraphicsQuality('medium');
+  renderer.resize();
+  render();
+  expect(has()).toEqual([true, true, false]);
+  renderer.setGraphicsQuality('low');
+  renderer.resize();
+  render();
+  expect(has()).toEqual([false, false, false]);
+  renderer.setProfileOverrides({ low: { shaftSteps: 4 } });
+  renderer.resize();
+  render();
+  expect(has()).toEqual([false, false, true]);
+  expect(lost).toEqual([]);
+});

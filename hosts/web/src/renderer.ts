@@ -99,7 +99,7 @@ import {
   writeThemeUniforms,
 } from './theme';
 import { Bloom, type BloomPipelines, createBloomPipelines } from './bloom';
-import { SunPass } from './sun_pass';
+import { SunPass, sunPassWanted } from './sun_pass';
 import { TONE_TABLE_SIZE, type ColorGrade, toneTable } from './tone';
 import type { UnitInterpView } from './unit_interp';
 import type { BrokenStructure, DebrisInstance } from './collapse';
@@ -3003,10 +3003,12 @@ export class WebGpuRenderer {
     }
 
     const scene = scaledSceneSize(nextW, nextH, this.renderScale);
-    const ssaoChanged = Boolean(this.ssaoTexture) !== this.profile.ssaoEnabled;
+    const effectsChanged = Boolean(this.ssaoTexture) !== this.profile.ssaoEnabled
+      || Boolean(this.bloom) !== this.profile.bloomEnabled
+      || Boolean(this.sunPass.view) !== sunPassWanted(this.profile);
     const sceneChanged = scene.width !== this.sceneWidth || scene.height !== this.sceneHeight;
     const msaaChanged = Boolean(this.msaa) !== Boolean(this.wantedMsaaPipelines());
-    if (sceneChanged || ssaoChanged || msaaChanged || !this.depthTexture || !this.hdrTexture) {
+    if (sceneChanged || effectsChanged || msaaChanged || !this.depthTexture || !this.hdrTexture) {
       this.sceneWidth = scene.width;
       this.sceneHeight = scene.height;
       this.rebuildRenderTargets(scene.width, scene.height);
