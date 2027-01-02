@@ -1,0 +1,133 @@
+namespace bfweb
+
+// Map files and brushed heights as a host drives them.
+
+/// `small`, on a flat field of 65 x 65 points with an obstacle, so that there are several chunks.
+priv fn wide(seed: u64) -> bfground.Battle {
+    let b = small(seed)
+    let r = b.registry.clone()
+    let terrain = bfground.Terrain.flat(65, 65, 2.0, v2(-64.0, -64.0), 1.0)
+    terrain.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: -3.0, y: 1.0, z: -3.0 }, max: bfcore.Vec3 { x: 3.0, y: 4.0, z: 3.0 } })
+    let next = bfground.Battle.new(move r, move terrain, bforbital.OrbitalTheater.new(), seed, 0.1, bfground.Config.default())
+    let _ = next.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 1 }, v2(-40.0, -40.0), 0.25, bfsim.NO_SQUAD)
+    let _ = next.spawn(bfsim.ArchetypeId { index: 1 }, bfsim.FactionId { index: 0 }, v2(20.0, 10.0), 1.0, bfsim.NO_SQUAD)
+    next
+}
+
+priv fn map_of(handle: u64) -> str {
+    let name = std.bytes.of_str("wide")
+    let n = map_json_len(handle, name.view_of()).to_u64()
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    assert write_map_json(handle, mut out) == n.to_u32()
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+priv fn load_text(handle: u64, text: str) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    load_map(handle, bytes.view_of())
+}
+
+priv fn clean(handle: u64) {
+    for c in 0..chunk_count(handle) {
+        let _ = std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+            s.render.chunks.clear_dirty(c.to_u64())
+            0u32
+        }
+    }
+}
+
+priv fn dirty(handle: u64) -> u64 {
+    std.hot.try_with_box<HostSession, u64>(handle) { s => s.render.chunks.dirty_count() } ?? 0
+}
+
+test "a battle loads a map and leaves nothing of the old one behind" {
+    let from = adopt(wide(3))
+    let text = map_of(from)
+    let handle = adopt(wide(5))
+    assert set_player_faction(handle, bfui.SPECTATOR) == 1
+    assert select_units(handle, [0u64, 4294967296u64], 0) > 0
+    let _ = step(handle, 12)
+    assert load_text(handle, text) == 1
+    assert tick(handle) == 0 && unit_count(handle) == 2 && selected_count(handle) == 0 && death_count(handle) == 0
+    let hash = state_hash(handle)
+    // The same file gives the same battle, however long the one before ran.
+    let _ = step(handle, 40)
+    assert load_text(handle, text) == 1 && state_hash(handle) == hash
+    assert map_of(handle) == text
+
+    // A refused map says where and changes nothing.
+    assert load_text(handle, text.replace("\"bfmap\": 1", "\"bfmap\": 9")) == 0 && state_hash(handle) == hash
+    let why: Vec<u8> = Vec.filled(map_bytes_len(handle).to_u64(), 0u8)
+    assert write_map_json(handle, mut why) > 0
+    assert (std.text.from_utf8_slice(why.view_of()) catch { std.Malformed { .. } => "" }).starts_with("[\"bfmap\",\"the map is of version 9")
+    let junk: [u8; 3] = [255u8, 254u8, 0u8]
+    assert load_map(handle, junk) == 0 && state_hash(handle) == hash
+    assert destroy(handle) == 1 && destroy(from) == 1
+    assert load_text(handle, text) == 0 && map_bytes_len(handle) == 0
+}
+
+test "only the ground that differs is sent again" {
+    let handle = adopt(wide(3))
+    let text = map_of(handle)
+    clean(handle)
+    assert load_text(handle, text) == 1 && dirty(handle) == 0
+    assert sculpt_terrain(handle, -40.0, -40.0, 6.0, 2.0, 0) > 0
+    clean(handle)
+    // Back to the file's ground: the sculpted corner and no more.
+    assert load_text(handle, text) == 1
+    assert dirty(handle) > 0 && dirty(handle) < chunk_count(handle).to_u64()
+    assert destroy(handle) == 1
+}
+
+test "brushed heights give the battle that loading the result gives" {
+    let handle = adopt(wide(3))
+    let text = map_of(handle)
+    assert load_text(handle, text) == 1
+    clean(handle)
+    // Under the obstacle and under a unit.
+    let values: Vec<f32> = []
+    for k in 0..(20u64 * 24) { values.push(1.0 + (k % 7).to_f32() * 0.125) }
+    assert set_heights(handle, 10, 10, 34, 34, values.view_of()) == 0
+    assert set_heights(handle, 10, 10, 30, 34, values.view_of()) > 400
+    assert dirty(handle) > 0 && dirty(handle) < chunk_count(handle).to_u64()
+    let checked = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        let t = s.battle.terrain
+        let p = s.battle.world.position(0)
+        let bounds = t.obstacles[0].bounds
+        t.heights[t.index(11, 10)] == 1.125 && p.y == t.height_at(p.x, p.z) && bounds.min.y == t.height_at(0.0, 0.0)
+            && bounds.max.y - bounds.min.y == 3.0 && s.render.chunks.initial_heights[t.index(11, 10)] == 1.125
+    }
+    assert checked == .Some(true)
+    // A second time changes nothing, and neither do values or a rectangle that make no sense.
+    assert set_heights(handle, 10, 10, 30, 34, values.view_of()) == 0
+    let bad: [f32; 2] = [1.0, 0.0 / 0.0]
+    assert set_heights(handle, 0, 0, 2, 1, bad) == 0 && set_heights(handle, 64, 0, 66, 1, [1.0, 2.0]) == 0
+    assert set_heights(handle, 2, 2, 1, 3, [1.0]) == 0
+
+    let other = adopt(wide(3))
+    assert load_text(other, map_of(handle)) == 1
+    assert state_hash(other) == state_hash(handle)
+    assert destroy(handle) == 1 && destroy(other) == 1
+}
+
+priv fn mesh_of(handle: u64, archetype: u32) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.visuals.archetype_style(archetype).mesh.code() } ?? 99
+}
+
+test "a map keeps the looks of the names it had, and gives new ones their own" {
+    let battle = small(9)
+    let visuals = bfrender.VisualRegistry.default_for(battle.registry)
+    visuals.set_archetype(bfsim.ArchetypeId { index: 1 }, bfrender.ArchetypeStyle {
+        mesh: .Emplacement, scale_bias: bfcore.Vec3 { x: 2.0, y: 2.0, z: 2.0 }
+    })
+    let handle = adopt_styled(move battle, move visuals, [], 0u32)
+    let text = map_of(handle)
+    // Without the scout, then with it again as the first of the list.
+    let lone = text.replace("\"name\":\"scout\"", "\"name\":\"drone\"").replace("\"archetype\":\"scout\"", "\"archetype\":\"drone\"")
+    assert load_text(handle, lone) == 1
+    assert mesh_of(handle, 1) == bfrender.MeshKind.SquadTrooper.code()
+    let turned = text.replace("truck", "@").replace("scout", "truck").replace("@", "scout")
+    assert load_text(handle, turned) == 1
+    assert mesh_of(handle, 0) == bfrender.MeshKind.Emplacement.code()
+    assert destroy(handle) == 1
+}

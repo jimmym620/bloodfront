@@ -21,6 +21,8 @@ pub const RENDER_UNIT_STRIDE: u64 = bfrender.UNIT_INSTANCE_FLOATS
 /// Floats per cue written by `drain_audio_cues`.
 pub const AUDIO_CUE_STRIDE: u64 = bfaudio.AUDIO_CUE_FLOATS
 
+priv const AUDIO_SEED: u64 = 0xbf_a0d1_0001u64
+
 /// `u32` counters written by `write_tick_profile`.
 pub const TICK_PROFILE_U32S: u64 = bfground.TICK_PROFILE_U32S
 
@@ -39,6 +41,14 @@ pub struct HostSession {
     pub last_profile: bfground.TickProfile
     /// Assets the ground battle brought itself, once `space` has added its ships after them.
     priv ground_assets: Option<u64>
+    /// What every map starts from, so that a file gives the same battle however long this one ran.
+    priv map_rng: u64
+    priv map_theater: bforbital.OrbitalTheater
+    /// Looks of the archetypes and factions met before, by name: a map keeps them.
+    priv archetype_looks: Vec<(str, bfrender.ArchetypeStyle)>
+    priv faction_looks: Vec<(str, bfrender.FactionStyle)>
+    /// The map last asked for with `map_json_len`, or why the last `load_map` was refused.
+    priv map_bytes: Vec<u8>
     priv space_bytes: Vec<u8>
     priv galaxy_bytes: Vec<u8>
     priv hud_bytes: Vec<u8>
@@ -63,17 +73,24 @@ priv fn make_session(
     let space = bfspace.SpaceBattle.new(bfspace.SpaceRegistry.new(), SPACE_SEED, battle.world.dt)
     let galaxy = bfgalaxy.Galaxy.new()
     let diplomacy = bfgalaxy.DiplomacyMatrix.new(galaxy)
+    let map_rng = battle.world.rng.raw_state()
+    let map_theater = battle.theater.clone()
     HostSession {
         battle
         render
         selection: bfui.SelectionState.new(player_faction)
         ability_metas
-        audio: bfaudio.AudioMixer.new(0xbf_a0d1_0001u64)
+        audio: bfaudio.AudioMixer.new(AUDIO_SEED)
         space
         galaxy
         diplomacy
         last_profile: bfground.TickProfile.zero()
         ground_assets: .None
+        map_rng
+        map_theater
+        archetype_looks: []
+        faction_looks: []
+        map_bytes: []
         space_bytes: []
         galaxy_bytes: []
         hud_bytes: []
@@ -1040,6 +1057,136 @@ pub fn load_snapshot(handle: u64, bytes: [u8]) -> u32 {
     } ?? 0
 }
 
+// ============================================================================
+// Map files (`engine/ground/map_file.blood`). Loading one is battle configuration, like the editor's
+// edits: not in the replay log, so lockstep peers must all make the same call on the same tick.
+// ============================================================================
+
+priv fn look_of<T: Copy>(looks: Vec<(str, T)>, name: str) -> Option<T> {
+    for look in looks {
+        if look.0 == name { return .Some(look.1) }
+    }
+    .None
+}
+
+priv fn note_look<T: Copy>(mut looks: Vec<(str, T)>, name: str, style: T) {
+    for k in 0..looks.len() {
+        if looks[k].0 == name {
+            looks[k].1 = style
+            return
+        }
+    }
+    looks.push((name.clone(), style))
+}
+
+/// The looks for the definitions of `next`: those its names have had, else what suits the definition.
+priv fn HostSession.looks_for(mut s: HostSession, next: bfsim.Registry) -> bfrender.VisualRegistry {
+    for i in 0..s.battle.registry.archetype_names.len() {
+        note_look(mut s.archetype_looks, s.battle.registry.archetype_names[i], s.render.visuals.archetype_style(i.to_u32()))
+    }
+    for i in 0..s.battle.registry.faction_names.len() {
+        note_look(mut s.faction_looks, s.battle.registry.faction_names[i], s.render.visuals.faction_style(i.to_u32()))
+    }
+    let looks = bfrender.VisualRegistry.default_for(next)
+    for i in 0..next.archetype_names.len() {
+        if look_of(s.archetype_looks, next.archetype_names[i]) is .Some(style) { looks.archetypes[i] = style }
+    }
+    for i in 0..next.faction_names.len() {
+        if look_of(s.faction_looks, next.faction_names[i]) is .Some(style) { looks.factions[i] = style }
+    }
+    for uri in s.render.visuals.custom_mesh_uris { looks.custom_mesh_uris.push(uri.clone()) }
+    looks
+}
+
+priv fn same_grid(a: bfground.Terrain, b: bfground.Terrain) -> bool {
+    a.width == b.width && a.depth == b.depth && a.cell == b.cell && a.origin.x == b.origin.x && a.origin.y == b.origin.y
+}
+
+/// Puts `next` in place of the battle and forgets everything that showed the old one. Where the grid
+/// stays the same, only the chunks of ground that look different are sent again.
+priv fn HostSession.replace_battle(mut s: HostSession, move next: bfground.Battle) {
+    next.record_events = true
+    let visuals = s.looks_for(next.registry)
+    let render = bfrender.RenderState.new(next, move visuals)
+    if same_grid(s.battle.terrain, next.terrain) {
+        let (left, near, right, far) = (next.terrain.width, next.terrain.depth, 0u64, 0u64)
+        for iz in 0..next.terrain.depth {
+            for ix in 0..next.terrain.width {
+                let at = next.terrain.index(ix, iz)
+                let drawn = s.battle.terrain.heights[at]
+                // A crater is drawn scorched though its height may be the new one.
+                if drawn != next.terrain.heights[at] || drawn != s.render.chunks.initial_heights[at] {
+                    left = std.num.min(left, ix)
+                    near = std.num.min(near, iz)
+                    right = std.num.max(right, ix)
+                    far = std.num.max(far, iz)
+                    let _ = s.render.chunks.mark_dirty_rect(bfground.CellRect { min_x: ix, min_z: iz, max_x: ix, max_z: iz })
+                }
+                s.render.chunks.initial_heights[at] = next.terrain.heights[at]
+            }
+        }
+        std.mem.swap(mut render.chunks, mut s.render.chunks)
+    }
+    s.render = move render
+    let player = s.selection.player_faction
+    let factions = next.registry.factions.len()
+    s.selection = bfui.SelectionState.new(if player == bfui.SPECTATOR || player.to_u64() < factions { player } else { 0u32 })
+    s.audio = bfaudio.AudioMixer.new(AUDIO_SEED)
+    s.space = bfspace.SpaceBattle.new(bfspace.SpaceRegistry.new(), SPACE_SEED, next.world.dt)
+    s.ground_assets = .None
+    s.last_profile = bfground.TickProfile.zero()
+    s.battle = move next
+}
+
+/// Replaces the battle with the map in `text`, at tick 0 (see `bfground.load_map_json`). Returns 1, or
+/// 0 leaving the battle alone, with why in `write_map_json`.
+pub fn load_map(handle: u64, text: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let source = std.text.from_utf8_slice(text) catch {
+            std.Malformed { .. } => "",
+        }
+        match (try bfground.load_map_json(source, s.battle, s.map_rng, s.map_theater.clone())) {
+            .Ok(next) => {
+                s.replace_battle(move next)
+                1u32
+            },
+            .Err(e) => {
+                s.map_bytes = std.bytes.of_str("[${std.json.encode(e.path.clone())},${std.json.encode(e.reason.clone())}]")
+                0u32
+            },
+        }
+    } ?? 0
+}
+
+/// Writes the battle into the session as a map file named `name` and returns its byte length.
+pub fn map_json_len(handle: u64, name: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let title = std.text.from_utf8_slice(name) catch {
+            std.Malformed { .. } => "",
+        }
+        s.map_bytes = std.bytes.of_str(s.battle.map_json(title))
+        s.map_bytes.len().to_u32()
+    } ?? 0
+}
+
+/// Copies the text of the last `map_json_len`, or of why the last `load_map` was refused (a JSON array of
+/// the place and the reason), into `out`. Returns its length; 0, writing nothing, if `out` is too small.
+pub fn write_map_json(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s =>
+        let n = s.map_bytes.len()
+        if out.len() < n { return 0u32 }
+        for i in 0..n {
+            out[i] = s.map_bytes[i]
+        }
+        n.to_u32()
+    } ?? 0
+}
+
+/// Byte length of what `write_map_json` would write now.
+pub fn map_bytes_len(handle: u64) -> u32 {
+    std.hot.try_with_box<HostSession, u32>(handle) { s => s.map_bytes.len().to_u32() } ?? 0
+}
+
 /// Refreshes the cached HUD JSON snapshot and returns its byte length.
 pub fn hud_json_len(handle: u64) -> u32 {
     std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
@@ -1188,22 +1335,77 @@ pub fn sculpt_terrain(handle: u64, x: f32, z: f32, radius: f32, delta_h: f32, mo
                     let at = s.battle.terrain.index(ix, iz)
                     let old = s.battle.terrain.heights[at]
                     let new = old + (if mode == 0 { delta_h } else { level - old }) * fall
-                    if new != old && new.is_finite() {
-                        s.battle.terrain.set_height(ix, iz, new)
-                        // The renderer scorches ground below its baseline: a sculpted hollow is no crater.
-                        s.render.chunks.initial_heights[at] += new - old
-                        changed += 1
-                    }
+                    if s.reshape(ix, iz, new) { changed += 1 }
                 }
             }
         }
+        if changed > 0 { s.settle_ground() }
+        changed
+    } ?? 0
+}
+
+/// Moves one height of the ground by hand. Returns whether it changed.
+priv fn HostSession.reshape(mut s: HostSession, ix: u64, iz: u64, height: f32) -> bool {
+    let at = s.battle.terrain.index(ix, iz)
+    let old = s.battle.terrain.heights[at]
+    if height == old || !height.is_finite() { return false }
+    s.battle.terrain.set_height(ix, iz, height)
+    // The renderer scorches ground below its baseline: a sculpted hollow is no crater.
+    s.render.chunks.initial_heights[at] += height - old
+    true
+}
+
+/// After `reshape`: marks the chunks to send and stands the units on the new ground.
+priv fn HostSession.settle_ground(mut s: HostSession) {
+    let _ = s.render.chunks.sync_terrain(mut s.battle.terrain)
+    for i in 0..s.battle.world.capacity() {
+        if s.battle.world.is_live_at(i) {
+            s.battle.world.pos_y[i] = s.battle.footing(i).y
+        }
+    }
+}
+
+/// An obstacle whose foot is this close to the ground under its middle stands on it.
+priv const STANDING: f32 = 0.01
+
+priv fn middle_ground(terrain: bfground.Terrain, bounds: bfcore.Aabb) -> f32 {
+    terrain.height_at((bounds.min.x + bounds.max.x) * 0.5, (bounds.min.z + bounds.max.z) * 0.5)
+}
+
+/// Sets the heights of the grid points from `(x0, z0)` up to but not including `(x1, z1)`, row by row.
+/// Like `sculpt_terrain`, units stay on the ground; obstacles standing on it move with it. Returns the
+/// points changed; nothing changes unless every value is a finite number and the rectangle is on the grid.
+pub fn set_heights(handle: u64, x0: u32, z0: u32, x1: u32, z1: u32, values: [f32]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let (left, near, right, far) = (x0.to_u64(), z0.to_u64(), x1.to_u64(), z1.to_u64())
+        if !(left < right && near < far && right <= s.battle.terrain.width && far <= s.battle.terrain.depth) { return 0u32 }
+        if values.len() != (right - left) * (far - near) { return 0u32 }
+        for v in values {
+            if !v.is_finite() { return 0u32 }
+        }
+        let standing: Vec<u64> = []
+        for k in 0..s.battle.terrain.obstacles.len() {
+            let bounds = s.battle.terrain.obstacles[k].bounds
+            if (bounds.min.y - middle_ground(s.battle.terrain, bounds)).abs() <= STANDING { standing.push(k) }
+        }
+        let changed: u32 = 0
+        let next: u64 = 0
+        for iz in near..far {
+            for ix in left..right {
+                if s.reshape(ix, iz, values[next]) { changed += 1 }
+                next += 1
+            }
+        }
         if changed > 0 {
-            let _ = s.render.chunks.sync_terrain(mut s.battle.terrain)
-            for i in 0..s.battle.world.capacity() {
-                if s.battle.world.is_live_at(i) {
-                    s.battle.world.pos_y[i] = s.battle.footing(i).y
+            for k in standing {
+                let bounds = s.battle.terrain.obstacles[k].bounds
+                let up = middle_ground(s.battle.terrain, bounds) - bounds.min.y
+                s.battle.terrain.obstacles[k].bounds = bfcore.Aabb {
+                    min: bfcore.Vec3 { x: bounds.min.x, y: bounds.min.y + up, z: bounds.min.z }
+                    max: bfcore.Vec3 { x: bounds.max.x, y: bounds.max.y + up, z: bounds.max.z }
                 }
             }
+            s.settle_ground()
         }
         changed
     } ?? 0
