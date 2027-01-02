@@ -45,19 +45,20 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 11
+import { SHADER_ABI_VERSION } from './sdk'; // currently 12
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 11` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 12` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 11`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 12`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
+  - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
@@ -253,4 +254,32 @@ await game.sim.callExport('bf_my_reinforce', 2, 100n); // changes the battle
 - `queryExport` and `queryExportJson` are for reading only and always work. Nothing checks that the export keeps to it.
 - A JSON export returns the length of the whole text in bytes and writes it only when `out` is long enough. Returning 0 gives `null`.
 - The desktop's native simulation has no WASM exports, so these calls reject there.
+
+## 10. Painted Ground
+
+Map makers paint up to 8 ground layers on the terrain. The paint is only for looks: it never reaches the simulation or its hash. A map without paint is drawn exactly as before, by the same shader and at the same cost.
+
+```ts
+const game = await createGame({ canvas });
+await game.ground.setLayers([
+  { name: 'grass', color: [0.28, 0.36, 0.21] },                    // no art needed
+  { name: 'cobbles', albedo: '/cobbles.png', normal: '/cobbles_n.png', roughness: '/cobbles_mr.png', tileSize: 3, tint: [1, 0.95, 0.9] },
+]);
+game.ground.paint({ x: 10, z: -4, radius: 6, layer: 'cobbles', strength: 1, falloff: 0.25 });
+game.ground.erase({ x: 10, z: -4, radius: 2 });
+game.ground.fill('grass');                                         // or fill(null) to clear
+game.ground.sample(10, -4);                                        // [{ layer, weight }], strongest first
+
+const undo = game.ground.snapshot({ x0: 0, z0: -10, x1: 20, z1: 0 });  // before a stroke
+game.ground.restore(undo);
+
+const bytes = game.ground.save();                                  // versioned, run-length encoded
+game.ground.load(bytes);                                           // throws for another map or a damaged file
+```
+
+- Without `setLayers` there are `DEFAULT_GROUND_LAYERS`: grass, dirt, sand, rock, road, snow, mud and concrete, drawn by the engine. Await `setLayers` before painting with new names. Paint follows its layer by name.
+- Pictures go through the engine's texture loader and are kept as 8-bit arrays of at most 1024 texels a side. Normal maps are glTF's (green up); roughness is read from green.
+- Paint is a byte per layer on a grid of 1 m texels, or coarser beyond 4096 texels a side: 8 MB of CPU and GPU memory for a 1 km x 1 km map. A new map of another size or place drops it, so load a map first and its paint after.
+- The LOW preset draws two layers a pixel in colour only (`groundPaintDetail`); the others draw three with normals, roughness and a second tiling that hides the repeat.
+- Movement is not affected. A game that wants mud to slow units sets `Terrain.set_cost` in its own Blood code, normally in the scenario's setup, so that replays and lockstep peers agree. `game.ground.sample` at each cell's centre tells it what is painted there.
 

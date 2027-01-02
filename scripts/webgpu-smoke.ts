@@ -244,6 +244,26 @@ function assert(ok: boolean, label: string): void {
   renderer.setDebris([]);
 }
 
+{
+  // Painted ground: the default layers in every slot, drawn with and without the detail of the higher presets
+  const before = await (async () => { renderFramesQuietly(2); await device.queue.onSubmittedWorkDone(); return (await readPixels()).rgb; })();
+  const ground = renderer.groundPaint;
+  ground.fill('grass');
+  ground.layers.forEach((layer: { name: string }, i: number) => ground.paint({ x: stats.centerX - 28 + i * 8, z: stats.centerZ, radius: 9, layer: layer.name }));
+  for (const quality of ['low', 'high'] as const) {
+    renderer.setGraphicsQuality(quality);
+    renderFrames(3);
+    await check(`painted ground, ${quality}`);
+  }
+  renderFramesQuietly(2);
+  await device.queue.onSubmittedWorkDone();
+  const painted = (await readPixels()).rgb;
+  assert(painted.reduce((n, v, i) => n + Number(Math.abs(v - before[i]!) > 8), 0) > painted.length * 0.1, 'paint shows on the terrain');
+  ground.fill(null);
+  renderFrames(2);
+  await check('paint taken off again');
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Scorch marks and shockwave rings on uneven ground
 // ---------------------------------------------------------------------------------------------------

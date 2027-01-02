@@ -1346,6 +1346,8 @@ export async function createGame(options: GameOptions) {
   const game = {
     canvas,
     renderer,
+    /** Paints ground layers on the terrain, for looks only (`ground_paint.ts`). */
+    ground: renderer.groundPaint,
     sim,
     camera,
     inputMap,
