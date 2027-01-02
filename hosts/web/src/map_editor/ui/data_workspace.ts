@@ -1,39 +1,15 @@
-// Data workspace: 2-pane form editor driven by a table of field definitions (`DataFieldTable`).
+// Data workspace: 2-pane form editor drawn from the table of fields that the checks are made from.
 // Optional field groups are folded by default. Problems appear at their field, in a top banner,
 // and as a red dot on the entry in the sidebar.
 
+import { type FieldSpec } from '../checks';
 import { DATA_SECTIONS, type DataEntry, type DataSection } from '../map_document';
 import { type EditorSession, type SessionChange } from '../session';
 import { createNumberField, type DialogController, type UndoHooks } from './controls';
 import { clear, el, isEditingInside } from './dom';
 import { entryHasProblems, problemsForEntry, problemsForField } from './logic';
 
-export type DataFieldKind = 'text' | 'number' | 'integer' | 'boolean' | 'enum' | 'ref';
-
-export interface DataFieldSpec {
-  /** Key in `DataEntry` (matches `engine/sim/loader.blood`). */
-  key: string;
-  label: string;
-  kind: DataFieldKind;
-  /** Group heading in the form. */
-  group: string;
-  /** True when the field belongs to an optional folded group. */
-  optional?: boolean;
-  /** Unit suffix shown beside the input (`hp`, `m`, `m/s`, `°/s`, `ticks`, `mm`, `pop`, `cr`, `al`). */
-  unit?: string;
-  min?: number;
-  max?: number;
-  step?: number;
-  /** Choices for `kind: 'enum'`. */
-  options?: readonly string[];
-  /** Target `DataSection` for `kind: 'ref'`. */
-  refSection?: DataSection;
-  /** Default value when adding a new entry. */
-  defaultValue?: unknown;
-  hint?: string;
-}
-
-export type DataFieldTable = Partial<Record<DataSection, readonly DataFieldSpec[]>>;
+export type DataFieldTable = Partial<Record<DataSection, readonly FieldSpec[]>>;
 
 const SECTION_LABELS: Readonly<Record<DataSection, string>> = {
   archetypes: 'Units',
@@ -60,38 +36,42 @@ export interface DataWorkspaceHandle {
   update(changes: ReadonlySet<SessionChange>): void;
 }
 
+/** What a required field starts with; optional ones are left out, and the engine takes its own default. */
+function startValue(spec: FieldSpec, data: EditorSession['document']['data']): unknown {
+  switch (spec.type) {
+    case 'number':
+    case 'count':
+      return spec.rule === 'positive' ? 1 : 0;
+    case 'size':
+      return [1, 1, 1];
+    case 'choice':
+      return spec.choices?.[0] ?? '';
+    case 'reference':
+      return data[spec.section!][0]?.name ?? '';
+    case 'costs':
+      return {};
+    case 'list':
+      return [];
+    default:
+      return '';
+  }
+}
+
+function startEntry(fields: readonly FieldSpec[], data: EditorSession['document']['data']): Record<string, unknown> {
+  return Object.fromEntries(fields.filter((f) => f.required).map((f) => [f.name, startValue(f, data)]));
+}
+
 function defaultEntryFor(
   section: DataSection,
-  fields: readonly DataFieldSpec[],
+  fields: readonly FieldSpec[],
   existing: readonly DataEntry[],
   session: EditorSession,
 ): DataEntry {
   const base = section.replace(/s$/, '');
   let n = existing.length + 1;
-  let name = `new_${base}_${n}`;
   const used = new Set(existing.map((e) => e.name));
-  while (used.has(name)) {
-    n += 1;
-    name = `new_${base}_${n}`;
-  }
-  const entry: DataEntry = { name };
-  for (const f of fields) {
-    if (f.key === 'name' || f.optional) continue;
-    if (f.defaultValue !== undefined) {
-      entry[f.key] = f.defaultValue;
-    } else if (f.kind === 'number' || f.kind === 'integer') {
-      entry[f.key] = f.min !== undefined ? Math.max(0, f.min) : 0;
-    } else if (f.kind === 'boolean') {
-      entry[f.key] = false;
-    } else if (f.kind === 'enum') {
-      entry[f.key] = f.options?.[0] ?? '';
-    } else if (f.kind === 'ref' && f.refSection) {
-      entry[f.key] = session.document.data[f.refSection][0]?.name ?? '';
-    } else {
-      entry[f.key] = '';
-    }
-  }
-  return entry;
+  while (used.has(`new_${base}_${n}`)) n += 1;
+  return { ...startEntry(fields, session.document.data), name: `new_${base}_${n}` };
 }
 
 export function createDataWorkspace(
@@ -233,118 +213,79 @@ export function createDataWorkspace(
     listWrap.appendChild(frag);
   };
 
-  const renderField = (entry: DataEntry, field: DataFieldSpec): HTMLElement => {
-    const fieldProbs = problemsForField(session.problems, activeSection, entry.name, field.key);
-    const errorMsg = fieldProbs.length > 0 ? fieldProbs.map((p) => p.message).join(' ') : undefined;
-    const rawVal = entry[field.key];
-    const fieldId = `bfe-data-${activeSection}-${field.key}`;
-
-    const commit = (next: unknown) => {
-      if (field.key === 'name' && typeof next === 'string') {
-        const trimmed = next.trim();
-        if (trimmed && trimmed !== entry.name) {
-          selectedBySection.set(activeSection, trimmed);
-          session.updateData(activeSection, entry.name, { name: trimmed });
-        }
-        return;
-      }
-      session.updateData(activeSection, entry.name, { [field.key]: next });
-    };
-
-    if (field.kind === 'number' || field.kind === 'integer') {
-      const numVal = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : 0;
-      const hintParts: string[] = [];
-      if (field.unit === 'ticks') {
-        hintParts.push(`${(numVal / 30).toFixed(2)} s at 30 Hz`);
-      }
-      if (field.hint) hintParts.push(field.hint);
-
-      return createNumberField({
-        id: fieldId,
-        label: field.label,
-        value: numVal,
-        unit: field.unit,
-        min: field.min,
-        max: field.max,
-        step: field.step ?? (field.kind === 'integer' ? 1 : 0.1),
-        integer: field.kind === 'integer',
-        hint: hintParts.length > 0 ? hintParts.join(' · ') : undefined,
+  /** One input for a value. `commit(undefined)` leaves the field out. */
+  const control = (
+    spec: FieldSpec,
+    value: unknown,
+    id: string,
+    label: string,
+    undoLabel: string,
+    commit: (next: unknown) => void,
+    errorMsg?: string,
+  ): HTMLElement => {
+    const numberField = (key: string, text: string, current: number, onChange: (v: number) => void, hint?: string) =>
+      createNumberField({
+        id: key,
+        label: text,
+        value: current,
+        unit: spec.unit,
+        min: spec.rule ? 0 : undefined,
+        step: spec.type === 'count' ? 1 : 0.1,
+        integer: spec.type === 'count',
+        hint,
         error: errorMsg,
         undo,
-        undoLabel: `Edit ${entry.name}.${field.key}`,
-        onChange: (v) => commit(v),
+        undoLabel,
+        onChange,
       }).root;
+
+    if (spec.type === 'number' || spec.type === 'count') {
+      const current = typeof value === 'number' && Number.isFinite(value) ? value : spec.default ?? 0;
+      const seconds = spec.unit === 'ticks' ? `${(current / 30).toFixed(2)} s at 30 Hz` : undefined;
+      return numberField(id, label, current, commit, seconds);
     }
 
     const wrap = el('div', 'bfe-field');
+    const lbl = el('label', 'bfe-field-label', { for: id });
+    lbl.textContent = label;
 
-    if (field.kind === 'boolean') {
-      const row = el('label', 'bfe-inline-row', { for: fieldId });
-      const span = el('span');
-      span.textContent = field.label;
-      const cb = el('input', undefined, { id: fieldId, type: 'checkbox' });
-      cb.checked = Boolean(rawVal);
-      cb.addEventListener('change', () => commit(cb.checked));
-      row.append(span, cb);
+    if (spec.type === 'size') {
+      const size = Array.isArray(value) ? value : [0, 0, 0];
+      wrap.className = 'bfe-data-nested';
+      const row = el('div', 'bfe-grid-3');
+      ['width', 'height', 'length'].forEach((axis, i) => {
+        row.appendChild(numberField(`${id}-${axis}`, `${label}: ${axis}`, Number(size[i]) || 0, (v) =>
+          commit([0, 1, 2].map((j) => (j === i ? v : Number(size[j]) || 0)))));
+      });
       wrap.appendChild(row);
-    } else if (field.kind === 'enum' || field.kind === 'ref') {
-      const lbl = el('label', 'bfe-field-label', { for: fieldId });
-      lbl.textContent = field.label;
-      const sel = el('select', `bfe-select${errorMsg ? ' bfe-error' : ''}`, { id: fieldId });
-      const choices =
-        field.kind === 'enum'
-          ? (field.options ?? [])
-          : field.refSection
-            ? session.document.data[field.refSection].map((e) => e.name)
-            : [];
-      const curStr = typeof rawVal === 'string' ? rawVal : '';
-      if (field.optional) {
-        const emptyOpt = el('option');
-        emptyOpt.value = '';
-        emptyOpt.textContent = 'None';
-        if (!curStr) emptyOpt.selected = true;
-        sel.appendChild(emptyOpt);
-      }
-      const seen = new Set<string>();
-      for (const optVal of choices) {
-        seen.add(optVal);
-        const opt = el('option');
-        opt.value = optVal;
-        opt.textContent = optVal;
-        if (optVal === curStr) opt.selected = true;
-        sel.appendChild(opt);
-      }
-      if (curStr && !seen.has(curStr)) {
-        const opt = el('option');
-        opt.value = curStr;
-        opt.textContent = `${curStr} (missing)`;
-        opt.selected = true;
-        sel.appendChild(opt);
-      }
-      sel.addEventListener('change', () => {
-        commit(field.optional && sel.value === '' ? undefined : sel.value);
-      });
+    } else if (spec.type === 'choice' || spec.type === 'reference') {
+      const sel = el('select', `bfe-select${errorMsg ? ' bfe-error' : ''}`, { id });
+      const choices = spec.type === 'choice' ? (spec.choices ?? []) : session.document.data[spec.section!].map((e) => e.name);
+      const current = typeof value === 'string' ? value : '';
+      const add = (v: string, text: string) => {
+        const option = el('option');
+        option.value = v;
+        option.textContent = text;
+        option.selected = v === current;
+        sel.appendChild(option);
+      };
+      if (!spec.required) add('', 'None');
+      for (const choice of choices) add(choice, choice);
+      if (current && !choices.includes(current)) add(current, `${current} (missing)`);
+      sel.addEventListener('change', () => commit(!spec.required && sel.value === '' ? undefined : sel.value));
       wrap.append(lbl, sel);
-    } else {
-      const lbl = el('label', 'bfe-field-label', { for: fieldId });
-      lbl.textContent = field.label;
-      const inp = el('input', `bfe-input${errorMsg ? ' bfe-error' : ''}`, {
-        id: fieldId,
-        type: 'text',
-        autocomplete: 'off',
-        spellcheck: 'false',
-      });
-      inp.value = typeof rawVal === 'string' ? rawVal : '';
+    } else if (spec.type === 'text') {
+      const inp = el('input', `bfe-input${errorMsg ? ' bfe-error' : ''}`, { id, type: 'text', autocomplete: 'off', spellcheck: 'false' });
+      inp.value = typeof value === 'string' ? value : '';
       const initial = inp.value;
-      inp.addEventListener('blur', () => {
-        if (inp.value !== initial) {
-          commit(field.optional && inp.value.trim() === '' ? undefined : inp.value);
-        }
-      });
+      const take = () => {
+        if (inp.value !== initial) commit(!spec.required && inp.value.trim() === '' ? undefined : inp.value);
+      };
+      inp.addEventListener('blur', take);
       inp.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
-          commit(field.optional && inp.value.trim() === '' ? undefined : inp.value);
+          take();
         } else if (e.key === 'Escape') {
           e.preventDefault();
           inp.value = initial;
@@ -352,19 +293,82 @@ export function createDataWorkspace(
         }
       });
       wrap.append(lbl, inp);
+    } else if (spec.type === 'costs') {
+      // One amount for each resource; nothing at all leaves the field out
+      const costs = (typeof value === 'object' && value !== null ? value : {}) as Record<string, number>;
+      wrap.className = 'bfe-data-nested';
+      wrap.appendChild(lbl);
+      const grid = el('div', 'bfe-form-group-grid');
+      const resources = session.document.data[spec.section!].map((e) => e.name);
+      for (const name of new Set([...resources, ...Object.keys(costs)])) {
+        grid.appendChild(numberField(`${id}-${name}`, name, Number(costs[name]) || 0, (v) => {
+          const next = { ...costs, [name]: v };
+          if (!v) delete next[name];
+          commit(Object.keys(next).length ? next : undefined);
+        }));
+      }
+      if (!grid.childElementCount) {
+        const hint = el('p', 'bfe-field-hint');
+        hint.textContent = 'Add a resource first.';
+        grid.appendChild(hint);
+      }
+      wrap.appendChild(grid);
+    } else {
+      const items = (Array.isArray(value) ? value : []) as Record<string, unknown>[];
+      wrap.className = 'bfe-data-nested';
+      wrap.appendChild(lbl);
+      items.forEach((item, i) => {
+        const card = el('div', 'bfe-data-item-card');
+        const grid = el('div', 'bfe-form-group-grid');
+        for (const inner of spec.fields!) {
+          grid.appendChild(control(inner, item[inner.name], `${id}-${i}-${inner.name}`, inner.label, undoLabel, (v) => {
+            const next = { ...item, [inner.name]: v };
+            if (v === undefined) delete next[inner.name];
+            commit(items.map((other, j) => (j === i ? next : other)));
+          }));
+        }
+        const remove = el('button', 'bfe-btn bfe-btn-danger', { type: 'button' });
+        remove.textContent = 'Remove';
+        remove.addEventListener('click', () => commit(items.filter((_, j) => j !== i)));
+        card.append(grid, remove);
+        wrap.appendChild(card);
+      });
+      const more = el('button', 'bfe-btn', { type: 'button' });
+      more.textContent = 'Add';
+      more.addEventListener('click', () => commit([...items, startEntry(spec.fields!, session.document.data)]));
+      wrap.appendChild(more);
     }
 
-    if (field.hint) {
-      const hintEl = el('p', 'bfe-field-hint');
-      hintEl.textContent = field.hint;
-      wrap.appendChild(hintEl);
-    }
     if (errorMsg) {
       const errEl = el('div', 'bfe-field-error');
       errEl.textContent = errorMsg;
       wrap.appendChild(errEl);
     }
     return wrap;
+  };
+
+  const renderField = (entry: DataEntry, spec: FieldSpec): HTMLElement => {
+    const errors = problemsForField(session.problems, activeSection, entry.name, spec.name);
+    const commit = (next: unknown) => {
+      if (spec.name === 'name') {
+        const trimmed = String(next ?? '').trim();
+        if (trimmed && trimmed !== entry.name) {
+          selectedBySection.set(activeSection, trimmed);
+          session.updateData(activeSection, entry.name, { name: trimmed });
+        }
+        return;
+      }
+      session.updateData(activeSection, entry.name, { [spec.name]: next });
+    };
+    return control(
+      spec,
+      entry[spec.name],
+      `bfe-data-${activeSection}-${spec.name}`,
+      spec.label,
+      `Edit ${entry.name}.${spec.name}`,
+      commit,
+      errors.length > 0 ? errors.map((p) => p.message).join(' ') : undefined,
+    );
   };
 
   let pendingFormRender = false;
@@ -434,14 +438,14 @@ export function createDataWorkspace(
 
     // Group fields by `group` preserving declaration order.
     const fields = fieldTable[activeSection] ?? [];
-    const groups = new Map<string, { optional: boolean; fields: DataFieldSpec[] }>();
+    const groups = new Map<string, { optional: boolean; fields: FieldSpec[] }>();
     for (const f of fields) {
       const existing = groups.get(f.group);
       if (existing) {
         existing.fields.push(f);
-        if (!f.optional) existing.optional = false;
+        if (f.required) existing.optional = false;
       } else {
-        groups.set(f.group, { optional: Boolean(f.optional), fields: [f] });
+        groups.set(f.group, { optional: !f.required, fields: [f] });
       }
     }
 
@@ -449,7 +453,7 @@ export function createDataWorkspace(
       const grid = el('div', 'bfe-form-group-grid');
       let groupHasProblem = false;
       for (const f of info.fields) {
-        if (problemsForField(session.problems, activeSection, entry.name, f.key).length > 0) {
+        if (problemsForField(session.problems, activeSection, entry.name, f.name).length > 0) {
           groupHasProblem = true;
         }
         grid.appendChild(renderField(entry, f));

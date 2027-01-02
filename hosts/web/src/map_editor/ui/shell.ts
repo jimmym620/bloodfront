@@ -4,7 +4,7 @@
 import './editor.css';
 import { type EditorSession, type SessionChange } from '../session';
 import { ASSET_DRAG_MIME, createAssetShelf } from './asset_shelf';
-import { createDialogController } from './controls';
+import { createDialogController, type DialogController } from './controls';
 import { createDataWorkspace, type DataFieldTable } from './data_workspace';
 import { detectMac, el } from './dom';
 import { createInspector, type InspectorSlots } from './inspector';
@@ -14,12 +14,14 @@ import { createStatusBar } from './status_bar';
 import { createToolRail, TOOL_HINTS } from './tool_rail';
 import { createTopBar } from './top_bar';
 
-export type { DataFieldKind, DataFieldSpec, DataFieldTable } from './data_workspace';
+export type { DataFieldTable } from './data_workspace';
 export type { InspectorSlots as EditorSlots } from './inspector';
 
 export interface EditorShell {
   /** Empty container where the host mounts its 3D WebGPU canvas. */
   readonly viewport: HTMLElement;
+  /** The editor's own dialogs. */
+  readonly dialogs: DialogController;
   /** Removes every element, listener, observer, and timer created by the shell. */
   destroy(): void;
 }
@@ -41,12 +43,13 @@ export function createEditorShell(
   session: EditorSession,
   slots?: InspectorSlots,
   dataFields: DataFieldTable = {},
+  options: { onClose?: () => void } = {},
 ): EditorShell {
   const shellRoot = el('div', 'bfe-root');
   const dialogs = createDialogController(shellRoot);
 
   // Regions
-  const topBar = createTopBar(session, dialogs);
+  const topBar = createTopBar(session, dialogs, options.onClose);
   const toolRail = createToolRail(session);
   const sceneList = createSceneList(session);
   const inspector = createInspector(session, slots);
@@ -79,7 +82,10 @@ export function createEditorShell(
     sceneToggleBtn.classList.toggle('bfe-btn-active', !next);
     sceneToggleBtn.setAttribute('aria-pressed', String(!next));
   });
-  vpControls.appendChild(sceneToggleBtn);
+  const resetViewBtn = el('button', 'bfe-btn', { type: 'button', title: 'Show the whole map from above' });
+  resetViewBtn.textContent = 'Reset view';
+  resetViewBtn.addEventListener('click', () => session.resetCamera());
+  vpControls.append(resetViewBtn, sceneToggleBtn);
   vpBar.append(hintPill, vpControls);
 
   const dropBanner = el('div', 'bfe-drop-banner bfe-hidden');
@@ -218,6 +224,7 @@ export function createEditorShell(
 
   return {
     viewport,
+    dialogs,
     destroy() {
       unsubscribe();
       window.removeEventListener('keydown', onKeyDown);

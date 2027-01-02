@@ -27,6 +27,8 @@ const WORKSPACES: readonly { id: Workspace; label: string; title: string; key: s
 export function createTopBar(
   session: EditorSession,
   dialogs: DialogController,
+  /** Adds "Close editor" to the File menu. */
+  onClose?: () => void,
 ): TopBarHandle {
   const header = el('header', 'bfe-topbar', { role: 'banner' });
 
@@ -215,6 +217,7 @@ export function createTopBar(
   const itemSave = makeMenuItem('Save', 'Ctrl+S', () => triggerSave(false));
   const itemSaveAs = makeMenuItem('Save as…', 'Ctrl+Shift+S', () => triggerSave(true));
   menu.append(itemNew, itemOpen, el('div', 'bfe-menu-sep'), itemSave, itemSaveAs);
+  if (onClose) menu.append(el('div', 'bfe-menu-sep'), makeMenuItem('Close editor', null, onClose));
   menuWrap.append(fileBtn, menu);
 
   fileBtn.addEventListener('click', (e) => {
@@ -392,7 +395,14 @@ export function createTopBar(
   const stopLbl = el('span');
   stopLbl.textContent = 'Stop';
   stopBtn.append(createIcon('stop'), stopLbl);
-  livePlayBar.append(playNotice, pauseBtn, stepBtn, stopBtn);
+  const speedSelect = el('select', 'bfe-select bfe-speed', { 'aria-label': 'Playtest speed', title: 'Playtest speed' });
+  for (const speed of [0.5, 1, 2]) {
+    const option = el('option', undefined, { value: String(speed) });
+    option.textContent = `${speed}×`;
+    speedSelect.appendChild(option);
+  }
+  speedSelect.addEventListener('change', () => session.setSpeed(Number(speedSelect.value) as 0.5 | 1 | 2));
+  livePlayBar.append(playNotice, speedSelect, pauseBtn, stepBtn, stopBtn);
 
   const triggerPlay = () => {
     if (session.play !== 'editing') return;
@@ -444,6 +454,7 @@ export function createTopBar(
     pauseBtn.textContent = session.play === 'paused' ? 'Resume' : 'Pause';
     pauseBtn.classList.toggle('bfe-btn-active', session.play === 'paused');
     stepBtn.disabled = session.play !== 'paused';
+    speedSelect.value = String(session.speed);
   };
 
   sync();

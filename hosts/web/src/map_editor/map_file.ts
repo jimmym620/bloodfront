@@ -31,7 +31,7 @@
 // line, so that a diff shows what changed.
 //
 // Also read: a plain loader document without a map, which gets a flat terrain, and the scenario that
-// `MapEditorController.exportScenarioJson` writes (`editor_map`).
+// the engine's first editor exported (`editor_map`).
 
 import { type GroundLayer, MAX_GROUND_LAYERS } from '../ground_paint';
 import { base64ToBytes, bytesToBase64 } from '../net';
@@ -385,7 +385,7 @@ function readMap(value: unknown, data: MapData): MapDocument {
   };
 }
 
-/** The `editor_map` that the first editor exports: heights as numbers, units by index. */
+/** The `editor_map` that the first editor exported: heights as numbers, units by index. */
 function readScenario(value: unknown, data: MapData): MapDocument {
   const m = record(value, 'editor_map');
   const shape = {

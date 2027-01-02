@@ -428,3 +428,21 @@ const document = await game.saveMap('Crossing');     // the running battle as a 
 - **Reset:** `game.reset()` starts your scenario again and takes the map's paint, layers, sky, weather and props off the picture.
 - **In Blood:** `bfground.load_map_json(text, running, rng, theater)` and `Battle.map_json(name)` are pure, for a native game or a server.
 - **Action for a game:** generate `abi_exports.blood` again (`bloodfront exports`) and rebuild; an older WASM gives a clear error from `loadMap` and everything else is unchanged. A game that drives `SimClient` itself gets a second argument to `sim.onWorld`, `rebuilt`: false means the grid stayed and the packet holds only the chunks that differ.
+
+## 16. The map editor
+
+`attachEditor` puts the engine's map editor on your game, next to `attachTacticalHud`:
+
+```ts
+const editor = attachEditor(game, { playHud: [myHudElement] });
+await editor.open();          // edits the running battle, which is paused
+await editor.open(mapText);   // or a map of yours
+await editor.close();         // the page is as before
+```
+
+- The editor's code is fetched on the first `open`; a game that never calls it does not load it.
+- It edits a `MapDocument` and shows it through the game's `loadMap`, `updateMap`, `setMapHeights` and `saveMap`. A build without them makes `open` reject.
+- `options.slots` takes your elements for the FX and Rigging workspaces, `onWorkspace` tells you which one shows, and `playHud` lists the parts of your HUD to keep over the map during Play. `files` and `drafts` replace where maps and autosaves go.
+- While it is open the editor claims the pointer and the engine's shortcuts. Your own `onKeyDown` hooks run before it: return early there while `editor.isOpen`.
+- W, Q and E are tools of the editor and also move the camera, as in the game.
+- The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open.

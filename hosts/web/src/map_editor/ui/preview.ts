@@ -1,51 +1,11 @@
 // Standalone preview entry point for hosts/web/editor-preview.html.
-// Mounts createEditorShell with createFakeSession, a sample DataFieldTable, and a simple
+// Mounts createEditorShell with createFakeSession, the loader's fields, and a simple
 // 2D tactical canvas inside `shell.viewport` so every panel can be exercised in Chrome.
 
+import { DATA_FIELDS } from '../checks';
 import { type MapObject } from '../map_document';
 import { createFakeSession } from './fake_session';
-import { createEditorShell, type DataFieldTable } from './shell';
-
-export const PREVIEW_DATA_FIELDS: DataFieldTable = {
-  archetypes: [
-    { key: 'name', label: 'ID', kind: 'text', group: 'Identity and combat' },
-    { key: 'move_type', label: 'Movement type', kind: 'enum', group: 'Identity and combat', options: ['vehicle', 'infantry', 'air', 'naval'] },
-    { key: 'max_health', label: 'Max health', kind: 'integer', group: 'Identity and combat', unit: 'hp', min: 1, step: 10 },
-    { key: 'armor', label: 'Armour profile', kind: 'ref', group: 'Identity and combat', refSection: 'armors' },
-    { key: 'weapon', label: 'Primary weapon', kind: 'ref', group: 'Identity and combat', refSection: 'weapons' },
-    { key: 'speed', label: 'Forward speed', kind: 'number', group: 'Mobility and sensors', unit: 'm/s', min: 0, step: 0.5 },
-    { key: 'reverse_speed', label: 'Reverse speed', kind: 'number', group: 'Mobility and sensors', unit: 'm/s', min: 0, step: 0.5 },
-    { key: 'turn_rate', label: 'Turn rate', kind: 'number', group: 'Mobility and sensors', unit: '°/s', min: 1, step: 5 },
-    { key: 'radius', label: 'Collision radius', kind: 'number', group: 'Mobility and sensors', unit: 'm', min: 0.2, step: 0.1 },
-    { key: 'hull_height', label: 'Hull height', kind: 'number', group: 'Mobility and sensors', unit: 'm', min: 0.2, step: 0.1 },
-    { key: 'sight_range', label: 'Sight range', kind: 'number', group: 'Mobility and sensors', unit: 'm', min: 5, step: 5 },
-    { key: 'cost_credits', label: 'Credit cost', kind: 'integer', group: 'Economy and production', optional: true, unit: 'cr', min: 0, step: 10 },
-    { key: 'pop_cost', label: 'Population', kind: 'integer', group: 'Economy and production', optional: true, unit: 'pop', min: 0, step: 1 },
-  ],
-  weapons: [
-    { key: 'name', label: 'ID', kind: 'text', group: 'Ballistics' },
-    { key: 'damage', label: 'Damage', kind: 'number', group: 'Ballistics', unit: 'hp', min: 1, step: 5 },
-    { key: 'range', label: 'Range', kind: 'number', group: 'Ballistics', unit: 'm', min: 5, step: 5 },
-    { key: 'reload_ticks', label: 'Reload time', kind: 'integer', group: 'Ballistics', unit: 'ticks', min: 1, step: 3 },
-    { key: 'armor_pierce', label: 'Armour penetration', kind: 'number', group: 'Ballistics', unit: 'mm', min: 0, step: 5 },
-    { key: 'splash_radius', label: 'Splash radius', kind: 'number', group: 'Area effect', optional: true, unit: 'm', min: 0, step: 0.5 },
-  ],
-  armors: [
-    { key: 'name', label: 'ID', kind: 'text', group: 'Plate thickness' },
-    { key: 'front', label: 'Front', kind: 'number', group: 'Plate thickness', unit: 'mm', min: 0, step: 5 },
-    { key: 'side', label: 'Side', kind: 'number', group: 'Plate thickness', unit: 'mm', min: 0, step: 5 },
-    { key: 'rear', label: 'Rear', kind: 'number', group: 'Plate thickness', unit: 'mm', min: 0, step: 5 },
-    { key: 'top', label: 'Top', kind: 'number', group: 'Plate thickness', unit: 'mm', min: 0, step: 5 },
-  ],
-  structures: [
-    { key: 'name', label: 'ID', kind: 'text', group: 'Building' },
-    { key: 'max_health', label: 'Max health', kind: 'integer', group: 'Building', unit: 'hp', min: 1, step: 50 },
-    { key: 'armor', label: 'Armour profile', kind: 'ref', group: 'Building', refSection: 'armors' },
-    { key: 'footprint_x', label: 'Footprint width', kind: 'number', group: 'Building', unit: 'm', min: 1, step: 1 },
-    { key: 'footprint_z', label: 'Footprint depth', kind: 'number', group: 'Building', unit: 'm', min: 1, step: 1 },
-    { key: 'sight_range', label: 'Sight range', kind: 'number', group: 'Sensors', optional: true, unit: 'm', min: 5, step: 5 },
-  ],
-};
+import { createEditorShell } from './shell';
 
 function createPlaceholderSlot(title: string, note: string): HTMLElement {
   const wrap = document.createElement('div');
@@ -72,7 +32,7 @@ const shell = createEditorShell(
     fx: createPlaceholderSlot('FX slot mounted', 'Hosted particle_editor.ts panel renders here.'),
     rigging: createPlaceholderSlot('Rigging slot mounted', 'Hosted rigging.ts panel renders here.'),
   },
-  PREVIEW_DATA_FIELDS,
+  DATA_FIELDS,
 );
 
 // Simple 2D isometric preview canvas mounted inside `shell.viewport`

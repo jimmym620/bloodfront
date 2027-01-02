@@ -200,6 +200,7 @@ export {
   type GroundPoint,
 } from './game';
 export { attachTacticalHud, type TacticalHudOptions } from './game_hud';
+export { attachEditor, type EditorGame, type EditorOptions } from './attach_editor';
 export { TacticalHud, type MinimapColors } from './hud';
 export {
   DEFAULT_GROUND_LAYERS,

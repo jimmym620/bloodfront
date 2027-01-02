@@ -4,7 +4,7 @@
 import { DATA_FIELDS, type FieldSpec } from './checks';
 import {
   DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument,
-  type ObjectId, type ObjectWithout, OBJECT_FIELDS,
+  type ObjectId, type ObjectWithout, OBJECT_FIELDS, type MapFile,
 } from './map_document';
 import {
   checkEnvironment, checkObject, checkPaint, checkSection, checkWater, clearEnvironment, fail, flatTerrain, isRecord, nameRecipes,
@@ -45,12 +45,12 @@ export function addObjects(doc: MapDocument, objects: readonly NewObject[]): { d
   return { doc: { ...doc, objects: [...doc.objects, ...added] }, ids: added.map((o) => o.id) };
 }
 
-/** Gives each object of `ids` the fields of `patch` that its kind has. */
-export function updateObjects(doc: MapDocument, ids: Iterable<ObjectId>, patch: ObjectPatch): MapDocument {
-  const wanted = new Set(ids);
+/** Gives each object the fields of `patchOf` it that its kind has, in one pass over them all. */
+export function patchObjects(doc: MapDocument, patchOf: (o: MapDocument['objects'][number]) => object | undefined): MapDocument {
   let changed = false;
   const objects = doc.objects.map((o, i) => {
-    if (!wanted.has(o.id)) return o;
+    const patch = patchOf(o);
+    if (!patch) return o;
     const entries = Object.entries(patch).filter(([key, value]) =>
       value !== undefined && Object.hasOwn(OBJECT_FIELDS[o.kind], key) && !same(value, (o as unknown as Record<string, unknown>)[key]));
     if (!entries.length) return o;
@@ -58,6 +58,12 @@ export function updateObjects(doc: MapDocument, ids: Iterable<ObjectId>, patch: 
     return checkObject({ ...o, ...structuredClone(Object.fromEntries(entries)) }, `map.objects[${i}]`);
   });
   return changed ? { ...doc, objects } : doc;
+}
+
+/** Gives each object of `ids` the fields of `patch` that its kind has. */
+export function updateObjects(doc: MapDocument, ids: Iterable<ObjectId>, patch: ObjectPatch): MapDocument {
+  const wanted = new Set(ids);
+  return patchObjects(doc, (o) => (wanted.has(o.id) ? patch : undefined));
 }
 
 export function removeObjects(doc: MapDocument, ids: Iterable<ObjectId>): MapDocument {
@@ -135,6 +141,17 @@ export function same(a: unknown, b: unknown): boolean {
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length
     && keys.every((key) => Object.hasOwn(b, key) && same((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+}
+
+/** Files the map brings along. Their keys must be new to it. */
+export function addAssets(doc: MapDocument, files: readonly MapFile[]): MapDocument {
+  if (!files.length) return doc;
+  const keys = new Set(doc.assets?.map((a) => a.key));
+  for (const { key } of files) {
+    if (keys.has(key)) fail('map.assets', `\`${key}\` is already used`);
+    keys.add(key);
+  }
+  return { ...doc, assets: [...(doc.assets ?? []), ...files] };
 }
 
 // Data entries
