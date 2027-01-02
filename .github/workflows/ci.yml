@@ -24,7 +24,7 @@ env:
 jobs:
   core:
     name: Core check, lint & test
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
 
   scenarios:
     name: Verify scenarios
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 20
     env:
       # Core job already runs the full workspace `blood test` suite.
@@ -69,12 +69,24 @@ jobs:
 
   scaffold:
     name: New game scaffold
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - uses: oven-sh/setup-bun@v2
+      - name: Check system Bun
+        id: sys-bun
+        run: |
+          if command -v bun >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            bun --version
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Bun
+        if: steps.sys-bun.outputs.found != 'true'
+        uses: oven-sh/setup-bun@v2
 
       - uses: ./.github/actions/setup-blood
 
@@ -89,7 +101,7 @@ jobs:
 
   wasm-web:
     name: WASM & web host
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

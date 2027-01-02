@@ -34,7 +34,7 @@ env:
 jobs:
   prepare:
     name: Draft release
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.release.outputs.tag }}
@@ -92,7 +92,7 @@ jobs:
   build-wasm:
     name: WebAssembly simulation
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 20
     permissions:
       contents: read
@@ -259,7 +259,7 @@ jobs:
   publish:
     name: Publish release
     needs: [prepare, build-desktop]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, advin]
     timeout-minutes: 5
     steps:
       - name: Publish the draft

@@ -12,6 +12,7 @@ Read [PLAN.md](PLAN.md) and [ARCHITECTURE.md](ARCHITECTURE.md) before making str
 5. **No LLM SDKs in the Blood core**: Agent integration lives exclusively in `tools/cli`, `tools/mcp`, and `skills/`.
 6. **Pin the Blood toolchain**: Blood is pre-alpha with no backward compatibility before 1.0. Always pin the compiler version/SHA in `scripts/` and update via explicit tested upgrades.
 7. **Every engine feature ships with headless tests**: New subsystems (LOS/defilade, ballistics, flow-fields, orbital hooks, archetype registries) must include deterministic `blood test` invariants and replay hash checks.
+8. **Keep Linux CI jobs on Advin**: Linux jobs in `.github/workflows/ci.yml` and `.github/workflows/release.yml` must use `runs-on: [self-hosted, linux, x64, advin]` — never revert them to `ubuntu-latest` (GitHub-hosted runners are reserved for macOS/Windows installers and Tauri Linux desktop tests).
 
 ## Blood Notes Learned the Hard Way
 
