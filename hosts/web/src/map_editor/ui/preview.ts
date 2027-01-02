@@ -55,11 +55,21 @@ function drawPreview() {
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+  const style = getComputedStyle(document.documentElement);
+  const cssVar = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+  const bgVoid = cssVar('--bg-void', '#0d0f11');
+  const panelBorderHi = cssVar('--panel-border-hi', 'rgba(232, 236, 240, 0.30)');
+  const surface3 = cssVar('--surface-3', '#2e363e');
+  const inkPrimary = cssVar('--text-primary', '#eef1f4');
+  const accentNeutral = cssVar('--accent-cyan', '#c8d3de');
+  const textMuted = cssVar('--text-muted', '#909aa4');
+  const textSecondary = cssVar('--text-secondary', '#b4bcc4');
+
   const doc = session.document;
   const hours = doc.environment.hours ?? 14;
   const night = hours < 6 || hours > 20 ? 0.55 : hours < 8 || hours > 17.5 ? 0.8 : 1;
 
-  ctx.fillStyle = '#0a1017';
+  ctx.fillStyle = bgVoid;
   ctx.fillRect(0, 0, w, h);
 
   const mapSize = 256;
@@ -83,12 +93,12 @@ function drawPreview() {
   const gB = Math.round(42 * night);
   ctx.fillStyle = `rgb(${gR}, ${gG}, ${gB})`;
   ctx.fill();
-  ctx.strokeStyle = '#263648';
+  ctx.strokeStyle = panelBorderHi;
   ctx.lineWidth = 1;
   ctx.stroke();
 
   // Grid lines
-  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+  ctx.strokeStyle = 'rgba(232, 236, 240, 0.06)';
   for (let g = 32; g < mapSize; g += 32) {
     const a = toScreen(g, 0);
     const b = toScreen(g, mapSize);
@@ -127,7 +137,7 @@ function drawPreview() {
       const a = toScreen(o.from[0], o.from[2]);
       const b = toScreen(o.to[0], o.to[2]);
       ctx.save();
-      ctx.strokeStyle = o.kind === 'bridge' ? '#68798a' : '#8b9aab';
+      ctx.strokeStyle = o.kind === 'bridge' ? textMuted : textSecondary;
       if (o.kind === 'tunnel') ctx.setLineDash([5, 4]);
       ctx.lineWidth = Math.max(4, o.width * scale * 0.55);
       ctx.lineCap = 'round';
@@ -137,11 +147,11 @@ function drawPreview() {
       ctx.stroke();
       if (selected) {
         ctx.setLineDash([]);
-        ctx.strokeStyle = '#4cc9f0';
+        ctx.strokeStyle = inkPrimary;
         ctx.lineWidth = 2;
         ctx.stroke();
         for (const pt of [a, b]) {
-          ctx.fillStyle = '#4cc9f0';
+          ctx.fillStyle = inkPrimary;
           ctx.beginPath();
           ctx.arc(pt[0], pt[1], 5, 0, Math.PI * 2);
           ctx.fill();
@@ -155,26 +165,26 @@ function drawPreview() {
     ctx.save();
     ctx.translate(sx, sy);
     if (selected) {
-      ctx.strokeStyle = '#4cc9f0';
+      ctx.strokeStyle = inkPrimary;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.ellipse(0, 0, 14, 10, 0, 0, Math.PI * 2);
       ctx.stroke();
     }
     if (o.kind === 'unit') {
-      ctx.fillStyle = o.faction === 'Dominion' ? '#d96352' : '#4cc9f0';
+      ctx.fillStyle = o.faction === 'Dominion' ? '#cc6d3d' : '#4f84ba';
       ctx.fillRect(-7, -5, 14, 10);
-      ctx.strokeStyle = '#0a1017';
+      ctx.strokeStyle = bgVoid;
       ctx.lineWidth = 1;
       ctx.strokeRect(-7, -5, 14, 10);
     } else if (o.kind === 'structure') {
-      ctx.fillStyle = '#334559';
+      ctx.fillStyle = surface3;
       ctx.fillRect(-10, -8, 20, 16);
-      ctx.strokeStyle = o.faction === 'Dominion' ? '#d96352' : '#4cc9f0';
+      ctx.strokeStyle = o.faction === 'Dominion' ? '#cc6d3d' : '#4f84ba';
       ctx.lineWidth = 1.5;
       ctx.strokeRect(-10, -8, 20, 16);
     } else if (o.kind === 'obstacle') {
-      ctx.fillStyle = '#7c8896';
+      ctx.fillStyle = textMuted;
       ctx.fillRect(-6, -3, 12, 6);
     } else {
       ctx.fillStyle = '#4d734b';
@@ -190,7 +200,7 @@ function drawPreview() {
   // Brush circle preview for terrain/paint tools
   if (['raise', 'lower', 'flatten', 'smooth', 'paint', 'passage'].includes(session.tool) && session.cursor) {
     const [bx, by] = toScreen(session.cursor.x, session.cursor.z);
-    ctx.strokeStyle = '#4cc9f0';
+    ctx.strokeStyle = accentNeutral;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.ellipse(bx, by, session.settings.radius * scale, session.settings.radius * scale * 0.72, 0, 0, Math.PI * 2);

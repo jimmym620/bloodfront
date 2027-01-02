@@ -127,7 +127,7 @@ export function createAssetShelf(
       const img = el('img', undefined, { src: asset.preview, alt: '' });
       thumb.appendChild(img);
     } else {
-      thumb.appendChild(createAssetPlaceholder(asset.kind, '#4cc9f0'));
+      thumb.appendChild(createAssetPlaceholder(asset.kind, 'var(--accent-cyan)'));
     }
 
     const name = el('div', 'bfe-asset-name');

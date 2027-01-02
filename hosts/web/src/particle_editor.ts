@@ -508,7 +508,7 @@ export class ParticleEditor {
     const picture = make('div', 'fx-row');
     picture.append(
       this.choice(['(soft dot)', ...this.textures], layer.texture ?? '(soft dot)', (v) => this.change({ texture: v === '(soft dot)' ? undefined : v })),
-      button('LOAD PICTURE', 'Use a picture or flipbook from a file', () => this.loadTexture()),
+      button('Load picture', 'Use a picture or flipbook from a file', () => this.loadTexture()),
     );
     const frames = { columns: 1, rows: 1, fps: 0, ...layer.frames };
     const grid = make('div', 'fx-row fx-frames');
@@ -542,8 +542,8 @@ export class ParticleEditor {
     const field = make('div', 'fx-field');
     const title = make('div', 'fx-inline');
     title.append(make('span', 'fx-label', label), given
-      ? button('DEFAULT', 'Back to the usual curve', () => this.change({ [key]: undefined }, true), 'fx-small')
-      : button('EDIT', 'Draw a curve of your own', () => this.change({ [key]: start }, true), 'fx-small'));
+      ? button('Default', 'Back to the usual curve', () => this.change({ [key]: undefined }, true), 'fx-small')
+      : button('Edit', 'Draw a curve of your own', () => this.change({ [key]: start }, true), 'fx-small'));
     field.append(title);
     if (!given) return field;
 
@@ -558,16 +558,20 @@ export class ParticleEditor {
     const ctx = canvas.getContext('2d')!;
     const px = (p: readonly [number, number]): [number, number] => [6 + p[0] * (W - 12), H - 6 - p[1] * (H - 12)];
     const draw = (): void => {
+      const style = getComputedStyle(this.panel);
+      const border = style.getPropertyValue('--panel-border').trim() || 'rgba(232, 236, 240, 0.14)';
+      const line = style.getPropertyValue('--accent-cyan').trim() || '#c8d3de';
+      const ink = style.getPropertyValue('--text-primary').trim() || '#eef1f4';
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, W, H);
-      ctx.strokeStyle = 'rgba(118, 154, 184, 0.2)';
+      ctx.strokeStyle = border;
       ctx.strokeRect(6.5, 6.5, W - 13, H - 13);
-      ctx.strokeStyle = '#4cc9f0';
+      ctx.strokeStyle = line;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       for (let i = 0; i <= W - 12; i++) ctx.lineTo(...px([i / (W - 12), Math.min(1, Math.max(0, sampleCurve(points, i / (W - 12))))]));
       ctx.stroke();
-      ctx.fillStyle = '#e4edf5';
+      ctx.fillStyle = ink;
       for (const p of points) {
         ctx.beginPath();
         ctx.arc(...px(p), 3.5, 0, Math.PI * 2);
@@ -616,8 +620,8 @@ export class ParticleEditor {
     const title = make('div', 'fx-inline');
     const given = layer.colorCurve;
     title.append(make('span', 'fx-label', 'Tint'), given
-      ? button('DEFAULT', 'Keep one colour', () => this.change({ colorCurve: undefined }, true), 'fx-small')
-      : button('EDIT', 'Change the colour over its life', () => this.change({ colorCurve: [[0, 1, 1, 1], [1, 1, 1, 1]] satisfies Gradient }, true), 'fx-small'));
+      ? button('Default', 'Keep one colour', () => this.change({ colorCurve: undefined }, true), 'fx-small')
+      : button('Edit', 'Change the colour over its life', () => this.change({ colorCurve: [[0, 1, 1, 1], [1, 1, 1, 1]] satisfies Gradient }, true), 'fx-small'));
     field.append(title);
     if (!given) return field;
 

@@ -38,8 +38,7 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
   const host = game as EditorGame & MapHost;
 
   const marquee = document.createElement('div');
-  marquee.style.cssText = 'position:fixed;display:none;border:1px solid #4cc9f0;background:rgba(76,201,240,0.14);'
-    + 'box-shadow:0 0 0 1px rgba(10,16,23,0.6);pointer-events:none;z-index:1001';
+  marquee.className = 'bfe-marquee';
 
   const view: EditorView = {
     rayAt: (x, y) => game.camera.screenToRay(x, y),
