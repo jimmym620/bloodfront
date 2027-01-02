@@ -24,6 +24,7 @@ struct FrameUniforms {
   // zw: projection terms P10 and P14, for `linear_depth`
   extraParams: vec4<f32>,
   // Grid over the ground that lists the lights reaching each cell: xy: its origin, z: cells per metre
+  // w: height of the land beyond the map
   lightGrid: vec4<f32>,
   // x: wetness, y: snow cover, z: daylight (1 by day, which keeps the terrain lines as they are),
   // w: how much of the rain and snow shows from where the camera is
@@ -36,10 +37,15 @@ struct FrameUniforms {
   flash: vec4<f32>,
   // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 112..175)
   fogColor: vec4<f32>,
+  // w: share of the sky that clouds cover, 0 for a sky without any
   sunRadiance: vec4<f32>,
+  // w: how much of the sun a cloud takes away
   sunWarmth: vec4<f32>,
+  // w: how thick mist is at its level, per metre of sight, 0 for none
   skyZenith: vec4<f32>,
+  // w: 1 / the metres above its level over which mist thins to a third
   skyHorizon: vec4<f32>,
+  // w: level of the mist
   groundBounce: vec4<f32>,
   // w of the six terrain colours: the water's deep colour (loam, grass, dark rock) and its shallow one
   terrainLoam: vec4<f32>,
@@ -50,8 +56,10 @@ struct FrameUniforms {
   terrainCrest: vec4<f32>,
   // rgb: dark boulder rock tone, w: upward-facing lichen blend strength
   boulderDark: vec4<f32>,
+  // w here and in foliagePrimary: metres (x, z) the wind has carried the clouds
   boulderLight: vec4<f32>,
   foliagePrimary: vec4<f32>,
+  // w: height of the mountains beyond the map, 0 for nothing there but sky
   foliageSecondary: vec4<f32>,
 }
 
@@ -73,6 +81,9 @@ struct Light {
 @group(0) @binding(5) var<storage, read> lights: array<Light>;
 // Per grid cell `offset | count << 24`, then the light indices those offsets point at
 @group(0) @binding(6) var<storage, read> lightCells: array<u32>;
+// How thick clouds are, in even shares from 0 to 1. `bakeCloudMap` in `hosts/web/src/clouds.ts` makes it.
+@group(0) @binding(7) var cloudMap: texture_2d<f32>;
+@group(0) @binding(8) var cloudSampler: sampler;
 
 @group(1) @binding(0) var texSampler: sampler;
 @group(1) @binding(1) var auxTexture: texture_2d<f32>;
@@ -222,6 +233,70 @@ fn apply_fog_of_war(color: vec3<f32>, worldPos: vec3<f32>) -> vec3<f32> {
   return mix(midCol, color, visibleT);
 }
 
+// ============================================================================
+// Clouds and air
+// ============================================================================
+
+// Height of the clouds, and metres of sky their picture covers (`CLOUD_TILE` in `clouds.ts`)
+const CLOUD_HEIGHT: f32 = 420.0;
+const CLOUD_TILE: f32 = 1600.0;
+
+/// Where in the clouds' picture the place `xz` of their layer is.
+fn cloud_uv(xz: vec2<f32>) -> vec2<f32> {
+  return (xz - vec2<f32>(frame.boulderLight.w, frame.foliagePrimary.w)) / CLOUD_TILE;
+}
+
+/// Share of the sun that clouds leave for a place.
+fn cloud_sunlight(pos: vec3<f32>) -> f32 {
+  let cover = frame.sunRadiance.w;
+  if (cover <= 0.0) {
+    return 1.0;
+  }
+  // A low sun would throw the clouds' shadows from far outside the valley, stretched out of shape
+  let sun = normalize(frame.sunDir.xyz);
+  let over = pos.xz + sun.xz * ((CLOUD_HEIGHT - pos.y) / max(sun.y, 0.3));
+  // A blurred level of the picture: the edge of a cloud's shadow is soft
+  let thick = textureSampleLevel(cloudMap, cloudSampler, cloud_uv(over), 2.0).r;
+  return 1.0 - frame.sunWarmth.w * smoothstep(1.0 - cover - 0.06, 1.0 - cover + 0.12, thick);
+}
+
+/// Share of what is at `pos`, `dist` metres away, that mist hides. It is thickest at its level and thins
+/// with height, so a valley fills with it while the hills stand clear.
+fn mist_share(pos: vec3<f32>, dist: f32) -> f32 {
+  let density = frame.skyZenith.w;
+  if (density <= 0.0) {
+    return 0.0;
+  }
+  let thinning = frame.skyHorizon.w;
+  // Mist met on a straight way from one height to another. Below its level it gets no thicker.
+  let eye = max(frame.cameraPos.y - frame.groundBounce.w, 0.0) * thinning;
+  let end = max(pos.y - frame.groundBounce.w, 0.0) * thinning;
+  let rise = end - eye;
+  let mean = select(exp(-eye) * (1.0 - 0.5 * rise), (exp(-eye) - exp(-end)) / rise, abs(rise) > 0.01);
+  return 1.0 - exp(-density * dist * mean);
+}
+
+/// The colour of lit air looking along `dir`: brighter toward the sun.
+fn air_color(dir: vec3<f32>) -> vec3<f32> {
+  let sunDot = max(dot(dir, normalize(frame.sunDir.xyz)), 0.0);
+  return frame.fogColor.rgb + frame.sunWarmth.rgb * (0.5 * sunDot * sunDot * sunDot * sunDot);
+}
+
+/// `color` as it looks from `dist` metres away. `share` is how much of it the furthest fog hides.
+fn through_air(color: vec3<f32>, pos: vec3<f32>, dist: f32, share: f32) -> vec3<f32> {
+  let fogged = mix(color, frame.fogColor.rgb, smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * share);
+  let mist = mist_share(pos, dist);
+  if (mist <= 0.0) {
+    return fogged;
+  }
+  return mix(fogged, air_color((pos - frame.cameraPos.xyz) / max(dist, 1e-4)), mist);
+}
+
+/// The same as a share of `fogColor`, for what gets its colour later.
+fn air_share(pos: vec3<f32>, dist: f32, share: f32) -> f32 {
+  return 1.0 - (1.0 - smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * share) * (1.0 - mist_share(pos, dist));
+}
+
 // Nine points spread over the unit disk, no two of them close together
 const POISSON_DISK = array<vec2<f32>, 9>(
   vec2<f32>(0.0, 0.0),
@@ -308,7 +383,7 @@ fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f3
   let nearWeight = (1.0 - smoothstep(0.80, 0.95, nearMaxNdc)) * inNearDepth;
 
   let shadowFactor = mix(visFarFaded, visNear, nearWeight);
-  return mix(1.0, shadowFactor, frame.pbrParams.x);
+  return mix(1.0, shadowFactor, frame.pbrParams.x) * cloud_sunlight(worldPos);
 }
 
 // Below a roughness of 0.29 this cuts off the peak of a highlight, and with it up to all of its light. Water and
@@ -931,9 +1006,115 @@ fn skybox_vs(@builtin(vertex_index) vid: u32) -> SkyOut {
   );
   let p = pts[vid];
   var out: SkyOut;
-  out.clipPos = vec4<f32>(p, 0.9999, 1.0);
+  // As far as can be: it is drawn after the ground, and only where nothing else is
+  out.clipPos = vec4<f32>(p, 1.0, 1.0);
   out.ndc = p;
   return out;
+}
+
+// How far from the middle of the map the ranges beyond it stand, nearest first, and how tall they are
+const RANGES = array<f32, 3>(640.0, 1400.0, 2800.0);
+const RANGE_TALL = array<f32, 3>(0.17, 0.44, 1.0);
+
+/// Height of a range at `at`, a direction from the middle of the map, from 0 to 1; `seed` tells ranges apart.
+fn range_height(at: vec2<f32>, seed: f32) -> f32 {
+  return value_noise(at * 2.3 + seed) * 0.6 + value_noise(at * 6.1 + seed) * 0.27 + value_noise(at * 17.0 + seed) * 0.13;
+}
+
+/// Lays the land beyond the map over the sky: rolling ground, foothills, then two ranges of mountains.
+fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+  let flat = max(length(dir.xz), 1e-4);
+  let toward = dir.xz / flat;
+  let here_xz = frame.cameraPos.xz;
+  let eye = frame.cameraPos.y - frame.lightGrid.w;
+  let sun = normalize(frame.sunDir.xyz);
+  let ambient = frame.skyHorizon.rgb * 0.62 + frame.skyZenith.rgb * 0.85 + frame.groundBounce.rgb;
+  var ranges = RANGES;
+  var talls = RANGE_TALL;
+  var color = sky;
+  for (var k = 2; k >= 0; k--) {
+    let range = ranges[k];
+    let along = dot(here_xz, toward);
+    let inside = along * along - dot(here_xz, here_xz) + range * range;
+    // A camera this far out has the range behind it or under it
+    if (inside <= 0.0) { continue; }
+    let reach = sqrt(inside) - along;
+    if (reach <= 0.0) { continue; }
+    let at = (here_xz + toward * reach) / range;
+    let tall = frame.foliageSecondary.w * talls[k];
+    let seed = 4.7 + f32(k) * 13.3;
+    let height = (0.12 + 0.88 * range_height(at, seed)) * tall;
+    let here = eye + dir.y / flat * reach;
+    // The outline is a pixel or two wide
+    let cover = smoothstep(0.0, reach * 0.0024, height - here);
+    if (cover > 0.0) {
+      // Slopes that fall toward the sun along the range are lit, the others lie in shade.
+      let side = vec2<f32>(-at.y, at.x);
+      let down = here / max(tall, 1.0);
+      // Going outward in the noise is going uphill, so that nothing runs slantwise
+      let spur = at * ((range + max(here, 0.0) * 2.2) / 75.0);
+      let bumps = value_noise(spur) + 0.5 * value_noise(spur * 2.7);
+      let bumps_beside = value_noise(spur + side * 0.3) + 0.5 * value_noise((spur + side * 0.3) * 2.7);
+      let beside = range_height(at + side * 0.02, seed);
+      let fall = clamp((height / max(tall, 1.0) - 0.12 - beside * 0.88) * 9.0 + (bumps - bumps_beside) * 0.55, -1.0, 1.0);
+      let lit = clamp(0.42 + 0.58 * fall * sign(dot(side, sun.xz) + 1e-4), 0.0, 1.0);
+      // Woods in the folds, rock toward the top
+      let wood = smoothstep(0.7, 0.9, bumps) * (1.0 - smoothstep(0.3, 0.7, down)) * 0.7;
+      let grown = mix(frame.terrainGrass.rgb, frame.foliagePrimary.rgb * 0.6, wood);
+      let ground = mix(grown, frame.terrainRockLight.rgb, smoothstep(0.35, 0.8, down));
+      let place = vec3<f32>(0.0, max(here, 0.0) + frame.lightGrid.w, 0.0);
+      let shaded = ground * (ambient + frame.sunRadiance.rgb * (lit * (0.2 + 0.4 * max(sun.y, 0.0))));
+      // Far air is blue by day whatever the fog is
+      let haze = mix(frame.fogColor.rgb, frame.skyHorizon.rgb, 0.5);
+      let hidden = 1.0 - (1.0 - smoothstep(-300.0, 4200.0, range)) * (1.0 - mist_share(place, reach));
+      color = mix(color, mix(shaded, haze, hidden), cover);
+    }
+  }
+  let down = eye / max(-dir.y, 1e-5);
+  let place = frame.cameraPos.xyz + dir * down;
+  let out_there = length(place.xz);
+  if (dir.y < 0.0 && out_there < RANGES[0]) {
+    let broad = value_noise(place.xz * 0.011);
+    let patches = broad * 0.6 + value_noise(place.xz * 0.05) * 0.4;
+    // The ground rolls: what falls toward the sun is brighter
+    let toward_sun = normalize(sun.xz + vec2<f32>(1e-4, 0.0));
+    let roll = broad - value_noise((place.xz + toward_sun * 22.0) * 0.011);
+    let wood = smoothstep(0.62, 0.72, value_noise(place.xz * 0.019 + 7.0) * 0.75 + value_noise(place.xz * 0.11) * 0.25);
+    let ground = mix(mix(frame.terrainLoam.rgb, frame.terrainGrass.rgb, patches), frame.foliagePrimary.rgb * 0.5, wood * 0.8);
+    let sunny = clamp(max(sun.y, 0.0) * 0.34 + roll * 0.9, 0.02, 0.6) * cloud_sunlight(place);
+    let lit = ground * (ambient + frame.sunRadiance.rgb * sunny);
+    color = mix(color, through_air(lit, place, down, 0.55), 1.0 - smoothstep(RANGES[0] * 0.86, RANGES[0], out_there));
+  }
+  return color;
+}
+
+/// Lays clouds over the sky. They are flat: what gives them body is that the side away from the sun is darker.
+fn clouds_over(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+  let cover = frame.sunRadiance.w;
+  // Toward the horizon they crowd together; they are gone before they get smaller than a pixel
+  let seen = smoothstep(0.015, 0.16, dir.y);
+  if (cover <= 0.0 || seen <= 0.0) {
+    return sky;
+  }
+  let sun = normalize(frame.sunDir.xyz);
+  let way = (CLOUD_HEIGHT - frame.cameraPos.y) / (dir.y + 0.05);
+  let uv = cloud_uv(frame.cameraPos.xz + dir.xz * way);
+  let level = clamp(log2(way / 900.0), 0.0, 4.0);
+  let edge = 1.0 - cover;
+  let ragged = textureSampleLevel(cloudMap, cloudSampler, uv * 5.0 + 0.37, level + 1.0).r * 0.13
+    + textureSampleLevel(cloudMap, cloudSampler, uv * 13.0 + 0.11, level + 2.0).r * 0.07 - 0.1;
+  let thick = textureSampleLevel(cloudMap, cloudSampler, uv, level).r + ragged;
+  let body = smoothstep(edge - 0.02, edge + 0.2, thick);
+  let behind = textureSampleLevel(cloudMap, cloudSampler, uv + sun.xz * (70.0 / CLOUD_TILE), level + 1.0).r + ragged;
+  let lit = clamp(0.62 + (thick - behind) * 2.6 - 0.5 * smoothstep(edge + 0.05, edge + 0.45, thick), 0.0, 1.0);
+  let sunDot = max(dot(dir, sun), 0.0);
+  // Thin edges in front of the sun glow
+  let rim = pow(sunDot, 12.0) * (1.0 - body) * 1.4;
+  // Without a sun there is little to light them: at night they are darker than the sky
+  let night = 1.0 - smoothstep(0.15, 0.9, dot(frame.sunRadiance.rgb, vec3<f32>(0.33)));
+  let color = (frame.skyHorizon.rgb * 0.85 + frame.skyZenith.rgb * 0.6) * (1.0 - 0.45 * night) + frame.sunRadiance.rgb * (0.03 + 0.2 * lit + 0.25 * rim)
+    + frame.sunWarmth.rgb * 0.12;
+  return mix(sky, color, body * seen * 0.94);
 }
 
 @fragment
@@ -952,6 +1133,10 @@ fn skybox_fs(input: SkyOut) -> @location(0) vec4<f32> {
   sky += frame.sunWarmth.rgb * pow(sunDot, 10.0) * 0.45;
   sky += frame.sunRadiance.rgb * 1.15 * pow(sunDot, 320.0);
 
+  sky = clouds_over(sky, dir);
+  if (frame.foliageSecondary.w > 0.0) {
+    sky = land_beyond(sky, dir);
+  }
   return vec4<f32>(sky, 1.0);
 }
 
@@ -1423,8 +1608,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
 
   color = apply_fog_of_war(color, input.worldPos);
 
-  let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  color = mix(color, frame.fogColor.rgb, fogT * 0.92);
+  color = through_air(color, input.worldPos, dist, 0.92);
 
   return vec4<f32>(color, 1.0);
 }
@@ -1464,7 +1648,7 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
   color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * (1.0 - foam));
   color = apply_fog_of_war(color, input.worldPos);
-  color = mix(color, frame.fogColor.rgb, smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.92);
+  color = through_air(color, input.worldPos, dist, 0.92);
 
   // What is under it shows through where it is shallow
   let murk = 1.0 - exp(-depth * 1.15);
@@ -1780,8 +1964,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   color += rimColor * (rimPow * rimStrength) + emissive;
   color = apply_fog_of_war(color, input.worldPos);
 
-  let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  color = mix(color, frame.fogColor.rgb, fogT * 0.58);
+  color = through_air(color, input.worldPos, dist, 0.58);
 
   return vec4<f32>(color, 1.0);
 }
@@ -1919,8 +2102,7 @@ fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
   color += emissive;
   color = apply_fog_of_war(color, input.worldPos);
 
-  let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  color = mix(color, frame.fogColor.rgb, fogT * 0.85);
+  color = through_air(color, input.worldPos, dist, 0.85);
   return vec4<f32>(color, 1.0);
 }
 
@@ -1969,8 +2151,7 @@ fn shade_prop(input: PropVsOut, albedo: vec3<f32>, roughness: f32, ao: f32) -> v
   var color = eval_pbr_lighting(surface.rgb, 0.0, surface.w, n, viewDir, shadowVis, ao);
   color += eval_point_lights(input.worldPos, surface.rgb, 0.0, surface.w, n, viewDir);
   color = apply_fog_of_war(color, input.worldPos);
-  let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
-  return vec4<f32>(mix(color, frame.fogColor.rgb, fogT * 0.92), 1.0);
+  return vec4<f32>(through_air(color, input.worldPos, dist, 0.92), 1.0);
 }
 
 @vertex
@@ -2083,7 +2264,7 @@ fn precipitation_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) in
 
   var light = frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb + frame.groundBounce.rgb + frame.sunRadiance.rgb * 0.07;
   light += vec3<f32>(0.75, 0.82, 1.0) * (frame.flash.w * 0.4);
-  let fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.8;
+  let fog = air_share(world, dist, 0.8);
   var out: PrecipitationOut;
   out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
   if (alpha <= 0.001) {
@@ -2501,8 +2682,9 @@ fn puff_sun_visibility(pos: vec3<f32>, radius: f32) -> f32 {
   let near = (frame.lightViewProj * vec4<f32>(pos, 1.0)).xyz;
   let useNear = max(abs(near.x), abs(near.y)) < 0.92 && near.z > 0.0 && near.z < 1.0;
   let far = (frame.lightViewProjFar * vec4<f32>(pos, 1.0)).xyz;
+  let clouds = cloud_sunlight(pos);
   if (!useNear && (max(abs(far.x), abs(far.y)) > 0.98 || far.z < 0.0 || far.z > 1.0)) {
-    return 1.0;
+    return clouds;
   }
   let ndc = select(far, near, useNear);
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -2515,7 +2697,7 @@ fn puff_sun_visibility(pos: vec3<f32>, radius: f32) -> f32 {
     let corner = vec2<f32>(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0;
     lit += textureSampleCompareLevel(shadowMap, shadowSampler, uv + corner * spread, layer, ndc.z - frame.pbrParams.y);
   }
-  return mix(1.0, lit * 0.25, frame.pbrParams.x);
+  return mix(1.0, lit * 0.25, frame.pbrParams.x) * clouds;
 }
 
 struct Blast {
@@ -2606,7 +2788,7 @@ fn ribbon_piece(entry: u32, corner: vec2<f32>) -> ParticleVsOut {
   let width = max(wide, pixel * 0.7);
 
   var color = pow(unpack4x8unorm(ribbons[r].owner.z).rgb, vec3<f32>(2.2)) * curve.color.rgb * particleStyles[row].look.z;
-  let fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9;
+  let fog = air_share(pos, dist, 0.9);
   let added = particleStyles[row].frames.w;
   if (particleStyles[row].light.x > 0.5) {
     let up = normalize(cross(side, along) + vec3<f32>(0.0, 1e-4, 0.0));
@@ -2656,7 +2838,7 @@ fn particle_vs(@builtin(vertex_index) vid: u32, @location(0) slot: u32) -> Parti
 
   var out: ParticleVsOut;
   out.uv = corner;
-  out.extra = vec4<f32>(smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.9, look.z, seed, select(look.w, particleStyles[style].light.y, p.kind > 8.5 && p.kind < 9.5));
+  out.extra = vec4<f32>(air_share(p.pos, dist, 0.9), look.z, seed, select(look.w, particleStyles[style].light.y, p.kind > 8.5 && p.kind < 9.5));
   var world: vec3<f32>;
 
   if (p.kind > 7.5 && p.kind < 9.5) {

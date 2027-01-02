@@ -75,7 +75,8 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
   const more = need<HTMLButtonElement>('more');
   const bar = need('bar');
   const hour = need<HTMLInputElement>('hour');
-  const weather = need<HTMLSelectElement>('weather');
+  const weather = need('weather');
+  const weatherButtons = Array.from(weather.querySelectorAll<HTMLButtonElement>('[data-weather]'));
   const bridge = need<HTMLButtonElement>('bridge');
   const clock = need('clock');
   const caption = need('caption');
@@ -147,12 +148,19 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
     }
   };
 
+  const setWeather = (value: WeatherName): void => {
+    show.weather = value;
+    for (const btn of weatherButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.weather === value));
+    }
+  };
+
   const restart = async (): Promise<void> => {
     showCurtain('');
     await show.restart();
     setDirected(true);
     setPlaying(true);
-    weather.value = 'show';
+    setWeather('show');
     title.classList.add('opening');
     openCurtain();
     wakeControls();
@@ -165,7 +173,12 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
     more.setAttribute('aria-expanded', String(open));
   });
   hour.addEventListener('input', () => (show.hour = Number(hour.value)));
-  weather.addEventListener('change', () => (show.weather = weather.value as WeatherName));
+  for (const btn of weatherButtons) {
+    btn.addEventListener('click', () => {
+      const value = btn.dataset.weather as WeatherName | undefined;
+      if (value) setWeather(value);
+    });
+  }
   need('restart').addEventListener('click', () => void restart());
   bridge.addEventListener('click', () => {
     game.sim.gameCommandFor(0, [], blowBridgeCommand, 0n, 0, 0);

@@ -87,6 +87,12 @@ interface BiomeTheme {
   /** Optional explicit fog distance overrides (when undefined, derived from field size). */
   readonly fogStart?: number;
   readonly fogEnd?: number;
+  /** Share of a fair sky that drifting clouds cover, 0 to 1. Their shadows cross the ground. None if left out; bad weather closes the sky only for a theme that has clouds. */
+  readonly clouds?: number;
+  /** Mist that lies low and thins with height, so that what is far stands apart from what is near. None if left out. */
+  readonly mist?: Mist;
+  /** Hills and mountains beyond the edge of the map. Nothing but sky if left out. */
+  readonly horizon?: Horizon;
   /** Multiplies the light of the night sky, for `setTimeOfDay`. 1 if left out; a theme with a bright sky needs less. */
   readonly nightLight?: number;
 }
@@ -170,7 +176,7 @@ type Rgb3 = readonly [number, number, number];
 ## SHADER_ABI_VERSION
 
 ```ts
-const SHADER_ABI_VERSION = 15
+const SHADER_ABI_VERSION = 16
 ```
 
 Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
@@ -249,4 +255,4 @@ function writeThemeUniforms(
 ): void
 ```
 
-Packs a `BiomeTheme` into the 16 trailing `vec4<f32>` slots of `FrameUniforms`.
+Packs a `BiomeTheme` into the 16 trailing `vec4<f32>` slots of `FrameUniforms`. The renderer adds the clouds.

@@ -42,3 +42,16 @@ its decoder, and of the asset tools in `tools/`.
 `examples/showcase/page/public/assets/ground/` holds textures from Poly Haven (<https://polyhaven.com>),
 released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). The showcase's
 [README](examples/showcase/README.md) lists each one. They are not part of the engine package.
+
+## UI fonts
+
+`hosts/web/src/fonts/` holds Latin-subset WOFF2 fonts used by the engine HUD and the showcase page,
+packaged from Fontsource:
+
+- **Barlow Condensed** (`barlow-condensed-latin-600-normal.woff2`) — Copyright 2017 The Barlow Project
+  Authors (<https://github.com/jpt/barlow>). SIL Open Font License 1.1, in
+  `hosts/web/src/fonts/LICENSE-barlow-condensed.txt`.
+- **IBM Plex Sans** (`ibm-plex-sans-latin-400-normal.woff2`, `ibm-plex-sans-latin-500-normal.woff2`) and
+  **IBM Plex Mono** (`ibm-plex-mono-latin-400-normal.woff2`, `ibm-plex-mono-latin-500-normal.woff2`) —
+  Copyright © 2017 IBM Corp. with Reserved Font Name "Plex" (<https://github.com/IBM/plex>).
+  SIL Open Font License 1.1, in `hosts/web/src/fonts/LICENSE-ibm-plex.txt`.

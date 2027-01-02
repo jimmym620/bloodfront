@@ -46,17 +46,17 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 15
+import { SHADER_ABI_VERSION } from './sdk'; // currently 16
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 15` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 16` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 15`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 16`)
 - `tactical.wgsl`:
-  - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15).
-  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14) (shadow passes bind `@group(0) @binding(0)` uniform-only).
+  - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15, and the `w` of eight others and of `lightGrid` clouds, mist and the land beyond the map, new in 16).
+  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16) (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 13) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
@@ -362,6 +362,18 @@ game.renderer.setTimeOfDay(null); // back to the theme's fixed sun and sky
 - Direct light and shadows fade out at the horizon, where sun and moon change. Shadows are drawn from at least 22 degrees up, so they never get longer than 2.5 times the height, and move in steps of half a degree.
 - `skyAt(theme, hours).daylight` (exported) is 1 by day and 0 by night, for switching your own lamps. Emissive parts of models glow at night by themselves; there are no automatic headlights.
 - A theme with a bright sky keeps its nights bright too. `nightLight` in the theme (1 if left out) multiplies the light of the night sky: `{ ...BIOME_THEMES.temperate, nightLight: 0.3 }`.
+- `clouds`, `mist` and `horizon` in the theme give the scene depth. All three are off if left out, and then nothing changes:
+
+  ```ts
+  theme: {
+    ...BIOME_THEMES.temperate,
+    clouds: 0.35, // share of a fair sky; they drift with the wind and their shadows cross the ground
+    mist: { density: 0.0007, height: 26, level: 0 }, // lies low, so that the far side of a valley stands apart
+    horizon: { mountains: 420, level: 1 }, // land and hills beyond the edge of the map
+  }
+  ```
+
+  Rain, snow and fog close the clouds, which then cast no shadows of their own. `level` is a world height: the water's for mist, the plain's for the horizon. Mist of 0.001 suits a map of 500 m; a larger one needs less. At 3840 x 2160 all three together take 0.2 to 1 ms on an Apple GPU.
 - `waterShallow` and `waterDeep` in the theme colour the water over a shallow bed and a deep one. Left out, it is clear blue.
 
 ### Weather

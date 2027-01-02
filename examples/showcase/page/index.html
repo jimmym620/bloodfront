@@ -136,16 +136,16 @@
               <output id="clock" for="hour">06:00</output>
             </label>
 
-            <label class="field field-weather">
-              <span>Weather</span>
-              <select id="weather" aria-label="Weather">
-                <option value="show">As the show</option>
-                <option value="clear">Clear</option>
-                <option value="rain">Storm</option>
-                <option value="fog">Fog</option>
-                <option value="snow">Snow</option>
-              </select>
-            </label>
+            <div class="field field-weather">
+              <span id="weather-label">Weather</span>
+              <div id="weather" class="seg-group" role="group" aria-labelledby="weather-label">
+                <button type="button" data-weather="show" aria-pressed="true">Show</button>
+                <button type="button" data-weather="clear" aria-pressed="false">Clear</button>
+                <button type="button" data-weather="rain" aria-pressed="false">Storm</button>
+                <button type="button" data-weather="fog" aria-pressed="false">Fog</button>
+                <button type="button" data-weather="snow" aria-pressed="false">Snow</button>
+              </div>
+            </div>
           </div>
 
           <div class="controls-actions">

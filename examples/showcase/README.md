@@ -20,7 +20,7 @@ and starts again. `H` hides the controls, and `?at=110` in the address starts at
 | Path | What it holds |
 | --- | --- |
 | `scenario.blood` | The valley, the units and weapons, the starting armies |
-| `rules.blood` | Who stands where, the assaults, reinforcements, the gunships' circuits, the bridge: the game's side of `GameRules` |
+| `rules.blood` | Who stands where, the assaults, reinforcements, where the gunships fly, the bridge: the game's side of `GameRules` |
 | `visuals.blood` | Models and colours |
 | `page/src/show.ts` | Hours, weather and camera over the four minutes |
 | `page/src/ground.ts` | Paints the ground from the shape of the land |

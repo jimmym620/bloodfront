@@ -125,9 +125,15 @@ export class WeatherState {
   }
 }
 
+/** How closed the sky is, 0 to 1. */
+export function overcastOf({ rain, snow, fog }: Weather): number {
+  return Math.max(rain, snow * 0.8, fog * 0.8);
+}
+
 /** The sky under this weather: overcast takes the sun and the colour away, and a flash lights it up. */
-export function weatherSky(sky: Atmosphere, { rain, snow, fog }: Weather, flash = 0): Atmosphere {
-  const overcast = Math.max(rain, snow * 0.8, fog * 0.8);
+export function weatherSky(sky: Atmosphere, weather: Weather, flash = 0): Atmosphere {
+  const overcast = overcastOf(weather);
+  const { fog } = weather;
   if (overcast === 0 && flash === 0) return sky;
   const { theme } = sky;
   const grey = (c: Rgb3, brightness: number): Rgb3 => times([0.94, 1, 1.07], luma(c) * brightness);
