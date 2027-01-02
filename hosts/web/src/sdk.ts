@@ -209,4 +209,7 @@ export {
 } from './ground_paint';
 export { ShapeList, type DomeOptions, type ShapeColor, type ShapePoint } from './shapes';
 export { DEFAULT_CAMERA_LIMITS, type CameraLimits } from './camera';
+export { EFFECT_LIGHT_RESERVE, MAX_LIGHTS, type LightCone, type LightHandle, type LightSpec } from './lights';
+export { skyAt, type Atmosphere } from './sky';
+export { CLEAR_WEATHER, type Weather } from './weather';
 export type { QualityOverrides } from './quality';

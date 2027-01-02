@@ -17,17 +17,23 @@ struct FrameUniforms {
   fxParams: vec4<f32>,
   // x: originX, y: originZ, z: fieldWidthWorld, w: fieldDepthWorld
   fieldBounds: vec4<f32>,
-  // x: shadowStrength (0..1), y: shadowBias, z: fogOfWarEnabled (0|1), w: pointLightCount (0..16)
+  // x: shadowStrength (0..1), y: shadowBias, z: fogOfWarEnabled (0|1), w: point lights in `lights`
   pbrParams: vec4<f32>,
   // x: waterLevel (-1.8), y: waterEnabled (0|1)
   // zw: projection terms P10 and P14, for `linear_depth`
   extraParams: vec4<f32>,
-  // Dynamic point lights from active explosions, muzzle flashes & orbital beams:
-  // xyz: worldPos, w: radius
-  pointLights: array<vec4<f32>, 16>,
-  // rgb: linear color, w: intensity
-  pointColors: array<vec4<f32>, 16>,
-  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 220..283; SHADER_ABI_VERSION = 2)
+  // Grid over the ground that lists the lights reaching each cell: xy: its origin, z: cells per metre
+  lightGrid: vec4<f32>,
+  // x: wetness, y: snow cover, z: daylight (1 by day, which keeps the terrain lines as they are),
+  // w: how much of the rain and snow shows from where the camera is
+  weather: vec4<f32>,
+  // xyz: middle of the box rain and snow fall in, w: metres a pixel covers at one metre from the camera
+  precipitation: vec4<f32>,
+  // xy: wind over the ground (x, z) in m/s, zw: metres it has carried rain and snow
+  wind: vec4<f32>,
+  // xyz: direction lightning comes from, w: how bright it is now
+  flash: vec4<f32>,
+  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 112..175; SHADER_ABI_VERSION = 12)
   fogColor: vec4<f32>,
   sunRadiance: vec4<f32>,
   sunWarmth: vec4<f32>,
@@ -52,6 +58,19 @@ struct FrameUniforms {
 @group(0) @binding(2) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(3) var fowSampler: sampler;
 @group(0) @binding(4) var fowMap: texture_2d<f32>;
+
+// A point light or spotlight. `packLight` in `hosts/web/src/lights.ts` writes it.
+struct Light {
+  // xyz: world position, w: radius
+  posRadius: vec4<f32>,
+  // rgb: linear color, w: intensity
+  color: vec4<f32>,
+  // The light reaches a place by `clamp(dot(fromLight, xyz) - w, 0, 1)`: 1 for all without a cone
+  cone: vec4<f32>,
+}
+@group(0) @binding(5) var<storage, read> lights: array<Light>;
+// Per grid cell `offset | count << 24`, then the light indices those offsets point at
+@group(0) @binding(6) var<storage, read> lightCells: array<u32>;
 
 @group(1) @binding(0) var texSampler: sampler;
 @group(1) @binding(1) var auxTexture: texture_2d<f32>;
@@ -337,6 +356,26 @@ fn eval_sky_ibl(dir: vec3<f32>, roughness: f32, sunVis: f32) -> vec3<f32> {
   return mix(frame.groundBounce.rgb, sky, smoothstep(-blur, blur, dir.y));
 }
 
+const LIGHT_GRID: i32 = 64;
+
+/// `offset | count << 24` of the lights that reach the cell of the ground below or above a place.
+fn light_cell(worldPos: vec3<f32>) -> u32 {
+  if (frame.pbrParams.w < 0.5) {
+    return 0u;
+  }
+  let cell = clamp(
+    vec2<i32>(floor((worldPos.xz - frame.lightGrid.xy) * frame.lightGrid.z)),
+    vec2<i32>(0),
+    vec2<i32>(LIGHT_GRID - 1),
+  );
+  return lightCells[cell.y * LIGHT_GRID + cell.x];
+}
+
+/// How much of a light's cone a place is in, from the direction from the place to the light.
+fn cone_share(light: Light, toLight: vec3<f32>) -> f32 {
+  return smoothstep(0.0, 1.0, clamp(dot(-toLight, light.cone.xyz) - light.cone.w, 0.0, 1.0));
+}
+
 fn eval_point_lights(
   worldPos: vec3<f32>,
   albedo: vec3<f32>,
@@ -345,21 +384,21 @@ fn eval_point_lights(
   n: vec3<f32>,
   viewDir: vec3<f32>,
 ) -> vec3<f32> {
-  let count = min(u32(round(frame.pbrParams.w)), 16u);
+  let cell = light_cell(worldPos);
+  let count = cell >> 24u;
   if (count == 0u) {
     return vec3<f32>(0.0);
   }
+  let first = cell & 0xffffffu;
   let r = clamp(roughness, 0.08, 0.96);
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-  let ndv = max(dot(n, viewDir), 0.001);
   var accum = vec3<f32>(0.0);
 
   for (var i: u32 = 0u; i < count; i = i + 1u) {
-    let lp = frame.pointLights[i];
-    let lc = frame.pointColors[i];
-    let toL = lp.xyz - worldPos;
+    let light = lights[lightCells[first + i]];
+    let toL = light.posRadius.xyz - worldPos;
     let distSq = dot(toL, toL);
-    let radius = max(lp.w, 0.1);
+    let radius = light.posRadius.w;
     if (distSq >= radius * radius) {
       continue;
     }
@@ -370,16 +409,35 @@ fn eval_point_lights(
       continue;
     }
     let falloff = clamp(1.0 - dist / radius, 0.0, 1.0);
-    let atten = (falloff * falloff) / (1.0 + distSq * 0.045);
+    let atten = (falloff * falloff) / (1.0 + distSq * 0.045) * cone_share(light, lDir);
     let hVec = normalize(lDir + viewDir);
     let ndh = max(dot(n, hVec), 0.0);
     let D = ggx_distribution(ndh, r);
     let F = fresnel_schlick(max(dot(hVec, viewDir), 0.0), f0);
     let spec = D * F * 0.25;
     let kd = (vec3<f32>(1.0) - F) * (1.0 - metallic);
-    accum += (kd * albedo / PI + spec) * lc.rgb * (lc.w * atten * ndl);
+    accum += (kd * albedo / PI + spec) * light.color.rgb * (light.color.w * atten * ndl);
   }
   return accum;
+}
+
+/// Wet and snowed-over surfaces. `up` is the y of the normal, `noise` 0..1 breaks the snow into patches,
+/// and `wet` is the share of the weather's water the surface takes. Returns albedo and roughness.
+fn weathered(albedo: vec3<f32>, roughness: f32, up: f32, noise: f32, wet: f32, snow: f32) -> vec4<f32> {
+  var out = vec4<f32>(albedo, roughness);
+  let water = frame.weather.x * wet;
+  if (water > 0.0) {
+    // Water runs off what is steep and gathers where the noise is low
+    let pooled = water * smoothstep(0.35, 0.9, up);
+    out = vec4<f32>(out.rgb * (1.0 - 0.45 * water), mix(out.w, 0.3 + 0.18 * noise, pooled * 0.85));
+  }
+  let cover = frame.weather.y * snow;
+  if (cover > 0.0) {
+    let settled = clamp(cover * 1.9 - (1.0 - up) * 2.6 - noise * 0.75, 0.0, 1.0) * smoothstep(0.35, 0.75, up);
+    let white = vec3<f32>(0.62, 0.67, 0.76) * (0.9 + 0.2 * noise);
+    out = vec4<f32>(mix(out.rgb, white, settled), mix(out.w, 0.72, settled));
+  }
+  return out;
 }
 
 fn eval_pbr_lighting(
@@ -415,7 +473,11 @@ fn eval_pbr_lighting(
   let envKd = (vec3<f32>(1.0) - envF) * (1.0 - metallic);
   let ibl = (envKd * albedo * envDiff * 0.95 + envF * envSpec) * ao;
 
-  return direct + ibl;
+  var lit = direct + ibl;
+  if (frame.flash.w > 0.0) {
+    lit += albedo * vec3<f32>(0.75, 0.82, 1.0) * (frame.flash.w * max(dot(n, frame.flash.xyz), 0.0));
+  }
+  return lit;
 }
 
 // Procedural hash/value noise for tactile terrain micro-detail normals (no extra texture fetch!)
@@ -1083,9 +1145,19 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let hNorm = clamp((input.worldPos.y - minH) / hSpan, 0.0, 1.0);
 
   let splat = eval_terrain_splat(input.worldPos, hNorm, slope, input.scorch, d0, paint);
-  var albedo = splat.rgb;
+  let dry = mix(splat.w, paint.roughness, paint.coverage * (1.0 - clamp(input.scorch, 0.0, 1.0)));
+  let ground = weathered(splat.rgb, dry, baseN.y, d0, 1.0, 1.0);
+  var albedo = ground.rgb;
   var metallic = 0.04;
-  var roughness = mix(splat.w, paint.roughness, paint.coverage * (1.0 - clamp(input.scorch, 0.0, 1.0)));
+  var roughness = ground.w;
+  // Puddles lie on the flat, where the fine noise is low
+  var puddle = 0.0;
+  if (frame.weather.x > 0.0) {
+    puddle = frame.weather.x * smoothstep(0.93, 0.995, baseN.y) * smoothstep(0.56, 0.38, d0);
+    n = normalize(mix(n, baseN, puddle));
+    albedo *= 1.0 - 0.3 * puddle;
+    roughness = mix(roughness, 0.14, puddle);
+  }
   let craterAo = (1.0 - input.scorch * 0.42) * mix(1.0, 0.84, smoothstep(0.22, 0.72, slope) * (1.0 - hNorm));
 
   // Optional animated water surface in deep low basins (y < waterLevel, default -1.8)
@@ -1131,7 +1203,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * submerge);
+  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * max(submerge, puddle * 0.9));
 
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
@@ -1151,13 +1223,14 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let gridMode = frame.terrainParams.x;
   let lineFade = 1.0 - smoothstep(140.0, 340.0, dist);
   if (gridMode < 1.5) {
-    let contourTint = vec3<f32>(0.24, 0.56, 0.72);
-    let gridTint = vec3<f32>(0.16, 0.36, 0.52);
+    // The lines glow on their own, which would drown a dark scene in blue
+    let contourTint = vec3<f32>(0.24, 0.56, 0.72) * frame.weather.z;
+    let gridTint = vec3<f32>(0.16, 0.36, 0.52) * frame.weather.z;
     color = mix(color, color * 0.72 + contourTint * 0.16, minorContour * 0.24 * lineFade);
     color = mix(color, color * 0.58 + contourTint * 0.34, majorContour * 0.42 * lineFade);
     color = mix(color, color * 0.74 + gridTint * 0.26, tacticalGrid * 0.28 * lineFade);
     if (gridMode > 0.5) {
-      color = mix(color * 0.58, vec3<f32>(0.20, 0.65, 0.90), wire * 0.72 * lineFade);
+      color = mix(color * 0.58, vec3<f32>(0.20, 0.65, 0.90) * frame.weather.z, wire * 0.72 * lineFade);
     }
   }
 
@@ -1446,6 +1519,12 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Combat wear / battle-damage darkening
   albedo = mix(vec3<f32>(0.06, 0.05, 0.045), albedo, 0.45 + 0.55 * hpFrac);
 
+  if (frame.weather.y > 0.0) {
+    let snowed = weathered(albedo, roughness, baseN.y, value_noise(input.worldPos.xz * 2.5), 0.0, 0.6);
+    albedo = snowed.rgb;
+    roughness = snowed.w;
+  }
+
   let heightAo = mix(0.36, 1.0, smoothstep(0.0, 0.42, input.localHeight));
   let underAo = mix(0.72, 1.0, smoothstep(-0.45, 0.25, baseN.y));
   let groundContact = mix(0.76, 1.0, smoothstep(0.0, 0.16, input.localHeight));
@@ -1604,6 +1683,10 @@ fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
   let bevel = smoothstep(0.25, 0.5, baseN.y) * (1.0 - smoothstep(0.85, 0.97, baseN.y));
   albedo += albedo * bevel * 0.7;
 
+  let weather = weathered(albedo, roughness, baseN.y, grit, 0.8, 1.0);
+  albedo = weather.rgb;
+  roughness = weather.w;
+
   let groundContact = mix(0.72, 1.0, smoothstep(0.0, 0.1, input.localPos.y));
   let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy) * groundContact;
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
@@ -1653,9 +1736,13 @@ fn shade_prop(input: PropVsOut, albedo: vec3<f32>, roughness: f32, ao: f32) -> v
   let viewVec = frame.cameraPos.xyz - input.worldPos;
   let dist = length(viewVec);
   let viewDir = viewVec / max(dist, 1e-4);
+  var surface = vec4<f32>(albedo, roughness);
+  if (frame.weather.x + frame.weather.y > 0.0) {
+    surface = weathered(albedo, roughness, n.y, value_noise(input.worldPos.xz * 2.5), 0.8, 1.0);
+  }
   let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy);
-  var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, ao);
-  color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
+  var color = eval_pbr_lighting(surface.rgb, 0.0, surface.w, n, viewDir, shadowVis, ao);
+  color += eval_point_lights(input.worldPos, surface.rgb, 0.0, surface.w, n, viewDir);
   color = apply_fog_of_war(color, input.worldPos);
   let fogT = smoothstep(frame.fxParams.z, frame.fxParams.w, dist);
   return vec4<f32>(mix(color, frame.fogColor.rgb, fogT * 0.92), 1.0);
@@ -1694,6 +1781,104 @@ fn foliage_fs(input: PropVsOut) -> @location(0) vec4<f32> {
   var albedo = mix(green, straw, input.tint * 0.8);
   albedo *= 0.55 + 0.75 * input.localHeight;
   return shade_prop(input, albedo, 0.82, mix(0.4, 1.0, input.localHeight));
+}
+
+// ============================================================================
+// 4c. Rain and Snow: one instanced draw of streaks and flakes in a box around where the camera looks
+// ============================================================================
+
+struct PrecipitationOut {
+  @builtin(position) clipPos: vec4<f32>,
+  // Across and along the drop, -1..1
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+  @location(2) @interpolate(flat) snow: u32,
+}
+
+// Instances from here on are snow
+const SNOW_INSTANCES: u32 = 65536u;
+const PRECIPITATION_BOX = vec3<f32>(110.0, 56.0, 110.0);
+
+fn hash3(seed: u32) -> vec3<f32> {
+  var v = vec3<u32>(seed) * vec3<u32>(1664525u, 2246822519u, 3266489917u) + vec3<u32>(1013904223u, 374761393u, 668265263u);
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= v >> vec3<u32>(16u);
+  v.x += v.y * v.z;
+  return vec3<f32>(v >> vec3<u32>(8u)) / 16777216.0;
+}
+
+@vertex
+fn precipitation_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) instance: u32) -> PrecipitationOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+  );
+  let corner = corners[vid];
+  let snow = instance >= SNOW_INSTANCES;
+  let seed = hash3(instance);
+  let more = hash3(instance + 7919u);
+  let time = frame.fxParams.y;
+  let fall = select(24.0 + 8.0 * more.x, 1.7 + 1.1 * more.x, snow);
+
+  var place = seed * PRECIPITATION_BOX + vec3<f32>(frame.wind.z, -fall * time, frame.wind.w);
+  if (snow) {
+    place += vec3<f32>(sin(time * (0.7 + more.y) + seed.x * TWO_PI), 0.0, cos(time * (0.6 + more.z) + seed.z * TWO_PI)) * 0.7;
+  }
+  // The box follows the camera and what leaves one side comes back at the other
+  let middle = frame.precipitation.xyz;
+  place = middle + (fract((place - middle) / PRECIPITATION_BOX + 0.5) - 0.5) * PRECIPITATION_BOX;
+
+  let toEye = frame.cameraPos.xyz - place;
+  let dist = length(toEye);
+  let pixel = frame.precipitation.w * dist;
+  let inside = (place - middle) / (PRECIPITATION_BOX * 0.5);
+  var alpha = frame.weather.w
+    * (1.0 - smoothstep(0.75, 1.0, max(abs(inside.x), abs(inside.z))))
+    * (1.0 - smoothstep(0.75, 1.0, abs(inside.y)))
+    * smoothstep(3.0, 9.0, dist);
+
+  // Rain is drawn as the streak it makes along its fall, snow as a soft dot
+  var along = normalize(vec3<f32>(frame.wind.x, -fall, frame.wind.y));
+  var half = vec2<f32>(0.012, 0.4 + 0.3 * more.y);
+  if (snow) {
+    let up = vec3<f32>(frame.viewProj[0].y, frame.viewProj[1].y, frame.viewProj[2].y);
+    along = normalize(up);
+    half = vec2<f32>(0.045 + 0.05 * more.y);
+  }
+  let across = normalize(cross(along, toEye));
+  // Never thinner than a pixel, and fainter by as much as it was widened
+  let width = max(half.x, pixel * 0.75);
+  alpha *= sqrt(half.x / width);
+  if (snow) {
+    half.y = width;
+  }
+  let world = place + across * (corner.x * width) + along * (corner.y * half.y);
+
+  var light = frame.skyHorizon.rgb * 1.3 + frame.skyZenith.rgb + frame.groundBounce.rgb + frame.sunRadiance.rgb * 0.07;
+  light += vec3<f32>(0.75, 0.82, 1.0) * (frame.flash.w * 0.4);
+  let fog = smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.8;
+  var out: PrecipitationOut;
+  out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
+  if (alpha <= 0.001) {
+    out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+  }
+  out.uv = corner;
+  let color = light * select(vec3<f32>(0.85, 0.95, 1.1), vec3<f32>(1.5, 1.6, 1.75), snow);
+  out.color = vec4<f32>(mix(color, frame.fogColor.rgb, fog), alpha * select(0.28, 0.85, snow));
+  out.snow = u32(snow);
+  return out;
+}
+
+@fragment
+fn precipitation_fs(input: PrecipitationOut) -> @location(0) vec4<f32> {
+  // A flake is a round dot; a streak is soft across and toward both ends
+  var shape = max(1.0 - input.uv.x * input.uv.x, 0.0) * max(1.0 - input.uv.y * input.uv.y, 0.0);
+  if (input.snow == 1u) {
+    shape = max(1.0 - dot(input.uv, input.uv), 0.0);
+  }
+  return vec4<f32>(input.color.rgb, input.color.a * shape);
 }
 
 // ============================================================================
@@ -2111,17 +2296,19 @@ struct Blast {
   dir: vec3<f32>,
 }
 
-/// Light of nearby explosions at a place, and where most of it comes from.
+/// Light of nearby explosions and lamps at a place, and where most of it comes from.
 fn blast_light(pos: vec3<f32>) -> Blast {
   var color = vec3<f32>(0.0);
   var source = vec3<f32>(0.0, 1e-4, 0.0);
-  for (var i = 0u; i < min(u32(round(frame.pbrParams.w)), 16u); i++) {
-    let lamp = frame.pointLights[i];
-    let to = lamp.xyz - pos;
+  let cell = light_cell(pos);
+  let first = cell & 0xffffffu;
+  for (var i = 0u; i < (cell >> 24u); i++) {
+    let light = lights[lightCells[first + i]];
+    let to = light.posRadius.xyz - pos;
     let d = length(to);
-    let falloff = clamp(1.0 - d / max(lamp.w, 0.1), 0.0, 1.0);
-    let strength = frame.pointColors[i].w * falloff * falloff / (1.0 + d * d * 0.045);
-    color += frame.pointColors[i].rgb * strength;
+    let falloff = clamp(1.0 - d / light.posRadius.w, 0.0, 1.0);
+    let strength = light.color.w * falloff * falloff / (1.0 + d * d * 0.045) * cone_share(light, to / max(d, 1e-4));
+    color += light.color.rgb * strength;
     source += to / max(d, 0.5) * strength;
   }
   return Blast(color * 0.32, normalize(source));
