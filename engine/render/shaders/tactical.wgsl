@@ -765,7 +765,7 @@ fn line_factor(coord: f32, widthPx: f32) -> f32 {
 struct PaintLayer {
   // rgb: tint, w: tiles per metre
   tint: vec4<f32>,
-  // x: roughness without detail, y: how much of the natural bumps stay
+  // x: roughness without detail, y: how much of the natural bumps stay, z: patches per metre, w: their contrast
   look: vec4<f32>,
 }
 
@@ -800,12 +800,26 @@ fn no_ground_paint() -> GroundPaint {
   return GroundPaint(vec3<f32>(0.0), 0.0, vec2<f32>(0.0), 0.0, 1.0);
 }
 
+// How high one ground stands here, for blending borders; `seed` gives each layer its own.
+fn ground_height(xz: vec2<f32>, seed: vec2<f32>, detailed: bool) -> f32 {
+  var height = 0.6 + 0.8 * value_noise(xz * 2.1 + seed);
+  if (detailed) { height += 0.4 * value_noise(xz * 7.3 + seed) - 0.2; }
+  return height;
+}
+
+fn pow8(x: f32) -> f32 {
+  let squared = x * x;
+  let fourth = squared * squared;
+  return fourth * fourth;
+}
+
 // `dx` and `dy` are the screen derivatives of `xz`, taken where every pixel of a quad runs the same code
 fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPaint {
   var out = no_ground_paint();
-  // Borders wander by up to 0.4 m, so that they do not follow the texel grid
+  let detailed = paintInfo.settings.x > 0.5;
+  // Borders wander by up to 0.25 m, so that they do not follow the texel grid
   let wander = vec2<f32>(value_noise(xz * 1.3), value_noise(xz * 1.3 + vec2<f32>(17.3, 5.9))) - vec2<f32>(0.5);
-  let uv = (xz + wander * 0.8 - paintInfo.field.xy) * paintInfo.field.zw;
+  let uv = (xz + wander * 0.45 - paintInfo.field.xy) * paintInfo.field.zw;
   let low = textureSampleLevel(paintWeights, texSampler, uv, 0, 0.0);
   let high = textureSampleLevel(paintWeights, texSampler, uv, 1, 0.0);
   let total = dot(low + high, vec4<f32>(1.0));
@@ -830,22 +844,28 @@ fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPai
       layer.z = i;
     }
   }
-  let detailed = paintInfo.settings.x > 0.5;
   if (!detailed) { weight.z = 0.0; }
 
   // Noise stands in for height: where two grounds meet one pokes through the other instead of fading
-  // into it. A high power keeps the band where they mix narrow.
-  var natural = max(1.0 - total, 0.0) * (0.4 + 1.2 * value_noise(xz * 2.1 + vec2<f32>(91.7, 13.1)));
-  natural = natural * natural * natural * natural;
-  var share = vec3<f32>(0.0);
-  for (var k = 0; k < 3; k++) {
-    let s = weight[k] * (0.4 + 1.2 * value_noise(xz * 2.1 + vec2<f32>(f32(layer[k]) * 19.7, f32(layer[k]) * 7.3)));
-    share[k] = s * s * s * s;
+  // into it. A high power keeps the band where they mix narrow. Most pixels hold one ground alone and
+  // need no height at all.
+  var natural = max(1.0 - total, 0.0);
+  var share = vec3<f32>(1.0, 0.0, 0.0);
+  if (natural > 0.002 || weight.y > 0.002) {
+    if (natural > 0.002) { natural = pow8(natural * ground_height(xz, vec2<f32>(91.7, 13.1), detailed)); }
+    share = vec3<f32>(0.0);
+    for (var k = 0; k < 3; k++) {
+      if (weight[k] > 0.002) { share[k] = pow8(weight[k] * ground_height(xz, f32(layer[k]) * vec2<f32>(19.7, 7.3), detailed)); }
+    }
+    let sum = natural + share.x + share.y + share.z;
+    share = share / sum;
+    natural = natural / sum;
+  } else {
+    natural = 0.0;
   }
-  let sum = natural + share.x + share.y + share.z;
-  share = share / sum;
-  natural = natural / sum;
 
+  // Metres a pixel covers
+  let footprint = max(length(dx), length(dy));
   var normal = vec2<f32>(0.0);
   var roughness = 0.0;
   var bumps = natural;
@@ -861,14 +881,19 @@ fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPai
     if (detailed) {
       // A second copy, turned and a little larger, takes over in patches so that the tiling does not show
       let turn = mat2x2<f32>(0.5403, 0.8415, -0.8415, 0.5403) * 0.81;
-      let patches = smoothstep(0.4, 0.6, value_noise(xz * tile * 0.43 + vec2<f32>(f32(i) * 3.1, 0.7)));
+      let patches = smoothstep(0.4, 0.6, value_noise(xz * tile * 0.9 + vec2<f32>(f32(i) * 3.1, 0.7)));
       let other = textureSampleGrad(paintAlbedo, paintSampler, turn * (xz * tile) + vec2<f32>(0.37, 0.11), i, turn * (dx * tile), turn * (dy * tile)).rgb;
       texel = mix(texel, other, patches);
       // The turned copy's normals would need turning back, so the first one's fade out under it
       let surface = textureSampleGrad(paintSurface, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
       look = vec3<f32>(mix(surface.rg, vec2<f32>(0.5), patches), surface.b);
     }
-    color += texel * info.tint.rgb * b;
+    // Patches in world space, which never repeat; they go where they would be too small to draw
+    let spot = xz * info.look.z + vec2<f32>(f32(i) * 13.7, f32(i) * 5.3);
+    var patch_noise = value_noise(spot);
+    if (detailed) { patch_noise = patch_noise * 0.65 + value_noise(spot * 2.7) * 0.35; }
+    let shown = 1.0 - smoothstep(0.25, 0.9, footprint * info.look.z * 2.7);
+    color += texel * info.tint.rgb * b * (1.0 + (patch_noise - 0.5) * 1.6 * info.look.w * shown);
     // Green is up in the picture, which is -z on the ground
     normal += vec2<f32>(look.x * 2.0 - 1.0, 1.0 - look.y * 2.0) * b;
     roughness += look.z * b;

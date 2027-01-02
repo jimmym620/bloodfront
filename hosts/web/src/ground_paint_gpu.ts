@@ -5,7 +5,7 @@ import { createGltfGpuTexture, fillMipLevels } from './gltf_pbr';
 import { GroundPaint, MAX_GROUND_LAYERS, type GroundLayer } from './ground_paint';
 
 /** Side of the pictures the engine draws for plain colours. */
-const PLAIN_SIZE = 256;
+const PLAIN_SIZE = 512;
 /** Larger pictures are scaled down to this, as eight of them and their mips already take 90 MB. */
 const MAX_LAYER_SIZE = 1024;
 const DEFAULT_TILE_METRES = 4;
@@ -75,21 +75,23 @@ function tiledNoise(size: number, cells: number, seed: number): Float32Array {
   return out;
 }
 
-/** The colour and normal pictures of a plain-colour layer: patches of `detail.grain` metres with grit on them. */
+/**
+ * The colour and normal pictures of a plain-colour layer: fine grit only. Anything large enough to be told
+ * apart would show the tiling, so the shader draws the layer's patches in world space instead.
+ */
 export function plainLayerPictures(layer: GroundLayer, seed: number): { size: number; albedo: Uint8Array; normal: Uint8Array } {
   const size = PLAIN_SIZE;
   const tile = layer.tileSize ?? DEFAULT_TILE_METRES;
-  const { grain = 0.8, contrast = 0.2, relief = 0.5 } = layer.detail ?? {};
-  const cells = Math.max(2, Math.min(size / 2, Math.round(tile / grain)));
-  const octaves = [
-    { noise: tiledNoise(size, cells, seed), share: 0.55 },
-    { noise: tiledNoise(size, Math.min(size / 2, cells * 3), seed + 11), share: 0.3 },
-    { noise: tiledNoise(size, size / 2, seed + 23), share: 0.25 },
-  ];
+  const { contrast = 0.2, relief = 0.5 } = layer.detail ?? {};
+  // Lumps a few centimetres across, and single-pixel grit
+  const cells = Math.min(size / 4, Math.round(tile * 12));
+  const lumps = tiledNoise(size, cells, seed);
+  const clumps = tiledNoise(size, Math.max(2, Math.round(cells / 3)), seed + 11);
+  const grit = tiledNoise(size, size / 2, seed + 23);
   const height = new Float32Array(size * size);
   let mean = 0;
   for (let i = 0; i < height.length; i++) {
-    for (const { noise, share } of octaves) height[i] = height[i]! + noise[i]! * share;
+    height[i] = lumps[i]! * 0.55 + clumps[i]! * 0.25 + grit[i]! * 0.35;
     mean += height[i]!;
   }
   mean /= height.length;
@@ -100,11 +102,11 @@ export function plainLayerPictures(layer: GroundLayer, seed: number): { size: nu
     for (let x = 0; x < size; x++) {
       const at = y * size + x;
       // Around the mean, so that the layer is as bright as its colour says
-      const shade = 1 + (height[at]! - mean) * contrast * 1.8;
+      const shade = 1 + (height[at]! - mean) * (contrast * 1.2 + 0.12);
       for (let c = 0; c < 3; c++) albedo[at * 4 + c] = Math.round(Math.min(1, Math.max(0, color[c]! * shade)) * 255);
       albedo[at * 4 + 3] = 255;
-      const dx = (height[y * size + ((x + 1) % size)]! - height[y * size + ((x + size - 1) % size)]!) * relief * 2;
-      const dy = (height[((y + 1) % size) * size + x]! - height[((y + size - 1) % size) * size + x]!) * relief * 2;
+      const dx = (height[y * size + ((x + 1) % size)]! - height[y * size + ((x + size - 1) % size)]!) * relief;
+      const dy = (height[((y + 1) % size) * size + x]! - height[((y + size - 1) % size) * size + x]!) * relief;
       const length = Math.hypot(dx, dy, 1);
       // glTF normal maps have green up, against the picture's rows
       normal[at * 4] = Math.round((-dx / length) * 127 + 128);
@@ -244,8 +246,11 @@ export class GroundPaintGpu {
     const data = new Float32Array(UNIFORM_FLOATS);
     data.set([map.originX, map.originZ, 1 / (paint.width * paint.texel), 1 / (paint.depth * paint.texel), detail ? 1 : 0]);
     paint.layers.forEach((layer, i) => {
+      // Patches belong to plain colours; a picture brings its own
+      const plain = layer.albedo === undefined;
       data.set([...(layer.tint ?? [1, 1, 1]), 1 / (layer.tileSize ?? DEFAULT_TILE_METRES),
-        layer.roughnessValue ?? DEFAULT_ROUGHNESS, layer.bumps ?? 1], 8 + i * 8);
+        layer.roughnessValue ?? DEFAULT_ROUGHNESS, layer.bumps ?? 1,
+        1 / (layer.detail?.grain ?? 1.5), plain ? (layer.detail?.contrast ?? 0.2) : 0], 8 + i * 8);
     });
     this.uniforms ??= this.device.createBuffer({
       label: 'Ground Paint Uniforms',

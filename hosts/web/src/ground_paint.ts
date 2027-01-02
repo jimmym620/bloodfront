@@ -33,20 +33,20 @@ export interface GroundLayer {
   roughnessValue?: number;
   /** How much of the natural ground's small bumps stay under this layer, 0..1. */
   bumps?: number;
-  /** The engine's detail on a plain colour: size of its patches in metres, how strongly they show and how deep they are. */
+  /** The engine's detail on a plain colour: size of its patches in metres, how strongly they show, and how deep the grit is. */
   detail?: { grain?: number; contrast?: number; relief?: number };
 }
 
 /** Plain-colour layers, so that painting works with no art at all. */
 export const DEFAULT_GROUND_LAYERS: readonly GroundLayer[] = [
-  { name: 'grass', color: [0.33, 0.42, 0.23], roughnessValue: 0.9, detail: { grain: 0.5, contrast: 0.32, relief: 0.6 } },
-  { name: 'dirt', color: [0.40, 0.31, 0.22], roughnessValue: 0.93, detail: { grain: 0.7, contrast: 0.28, relief: 0.7 } },
-  { name: 'sand', color: [0.66, 0.56, 0.38], roughnessValue: 0.88, bumps: 0.5, detail: { grain: 1.3, contrast: 0.12, relief: 0.35 } },
-  { name: 'rock', color: [0.41, 0.41, 0.42], roughnessValue: 0.72, detail: { grain: 1.0, contrast: 0.36, relief: 1.2 } },
-  { name: 'road', color: [0.24, 0.24, 0.25], roughnessValue: 0.8, bumps: 0.12, detail: { grain: 0.12, contrast: 0.2, relief: 0.15 } },
-  { name: 'snow', color: [0.84, 0.87, 0.91], roughnessValue: 0.62, bumps: 0.35, detail: { grain: 1.4, contrast: 0.06, relief: 0.3 } },
-  { name: 'mud', color: [0.25, 0.19, 0.13], roughnessValue: 0.38, detail: { grain: 0.9, contrast: 0.25, relief: 0.5 } },
-  { name: 'concrete', color: [0.56, 0.55, 0.52], roughnessValue: 0.76, bumps: 0.08, detail: { grain: 0.8, contrast: 0.09, relief: 0.08 } },
+  { name: 'grass', color: [0.28, 0.36, 0.21], roughnessValue: 0.9, detail: { grain: 1.1, contrast: 0.26, relief: 0.35 } },
+  { name: 'dirt', color: [0.35, 0.27, 0.20], roughnessValue: 0.93, detail: { grain: 1.4, contrast: 0.22, relief: 0.45 } },
+  { name: 'sand', color: [0.56, 0.48, 0.34], roughnessValue: 0.88, bumps: 0.5, detail: { grain: 2.2, contrast: 0.12, relief: 0.25 } },
+  { name: 'rock', color: [0.38, 0.38, 0.39], roughnessValue: 0.72, detail: { grain: 1.8, contrast: 0.30, relief: 0.7 } },
+  { name: 'road', color: [0.24, 0.24, 0.25], roughnessValue: 0.8, bumps: 0.12, detail: { grain: 2.5, contrast: 0.10, relief: 0.12 } },
+  { name: 'snow', color: [0.78, 0.81, 0.86], roughnessValue: 0.62, bumps: 0.35, detail: { grain: 2.4, contrast: 0.07, relief: 0.2 } },
+  { name: 'mud', color: [0.23, 0.17, 0.12], roughnessValue: 0.38, detail: { grain: 1.6, contrast: 0.22, relief: 0.3 } },
+  { name: 'concrete', color: [0.49, 0.48, 0.46], roughnessValue: 0.76, bumps: 0.08, detail: { grain: 2.0, contrast: 0.10, relief: 0.06 } },
 ];
 
 /** Where the map lies, in world metres. */
