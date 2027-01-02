@@ -1236,6 +1236,7 @@ export async function createGame(options: GameOptions) {
     renderer.shapes.clear();
     call('onDraw', { shapes: renderer.shapes, overlay: dragOverlay, dt, nowMs, unitInterp });
     const packStartMs = performance.now();
+    renderer.setUnitTime(sim.tick / SIM_HZ);
     renderer.uploadUnitsAndOverlays(
       units,
       unitCount,

@@ -972,6 +972,128 @@ await check('every particle look');
 }
 
 // ---------------------------------------------------------------------------------------------------
+// Feet on slopes: the boots of a walker standing across a hillside reach their ground
+// ---------------------------------------------------------------------------------------------------
+{
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setGraphicsQuality('high');
+  renderer.setRenderScale(1, true);
+  renderer.setWaterEnabled(false, 0);
+  renderer.setEnvironmentPropsEnabled(false);
+  renderer.uploadObstacles(new Float32Array(0));
+  const [X, Z] = [stats.centerX + 30, stats.centerZ - 24];
+  sim.sculptTerrain(X, Z, 16, 4, 0);
+  renderer.syncDirtyTerrainChunks(sim);
+  const heights = sim.readHeights();
+  // Height of the drawn ground, on the terrain's own two triangles a cell
+  const ground = (x: number, z: number): number => {
+    const [gx, gz] = [(x - sim.originX) / sim.cellSize, (z - sim.originZ) / sim.cellSize];
+    const [ix, iz] = [Math.floor(gx), Math.floor(gz)];
+    const [fx, fz] = [gx - ix, gz - iz];
+    const at = (dx: number, dz: number): number => heights[(iz + dz) * sim.gridWidth + ix + dx]!;
+    return fx + fz <= 1
+      ? at(0, 0) + (at(1, 0) - at(0, 0)) * fx + (at(0, 1) - at(0, 0)) * fz
+      : at(1, 1) + (at(0, 1) - at(1, 1)) * (1 - fx) + (at(1, 0) - at(1, 1)) * (1 - fz);
+  };
+  const [px, pz] = [X + 8, Z];
+  const slope = [(ground(px + 1, pz) - ground(px - 1, pz)) / 2, (ground(px, pz + 1) - ground(px, pz - 1)) / 2] as const;
+  const UNIT = 8;
+  const MOVING = 32;
+  const walker = () => parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('humanoid')).buffer);
+  const unfitted = walker();
+  unfitted.groundFeet = false;
+  await renderer.registerPbrAsset(34, walker());
+  await renderer.registerPbrAsset(35, unfitted);
+  renderer.getLodDistances = () => ({ lod0Dist: 1000, lod1Dist: 2000 });
+
+  // The camera's yaw as a heading on the ground, which the camera measures from where it likes
+  const desired = (camera as unknown as { desired: { yaw: number; pitch: number } }).desired;
+  const heading = (yaw: number): number => {
+    desired.yaw = yaw;
+    for (let i = 0; i < 90; i++) camera.update(1 / 30, renderer.resize().aspect);
+    return Math.atan2(camera.eye[0]! - px, camera.eye[2]! - pz);
+  };
+  camera.focusWorld(px, ground(px, pz) + 2, pz, 18);
+  desired.pitch = 0.24;
+  const zero = heading(0);
+  const turns = Math.sin(heading(1) - zero) > 0 ? 1 : -1;
+  const lookFrom = (direction: number): void => {
+    heading((direction - zero) * turns);
+  };
+
+  const project = (x: number, y: number, z: number): [number, number] => {
+    const m = camera.viewProj;
+    const clip = [0, 1, 3].map((r) => m[r]! * x + m[4 + r]! * y + m[8 + r]! * z + m[12 + r]!);
+    return [(clip[0]! / clip[2]! * 0.5 + 0.5) * size.width, (0.5 - clip[1]! / clip[2]! * 0.5) * size.height];
+  };
+  const draw = async (mesh: number, yaw: number, flags: number, count: number): Promise<Uint8Array> => {
+    const unit = new Float32Array([px, ground(px, pz), pz, yaw, UNIT, UNIT, UNIT, 1, 0.75, 0.2, 0.15, mesh, 0.9, 0.7, 0.2, flags, yaw, 0, 0, 0, 0, 0]);
+    renderer.uploadUnitsAndOverlays(unit, count, new Float32Array(0), 0);
+    renderer.uploadVfx(new Float32Array(0), 0);
+    for (let i = 0; i < 2; i++) renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+
+  // Standing across the slope: the unit's right is uphill, and the camera looks at its front
+  const across = Math.atan2(-slope[1], slope[0]);
+  lookFrom(across);
+  const boots = (() => {
+    const asset = walker();
+    const spans = asset.normScale!;
+    const longest = Math.max(...spans);
+    return [-1, 1].map((side) => {
+      const sole = [];
+      for (let v = 0; v < asset.vertices.length; v += 9) {
+        if (asset.vertices[v + 1]! * spans[1] < 0.01 && Math.sign(asset.vertices[v]!) === side) sole.push(v);
+      }
+      // The middle of the front edge of the sole, in metres
+      const front = Math.max(...sole.map((v) => asset.vertices[v + 2]!));
+      const x = sole.reduce((sum, v) => sum + asset.vertices[v]!, 0) / sole.length;
+      return [x * spans[0] / longest * UNIT, front * spans[2] / longest * UNIT] as const;
+    });
+  })();
+  /** Pixels between each boot's lowest and the ground under it, positive where the boot floats. */
+  const gaps = async (mesh: number, label: string): Promise<number[]> => {
+    const empty = await draw(mesh, across, 0, 0);
+    const shot = await draw(mesh, across, 0, 1);
+    await check(label);
+    return boots.map(([x, z]) => {
+      const wx = px + x * Math.cos(across) + z * Math.sin(across);
+      const wz = pz - x * Math.sin(across) + z * Math.cos(across);
+      const [sx, sy] = project(wx, ground(wx, wz), wz);
+      let lowest = 0;
+      for (let y = Math.max(0, Math.round(sy) - 120); y < Math.min(size.height, sy + 40); y++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const i = (y * size.width + Math.round(sx) + dx) * 3;
+          // The unit's own red, not its shadow
+          if (shot[i]! - shot[i + 1]! > 12 && Math.abs(shot[i]! - empty[i]!) + Math.abs(shot[i + 1]! - empty[i + 1]!) > 24) lowest = y;
+        }
+      }
+      return sy - lowest;
+    });
+  };
+  const without = await gaps(35, 'a walker across a slope without foot fitting');
+  const fitted = await gaps(34, 'a walker across a slope with its feet fitted');
+  const text = (list: number[]): string => list.map((g) => g.toFixed(0)).join(' and ');
+  // The idle clip holds both boots a little off the ground alike, so the two are held against each other
+  const apart = (list: number[]): number => Math.abs(list[0]! - list[1]!);
+  assert(apart(without) > 15 && apart(fitted) < 6 && Math.max(...fitted.map(Math.abs)) < 12,
+    `feet reach a slope of ${Math.hypot(...slope).toFixed(2)}: boots ${text(fitted)} px from the ground, ${text(without)} px without fitting`);
+
+  // Walking up and down the slope, seen from the side
+  const uphill = Math.atan2(slope[0], slope[1]);
+  lookFrom(uphill + Math.PI / 2);
+  for (const [mesh, name] of [[35, 'without'], [34, 'with']] as const) {
+    await draw(mesh, uphill, MOVING | (1 << 8), 1);
+    await check(`a walker climbing seen from the side ${name} foot fitting`);
+  }
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  renderer.setEnvironmentPropsEnabled(true);
+  camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Backend facts behind the design: what `firstInstance` of an indirect draw does
 // ---------------------------------------------------------------------------------------------------
 async function probeFirstInstance(features: GPUFeatureName[]): Promise<number[]> {

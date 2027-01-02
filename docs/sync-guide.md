@@ -43,20 +43,21 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 11
+import { SHADER_ABI_VERSION } from './sdk'; // currently 12
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 11` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 12` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 11`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 12`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
-  - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
-  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
+  - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 12) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
+  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation; its last word is the unit's place in its stride since 12), binding 2 = `unitGround` (the terrain heights, new in 12).
+  - Skinned unit vertices are 18 floats: the last (`@location(11)`) is how much the vertex follows the ground, new in 12.
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
 - `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles, spawns those set off on the GPU and lays the ribbons. Both belong to `hosts/web/src/particle_gpu.ts` alone.
@@ -219,3 +220,17 @@ pub fn rules() -> bfground.GameRules { bfground.GameRules { on_command, on_tick 
 - Buttons and stick halves are codes (`Pad0`, `PadAxis2+`) bound to `InputAction`s in the same `InputActionMap` as keys. Each press also goes out as a `keydown` with that `code`, so your own `inputMap.matches(...)` shortcuts work with a pad unchanged. `rebind` replaces only the bindings of the same device, and stored maps from before keep their keys and get the pad defaults.
 - **Touch:** drag to pan, pinch and twist to zoom and turn, two fingers side by side up or down to tilt. A tap on the ground orders the selection there, on a unit attacks it if hostile and selects it otherwise. A double tap selects the same kind, and a long press then drag draws a box. In a lockstep match a single tap on a unit is always an order, so select your own with a double tap or a box.
 - **Prompts:** `lastInputDevice` is `'mouse'`, `'gamepad'` or `'touch'`, `onInputDeviceChange(listener)` reports changes, and `formatKeyCode` / `padLabel` name a binding (`A`, `RT`, `LB`).
+
+## 9. Feet That Grip the Ground (Skinned Units)
+
+Nothing to switch on. For a skinned model with legs the host does two things, in `hosts/web/src/gait.ts`:
+
+- **No sliding.** Walking advances with the distance a unit really moves and turns, not with time. The stride is measured from the walk clip (how fast the planted feet run backwards under the body). A glTF animation's `extras.stride` wins: how far one cycle takes the body, in the model's own units. With a second clip named `run`, `jog` or `sprint` that is faster than the walk, units blend to it by speed. A unit turning on the spot steps round.
+- **Feet on slopes.** Near the camera the legs are moved to the ground under each foot, up to 0.4 of the hip's height. It is on for two-legged models; `extras.groundFeet` on any node (`true` or `false`) decides otherwise.
+
+What follows for a game's models:
+
+- The cycle is now as fast as the ground speed asks: a walk clip with a short stride on a fast unit shows quick steps. Author the clip for the unit's speed, add a run clip, or give `extras.stride`.
+- `setActiveClipForMesh` still plays a pinned clip by the clock, at its `speed`.
+- A host that drives `WebGpuRenderer` itself calls `renderer.setUnitTime(seconds)` with the battle time before `uploadUnitsAndOverlays`; without it units never blend to a run.
+- Idle, fire and die still play from the 16 shared pose banks. Units that walk share the 32 fixed poses but each is at its own place in them.

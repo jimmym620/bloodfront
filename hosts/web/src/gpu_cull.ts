@@ -1,6 +1,7 @@
 // CPU side of GPU-driven unit drawing: packs units for the GPU and lays out the indirect draws that
 // `engine/render/shaders/cull_compute.wgsl` fills in. No DOM or GPU access.
 
+import { StrideOdometer } from './gait';
 import { COL_LEAN_X, COL_LEAN_Z, type UnitInterpView, interpolatePose, resolvePrevPose, unitSlotTag } from './unit_interp';
 
 /** Meshes are registered under codes `0..MAX_MESH_SLOTS - 1`. */
@@ -65,6 +66,17 @@ export class UnitPacker {
   public readonly ringUnitIndices: number[] = [];
   /** Units per mesh code after the last `pack`. */
   public readonly meshCounts = new Uint32Array(MAX_MESH_SLOTS);
+  /** How far through its stride each unit is, for the meshes that walk. */
+  public readonly strides = new StrideOdometer();
+  /** Battle time of the units being packed, which tells how fast they walk. */
+  public seconds = 0;
+
+  /** The last word of `UnitPrevPose`; leaves the unit's flags in `strides.flags`. */
+  private strideWord(src: Float32Array, s: number, code: number): number {
+    const flags = Math.round(src[s + 15]!);
+    const scale = Math.max(src[s + 4]!, src[s + 5]!, src[s + 6]!);
+    return this.strides.step(unitSlotTag(flags), code, src[s]!, src[s + 2]!, src[s + 3]!, scale, flags & 0xff);
+  }
 
   private ensureCapacity(count: number): void {
     if (this.f32.length < count * PACKED_UNIT_WORDS) {
@@ -95,6 +107,7 @@ export class UnitPacker {
     const hasLean = stride > COL_LEAN_Z;
     meshCounts.fill(0);
     ringUnitIndices.length = 0;
+    this.strides.begin(this.seconds);
     for (let i = 0; i < count; i++) {
       const s = i * stride;
       const d = i * PACKED_UNIT_WORDS;
@@ -124,10 +137,10 @@ export class UnitPacker {
       prevF32[p + 4] = f32[d + 7]!;
       prevF32[p + 5] = hasLean ? src[s + COL_LEAN_X]! : 0;
       prevF32[p + 6] = hasLean ? src[s + COL_LEAN_Z]! : 0;
-      prevF32[p + 7] = 0;
       u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
       u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
-      const flags = Math.round(src[s + 15]!) & 0xff;
+      prevF32[p + 7] = this.strideWord(src, s, code);
+      const flags = this.strides.flags;
       if ((flags & 3) !== 0) ringUnitIndices.push(i);
       const vet = hasAnim ? Math.min(255, Math.max(0, Math.round(src[s + 18]!))) : 0;
       u32[d + PACKED_FLAGS_WORD] = code | (flags << PACKED_FLAGS_SHIFT) | (vet << 24);
@@ -153,6 +166,7 @@ export class UnitPacker {
     const hasLean = stride > COL_LEAN_Z;
     meshCounts.fill(0);
     ringUnitIndices.length = 0;
+    this.strides.begin(this.seconds);
     for (let i = 0; i < count; i++) {
       const s = i * stride;
       const d = i * PACKED_UNIT_WORDS;
@@ -181,9 +195,10 @@ export class UnitPacker {
       const rawFlags = src[s + 15]!;
       resolvePrevPose(interp, unitSlotTag(rawFlags), rawCode, x, y, z, yaw, turretYaw, leanX, leanZ, prevF32, p);
 
+      prevF32[p + 7] = this.strideWord(src, s, code);
       u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
       u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
-      const flags = Math.round(rawFlags) & 0xff;
+      const flags = this.strides.flags;
       if ((flags & 3) !== 0) ringUnitIndices.push(i);
       const vet = hasAnim ? Math.min(255, Math.max(0, Math.round(src[s + 18]!))) : 0;
       u32[d + PACKED_FLAGS_WORD] = code | (flags << PACKED_FLAGS_SHIFT) | (vet << 24);
