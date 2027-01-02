@@ -79,7 +79,7 @@ def _make_source_material(
     team_mask: float = 0.0,
 ) -> bpy.types.Material:
     """Create a rich procedural Cycles material with edge wear, ground dirt, panel micro-detail,
-    and a custom 'TeamMask' value node (0 or 1) for baking the team-color alpha channel.
+    and a custom 'TeamMask' value node (0 to 1) for baking the team-color alpha channel.
     """
     existing = bpy.data.materials.get(name)
     if existing is not None:
@@ -270,13 +270,15 @@ def get_palette() -> dict[str, bpy.types.Material]:
     return {
         # Muted olive-grey military armor (vehicles & heavy gear)
         "armor": _make_source_material(
-            "src_armor", (0.27, 0.30, 0.23), roughness=0.58, metallic=0.14,
+            "src_armor", (0.46, 0.48, 0.42), roughness=0.58, metallic=0.14,
             edge_wear=0.22, dirt_strength=0.40, dirt_height=1.0, panel_scale=3.8, panel_bump=0.14,
+            team_mask=0.6,
         ),
         # Secondary darker slate armor plates / stowage / trim
         "armor_dark": _make_source_material(
-            "src_armor_dark", (0.16, 0.17, 0.16), roughness=0.64, metallic=0.20,
+            "src_armor_dark", (0.20, 0.21, 0.20), roughness=0.64, metallic=0.20,
             edge_wear=0.20, dirt_strength=0.45, dirt_height=0.9, panel_scale=5.0, panel_bump=0.12,
+            team_mask=0.35,
         ),
         # Team-colored marking panels: light grey/white + team_mask=1.0 so engine tints cleanly
         "team": _make_source_material(
@@ -302,8 +304,9 @@ def get_palette() -> dict[str, bpy.types.Material]:
         ),
         # Infantry combat fatigues (muted olive-grey cloth)
         "cloth": _make_source_material(
-            "src_cloth", (0.20, 0.21, 0.17), roughness=0.84, metallic=0.0,
+            "src_cloth", (0.48, 0.49, 0.45), roughness=0.84, metallic=0.0,
             edge_wear=0.06, dirt_strength=0.40, dirt_height=0.8, panel_scale=12.0, panel_bump=0.06,
+            team_mask=0.75,
         ),
         # Infantry tactical vest / pouch / helmet shell
         "gear": _make_source_material(
@@ -316,9 +319,9 @@ def get_palette() -> dict[str, bpy.types.Material]:
             edge_wear=0.04, dirt_strength=0.0, dirt_height=0.2, panel_scale=2.0, panel_bump=0.0,
             noise_variation=0.02,
         ),
-        # Rotor motion-blur disc (subtle dark translucent-looking slate)
-        "rotor_disc": _make_source_material(
-            "src_rotor_disc", (0.14, 0.15, 0.16), roughness=0.48, metallic=0.35,
+        # Rotor blades
+        "rotor_blade": _make_source_material(
+            "src_rotor_blade", (0.14, 0.15, 0.16), roughness=0.48, metallic=0.35,
             edge_wear=0.04, dirt_strength=0.0, dirt_height=0.1, panel_scale=1.0, panel_bump=0.0,
             noise_variation=0.06,
         ),
@@ -788,8 +791,8 @@ def bake_to_single_material(
     alb[:, 0] = np.clip(alb[:, 0] * ao_factor, 0.0, 1.0)
     alb[:, 1] = np.clip(alb[:, 1] * ao_factor, 0.0, 1.0)
     alb[:, 2] = np.clip(alb[:, 2] * ao_factor, 0.0, 1.0)
-    # Crisp binary-ish alpha for team mask
-    alb[:, 3] = np.where(team > 0.5, 1.0, 0.0)
+    # How much of the team's colour each part takes: all on its panels, some on paint and cloth
+    alb[:, 3] = np.clip(team, 0.0, 1.0)
     img_albedo.pixels.foreach_set(alb.ravel())
 
     # Pack Metallic-Roughness: glTF reads G=Roughness, B=Metallic

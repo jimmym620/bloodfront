@@ -242,54 +242,69 @@ fn interleaved_gradient_noise(pixel: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-fn sample_cascade_pcf(localUv: vec2<f32>, refDepth: f32, layer: u32, rotation: vec2<f32>) -> f32 {
+// How one cascade sees a surface: where the point lies in the map and how deep, how that depth changes
+// across the map over the surface, and how far off the surface to compare.
+struct ShadowReceiver {
+  uv: vec2<f32>,
+  depth: f32,
+  slope: vec2<f32>,
+}
+
+fn shadow_receiver(lightViewProj: mat4x4<f32>, worldPos: vec3<f32>, worldNormal: vec3<f32>) -> ShadowReceiver {
+  // The rows of the matrix are the light's axes, over half the map's width and over its depth
+  let m = transpose(lightViewProj);
+  let perMetre = length(m[0].xyz);
+  let perDepth = length(m[2].xyz);
+  let texel = 2.0 / (perMetre * f32(textureDimensions(shadowMap).x));
+  let toLight = -m[2].xyz / perDepth;
+  let normal = vec3<f32>(dot(m[0].xyz, worldNormal) / perMetre, dot(m[1].xyz, worldNormal) / perMetre, dot(toLight, worldNormal));
+  // Metres toward the light for every metre across it, over the surface
+  let rise = clamp(-normal.xy / max(normal.z, 0.05), vec2<f32>(-3.0), vec2<f32>(3.0));
+  // The slope takes care of the samples; what is left is how coarse the map itself is
+  let lift = texel * (0.4 + 0.8 * length(rise));
+  let clip = lightViewProj * vec4<f32>(worldPos + worldNormal * (0.02 + texel * 0.35), 1.0);
+  var out: ShadowReceiver;
+  out.uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+  out.depth = clip.z - lift * perDepth;
+  out.slope = vec2<f32>(-rise.x, rise.y) * (2.0 * perDepth / perMetre);
+  return out;
+}
+
+fn sample_cascade_pcf(at: ShadowReceiver, layer: u32, rotation: vec2<f32>) -> f32 {
   // 2-layer depth array: layer 0 = near cascade (updated every frame), layer 1 = far cascade (30 Hz)
   let texel = 1.0 / vec2<f32>(textureDimensions(shadowMap));
   let halfTexel = texel * 0.5;
   let uvMin = halfTexel;
   let uvMax = vec2<f32>(1.0) - halfTexel;
-  let clampedDepth = clamp(refDepth, 0.0, 1.0);
 
   var vis = 0.0;
   for (var i: u32 = 0u; i < 9u; i = i + 1u) {
     let p = POISSON_DISK[i];
     let rotated = vec2<f32>(p.x * rotation.x - p.y * rotation.y, p.x * rotation.y + p.y * rotation.x);
-    let sampleUv = clamp(localUv + rotated * texel * SHADOW_FILTER_TEXELS, uvMin, uvMax);
-    vis += textureSampleCompareLevel(shadowMap, shadowSampler, sampleUv, layer, clampedDepth);
+    let offset = rotated * texel * SHADOW_FILTER_TEXELS;
+    let depth = clamp(at.depth + dot(at.slope, offset), 0.0, 1.0);
+    vis += textureSampleCompareLevel(shadowMap, shadowSampler, clamp(at.uv + offset, uvMin, uvMax), layer, depth);
   }
   return vis / 9.0;
 }
 
 fn sample_shadow_pcf(worldPos: vec3<f32>, worldNormal: vec3<f32>, pixel: vec2<f32>) -> f32 {
-  let sun = normalize(frame.sunDir.xyz);
-  let ndl = max(dot(worldNormal, sun), 0.0);
-
-  // Cascade 0 (Near, 38m radius, layer 0): tight normal-offset bias for crisp unit/turret shadows
-  let offsetNear = worldPos + worldNormal * (0.08 + (1.0 - ndl) * 0.22);
-  let lightClipNear = frame.lightViewProj * vec4<f32>(offsetNear, 1.0);
-  let ndcNear = lightClipNear.xyz / max(lightClipNear.w, 1e-4);
-  let localUvNear = vec2<f32>(ndcNear.x * 0.5 + 0.5, 0.5 - ndcNear.y * 0.5);
-  let refDepthNear = ndcNear.z - frame.pbrParams.y * 0.75;
-
-  // Cascade 1 (Far, 145m radius, layer 1): wider normal-offset bias for distant ridges
-  let offsetFar = worldPos + worldNormal * (0.22 + (1.0 - ndl) * 0.52);
-  let lightClipFar = frame.lightViewProjFar * vec4<f32>(offsetFar, 1.0);
-  let ndcFar = lightClipFar.xyz / max(lightClipFar.w, 1e-4);
-  let localUvFar = vec2<f32>(ndcFar.x * 0.5 + 0.5, 0.5 - ndcFar.y * 0.5);
-  let refDepthFar = ndcFar.z - frame.pbrParams.y * 1.25;
+  // Cascade 0 around what the camera looks at, cascade 1 over the whole field
+  let near = shadow_receiver(frame.lightViewProj, worldPos, worldNormal);
+  let far = shadow_receiver(frame.lightViewProjFar, worldPos, worldNormal);
 
   let angle = interleaved_gradient_noise(pixel) * 2.0 * PI * frame.sunDir.w;
   let rotation = vec2<f32>(cos(angle), sin(angle));
-  let visNear = sample_cascade_pcf(localUvNear, refDepthNear, 0u, rotation);
-  let visFar = sample_cascade_pcf(localUvFar, refDepthFar, 1u, rotation);
+  let visNear = sample_cascade_pcf(near, 0u, rotation);
+  let visFar = sample_cascade_pcf(far, 1u, rotation);
 
-  let farEdgeDist = min(min(localUvFar.x, 1.0 - localUvFar.x), min(localUvFar.y, 1.0 - localUvFar.y));
-  let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, refDepthFar >= 0.0 && refDepthFar <= 1.0);
+  let farEdgeDist = min(min(far.uv.x, 1.0 - far.uv.x), min(far.uv.y, 1.0 - far.uv.y));
+  let farBorderFade = smoothstep(0.0, 0.055, farEdgeDist) * select(0.0, 1.0, far.depth >= 0.0 && far.depth <= 1.0);
   let visFarFaded = mix(1.0, visFar, farBorderFade);
 
   // Smooth cascade transition near Cascade 0 edge ([0.80..0.95] NDC)
-  let nearMaxNdc = max(abs(ndcNear.x), abs(ndcNear.y));
-  let inNearDepth = select(0.0, 1.0, refDepthNear >= 0.0 && refDepthNear <= 1.0);
+  let nearMaxNdc = max(abs(near.uv.x - 0.5), abs(near.uv.y - 0.5)) * 2.0;
+  let inNearDepth = select(0.0, 1.0, near.depth >= 0.0 && near.depth <= 1.0);
   let nearWeight = (1.0 - smoothstep(0.80, 0.95, nearMaxNdc)) * inNearDepth;
 
   let shadowFactor = mix(visFarFaded, visNear, nearWeight);
@@ -733,6 +748,57 @@ fn ground_offset(unit: UnitState, worldPos: vec3<f32>, height: f32, follow: f32)
   let standing = 1.0 - smoothstep(reach, 2.0 * reach, abs(unit.pos.y - ground_height(unit.pos.xz)));
   let delta = ground_height(worldPos.xz) - (worldPos.y - height);
   return clamp(delta, -reach, reach) * follow * near * standing;
+}
+
+// ============================================================================
+// Contact Shadows: a soft dark patch on the ground under every unit that stands on it
+// ============================================================================
+
+// The patch reaches this much past the unit's own width and length: a share of them, and metres.
+const CONTACT_REACH = vec2<f32>(0.4, 0.35);
+const CONTACT_DARKNESS: f32 = 0.55;
+
+struct ContactOut {
+  @builtin(position) clipPos: vec4<f32>,
+  // Metres from the unit's middle, along its width and length
+  @location(0) at: vec2<f32>,
+  @location(1) @interpolate(flat) half: vec2<f32>,
+  @location(2) @interpolate(flat) strength: f32,
+}
+
+@vertex
+fn contact_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) index: u32) -> ContactOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
+  );
+  var out: ContactOut;
+  out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+  if (textureDimensions(unitGround).x < 2u) {
+    return out;
+  }
+  let unit = load_unit(index);
+  // Nothing under what flies, or is in a tunnel
+  let above = abs(unit.pos.y - ground_height(unit.pos.xz));
+  out.strength = CONTACT_DARKNESS * (1.0 - smoothstep(0.6, 2.0, above));
+  if (out.strength <= 0.0) {
+    return out;
+  }
+  out.half = unit.scale.xz * 0.5;
+  out.at = corners[vid] * (out.half * (1.0 + CONTACT_REACH.x) + CONTACT_REACH.y);
+  var world = unit.pos + rotate_yaw(vec3<f32>(out.at.x, 0.0, out.at.y), unit.yaw);
+  world.y = ground_height(world.xz) + 0.05;
+  out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
+  return out;
+}
+
+@fragment
+fn contact_fs(input: ContactOut) -> @location(0) vec4<f32> {
+  // Full under the middle of the unit, and gone where the patch ends
+  let core = input.half * 0.8;
+  let out = max(abs(input.at) - core, vec2<f32>(0.0)) / (input.half * (0.2 + CONTACT_REACH.x) + CONTACT_REACH.y);
+  let fade = 1.0 - min(length(out), 1.0);
+  return vec4<f32>(0.0, 0.0, 0.0, input.strength * fade * fade);
 }
 
 // ============================================================================
@@ -1209,12 +1275,15 @@ fn water_scatter(depth: f32) -> vec3<f32> {
 }
 
 // Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
-fn water_foam(xz: vec2<f32>, t: f32, depth: f32) -> f32 {
+// `rise` is how much the depth changes from one pixel to the next: on a steep bank far away the bands
+// are narrower than a pixel and would be a jagged white line, so they fade out.
+fn water_foam(xz: vec2<f32>, t: f32, depth: f32, rise: f32) -> f32 {
   let shore = 1.0 - smoothstep(0.02, 0.38, depth);
   let lace = value_noise(xz * 2.3 + vec2<f32>(t * 0.35, -t * 0.28)) * 0.6
     + value_noise(xz * 6.1 - vec2<f32>(t * 0.5, t * 0.3)) * 0.4;
   let roll = 0.5 + 0.5 * sin(depth * 30.0 + t * 1.9 + lace * 3.0);
-  return smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, depth);
+  return smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, depth)
+    * (1.0 - smoothstep(0.03, 0.11, rise));
 }
 
 @fragment
@@ -1276,6 +1345,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let waterLevel = frame.extraParams.x;
   let waterEnabled = frame.extraParams.y == 1.0;
   let waterDepth = waterLevel - input.worldPos.y;
+  let depthStep = fwidth(input.worldPos.y);
   var ao = craterAo;
   var submerge = 0.0;
   if (waterEnabled && waterDepth > 0.0) {
@@ -1291,7 +1361,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
     metallic = mix(metallic, 0.0, submerge);
     ao = mix(ao, 1.0, submerge);
 
-    let foam = water_foam(input.worldPos.xz, t, waterDepth);
+    let foam = water_foam(input.worldPos.xz, t, waterDepth, depthStep);
     albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.86), foam);
     roughness = mix(roughness, 0.85, foam);
     submerge *= 1.0 - foam;
@@ -1383,7 +1453,7 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
   let dist = length(viewVec);
   let viewDir = viewVec / max(dist, 1e-4);
   let t = frame.fxParams.y;
-  let foam = water_foam(input.worldPos.xz, t, depth);
+  let foam = water_foam(input.worldPos.xz, t, depth, fwidth(input.bed));
   let n = water_ripple(input.worldPos.xz, t, dist);
   let albedo = mix(water_scatter(depth), vec3<f32>(0.78, 0.84, 0.86), foam);
   let roughness = mix(0.09, 0.85, foam);

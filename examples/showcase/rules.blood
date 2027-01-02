@@ -1,6 +1,6 @@
 namespace showcase
 
-// The show's own rules: reinforcements, who goes where, the gunships' circles, and the bridge.
+// The show's own rules: who stands where, the assaults, replacements, the gunships, and the bridge.
 // Everything they remember is in `b.game`, and everything random comes from `b.world.rng`.
 
 /// Kind of the one command: blow the bridge now.
@@ -12,16 +12,6 @@ pub const BLOW_TICK: u64 = 3300
 pub const WORD_BLOWN: u64 = 0
 pub const WORD_ARMY: u64 = 1
 
-/// Ticks between two waves of reinforcements, and the most of each archetype in one.
-const WAVE_TICKS: u64 = 45
-const WAVE: [u64; 6] = [48, 12, 3, 3, 2, 1]
-/// Every unit is sent somewhere anew this often, and idle ones within a second.
-const REASSIGN_TICKS: u64 = 900
-const IDLE_TICKS: u64 = 30
-/// How often the gunships are steered along their circles.
-const CIRCLE_TICKS: u64 = 20
-const CIRCLE_RADIUS: f32 = 45.0
-
 /// -1 for Azure, which comes from the west, 1 for Ember.
 priv fn side_of(faction: u32) -> f32 { if faction == AZURE.index { -1.0 } else { 1.0 } }
 
@@ -30,47 +20,198 @@ pub fn blown(b: bfground.Battle) -> bool { b.game.len() > 0 && b.game[WORD_BLOWN
 
 priv fn army_of(b: bfground.Battle) -> u64 { if b.game.len() > 1 { b.game[WORD_ARMY] } else { ARMY } }
 
-/// How many of archetype `kind` a side of `army` units holds. The parts add up to no more than
-/// `army`.
-pub fn target(army: u64, kind: u64) -> u64 { MIX[kind] * army / ARMY }
+// Each side has `ARMY` posts, numbered from 0: the infantry's platoons, then tanks, carriers,
+// howitzers and gunships. A unit keeps the number of its post in `World.squad_slot`. Who falls is
+// replaced from the platoon behind, and newcomers fill the gaps that leaves at the back, so that
+// the ranks close up instead of crowding.
 
-/// A number below `n`, from the battle's generator.
-priv fn roll(mut b: bfground.Battle, n: u64) -> u64 { b.world.rng.next_u64() % n }
+/// The front is ten sectors side by side; a platoon fills one and leaves a gap to the next.
+const SECTORS: u64 = 10
+const SECTOR_WIDTH: f32 = 39.0
+/// A platoon: three squads of ten side by side, each a loose cluster of its own.
+const PLATOON: u64 = 30
+const SQUAD: u64 = 10
+const SQUAD_WIDTH: f32 = 12.6
+/// Metres between neighbours in a squad, about half of what there is between most.
+const LOOSENESS: f32 = 2.35
+/// Platoons of a side: four full lines, and six in reserve.
+const PLATOONS: u64 = 46
+/// Metres from the middle of the river to the first line, and from line to line.
+const FIRST_LINE: f32 = 18.0
+const LINE_DEPTH: f32 = 31.0
+const RESERVE_SECTORS: [u64; 6] = [4, 5, 3, 6, 2, 7]
 
-priv fn jitter(mut b: bfground.Battle, reach: f32) -> f32 {
-    (b.world.rng.next_f32() * 2.0 - 1.0) * reach
+const FIRST_TANK: u64 = 1380
+const FIRST_CARRIER: u64 = 1428
+const FIRST_HOWITZER: u64 = 1468
+const FIRST_GUNSHIP: u64 = 1488
+/// Vehicles stand four abreast between the lines of infantry.
+const TROOP: u64 = 4
+const VEHICLE_SPACING: f32 = 9.6
+const TANK_SECTORS: [u64; 12] = [1, 2, 7, 8, 4, 5, 0, 9, 1, 8, 2, 7]
+
+/// How far an assault carries the front over a ford, and how long one line follows another.
+const ASSAULT_DEPTH: f32 = 44.0
+const LINE_DELAY: f32 = 2.5
+
+/// The archetype that holds `post`.
+pub fn kind_of(post: u64) -> u32 {
+    if post < FIRST_TANK { return if post % 6 == 5 { ROCKETEER.index } else { SOLDIER.index } }
+    if post < FIRST_CARRIER { TANK.index } else if post < FIRST_HOWITZER { CARRIER.index }
+    else if post < FIRST_GUNSHIP { HOWITZER.index } else { GUNSHIP.index }
 }
 
-/// A spot for a newcomer of `faction`: at its edge of the map, on the road, before a ford, or (on
-/// foot only) behind the wooded hill on its side.
-priv fn entry(mut b: bfground.Battle, faction: u32, on_foot: bool, at_x: f32) -> bfcore.Vec2 {
-    let s = side_of(faction)
-    let lane = roll(mut b, if on_foot { 4u64 } else { 3u64 })
-    let x = s * at_x + jitter(mut b, 8.0)
-    let z = if lane == 0 {
-        road_z(x) + jitter(mut b, 14.0)
-    } else if lane == 1 {
-        FORD_NORTH_Z + jitter(mut b, 20.0)
-    } else if lane == 2 {
-        FORD_SOUTH_Z + jitter(mut b, 20.0)
+/// Whether a side of `army` units fills `post`: all of them in the show, an even share in tests.
+priv fn filled(army: u64, post: u64) -> bool { post * army % ARMY < army }
+
+/// A number from -0.5 to 0.5 that stays the same for `n`.
+@overflow(wrap)
+priv fn scatter(n: u64) -> f32 {
+    let h = n * 0x9E3779B97F4A7C15
+    ((h ^ (h >> 29)) % 1000).to_f32() / 1000.0 - 0.5
+}
+
+/// Which way the fight over a ford goes `t` seconds in: 1 while Azure is across, -1 while Ember is.
+/// One side attacks in the north while the other does in the south.
+priv fn tide(north: bool, t: f32) -> f32 {
+    let now = t % 240.0
+    if north {
+        if now >= 16.0 && now < 72.0 { 1.0 } else if now >= 92.0 && now < 146.0 { -1.0 } else if now >= 166.0 && now < 222.0 { 1.0 } else { 0.0 }
     } else {
-        0.0 - s * 172.0 + jitter(mut b, 18.0)
+        if now >= 30.0 && now < 82.0 { -1.0 } else if now >= 104.0 && now < 160.0 { 1.0 } else if now >= 178.0 && now < 232.0 { -1.0 } else { 0.0 }
     }
-    v2(x, z)
 }
 
-/// A column of `n` of one archetype that walks or drives in, from `at_x` out to the middle.
-priv fn column(mut b: bfground.Battle, faction: u32, kind: u64, n: u64, near: f32, far: f32) {
-    let s = side_of(faction)
-    let yaw = 0.0 - s * std.f32.PI * 0.5
-    let flies = kind == GUNSHIP.index.to_u64()
-    for _ in 0..n {
-        let at_x = near + b.world.rng.next_f32() * (far - near)
-        let at = entry(mut b, faction, kind <= ROCKETEER.index.to_u64(), at_x)
-        let id = b.spawn(bfsim.ArchetypeId { index: kind.to_u32() }, bfsim.FactionId { index: faction }, at, yaw, bfsim.NO_SQUAD)
-        if !flies { send(mut b, id.index.to_u64()) }
-    }
+/// Where a post is now.
+@derive(Copy)
+priv struct Place {
+    at: bfcore.Vec2
+    level: u32
 }
+
+/// Whether both sides push onto the bridge `t` seconds into the show. Nothing on it gives cover, so
+/// the first push spends itself; the second has just filled the span when the charges go off.
+priv fn push(t: f32) -> bool { (t >= 36.0 && t < 64.0) || t >= 88.0 }
+
+/// Who goes: one platoon in two files, and two troops of tanks nose to tail between them.
+const BRIDGE_PLATOON: u64 = 14
+const BRIDGE_TANKS: u64 = FIRST_TANK + 4 * TROOP
+const BRIDGE_COLUMN: u64 = 2 * TROOP
+
+/// Whether `post` belongs to the vanguard on the bridge, and how many posts lie between it and the
+/// one behind it there. 0 for everyone else.
+priv fn step_up(post: u64) -> u64 {
+    if post / PLATOON == BRIDGE_PLATOON { 2 } else if post >= BRIDGE_TANKS && post < BRIDGE_TANKS + BRIDGE_COLUMN { 1 } else { 0 }
+}
+
+/// The place on the bridge of the `n`th of a file, `across` metres from its middle line.
+priv fn on_bridge(s: f32, from_middle: f32, across: f32) -> Place {
+    let x = s * from_middle
+    let level = if from_middle > RAMP_END { 0 } else if x < 0.0 - SPAN_END { RAMP_WEST } else if x > SPAN_END { RAMP_EAST } else { SPAN }
+    Place { at: v2(x, BRIDGE_Z + across), level }
+}
+
+/// `p`, or beside the building it would be in.
+priv fn clear_of_houses(p: bfcore.Vec2, room: f32) -> bfcore.Vec2 {
+    for h in houses() {
+        let (dx, dz) = (p.x - h.x, p.y - h.z)
+        let (wide, deep) = (h.width * 0.5 + room, h.depth * 0.5 + room)
+        if dx.abs() < wide && dz.abs() < deep {
+            return if wide - dx.abs() < deep - dz.abs() {
+                v2(h.x + (if dx < 0.0 { 0.0 - wide } else { wide }), p.y)
+            } else {
+                v2(p.x, h.z + (if dz < 0.0 { 0.0 - deep } else { deep }))
+            }
+        }
+    }
+    p
+}
+
+/// Where `post` of `faction` is, `t` seconds into the battle.
+priv fn place(faction: u32, post: u64, t: f32, bridge_open: bool) -> Place {
+    let s = side_of(faction)
+    let depth: f32 = 0.0
+    let sector: u64 = 0
+    let across: f32 = 0.0
+    let line: f32 = 0.0
+    let room: f32 = 1.2
+    if post < FIRST_TANK {
+        let platoon = post / PLATOON
+        let row = platoon / SECTORS
+        let member = post % PLATOON
+        sector = if row < 4 { platoon % SECTORS } else { RESERVE_SECTORS[platoon - 4 * SECTORS] }
+        if platoon == BRIDGE_PLATOON && bridge_open && push(t) {
+            // Two files, one on each side of the tanks.
+            return on_bridge(s, 4.0 + (member / 2).to_f32() * 2.5, if member % 2 == 0 { -3.9 } else { 3.9 })
+        }
+        line = row.to_f32()
+        // Each man a golden angle on from the last and a little further out, which spreads them evenly
+        // without rows; every squad is turned another way, and some hang back.
+        let squad = post / SQUAD
+        let man = (member % SQUAD).to_f32()
+        let angle = man * 2.39996 + scatter(squad * 11 + 2) * 6.28
+        let out = LOOSENESS * (man + 0.5).sqrt()
+        depth = FIRST_LINE + line * LINE_DEPTH + 9.5 + scatter(squad * 11 + 5) * 8.0 + out * 0.85 * angle.sin()
+        across = ((member / SQUAD).to_f32() - 1.0) * SQUAD_WIDTH + scatter(squad * 11 + 7) * 3.0 + out * 1.1 * angle.cos()
+    } else {
+        let first = if post < FIRST_CARRIER { FIRST_TANK } else if post < FIRST_HOWITZER { FIRST_CARRIER } else { FIRST_HOWITZER }
+        let troop = (post - first) / TROOP
+        let member = (post - first) % TROOP
+        // Abreast, but nobody in line with his neighbour.
+        let wedge = [2.0f32, 9.0, 0.0, 6.0][(member + troop) % TROOP] + scatter(post * 7 + 1) * 5.0
+        across = (member.to_f32() - 1.5) * VEHICLE_SPACING + scatter(post * 7 + 3) * 3.0
+        room = 4.5
+        if post < FIRST_CARRIER {
+            if step_up(post) > 0 && bridge_open && push(t) { return on_bridge(s, 9.0 + (post - BRIDGE_TANKS).to_f32() * 12.5, 0.0) }
+            sector = TANK_SECTORS[troop]
+            line = if troop < 6 { 0.75 } else { 2.75 }
+        } else if post < FIRST_HOWITZER {
+            sector = troop
+            line = 1.75
+        } else {
+            sector = 3 + troop
+            line = 5.0
+            if troop == 4 { sector = 2 }
+        }
+        depth = FIRST_LINE + line * LINE_DEPTH + wedge
+    }
+    let z = (sector.to_f32() - (SECTORS - 1).to_f32() * 0.5) * SECTOR_WIDTH + across
+    let front: f32 = 0.0
+    if line < 5.0 && ((sector >= 1 && sector <= 2) || (sector >= 7 && sector <= 8)) {
+        // The first line goes first, the others follow it; each platoon sets off in its own time.
+        front = ASSAULT_DEPTH * tide(sector <= 2, t - line * LINE_DELAY - (scatter(post / PLATOON * 31 + 5) + 0.5) * 3.0)
+    }
+    let x = river_x(z) + front + s * depth
+    Place { at: clear_of_houses(v2(std.f32.clamp(x, -192.0, 192.0), z), room), level: 0 }
+}
+
+/// The circuits the gunships fly over their own side, six on each: its middle, seen from Azure's
+/// side, and its reach. They lie where none of the show's cameras (`page/src/show.ts`) comes near.
+@derive(Copy)
+priv struct Circuit {
+    x: f32
+    z: f32
+    wide: f32
+    deep: f32
+}
+
+const FLIGHT: u64 = 6
+const CIRCUITS: [Circuit; 2] = [
+    Circuit { x: 44.0, z: -135.0, wide: 34.0, deep: 42.0 },
+    Circuit { x: 74.0, z: 40.0, wide: 34.0, deep: 28.0 },
+]
+const CIRCUIT_SPEED: f32 = 0.34
+
+/// The point gunship `n` of a side heads for. It moves on every tick and stays ahead of the gunship,
+/// which so flies one even curve.
+priv fn circuit(faction: u32, n: u64, t: f32) -> bfcore.Vec2 {
+    let s = side_of(faction)
+    let c = CIRCUITS[n / FLIGHT]
+    let turn = s * (t * CIRCUIT_SPEED + (n % FLIGHT).to_f32() * std.f32.PI * 2.0 / FLIGHT.to_f32())
+    v2(s * (c.x + c.wide * turn.cos()), c.z + c.deep * turn.sin())
+}
+
+priv fn seconds(b: bfground.Battle) -> f32 { b.world.tick.to_f32() * DT }
 
 /// Makes sure `b.game` has its words; a new battle has none.
 priv fn words(mut b: bfground.Battle) {
@@ -80,96 +221,108 @@ priv fn words(mut b: bfground.Battle) {
     }
 }
 
-/// The opening: both armies strung out in columns behind their edges of the valley.
+/// Which way the holder of `post` looks: at the enemy, give or take.
+priv fn facing(faction: u32, post: u64) -> f32 { scatter(post * 7 + 5) * 0.6 - side_of(faction) * std.f32.PI * 0.5 }
+
+/// Puts a unit at `at` and gives it `post`.
+priv fn enlist(mut b: bfground.Battle, faction: u32, post: u64, at: bfcore.Vec2) {
+    let yaw = facing(faction, post)
+    let id = b.spawn(bfsim.ArchetypeId { index: kind_of(post) }, bfsim.FactionId { index: faction }, at, yaw, bfsim.NO_SQUAD)
+    let i = id.index.to_u64()
+    b.world.squad_slot[i] = post.to_u32()
+    // Nobody is ready to fire at the same moment, or the battle would open with one volley.
+    b.world.cooldown[i] = (b.world.rng.next_f32() * 150.0).to_u32()
+}
+
+/// The opening: both armies drawn up in the valley, face to face across the river.
 fn deploy(mut b: bfground.Battle, army: u64) {
     words(mut b)
     b.game[WORD_ARMY] = army
     // One of each side in turn, so that neither always moves or fires first.
-    for kind in 0..KINDS {
-        let n = target(army, kind)
-        let done: u64 = 0
-        while done < n {
-            let some = std.num.min(8u64, n - done)
-            for faction in 0u32..2 {
-                if kind == HOWITZER.index.to_u64() { column(mut b, faction, kind, some, 130.0, 185.0) }
-                else { column(mut b, faction, kind, some, 55.0, 195.0) }
-            }
-            done += some
+    for post in 0..ARMY {
+        if !filled(army, post) { continue }
+        for faction in 0u32..2 {
+            let at = if post >= FIRST_GUNSHIP { circuit(faction, post - FIRST_GUNSHIP, 0.0) } else { place(faction, post, 0.0, true).at }
+            enlist(mut b, faction, post, at)
         }
     }
 }
 
-/// `z` of the places along each bank where units stand and fire across the river.
-const BANKS: [f32; 16] = [-178.0, -154.0, -132.0, -110.0, -90.0, -70.0, -50.0, -30.0, 30.0, 50.0, 72.0, 94.0, 116.0, 138.0, 160.0, 182.0]
+/// How often a unit looks whether its post has moved on, and how far off it may be.
+const LOOK_TICKS: u64 = 10
+const SLACK: f32 = 2.5
 
-/// Where unit `i` is to go. The place depends on its slot and on the time, so that a unit keeps
-/// its goal for a while and many share one route.
-priv fn goal(b: bfground.Battle, i: u64) -> bfcore.Vec2 {
-    let s = side_of(b.world.faction[i])
-    let kind = b.world.archetype[i]
-    let phase = (b.world.tick + i) / REASSIGN_TICKS
-    let pick = i / 10 + phase
-    if kind == HOWITZER.index {
-        let z: [f32; 4] = [-90.0, -35.0, 35.0, 90.0]
-        return v2(s * 100.0, z[pick % 4])
-    }
-    let lane = i % 10
-    if lane < 2 && !blown(b) {
-        // Over the bridge to the far bank, or to hold the near end of it. The far side is `-s`.
-        let spots: [bfcore.Vec2; 4] = [
-            v2(0.0 - s * 58.0, -14.0), v2(0.0 - s * 64.0, 0.0), v2(0.0 - s * 58.0, 16.0), v2(0.0 - s * 50.0, 0.0)
-        ]
-        return spots[pick % 4]
-    }
-    if lane < 4 {
-        // Over a ford, and on up the far bank. The lanes that used the bridge split between the two.
-        let ford = if lane % 2 == 0 { FORD_NORTH_Z } else { FORD_SOUTH_Z }
-        let z = ford + (if pick % 2 == 0 { -8.0 } else { 8.0 })
-        return v2(river_x(z) - s * (14.0 + (pick % 3).to_f32() * 10.0), z)
-    }
-    // Hold our own bank and fire across. Units of one slot in ten spread over all the places.
-    let z = BANKS[(i / 10 * 5 + lane + phase) % 16]
-    v2(river_x(z) + s * (15.0 + (pick % 3).to_f32() * 4.0), z)
-}
-
-/// Gives ground unit `i` its order. Most attack-move, and so stop where they can first shoot.
-/// Those sent over a ford wade in and shoot on the way, so that the crossings are fought for.
+/// Sends unit `i` to its post, if it is not there or on the way.
 priv fn send(mut b: bfground.Battle, i: u64) {
-    let to = goal(b, i)
-    let lane = i % 10
-    let unit = b.world.id_at(i)
-    let wades = b.world.archetype[i] != HOWITZER.index && (lane == 2 || lane == 3 || (lane < 2 && blown(b)))
-    let _ = b.apply(if wades { bfsim.Command.Move { unit, to } } else { bfsim.Command.AttackMove { unit, to } })
-}
-
-/// Moves a gunship on around its circle over one of the three crossings.
-priv fn circle(mut b: bfground.Battle, i: u64) {
-    let s = side_of(b.world.faction[i])
-    let middle: [f32; 3] = [FORD_NORTH_Z, 0.0, FORD_SOUTH_Z]
-    let z = middle[(i / 2) % 3]
-    let turn = b.world.tick.to_f32() * 0.011 + (i % 16).to_f32() * 0.9
-    let to = v2(river_x(z) + s * 18.0 + CIRCLE_RADIUS * turn.cos(), z + CIRCLE_RADIUS * turn.sin())
-    let _ = b.apply(.Move { unit: b.world.id_at(i), to })
-}
-
-/// Brings both sides back towards their strength, from their own edge.
-priv fn reinforce(mut b: bfground.Battle) {
-    let have: [u64; 12] = [0; 12]
-    for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) { have[b.world.faction[i].to_u64() * KINDS + b.world.archetype[i].to_u64()] += 1 }
+    let faction = b.world.faction[i]
+    let to = place(faction, b.world.squad_slot[i].to_u64(), seconds(b), !blown(b))
+    let heading = match b.world.order[i] {
+        .Move { to: old, .. } | .AttackMove { to: old, .. } => old,
+        .Idle | .Face { .. } | .Focus { .. } => b.world.ground_position(i),
     }
+    if heading.dist(to.at) <= SLACK { return }
+    let yaw = facing(faction, b.world.squad_slot[i].to_u64())
+    let _ = b.world.apply(.MoveFacing { unit: b.world.id_at(i), to: to.at, yaw, attack: false, level: if b.terrain.deck(to.level) is .Some(d) && d.standing() { to.level } else { 0 } })
+}
+
+/// Ticks between two musters, and the most newcomers of each kind a side gets in one.
+const MUSTER_TICKS: u64 = 30
+const MUSTER: [u64; 6] = [60, 14, 3, 3, 2, 2]
+const NOBODY: u32 = std.u32.MAX
+
+/// The post whose holder steps up to the empty `post` of the side whose posts start at `from`, or
+/// `ARMY` if nobody does. On the bridge the whole column closes up to the front; elsewhere, and at
+/// the column's end, it is the same man of the platoon behind.
+priv fn relief(posts: Vec<u32>, from: u64, post: u64, vanguard: bool) -> u64 {
+    let step = if vanguard { step_up(post) } else { 0 }
+    if step > 0 {
+        let next = post + step
+        while step_up(next) == step {
+            if posts[from + next] != NOBODY { return next }
+            next += step
+        }
+    }
+    let behind = post + SECTORS * PLATOON
+    if post < FIRST_TANK && behind < 4 * SECTORS * PLATOON && posts[from + behind] != NOBODY { behind } else { ARMY }
+}
+
+/// Closes the ranks of both sides and brings in newcomers from their own edge.
+priv fn muster(mut b: bfground.Battle) {
     let army = army_of(b)
-    // Which side comes first changes from wave to wave.
-    let first = (b.world.tick / WAVE_TICKS) % 2
+    let posts: Vec<u32> = Vec.filled(ARMY * 2, NOBODY)
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) { posts[b.world.faction[i].to_u64() * ARMY + b.world.squad_slot[i].to_u64()] = i.to_u32() }
+    }
+    let vanguard = !blown(b) && push(seconds(b))
+    // Which side comes first changes each time.
+    let first = (b.world.tick / MUSTER_TICKS) % 2
     for turn in 0u64..2 {
         let faction = (first + turn) % 2
-        for kind in 0..KINDS {
-            let want = target(army, kind)
-            let now = have[faction * KINDS + kind]
-            if now >= want { continue }
-            column(mut b, faction.to_u32(), kind, std.num.min(want - now, WAVE[kind]), 155.0, 192.0)
+        let from = faction * ARMY
+        let s = side_of(faction.to_u32())
+        let come: [u64; 6] = [0; 6]
+        for post in 0..ARMY {
+            if posts[from + post] != NOBODY || !filled(army, post) { continue }
+            // Whoever is behind steps up, and leaves his own post to be filled in turn.
+            let behind = relief(posts, from, post, vanguard)
+            if behind < ARMY {
+                let i = posts[from + behind].to_u64()
+                posts[from + post] = posts[from + behind]
+                posts[from + behind] = NOBODY
+                b.world.squad_slot[i] = post.to_u32()
+                continue
+            }
+            let kind = kind_of(post).to_u64()
+            if come[kind] >= MUSTER[kind] { continue }
+            come[kind] += 1
+            let to = place(faction.to_u32(), post, seconds(b), false).at
+            enlist(mut b, faction.to_u32(), post, v2(s * 198.0 + jitter(mut b, 5.0), std.f32.clamp(to.y + jitter(mut b, 8.0), -190.0, 190.0)))
         }
     }
+}
+
+priv fn jitter(mut b: bfground.Battle, reach: f32) -> f32 {
+    (b.world.rng.next_f32() * 2.0 - 1.0) * reach
 }
 
 /// Samples of ground looked over in a tick, so that the whole field is done every ten seconds.
@@ -193,19 +346,18 @@ priv fn heal(mut b: bfground.Battle) {
         let was = height(p)
         let ford = (p.y - FORD_NORTH_Z).abs() <= FORD_HALF_WIDTH + 2.0 || (p.y - FORD_SOUTH_Z).abs() <= FORD_HALF_WIDTH + 2.0
         let deepest = was - (if ford && was < LAND { FORD_SCAR_DEPTH } else { SCAR_DEPTH })
+        // Dry ground stays dry, or craters beside the river would fill up.
+        if was > WATER { deepest = std.f32.max(deepest, std.f32.min(was, WATER + 0.15)) }
         if now < deepest { b.terrain.set_height(ix, iz, deepest) }
     }
 }
 
-/// Brings down all three decks, with whoever is on them, and turns both armies to the fords.
+/// Brings down all three decks, with whoever is on them.
 priv fn blow(mut b: bfground.Battle) {
     words(mut b)
     b.game[WORD_BLOWN] = 1
     for level in RAMP_WEST..=RAMP_EAST {
         let _ = b.damage_deck(level, 1.0e12)
-    }
-    for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) && b.world.archetype[i] != GUNSHIP.index { send(mut b, i) }
     }
 }
 
@@ -218,13 +370,14 @@ priv fn on_command(mut b: bfground.Battle, call: bfsim.GameCommand) -> bool {
 priv fn on_tick(mut b: bfground.Battle) {
     let tick = b.world.tick
     if tick == BLOW_TICK && !blown(b) { blow(mut b) }
-    if tick > 0 && tick % WAVE_TICKS == 0 { reinforce(mut b) }
+    if tick > 0 && tick % MUSTER_TICKS == 0 { muster(mut b) }
     heal(mut b)
     for i in 0..b.world.capacity() {
         if !b.world.is_live_at(i) { continue }
         if b.world.archetype[i] == GUNSHIP.index {
-            if (tick + i) % CIRCLE_TICKS == 0 { circle(mut b, i) }
-        } else if (tick + i) % REASSIGN_TICKS == 0 || ((tick + i) % IDLE_TICKS == 0 && b.world.order[i] == bfsim.Order.Idle) {
+            let to = circuit(b.world.faction[i], b.world.squad_slot[i].to_u64() - FIRST_GUNSHIP, seconds(b))
+            let _ = b.world.apply(.Move { unit: b.world.id_at(i), to })
+        } else if (tick + i) % LOOK_TICKS == 0 {
             send(mut b, i)
         }
     }

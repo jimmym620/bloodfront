@@ -168,7 +168,7 @@ export interface FrameRenderStats {
 
 /** Everything drawn into the 3D scene pass, all for one number of samples per pixel. */
 type ScenePipelines = Record<
-  | 'skybox' | 'terrain' | 'terrainPainted' | 'water' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
+  | 'skybox' | 'terrain' | 'terrainPainted' | 'water' | 'decal' | 'contact' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
   | 'overlay' | 'orderLine' | 'rigGizmo' | 'shapeTriangle' | 'precipitation',
   GPURenderPipeline
 >;
@@ -345,7 +345,12 @@ const SSAO_POWER = 1.5;
 const SSAO_FADE_START = 160;
 const SSAO_FADE_END = 340;
 const SSAO_STRENGTH = 0.9;
+/** The sharp shadows reach at least this far around what the camera looks at, and further as it backs off. */
 const SHADOW_NEAR_RADIUS = 38;
+/** Their reach for every metre between the camera and what it looks at. */
+const SHADOW_NEAR_REACH = 0.62;
+/** The reach grows in steps of this, as shadow edges crawl while it changes. */
+const SHADOW_NEAR_STEP = 1.2;
 const SHADOW_FAR_RADIUS = 145;
 /** Far shadow cascade (145m+ static terrain & distant units) refreshes at 30 Hz instead of 144 Hz. */
 const FAR_SHADOW_INTERVAL_SEC = 1 / 30;
@@ -666,8 +671,18 @@ function matricesDiffer(a: Float32Array, b: Float32Array): boolean {
 }
 
 /**
+ * How far around its target a camera `distance` away gets sharp shadows: a fixed reach would leave a view
+ * from high up with the coarse ones, in which a soldier's is too small to see. Never past `farRadius`.
+ */
+export function nearShadowRadius(distance: number, farRadius: number): number {
+  const steps = Math.ceil(Math.log((distance * SHADOW_NEAR_REACH) / SHADOW_NEAR_RADIUS) / Math.log(SHADOW_NEAR_STEP) - 1e-6);
+  return steps > 0 ? Math.min(SHADOW_NEAR_RADIUS * SHADOW_NEAR_STEP ** steps, farRadius) : SHADOW_NEAR_RADIUS;
+}
+
+/**
  * Builds a texel-snapped orthographic directional shadow view-projection matrix
  * centered around `(centerX, centerY, centerZ)` to eliminate shadow swimming when panning.
+ * `higher` is how far the ground rises above the centre, all of which may cast a shadow there.
  */
 function writeTexelSnappedLightViewProj(
   out: Float32Array,
@@ -679,6 +694,7 @@ function writeTexelSnappedLightViewProj(
   radius: number,
   sunDir: readonly [number, number, number],
   shadowTileSize: number,
+  higher = 0,
 ): void {
   const sLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
   const sx = sunDir[0] / sLen;
@@ -705,7 +721,8 @@ function writeTexelSnappedLightViewProj(
   const snapY = xy * lx + yy * ly + zy * lz;
   const snapZ = xz * lx + yz * ly + zz * lz;
 
-  const dist = radius * 2.0;
+  const back = higher / Math.max(sy, 0.3);
+  const dist = radius * 2.0 + back;
   const eyeX = snapX + sx * dist;
   const eyeY = snapY + sy * dist;
   const eyeZ = snapZ + sz * dist;
@@ -719,7 +736,7 @@ function writeTexelSnappedLightViewProj(
   viewScratch[15] = 1;
 
   const near = 1.0;
-  const far = radius * 4.4;
+  const far = radius * 4.4 + back;
   const invSpan = 1 / (radius * 2);
   const invDepth = 1 / (near - far);
 
@@ -2165,6 +2182,7 @@ export class WebGpuRenderer {
     const decalLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, decalBgl] });
     const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
     const staticPropLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
+    const contactLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, emptyBgl, emptyBgl, unitBgl] });
     const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, emptyBgl, unitBgl] });
     const skinnedUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, skinBgl, unitBgl] });
     const cullLayout = device.createPipelineLayout({
@@ -2332,7 +2350,7 @@ export class WebGpuRenderer {
     const createScenePipelines = async (sampleCount: number): Promise<ScenePipelines> => {
       const make = (descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> =>
         device.createRenderPipelineAsync({ ...descriptor, multisample: { count: sampleCount } });
-      const [skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation] = await Promise.all([
+      const [skybox, terrain, terrainPainted, water, decal, contact, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation] = await Promise.all([
         make({
           label: 'Atmospheric Skybox Pipeline',
           layout: sharedLayout,
@@ -2371,6 +2389,14 @@ export class WebGpuRenderer {
           layout: decalLayout,
           vertex: { module: shaderModule, entryPoint: 'decal_vs', buffers: [vfxInstanceVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'decal_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal', depthBias: -2, depthBiasSlopeScale: -1.0 },
+        }),
+        make({
+          label: 'Unit Contact Shadow Pipeline',
+          layout: contactLayout,
+          vertex: { module: shaderModule, entryPoint: 'contact_vs' },
+          fragment: { module: shaderModule, entryPoint: 'contact_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
           primitive: { topology: 'triangle-list', cullMode: 'none' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal', depthBias: -2, depthBiasSlopeScale: -1.0 },
         }),
@@ -2463,7 +2489,7 @@ export class WebGpuRenderer {
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
         }),
       ]);
-      return { skybox, terrain, terrainPainted, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation };
+      return { skybox, terrain, terrainPainted, water, decal, contact, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle, precipitation };
     };
 
     const [
@@ -2494,42 +2520,42 @@ export class WebGpuRenderer {
         layout: shadowLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_terrain_vs', buffers: [terrainVbLayout] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Obstacle Pipeline',
         layout: shadowLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_obstacle_vs', buffers: [unitMeshVbLayout, obstacleInstVb] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Unit Pipeline',
         layout: shadowUnitLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_unit_vs', buffers: [unitMeshVbLayout, unitIndexVbLayout] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Skinned Unit Pipeline',
         layout: shadowSkinnedLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_skinned_unit_vs', buffers: [skinnedUnitMeshVbLayout, unitIndexVbLayout] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Prop Pipeline',
         layout: shadowLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_prop_vs', buffers: [unitMeshVbLayout, propInstVb] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'Shadow Static Prop Pipeline',
         layout: shadowLayout,
         vertex: { module: shaderModule, entryPoint: 'shadow_static_prop_vs', buffers: [unitMeshVbLayout, staticPropInstVb] },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
       }),
       device.createRenderPipelineAsync({
         label: 'HDR VFX Pipeline',
@@ -4296,8 +4322,8 @@ export class WebGpuRenderer {
     }
   }
 
-  /** Updates texel-snapped 2-cascade directional shadow frustums around the camera's ground target. */
-  private updateShadowFrustum(invViewProj: Float32Array, cameraEye: Float32Array): void {
+  /** Updates texel-snapped 2-cascade directional shadow frustums around `focus`, or what the camera looks at. */
+  private updateShadowFrustum(invViewProj: Float32Array, cameraEye: Float32Array, focus?: readonly [number, number, number]): void {
     const camX = cameraEye[0] ?? 0;
     const camY = cameraEye[1] ?? 40;
     const camZ = cameraEye[2] ?? 0;
@@ -4318,9 +4344,10 @@ export class WebGpuRenderer {
 
     const fieldCenterX = this.originX + this.fieldWidthWorld * 0.5;
     const fieldCenterZ = this.originZ + this.fieldDepthWorld * 0.5;
-    let targetX = fieldCenterX;
-    let targetZ = fieldCenterZ;
-    if (Math.abs(dy) > 1e-4) {
+    let targetX = focus?.[0] ?? fieldCenterX;
+    const targetY = focus?.[1] ?? midY;
+    let targetZ = focus?.[2] ?? fieldCenterZ;
+    if (!focus && Math.abs(dy) > 1e-4) {
       const t = (midY - camY) / dy;
       if (t > 0 && t < 1200) {
         targetX = Math.min(this.originX + this.fieldWidthWorld, Math.max(this.originX, camX + dx * t));
@@ -4328,17 +4355,20 @@ export class WebGpuRenderer {
       }
     }
 
-    // Cascade 0 (Near): tight texel-snapped 38m radius around camera focus point
+    const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
+    const farRadius = Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65);
+
+    // Cascade 0 (Near): texel-snapped around what the camera looks at, as wide as it is far away
+    const nearRadius = nearShadowRadius(Math.hypot(camX - targetX, camY - targetY, camZ - targetZ), farRadius);
     writeTexelSnappedLightViewProj(
       this.lightViewProj,
       this.lightViewScratch,
       this.lightOrthoScratch,
-      targetX, midY, targetZ, SHADOW_NEAR_RADIUS, this.atmosphere.shadowDir, this.profile.shadowTileSize,
+      targetX, targetY, targetZ, nearRadius, this.atmosphere.shadowDir, this.profile.shadowTileSize,
+      Math.max(this.maxHeight - Math.max(targetY, midY), 0),
     );
 
     // Cascade 1 (Far): texel-snapped 145m radius covering the full battlefield
-    const maxSpan = Math.max(this.fieldWidthWorld, this.fieldDepthWorld);
-    const farRadius = Math.max(SHADOW_FAR_RADIUS, maxSpan * 0.65);
     writeTexelSnappedLightViewProj(
       this.lightViewProjFar,
       this.lightViewScratch,
@@ -4511,11 +4541,13 @@ export class WebGpuRenderer {
     }
   }
 
+  /** `focus` is the point the camera looks at, which gets the sharpest shadows; without it, one is worked out. */
   public render(
     viewProj: Float32Array,
     invViewProj: Float32Array,
     cameraEye: Float32Array,
     timeSec: number,
+    focus?: readonly [number, number, number],
   ): void {
     if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
     if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.particleGpu.sceneBindGroup) return;
@@ -4534,7 +4566,7 @@ export class WebGpuRenderer {
     this.updateLights(this.lastCameraEye);
 
     // Update texel-snapped shadow frustums & animated glTF meshes
-    this.updateShadowFrustum(invViewProj, cameraEye);
+    this.updateShadowFrustum(invViewProj, cameraEye, focus);
     extractFrustumPlanes(this.lightViewProj, this.shadowNearFrustumPlanes);
     extractFrustumPlanes(this.lightViewProjFar, this.shadowFarFrustumPlanes);
     this.updateAnimatedPbrMeshes(timeSec);
@@ -4736,6 +4768,14 @@ export class WebGpuRenderer {
     drawCalls += this.drawProps(scenePass, 'boulder', this.scenePipelines.boulder);
     drawCalls += this.drawProps(scenePass, 'foliage', this.scenePipelines.foliage);
 
+    if (this.unitCount > 0) {
+      scenePass.setPipeline(this.scenePipelines.contact);
+      scenePass.setBindGroup(1, this.emptyBindGroup);
+      scenePass.setBindGroup(2, this.emptyBindGroup);
+      scenePass.setBindGroup(3, this.unitBindGroup);
+      scenePass.draw(6, this.unitCount);
+      drawCalls++;
+    }
     drawCalls += this.drawUnits(scenePass, 'camera');
     drawCalls += this.drawWater(scenePass);
 

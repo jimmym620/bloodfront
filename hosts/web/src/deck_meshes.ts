@@ -45,6 +45,13 @@ interface BoxOmit {
   right?: boolean;
 }
 
+/** Metres between the joints across a roadway, how wide they are, and metres between railing posts. */
+const SLAB_LENGTH = 6;
+const JOINT_WIDTH = 0.22;
+const POST_SPACING = 3;
+/** The most posts of a railing; a longer bridge has them further apart. */
+const MAX_POSTS = 24;
+
 const PART_MAIN = 0.0;
 const PART_DARK = 1.0;
 
@@ -143,8 +150,8 @@ function pushFrustumY(
 /**
  * Generates a military engineering bridge running along +Z, centred on X = 0, Z = 0,
  * sloping evenly from `startHeight` (at z = -length/2) to `endHeight` (at z = +length/2)
- * along the top of the roadway. Includes raised chamfered kerbs, longitudinal steel girders
- * underneath, and concrete pier bents where `piers` has them, reaching `clearance` metres down.
+ * along the top of the roadway. Includes joints across the roadway, raised chamfered kerbs with a
+ * railing on them, longitudinal steel girders underneath, and concrete pier bents where `piers` has them, reaching `clearance` metres down.
  */
 export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeometry {
   const { length, width, thickness, startHeight, endHeight, clearance, piers } = opts;
@@ -195,7 +202,18 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
   const y0 = roadY(z0);
   const y1 = roadY(z1);
 
-  for (let i = 0; i < profile.length; i++) {
+  // The roadway itself, edge 0, in slabs with a dark joint between them
+  const slabs = Math.max(1, Math.round(length / SLAB_LENGTH));
+  for (let s = 0; s < slabs; s++) {
+    const from = z0 + (s * length) / slabs + (s > 0 ? JOINT_WIDTH * 0.5 : 0);
+    const to = z0 + ((s + 1) * length) / slabs - (s + 1 < slabs ? JOINT_WIDTH * 0.5 : 0);
+    const strip = (a: number, b: number, part: number): void =>
+      pushFace(v, idx, [[-innerX, roadY(a), a], [-innerX, roadY(b), b], [innerX, roadY(b), b], [innerX, roadY(a), a]], part);
+    strip(from, to, PART_MAIN);
+    if (s + 1 < slabs) strip(to, to + JOINT_WIDTH, PART_DARK);
+  }
+
+  for (let i = 1; i < profile.length; i++) {
     const [ax, ay] = profile[i]!;
     const [bx, by] = profile[(i + 1) % profile.length]!;
     // Outward normal: traverse z0->z1 along edge (a->b) gives CCW when viewed from outside
@@ -240,6 +258,29 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
   };
   pushDeckEndCap(z1, y1, true);
   pushDeckEndCap(z0, y0, false);
+
+  // Railings on the kerbs: posts and two bars, which follow the slope. A post's ends are never seen.
+  const beam = (x: number, half: number, a: number, b: number, low: number, high: number, bar: boolean): void => {
+    const at = (side: number, lift: number, z: number): Vec3 => [x + side * half, roadY(z) + lift, z];
+    pushFace(v, idx, [at(1, low, b), at(1, low, a), at(1, high, a), at(1, high, b)], PART_DARK);
+    pushFace(v, idx, [at(-1, low, a), at(-1, low, b), at(-1, high, b), at(-1, high, a)], PART_DARK);
+    pushFace(v, idx, [at(-1, low, b), at(1, low, b), at(1, high, b), at(-1, high, b)], PART_DARK);
+    pushFace(v, idx, [at(1, low, a), at(-1, low, a), at(-1, high, a), at(1, high, a)], PART_DARK);
+    if (bar) {
+      pushFace(v, idx, [at(-1, high, a), at(-1, high, b), at(1, high, b), at(1, high, a)], PART_DARK);
+      pushFace(v, idx, [at(-1, low, a), at(1, low, a), at(1, low, b), at(-1, low, b)], PART_DARK);
+    }
+  };
+  const railX = halfW - (kerbW - kerbBevel) * 0.5;
+  const gaps = clamp(Math.round(length / POST_SPACING), 1, MAX_POSTS);
+  for (const x of [-railX, railX]) {
+    beam(x, 0.05, z0 + 0.02, z1 - 0.02, kerbH + 0.62, kerbH + 0.74, true);
+    beam(x, 0.03, z0 + 0.02, z1 - 0.02, kerbH + 0.3, kerbH + 0.36, true);
+    for (let p = 0; p <= gaps; p++) {
+      const z = z0 + 0.15 + (p * (length - 0.3)) / gaps;
+      beam(x, 0.07, z - 0.07, z + 0.07, kerbH - 0.02, kerbH + 0.68, false);
+    }
+  }
 
   // Longitudinal steel girders beneath the soffit (top face omitted to avoid coplanar overlap with soffit)
   const girderCount = width <= 7 ? 2 : width <= 14 ? 3 : 4;

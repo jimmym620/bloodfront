@@ -3,6 +3,7 @@
 
 import { BIOME_THEMES, type BiomeTheme, GameStartError, createGame } from '../../../../hosts/web/src/sdk';
 import { paintGround } from './ground';
+import { drawRotors } from './rotors';
 import { buildScenery } from './scenery';
 import { Show, TICKS_PER_SECOND } from './show';
 import { need, openCurtain, showError, wireUi } from './ui';
@@ -11,11 +12,11 @@ import { need, openCurtain, showError, wireUi } from './ui';
 const THEME = {
   ...BIOME_THEMES.temperate,
   sunDir: [0.5, 0.62, 0.46],
-  sunRadiance: [3.0, 2.72, 2.3],
+  sunRadiance: [3.5, 3.15, 2.62],
   skyZenith: [0.075, 0.17, 0.36],
-  skyHorizon: [0.34, 0.46, 0.58],
+  skyHorizon: [0.3, 0.42, 0.55],
   fogColor: [0.27, 0.35, 0.42],
-  groundBounce: [0.06, 0.066, 0.06],
+  groundBounce: [0.045, 0.05, 0.046],
   defaultGridMode: 2,
   fogStart: 220,
   fogEnd: 900,
@@ -38,6 +39,7 @@ try {
     cameraShake: false,
     camera: { minPitch: 0.16, minDistance: 14, maxDistance: 420, far: 1400, pickDistance: 1000 },
     hooks: {
+      onDraw: (draw) => drawRotors(game, draw),
       onError: (title, message) =>
         showError(`${title}: ${message}`, /webgpu|gpu|adapter|device/i.test(`${title} ${message}`) ? WEBGPU_HINT : undefined),
     },

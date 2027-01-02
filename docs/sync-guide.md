@@ -211,6 +211,8 @@ Turning any of these on changes how battles go, so check your balance afterwards
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
 - **The picture tells less about the enemy, and more about your game** (nothing to change): order lines show the player's own side and its allies only, and everyone's to a spectator. The engine's HUD shows each faction in the `primary` colour of its `FactionStyle`, which `hud.factions[i].color` carries as `#rrggbb` for a HUD of your own. It leaves out the orbital panel in a game without orbital support, and the order buttons for units the player does not command.
 - **Near models reach further in small battles** (nothing to change): with fewer than 500 units on the map, LOD1 and LOD2 begin up to three times further away, so that a few tanks no longer turn into plain boxes in plain sight. Battles with 500 units and more look and cost as before.
+- **Shadows at every camera distance** (nothing to change): the sharp shadow map used to cover a fixed 38 m around what the camera looks at, so from further up small units stood without a shadow. It now grows with the distance of the camera, and a soft contact shadow lies under every unit on the ground. `createGame` passes the point the camera looks at. If you call `renderer.render` yourself, give that point as the optional last argument, `focus`; without it the engine works one out. A terrain of your own without a ground texture gets no contact shadows.
+- **Bridges without a model of their own** have railings and joints in the roadway, and foam no longer draws a white line along water that is far away.
 
 ## 7. Your Game's Own Commands
 

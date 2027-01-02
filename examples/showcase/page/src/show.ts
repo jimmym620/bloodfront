@@ -11,11 +11,11 @@ export const BRIDGE_SECONDS = 110;
 
 type Key = readonly [seconds: number, value: number];
 
-const HOURS: readonly Key[] = [[0, 6.5], [30, 8], [80, 13.5], [104, 16.3], [126, 17.1], [150, 18.1], [176, 19.6], [240, 23.5]];
-const RAIN: readonly Key[] = [[120, 0], [132, 0.9], [164, 0.8], [178, 0]];
+const HOURS: readonly Key[] = [[0, 7.4], [30, 8.8], [80, 13.5], [104, 16.3], [126, 17.1], [150, 18.1], [176, 19.6], [240, 23.5]];
+const RAIN: readonly Key[] = [[120, 0], [132, 0.28], [164, 0.25], [178, 0]];
 const WETNESS: readonly Key[] = [[122, 0], [140, 0.5], [166, 0.45], [190, 0.12], [240, 0.06]];
-const FOG: readonly Key[] = [[0, 0.42], [26, 0.06], [118, 0.05], [134, 0.32], [170, 0.22], [200, 0.1]];
-const WIND: readonly Key[] = [[0, 1.5], [118, 2.5], [134, 9], [168, 7], [190, 2]];
+const FOG: readonly Key[] = [[0, 0.1], [26, 0.05], [118, 0.05], [134, 0.32], [170, 0.22], [200, 0.1]];
+const WIND: readonly Key[] = [[0, 1.5], [118, 2.5], [134, 11], [168, 9], [190, 2]];
 
 export type WeatherName = 'show' | 'clear' | 'rain' | 'fog' | 'snow';
 const FIXED_WEATHER = {
@@ -40,22 +40,23 @@ interface Shot {
 }
 const view = (x: number, z: number, yaw: number, pitch: number, distance: number): View => ({ x, z, yaw, pitch, distance });
 
+// North is up the river, with Azure on the left and Ember on the right. The assaults follow `tide` in `rules.blood`.
 const SHOTS: readonly Shot[] = [
-  { at: 0, from: view(-40, 30, -1.0, 0.3, 270), to: view(-20, 10, -0.7, 0.42, 190) },
-  { at: 14, from: view(-84, 11, -1.3, 0.2, 40), to: view(-50, 3, -1.45, 0.26, 46) },
-  { at: 26, from: view(-50, 0, -0.5, 0.5, 90), to: view(0, 0, -0.35, 0.42, 95) },
-  { at: 40, from: view(30, 0, 0.9, 0.34, 50), to: view(24, 4, 0.5, 0.4, 60) },
-  { at: 54, from: view(-10, -125, -0.4, 0.5, 110), to: view(16, -125, 0.1, 0.45, 85) },
-  { at: 68, from: view(0, 0, 0.1, 0.95, 190), to: view(0, 0, 0.5, 0.75, 170) },
-  { at: 82, from: view(10, 135, 0.7, 0.55, 80), to: view(0, 132, 0.2, 0.5, 92) },
-  { at: 96, from: view(-16, 4, 0.55, 0.3, 105), to: view(-4, 0, 0.35, 0.27, 84) },
-  { at: 118, from: view(0, 0, 0.35, 0.5, 120), to: view(0, 0, -0.3, 0.6, 150) },
-  { at: 132, from: view(-95, 20, 0.6, 0.4, 80), to: view(-60, 5, 0.3, 0.42, 90) },
-  { at: 146, from: view(10, -120, -0.6, 0.3, 64), to: view(20, -118, -0.3, 0.34, 70) },
-  { at: 160, from: view(20, 60, 0.5, 0.45, 150), to: view(10, 20, 0.2, 0.5, 170) },
-  { at: 178, from: view(-20, 130, -0.5, 0.34, 75), to: view(10, 130, -0.2, 0.36, 70) },
-  { at: 194, from: view(60, -10, -0.9, 0.4, 90), to: view(30, 0, -0.6, 0.42, 105) },
-  { at: 210, from: view(10, 20, -0.2, 0.5, 170), to: view(-20, 10, -0.7, 0.32, 230) },
+  { at: 0, from: view(0, 30, 0.34, 0.4, 250), to: view(0, 0, 0.1, 0.44, 185) },
+  { at: 16, from: view(-22, -112, 0.95, 0.44, 125), to: view(6, -117, 0.55, 0.4, 104) },
+  { at: 32, from: view(24, 112, -0.9, 0.44, 128), to: view(-4, 117, -0.45, 0.4, 106) },
+  { at: 47, from: view(0, 0, 0.6, 0.4, 112), to: view(0, 0, 0.2, 0.36, 92) },
+  { at: 60, from: view(-92, -24, -1.35, 0.36, 128), to: view(-44, -10, -1.05, 0.36, 112) },
+  { at: 74, from: view(0, 10, 0.2, 0.72, 235), to: view(0, 0, -0.2, 0.6, 205) },
+  { at: 86, from: view(-34, -118, -0.35, 0.34, 120), to: view(-12, -118, 0.1, 0.36, 110) },
+  { at: 100, from: view(-10, 2, 0.55, 0.36, 118), to: view(0, 0, 0.34, 0.3, 92) },
+  { at: 118, from: view(0, 0, 0.35, 0.5, 125), to: view(0, 0, -0.1, 0.52, 175) },
+  { at: 134, from: view(-20, 112, 0.8, 0.42, 122), to: view(10, 117, 0.45, 0.4, 106) },
+  { at: 149, from: view(92, 20, 1.3, 0.36, 128), to: view(50, 6, 1.0, 0.38, 116) },
+  { at: 165, from: view(-20, -112, 0.75, 0.44, 124), to: view(8, -117, 0.4, 0.4, 104) },
+  { at: 180, from: view(20, 112, -0.8, 0.42, 124), to: view(-8, 117, -0.4, 0.4, 104) },
+  { at: 197, from: view(0, 0, -0.3, 0.46, 130), to: view(0, 10, -0.1, 0.5, 165) },
+  { at: 214, from: view(0, 10, -0.1, 0.5, 165), to: view(0, 30, 0.3, 0.38, 250) },
 ];
 
 function valueAt(keys: readonly Key[], t: number): number {
@@ -71,7 +72,7 @@ function valueAt(keys: readonly Key[], t: number): number {
 const CHARGES: readonly (readonly [number, number])[] = [[-16, 0], [16, 0.12], [0, 0.3], [-34, 0.45], [32, 0.6], [6, 0.8]];
 
 const PLACES = [
-  ['Larkfield', -97, 34, 43], ['Hollin', 90, 24, -24], ['The bridge', 0, 20, 0], ['North ford', 16, 10, -125], ['South ford', 16, 10, 135],
+  ['Larkfield', -97, 34, 43], ['Hollin', 90, 24, -24], ['The bridge', 0, 20, 0], ['North ford', 16, 10, -117], ['South ford', 16, 10, 117],
 ] as const;
 
 const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
@@ -152,7 +153,7 @@ export class Show {
         rain: valueAt(RAIN, t), wetness: valueAt(WETNESS, t), fog: valueAt(FOG, t), wind: [wind, wind * 0.4], snow: 0, snowCover: 0,
       });
     }
-    if (renderer.getWeather().rain > 0.5 && performance.now() > this.nextFlash) {
+    if (renderer.getWeather().rain > 0.2 && performance.now() > this.nextFlash) {
       // Not before the first wait, or every storm would open with lightning.
       if (this.nextFlash > 0) renderer.flash(1.1 + Math.random() * 0.9, [Math.random() - 0.5, 0.7, Math.random() - 0.5]);
       this.nextFlash = performance.now() + 2500 + Math.random() * 6000;

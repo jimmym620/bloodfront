@@ -2,7 +2,8 @@
 // `scenario.blood`, so that the paint and the scenery match the ground.
 
 export const HALF = 240;
-export const FORDS = [-125, 135] as const;
+export const FORDS = [-117, 117] as const;
+export const FORD_HALF_WIDTH = 42;
 /** From the middle of the bridge to where its ramps meet the road. */
 export const BRIDGE_END = 46;
 
@@ -18,7 +19,7 @@ export const HAMLET: Spot = { x: 90, z: -30, radius: 24 };
 export const WOODS: readonly Spot[] = [
   { x: 120, z: -130, radius: 45 },
   { x: -130, z: 140, radius: 45 },
-  ...[-190, -75, 62, 190].flatMap((z) => [-28, 28].map((side) => ({ x: riverX(z) + side, z, radius: 12 }))),
+  ...[-196, -78, 78, 196].flatMap((z) => [-28, 28].map((side) => ({ x: riverX(z) + side, z, radius: 12 }))),
   { x: 165, z: 75, radius: 26 },
   { x: -170, z: -35, radius: 22 },
 ];
@@ -32,13 +33,14 @@ export const ROAD: readonly (readonly [number, number])[] = [
 ];
 /** Tracks that lead to the fords. */
 export const TRACKS: readonly (readonly (readonly [number, number])[])[] = [
-  [[-150, 27], [-110, -45], [-60, -110], [-30, -125], [30, -125], [70, -95], [72, -6]],
-  [[-95, 24], [-80, 70], [-40, 128], [-20, 135], [45, 135], [95, 90], [120, -15]],
+  [[-150, 27], [-110, -45], [-60, -106], [-30, -117], [30, -117], [70, -95], [72, -6]],
+  [[-95, 24], [-80, 70], [-40, 112], [-20, 117], [45, 117], [95, 90], [120, -15]],
 ];
 
 export function riverX(z: number): number {
   const ease = Math.min(1, Math.max(0, (Math.abs(z) - 35) / 35));
-  return 16 * Math.sin(z / 75) * ease * ease * (3 - 2 * ease);
+  const bend = Math.min(1, Math.max(0, (Math.abs(z) - 165) / 75));
+  return 16 * Math.sin(z / 75) * ease * ease * (3 - 2 * ease) + 90 * bend * bend * (3 - 2 * bend);
 }
 
 export function distanceToPath(path: readonly (readonly [number, number])[], x: number, z: number): number {

@@ -135,6 +135,7 @@ import {
   partitionObstaclesByVariant,
   structuresToStaticProps,
   writeProjectionTerms,
+  nearShadowRadius,
 } from './renderer';
 import {
   BIOME_THEMES,
@@ -985,6 +986,20 @@ describe('3. AssetManager: dedupe, refcounting, manifest resolution & fallback',
     expect(partial.lod1).toBeUndefined();
     expect(partial.lod2).toBeDefined();
     expect(fresh.getRefCount('turtle', 'mesh', 1)).toBe(0);
+  });
+
+  test('sharp shadows reach further as the camera backs off', () => {
+    for (const close of [0, 14, 60]) expect(nearShadowRadius(close, 260)).toBe(38);
+    let last = 38;
+    for (let distance = 62; distance < 400; distance += 2) {
+      const radius = nearShadowRadius(distance, 260);
+      expect(radius).toBeGreaterThanOrEqual(Math.min(distance * 0.62, 260) - 1e-6);
+      expect(radius).toBeLessThanOrEqual(Math.min(distance * 0.62 * 1.2, 260) + 1e-6);
+      expect(radius).toBeGreaterThanOrEqual(last);
+      last = radius;
+    }
+    // A camera that backs off slowly changes them a few times, not in every frame
+    expect(new Set(Array.from({ length: 200 }, (_, i) => nearShadowRadius(60 + i, 260))).size).toBeLessThan(10);
   });
 
   test('renderer helpers keep LODs aligned with LOD0 and pick light shadow casters', () => {

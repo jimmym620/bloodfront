@@ -66,7 +66,7 @@ def _create_spin_action(arm_obj: bpy.types.Object, name: str, frames: int = 12) 
 
 def build_gunship() -> tuple[bpy.types.Object, bpy.types.Object, dict]:
     """Attack Gunship: 11.0 m long, twin-engine tandem cockpit, stub wings with rocket pods,
-    landing skids at z=0, spinning main rotor + subtle motion-blur disc.
+    landing skids at z=0, spinning main rotor.
     """
     pal = get_palette()
     body = PartBuilder("gunship_body", pal)
@@ -164,24 +164,14 @@ def build_gunship() -> tuple[bpy.types.Object, bpy.types.Object, dict]:
     rotor.add_cylinder((0.0, hub_y, hub_z + 0.14), 0.46, 0.30, 0.22, segments=12, mat_key="armor_dark")
     rotor.add_sphere((0.0, hub_y, hub_z + 0.24), 0.26, scale=(1.0, 1.0, 0.55), segments=12, ring_count=6, mat_key="gunmetal")
 
-    # 4 main rotor blades (radius 4.4 m -> 8.8 m rotor diameter) + trailing blur streaks
+    # 4 main rotor blades (radius 4.4 m -> 8.8 m rotor diameter): the page draws the disc they blur into
     blade_len = 4.25
     for i in range(4):
         ang_deg = i * 90.0 + 22.0
         ang_rad = math.radians(ang_deg)
         cx = math.cos(ang_rad) * (blade_len * 0.5 + 0.28)
         cy = hub_y + math.sin(ang_rad) * (blade_len * 0.5 + 0.28)
-        rotor.add_box((cx, cy, hub_z + 0.08), (blade_len, 0.34, 0.05), "armor_dark", rot_deg=(4, 0, ang_deg), bevel=0.01)
-        # Subtle light tip stripe on each blade
-        tx = math.cos(ang_rad) * (blade_len + 0.14)
-        ty = hub_y + math.sin(ang_rad) * (blade_len + 0.14)
-        rotor.add_box((tx, ty, hub_z + 0.085), (0.36, 0.345, 0.052), "team", rot_deg=(4, 0, ang_deg))
-        # Trailing motion-blur wedge behind each blade (reads as spinning disc without a hoop)
-        blur_deg = ang_deg - 16.0
-        blur_rad = math.radians(blur_deg)
-        bx = math.cos(blur_rad) * (blade_len * 0.52 + 0.45)
-        by = hub_y + math.sin(blur_rad) * (blade_len * 0.52 + 0.45)
-        rotor.add_box((bx, by, hub_z + 0.065), (blade_len * 0.86, 0.48, 0.018), "rotor_disc", rot_deg=(0, 0, blur_deg))
+        rotor.add_box((cx, cy, hub_z + 0.08), (blade_len, 0.2, 0.05), "rotor_blade", rot_deg=(4, 0, ang_deg), bevel=0.01)
 
     body_obj = body.build_object()
     rotor_obj = rotor.build_object()

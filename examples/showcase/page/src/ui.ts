@@ -7,14 +7,14 @@ const OPENING_SECONDS = 6;
 const IDLE_HIDE_MS = 3000;
 
 const CAPTIONS: readonly (readonly [number, string])[] = [
-  [2, 'First light. Both armies set out.'],
-  [28, 'The bridge'],
-  [56, 'The north ford'],
-  [84, 'The south ford'],
+  [2, 'Two armies, 1,500 units each'],
+  [17, 'Azure attacks over the north ford'],
+  [33, 'Ember attacks in the south'],
+  [48, 'Both sides push onto the bridge'],
   [BRIDGE_SECONDS - 7, 'Charges set'],
   [BRIDGE_SECONDS + 1, 'The bridge is gone'],
-  [133, 'The storm'],
-  [180, 'Night'],
+  [134, 'The storm'],
+  [181, 'Night'],
 ];
 
 export function need<T extends HTMLElement>(id: string): T {
