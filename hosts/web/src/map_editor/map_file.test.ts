@@ -3,7 +3,8 @@ import { describe, expect, test } from 'bun:test';
 import { MapEditorController } from '../editor';
 import { GroundPaint } from '../ground_paint';
 import { findProblems } from './checks';
-import { DEFAULT_TERRAIN, decodeMap, encodeMap, MapError } from './map_file';
+import { checkTerrainShape, DEFAULT_TERRAIN, decodeMap, encodeMap, MapError } from './map_file';
+import { changedParts } from './history';
 import { testMap } from './test_map';
 
 const doc = testMap();
@@ -142,4 +143,31 @@ describe('a file that is not right is refused whole, naming the place', () => {
     // Too large for a number: JSON reads it as infinity
     expect(() => decodeMap(file.replace('"range":40', '"range":1e999'))).toThrow('weapons[0].range: expected a finite number');
   });
+});
+
+test('a map carries its own files, and only sound ones', () => {
+  const doc = { ...testMap(), assets: [{ key: 'tree', name: 'Tree é', kind: 'model' as const, bytes: new Uint8Array([0, 1, 254, 255]) }] };
+  const text = encodeMap(doc);
+  expect(decodeMap(text).assets).toEqual(doc.assets);
+  expect(encodeMap(decodeMap(text))).toBe(text);
+  expect(encodeMap(testMap())).not.toContain('"assets"');
+  expect(changedParts(testMap(), doc).assets).toBe(true);
+  expect(changedParts(doc, decodeMap(text)).assets).toBe(false);
+
+  const withAssets = (assets: unknown): string => {
+    const file = JSON.parse(text);
+    file.map.assets = assets;
+    return JSON.stringify(file);
+  };
+  const one = { key: 'a', name: 'A', kind: 'texture', base64: '' };
+  expect(() => decodeMap(withAssets([one, one]))).toThrow('map.assets[1].key: `a` is already defined');
+  expect(() => decodeMap(withAssets([{ ...one, kind: 'sound' }]))).toThrow('map.assets[0].kind');
+  expect(() => decodeMap(withAssets([{ ...one, base64: 5 }]))).toThrow('map.assets[0].base64');
+});
+
+test('the rules the loader in Blood has', () => {
+  expect(() => checkTerrainShape({ width: 4097, depth: 3, cellSize: 9, originX: 0, originZ: 0 })).toThrow('map.terrain.cell_size: the field is too large');
+  const doc = testMap();
+  const flat = { ...doc, objects: [{ kind: 'obstacle' as const, id: 'o1', x: 0, z: 0, size: [4, 0, 4] as const }] };
+  expect(findProblems(flat).map((p) => `${p.path}: ${p.message}`)).toContain('map.objects[0].size: must be positive');
 });

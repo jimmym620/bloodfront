@@ -193,7 +193,7 @@ describe('what changed between two maps', () => {
 
   test('nothing', () => {
     expect(changedParts(doc, testMap())).toEqual({
-      name: false, terrain: false, heights: null, water: false, paint: false, groundLayers: false, environment: false,
+      name: false, terrain: false, heights: null, water: false, paint: false, groundLayers: false, environment: false, assets: false,
       data: [], objects: { added: [], removed: [], changed: [] },
     });
   });

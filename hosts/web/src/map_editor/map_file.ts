@@ -23,7 +23,8 @@
 //                                 "tint", "roughness_value", "bumps", "detail" } ],
 //                                               a picture is a URL, or {"base64": bytes of the image file}
 //     "environment": { "hours": 0..24 | null,
-//                      "weather": { "rain", "snow", "fog", "wind": [x, z], "wetness", "snow_cover" } }
+//                      "weather": { "rain", "snow", "fog", "wind": [x, z], "wetness", "snow_cover" } },
+//     "assets": [ { "key", "name", "kind": "model" | "texture", "base64" } ]   left out for none
 //   }
 //
 // Keys that are not listed are kept and written back. Each data entry and map object is on its own
@@ -37,10 +38,12 @@ import { base64ToBytes, bytesToBase64 } from '../net';
 import { CLEAR_WEATHER, type Weather } from '../weather';
 import {
   DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument, type MapEnvironment,
-  type MapObject, type MapTerrain, MAP_VERSION, OBJECT_FIELDS,
+  type MapFile, type MapObject, type MapTerrain, MAP_VERSION, OBJECT_FIELDS,
 } from './map_document';
 
 export const MAX_TERRAIN_SIDE = 4097;
+/** Metres along the longer side. */
+export const MAX_TERRAIN_SPAN = 32768;
 /** What a document that brings no map of its own stands on. */
 export const DEFAULT_TERRAIN = { width: 129, depth: 129, cellSize: 2 };
 
@@ -143,6 +146,7 @@ export function checkTerrainShape(t: Omit<MapTerrain, 'heights'>, path = 'map.te
     }
   }
   if (!(num(t.cellSize, `${path}.cell_size`) > 0)) fail(`${path}.cell_size`, 'must be positive');
+  if (!(Math.max(t.width, t.depth) * t.cellSize <= MAX_TERRAIN_SPAN)) fail(`${path}.cell_size`, 'the field is too large');
   num(t.originX, `${path}.origin_x`);
   num(t.originZ, `${path}.origin_z`);
 }
@@ -177,6 +181,21 @@ export function checkEnvironment(value: unknown, path = 'map.environment'): MapE
   nums(weather.wind, 2, `${at}.wind`);
   checkFinite(e, path);
   return e as unknown as MapEnvironment;
+}
+
+export function checkAssets(value: unknown, path = 'map.assets'): MapFile[] {
+  const keys = new Set<string>();
+  return array(value, path).map((item, i) => {
+    const at = `${path}[${i}]`;
+    const a = record(item, at);
+    const key = text(a.key, `${at}.key`);
+    if (key === '') fail(`${at}.key`, 'must not be empty');
+    if (keys.has(key)) fail(`${at}.key`, `\`${key}\` is already defined`);
+    keys.add(key);
+    const kind = a.kind === 'model' || a.kind === 'texture' ? a.kind : fail(`${at}.kind`, 'expected "model" or "texture"');
+    const bytes = a.bytes instanceof Uint8Array ? a.bytes : fromBase64(a.base64, `${at}.base64`);
+    return { key, name: text(a.name, `${at}.name`), kind, bytes };
+  });
 }
 
 function checkLayers(layers: readonly GroundLayer[], path: string): void {
@@ -219,7 +238,8 @@ function ordered(value: Json, table: readonly string[]): Json {
   return { ...out, ...value };
 }
 
-export function encodeMap(doc: MapDocument): string {
+/** Without `heights`, a file only a running battle can read: it keeps the ground it stands on. */
+export function encodeMap(doc: MapDocument, withHeights = true): string {
   const { terrain, environment } = doc;
   const { heights, ...shape } = terrain;
   const objects = doc.objects.map((o) => rename(ordered(o as unknown as Json, ['kind', 'id', ...Object.keys(OBJECT_FIELDS[o.kind])]), OBJECT_KEYS));
@@ -235,7 +255,7 @@ export function encodeMap(doc: MapDocument): string {
     ['name', JSON.stringify(doc.name)],
     ['terrain', JSON.stringify({
       ...rename(ordered(shape as unknown as Json, ['width', 'depth', 'cellSize', 'originX', 'originZ']), TERRAIN_KEYS),
-      heights: bytesToBase64(heightBytes(heights)),
+      ...(withHeights ? { heights: bytesToBase64(heightBytes(heights)) } : {}),
     })],
     ['water', JSON.stringify(doc.water)],
     ['objects', lines(objects)],
@@ -245,6 +265,9 @@ export function encodeMap(doc: MapDocument): string {
       ...environment,
       weather: rename(ordered(environment.weather as unknown as Json, Object.keys(CLEAR_WEATHER)), WEATHER_KEYS),
     })],
+    ...(doc.assets?.length
+      ? [['assets', lines(doc.assets.map(({ key, name, kind, bytes }) => ({ key, name, kind, base64: bytesToBase64(bytes) })))] as [string, string]]
+      : []),
     ...rest(doc.mapExtra),
   ];
   return `${block([
@@ -337,7 +360,7 @@ function checkIds(objects: readonly MapObject[]): void {
 }
 
 function readMap(value: unknown, data: MapData): MapDocument {
-  const { name, terrain, water, objects, paint, ground_layers: layers, environment, ...mapExtra } = record(value, 'map');
+  const { name, terrain, water, objects, paint, ground_layers: layers, environment, assets, ...mapExtra } = record(value, 'map');
   const list = array(objects, 'map.objects').map((o, i) => checkObject(rename(record(o, `map.objects[${i}]`), flip(OBJECT_KEYS)), `map.objects[${i}]`));
   checkIds(list);
   const paintBytes = paint === null || paint === undefined ? null : fromBase64(paint, 'map.paint');
@@ -357,6 +380,7 @@ function readMap(value: unknown, data: MapData): MapDocument {
     groundLayers: layers === null || layers === undefined ? null : readLayers(layers),
     environment: sky,
     data,
+    ...(assets === undefined ? {} : { assets: checkAssets(assets) }),
     ...(Object.keys(mapExtra).length ? { mapExtra } : {}),
   };
 }

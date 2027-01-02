@@ -25,6 +25,8 @@ export interface ChangedParts {
   paint: boolean;
   groundLayers: boolean;
   environment: boolean;
+  /** The files the map brings along. */
+  assets: boolean;
   data: DataSection[];
   objects: {
     added: MapObject[];
@@ -65,6 +67,7 @@ export function changedParts(a: MapDocument, b: MapDocument): ChangedParts {
     paint: !same(a.paint, b.paint),
     groundLayers: !same(a.groundLayers, b.groundLayers),
     environment: !same(a.environment, b.environment),
+    assets: !same(a.assets ?? [], b.assets ?? []),
     data: DATA_SECTIONS.filter((s) => !same(a.data[s], b.data[s])),
     objects: { added: [], removed: [], changed: [] },
   };
@@ -203,6 +206,9 @@ function weigh(a: MapDocument, b: MapDocument, grid: GridChange | null, paint: P
     for (const layer of b.groundLayers ?? []) {
       for (const picture of [layer.albedo, layer.normal, layer.roughness]) bytes += picture?.length ?? 0;
     }
+  }
+  if (a.assets !== b.assets) {
+    for (const file of b.assets ?? []) if (!a.assets?.includes(file)) bytes += file.bytes.length;
   }
   return bytes;
 }

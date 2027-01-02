@@ -251,6 +251,7 @@ function checkMap(doc: MapDocument, names: Names, out: Problem[]): void {
     } else if (outside(o.x, o.z)) {
       report('x', 'is outside the terrain');
     }
+    if (o.kind === 'obstacle' && !o.size.every((side) => Math.fround(side) > 0)) report('size', 'must be positive');
   });
 }
 
