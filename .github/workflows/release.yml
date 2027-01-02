@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version to release, e.g. v0.1.0. Empty: the next patch version.'
+        description: 'Version to release, e.g. v0.1.0. Empty: the version in package.json.'
         required: false
         type: string
 
@@ -51,18 +51,19 @@ jobs:
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           tag_exists() { git ls-remote --exit-code origin "refs/tags/$1" >/dev/null; }
-          next_patch() { echo "${1%.*}.$((${1##*.} + 1))"; }
-
-          if [ -n "$TAG" ]; then
-            tag="v${TAG#v}"
-          else
-            latest="$(gh release list --json tagName,isLatest --jq 'map(select(.isLatest))[0].tagName // ""')"
-            if [ -n "$latest" ]; then
-              tag="$(next_patch "$latest")"
-            else
-              tag="v$(jq -r .version hosts/desktop/src-tauri/tauri.conf.json)"
+          # package.json holds the engine's version: games install by tag and `bloodfront new` reads it.
+          version="v$(jq -r .version package.json)"
+          tag="v${TAG#v}"
+          if [ -z "$TAG" ]; then
+            tag="$version"
+            if tag_exists "$tag"; then
+              echo "::error::$tag is already released; raise the version in package.json first"
+              exit 1
             fi
-            while tag_exists "$tag"; do tag="$(next_patch "$tag")"; done
+          fi
+          if ! tag_exists "$tag" && [ "$tag" != "$version" ]; then
+            echo "::error::$tag does not match package.json ($version)"
+            exit 1
           fi
           # Windows .msi versions are three plain numbers.
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

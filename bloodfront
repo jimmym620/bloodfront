@@ -9,7 +9,11 @@
 #   bloodfront bench <target> [--units 500,1000] [--ticks 100] [--seed S] [--field] [--fog] [--parallel] [--set k=v]...
 #   bloodfront serve-native <target>      (binary simulation server on stdin/stdout)
 #   bloodfront catalog [query]
-#   bloodfront new <directory> [--name <pkg>]
+#   bloodfront new <directory> [--name <pkg>] [--engine <spec>]
+#   bloodfront upgrade [version | spec]    (in a game: change engine version, sync, check)
+#   bloodfront build-wasm [game-dir]       (in a game: WASM build into public/)
+#   bloodfront exports [game-dir]          (in a game: rewrite abi_exports.blood)
+#   bloodfront sync [game-dir]             (in a game: engine members, toolchain pin, exports)
 #   bloodfront validate-asset <file.glb> [--max-tris N] [--json]
 #   bloodfront rig <input.glb> --preset humanoid|mech|tank|turret|ship --out <output.glb> [--json]
 #   bloodfront rig --generate <preset> --out <output.glb> [--json]
@@ -21,10 +25,16 @@
 # when its sources changed, then runs it. `verify` also runs the target's `blood test` suite.
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A game runs this through the link its package manager made in node_modules/.bin.
+script="${BASH_SOURCE[0]}"
+while [ -L "$script" ]; do
+  link="$(readlink "$script")"
+  case "$link" in /*) script="$link" ;; *) script="$(dirname "$script")/$link" ;; esac
+done
+root="$(cd "$(dirname "$script")" && pwd)"
 
 usage() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -35,6 +45,21 @@ shift 1
 # Standalone tooling commands that do not need a scenario binary
 if [ "$command" = "new" ]; then
   exec bun "$root/tools/scaffold.ts" "$@"
+elif [ "$command" = "upgrade" ]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+  exec bun "$root/tools/upgrade.ts" "$@"
+elif [ "$command" = "exports" ]; then
+  exec bun "$root/tools/exports.ts" "$@"
+elif [ "$command" = "sync" ]; then
+  exec bun "$root/tools/sync.ts" "$@"
+elif [ "$command" = "build-wasm" ]; then
+  # shellcheck source=scripts/setup.sh
+  source "$root/scripts/setup.sh"
+  cd "${1:-.}"
+  bun "$root/tools/exports.ts" . >&2
+  mkdir -p public
+  blood build . --release --opt 3 --lto thin --target wasm32-unknown-unknown --emit cdylib -o public/bloodfront_sim.wasm
+  exit 0
 elif [ "$command" = "validate-asset" ]; then
   exec bun "$root/scripts/validate-asset.ts" "$@"
 elif [ "$command" = "rig" ]; then

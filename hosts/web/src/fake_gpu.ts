@@ -73,6 +73,11 @@ class FakePass {
     this.check();
   }
 
+  public dispatchWorkgroupsIndirect(args: FakeResource): void {
+    this.refer(args, 'read for an indirect dispatch');
+    this.check();
+  }
+
   public end(): void {}
 
   private refer(resource: FakeResource, how: string): void {
@@ -143,6 +148,7 @@ export class FakeGpu {
     createBindGroupLayout: () => ({}),
     createPipelineLayout: () => ({}),
     createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
     createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createBindGroup: (desc: GPUBindGroupDescriptor): FakeBindGroup => {
       const resources: FakeResource[] = [];

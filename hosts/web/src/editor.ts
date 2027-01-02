@@ -2,9 +2,10 @@
 // Drives terrain sculpting (raise/lower/flatten), live obstacle placement, live unit spawning,
 // and one-click scenario JSON export matching `engine/sim/loader.blood`'s schema.
 
+import { type GroundPaint } from './ground_paint';
 import { type SimClient } from './sim_client';
 
-export type EditorTool = 'raise' | 'lower' | 'flatten' | 'obstacle' | 'spawn';
+export type EditorTool = 'raise' | 'lower' | 'flatten' | 'obstacle' | 'spawn' | 'paint';
 
 export interface EditorCallbacks {
   onWorldChanged: (opts: { terrainDirty: boolean; obstaclesDirty: boolean; unitsDirty: boolean }) => void;
@@ -39,11 +40,13 @@ export class MapEditorController {
   private brushStrength = 0.75;
   private archetypeIndex = 0;
   private factionIndex = 0;
+  /** A ground layer's name, or `null` to bring back the natural ground. */
+  private paintLayer: string | null = null;
 
   private readonly placedObstacles: PlacedObstacleRecord[] = [];
   private readonly spawnedUnits: SpawnedUnitRecord[] = [];
 
-  constructor(sim: SimClient, panelEl: HTMLElement, callbacks: EditorCallbacks) {
+  constructor(sim: SimClient, panelEl: HTMLElement, callbacks: EditorCallbacks, private readonly ground: GroundPaint) {
     this.sim = sim;
     this.panelEl = panelEl;
     this.callbacks = callbacks;
@@ -77,6 +80,13 @@ export class MapEditorController {
   /** Applies the active editor tool at world coordinates `(wx, wz)`. */
   public async applyAtWorld(wx: number, wz: number, isDrag: boolean): Promise<boolean> {
     if (!this.active) return false;
+
+    if (this.tool === 'paint') {
+      const brush = { x: wx, z: wz, radius: this.brushRadius, strength: this.brushStrength, falloff: 0.25 };
+      if (this.paintLayer === null) this.ground.erase(brush);
+      else this.ground.paint({ ...brush, layer: this.paintLayer });
+      return true;
+    }
 
     if (this.tool === 'raise' || this.tool === 'lower' || this.tool === 'flatten') {
       const mode: 0 | 1 = this.tool === 'flatten' ? 1 : 0;
@@ -351,6 +361,25 @@ export class MapEditorController {
     facSelect?.addEventListener('change', () => {
       this.factionIndex = Math.max(0, Number(facSelect.value) || 0);
     });
+
+    const layerSelect = this.panelEl.querySelector<HTMLSelectElement>('#editor-layer');
+    if (layerSelect) {
+      const fill = (): void => {
+        const chosen = layerSelect.value;
+        layerSelect.replaceChildren(
+          ...this.ground.layers.map(({ name }) => new Option(name.toUpperCase(), name)),
+          new Option('ERASE', ''),
+        );
+        if (this.ground.layers.some((l) => l.name === chosen)) layerSelect.value = chosen;
+        this.paintLayer = layerSelect.value || null;
+      };
+      fill();
+      // A game may set its own layers after the editor is made
+      layerSelect.addEventListener('focus', fill);
+      layerSelect.addEventListener('change', () => {
+        this.paintLayer = layerSelect.value || null;
+      });
+    }
 
     const btnExport = this.panelEl.querySelector<HTMLButtonElement>('#btn-editor-export');
     btnExport?.addEventListener('click', () => {

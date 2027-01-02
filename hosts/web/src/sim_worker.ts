@@ -368,6 +368,11 @@ export class SimHost {
  * an async method with the same arguments (minus the host).
  */
 export const SIM_API = {
+  // A game's own exports: `callExport` may change the battle, the `query` ones must not.
+  callExport: (h: SimHost, name: string, ...args: (number | bigint)[]) => h.sim.callExport(name, args),
+  queryExport: (h: SimHost, name: string, ...args: (number | bigint)[]) => h.sim.callExport(name, args),
+  queryExportJson: (h: SimHost, name: string, ...args: (number | bigint)[]) => h.sim.readExportJson(name, args),
+
   // Selection & picking
   setPlayerFaction: (h: SimHost, faction: number) => h.sim.setPlayerFaction(faction),
   pickUnit: (h: SimHost, origin: Vec3, dir: Vec3, toggle: boolean, sameType: boolean) =>
@@ -386,6 +391,7 @@ export const SIM_API = {
     h.sim.controlGroup(group, assign, additive),
   selectionCenter: (h: SimHost) => h.sim.selectionCenter(),
   selectedIds: (h: SimHost) => h.sim.readSelectedIds(),
+  selectUnits: (h: SimHost, ids: bigint[], additive: boolean) => h.sim.selectUnits(ids, additive),
 
   // Orders
   orderMove: (h: SimHost, x: number, z: number, attack: boolean, yaw?: number) =>

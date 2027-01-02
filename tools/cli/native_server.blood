@@ -368,6 +368,7 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
         35 => bfweb.game_command_for(
             h, get_u32(mut r)?, get_ids(mut r)?, get_u32(mut r)?, get_u64(mut r)?, get_f32(mut r)?, get_f32(mut r)?
         ).to_u64(),
+        36 => bfweb.select_units(h, get_ids(mut r)?, get_flag(mut r)?).to_u64(),
         _ => fail BadRequest { reason: "unknown command $sub" },
     }
 }

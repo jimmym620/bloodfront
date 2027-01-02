@@ -2026,6 +2026,7 @@ describe('11. Native simulation: binary protocol & client mode', () => {
     expect(await client.selectionCenter()).toEqual([1, 2, 3]);
     expect(await client.spaceSnapshot()).toBeNull();
     expect(await client.saveSnapshot()).toEqual({ bytes: new Uint8Array([1, 2]), tick: 1, stateHash: 100n });
+    await expect(client.queryExport('bf_game_score')).rejects.toThrow('native simulation has no WASM exports');
     // A refused command fails only its caller.
     await expect(client.orderFacing(0)).rejects.toThrow('bad yaw');
     expect(client.requestTick(STEP_REQUEST)).toBe(true);
@@ -3366,7 +3367,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(11);
+    expect(SHADER_ABI_VERSION).toBe(12);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3573,7 +3574,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(11);
+    expect(sdk.SHADER_ABI_VERSION).toBe(12);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

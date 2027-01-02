@@ -1934,3 +1934,30 @@ kbd {
   outline: 1px solid var(--accent-cyan);
   outline-offset: 1px;
 }
+
+/* Touch: dragging on the canvases is the map's, and the page itself does not zoom. */
+html,
+body {
+  touch-action: pan-x pan-y;
+}
+
+#viewport,
+#theater-canvas,
+#minimap-canvas {
+  touch-action: none;
+}
+
+@media (pointer: coarse) {
+  button,
+  select,
+  input[type='range'],
+  .faction-chip {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* Mouse and keyboard hints; on a narrow screen they would also cover the panels. */
+  .panel-hints {
+    display: none;
+  }
+}
