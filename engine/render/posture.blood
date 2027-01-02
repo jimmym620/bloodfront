@@ -18,6 +18,9 @@ const MAX_BANK: f32 = 0.5
 /// Longest step of the swing, and the longest pause it is worked out across.
 const ROCK_STEP_SEC: f32 = 0.04
 const MAX_GAP_SEC: f32 = 0.5
+/// Units above which each looks at its ground only every fourth time instead of every other: with so
+/// many the camera is far up, and the lean settles in over several frames anyway.
+const HUGE_CROWD: u64 = 20000
 /// Square of the lean and swing that nobody sees.
 const STILL_SQ: f32 = 0.0000005
 
@@ -164,6 +167,7 @@ priv fn next_posture(battle: bfground.Battle, i: u64, def: bfsim.ArchetypeDef, w
 /// Moves the lean of every unit on by `elapsed` seconds of battle; 0 settles them all where they stand.
 pub fn RenderState.track_posture(mut r: RenderState, battle: bfground.Battle, elapsed: f32) {
     r.posture_round += 1
+    let turns: u64 = if battle.world.live_count() > HUGE_CROWD { 4 } else { 2 }
     for i in 0..battle.world.capacity() {
         if i >= r.postures.len() { r.postures.push(.None) }
         if !battle.world.is_live_at(i) {
@@ -178,10 +182,22 @@ pub fn RenderState.track_posture(mut r: RenderState, battle: bfground.Battle, el
         }
         r.postures[i] = .Some(match r.postures[i] {
             .Some(was) if elapsed > 0.0 && elapsed <= MAX_GAP_SEC && was.id == battle.world.id_at(i) =>
-                // Half of the units at a time look at their ground, which nobody sees as it settles in anyway
-                next_posture(battle, i, def, was, elapsed, (i + r.posture_round) % 2 == 0),
+                // They take turns to look at their ground, which nobody sees as it settles in anyway
+                next_posture(battle, i, def, was, elapsed, (i + r.posture_round) % turns == 0),
             _ => fresh_posture(battle, i, def),
         })
+    }
+}
+
+/// `v` after the shortest turn that takes straight up to the up vector with the ground part `up`, as
+/// `tip_over` in the shader does it.
+fn tipped(v: bfcore.Vec3, up: bfcore.Vec2) -> bfcore.Vec3 {
+    let cos = std.f32.max(1.0 - up.len_sq(), 0.0).sqrt()
+    let along = (up.x * v.x + up.y * v.z) / (1.0 + cos)
+    bfcore.Vec3 {
+        x: v.x + up.x * (v.y - along)
+        y: v.y * cos - up.x * v.x - up.y * v.z
+        z: v.z + up.y * (v.y - along)
     }
 }
 

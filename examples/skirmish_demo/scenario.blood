@@ -118,11 +118,11 @@ pub fn registry() -> bfsim.Registry {
 
 pub fn visuals() -> bfrender.VisualRegistry {
     let vr = bfrender.VisualRegistry.new()
-    vr.set_archetype(HEAVY_ARMOR, bfrender.ArchetypeStyle { mesh: .TrackedArmor, scale_bias: v3(1.0, 1.0, 1.0) })
-    vr.set_archetype(RECON_SCOUT, bfrender.ArchetypeStyle { mesh: .ScoutVehicle, scale_bias: v3(1.0, 1.0, 1.0) })
-    vr.set_archetype(ASSAULT_SQUAD, bfrender.ArchetypeStyle { mesh: .SquadTrooper, scale_bias: v3(1.0, 1.0, 1.0) })
-    vr.set_archetype(ARTILLERY, bfrender.ArchetypeStyle { mesh: .ArtilleryCarrier, scale_bias: v3(1.0, 1.0, 1.0) })
-    vr.set_archetype(ORBITAL_AA, bfrender.ArchetypeStyle { mesh: .Emplacement, scale_bias: v3(1.0, 1.0, 1.0) })
+    vr.set_archetype(HEAVY_ARMOR, bfrender.ArchetypeStyle { mesh: .TrackedArmor, scale_bias: v3(1.0, 1.0, 1.0), muzzle: .Some(v3(0.0, 1.75, 5.4)) })
+    vr.set_archetype(RECON_SCOUT, bfrender.ArchetypeStyle { mesh: .ScoutVehicle, scale_bias: v3(1.0, 1.0, 1.0), muzzle: .Some(v3(0.25, 1.2, 2.7)) })
+    vr.set_archetype(ASSAULT_SQUAD, bfrender.ArchetypeStyle { mesh: .SquadTrooper, scale_bias: v3(1.0, 1.0, 1.0), muzzle: .Some(v3(0.0, 0.95, 0.55)) })
+    vr.set_archetype(ARTILLERY, bfrender.ArchetypeStyle { mesh: .ArtilleryCarrier, scale_bias: v3(1.0, 1.0, 1.0), muzzle: .Some(v3(0.0, 2.3, 1.95)) })
+    vr.set_archetype(ORBITAL_AA, bfrender.ArchetypeStyle { mesh: .Emplacement, scale_bias: v3(1.0, 1.0, 1.0), muzzle: .Some(v3(0.0, 2.55, 0.85)) })
     vr.set_faction(VANGUARD, bfrender.FactionStyle {
         primary: bfrender.Rgb.new(0.16, 0.52, 0.76)
         secondary: bfrender.Rgb.new(0.28, 0.70, 0.90)

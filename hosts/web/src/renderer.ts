@@ -1732,9 +1732,10 @@ export class WebGpuRenderer {
         this.uploadSkinnedMesh(`Unit Mesh ${meshCode} LOD2`, { indices: lodSet.lod2.indices, submeshes: extraLods.lod2?.submeshes }, packRigidVertices(lodSet.lod2)),
         extraLods.lod2,
       );
-      const wreckLod = extraLods.lod1 && !sharesSkeleton ? extraLods.lod1 : extraLods.lod2;
+      // Without far models it is the model itself, as it stands in its bind pose
+      const wreckLod = (sharesSkeleton ? extraLods.lod2 : extraLods.lod1 ?? extraLods.lod2) ?? extraLods.lod1 ?? pbrAsset;
       const wreck = withSubmeshes(
-        this.uploadLodMesh(`Unit Mesh ${meshCode} Wreck`, wreckLod ? alignLodToBase(pbrAsset, wreckLod, false) : buildLod2ImpostorMesh(), wreckLod?.submeshes),
+        this.uploadLodMesh(`Unit Mesh ${meshCode} Wreck`, alignLodToBase(pbrAsset, wreckLod, false), wreckLod.submeshes),
         wreckLod,
       );
 

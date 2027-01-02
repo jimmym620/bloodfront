@@ -1,6 +1,7 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
 import { footOf, heightOf, looseBody, stepBody, throwBody, type GroundHeight, type LooseBody } from './bodies';
+import { Solids } from './solids';
 import { WreckManager } from './wrecks';
 import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 
@@ -92,12 +93,83 @@ describe('loose bodies', () => {
   });
 });
 
+describe('solid things', () => {
+  const house = new Float32Array([10, 3, 0, 8, 6, 12, 0, -1]);
+  const until = (b: LooseBody, solids: Solids, most = 20): void => {
+    for (let t = 0; t < most && !b.resting; t += 1 / 60) stepBody(b, 1 / 60, FLAT, solids);
+  };
+
+  test('a wreck thrown at a building stops at its wall, at any angle and speed', () => {
+    const random = randomFrom(5);
+    for (let k = 0; k < 60; k++) {
+      const solids = new Solids();
+      solids.setBuildings(house);
+      const turn = random() * Math.PI;
+      const b = looseBody(-2, 1.5, random() * 6 - 3, 1 + random() * 2, 1 + random(), 1 + random() * 3, [0, Math.sin(turn / 2), 0, Math.cos(turn / 2)]);
+      b.vx = 8 + random() * 30;
+      b.vy = random() * 4;
+      until(b, solids);
+      expect(b.resting).toBe(true);
+      // The wall is at x = 6
+      expect(b.x).toBeLessThan(6);
+    }
+  });
+
+  test('one that falls on a roof lies there, and falls on when the building goes', () => {
+    const solids = new Solids();
+    solids.setBuildings(house);
+    const b = looseBody(9, 12, 1, 2, 1, 3, UPRIGHT);
+    until(b, solids);
+    solids.track(b);
+    expect(b.y).toBeCloseTo(6.5, 1);
+    solids.setBuildings(house.slice());
+    expect(b.resting).toBe(true);
+    solids.setBuildings(new Float32Array(0));
+    expect(b.resting).toBe(false);
+    until(b, solids);
+    expect(b.y).toBeCloseTo(0.5, 1);
+  });
+
+  test('boxes stack, and the upper ones come down when the lowest is taken away', () => {
+    const solids = new Solids();
+    const stack: LooseBody[] = [];
+    const run = (): void => {
+      for (let t = 0; t < 12; t += 1 / 60) {
+        for (const b of stack) {
+          stepBody(b, 1 / 60, FLAT, solids);
+          solids.track(b);
+        }
+      }
+    };
+    for (const k of [0, 1, 2]) {
+      stack.push(looseBody(k * 0.1, 0.8 + k, k * 0.07, 2, 1, 2, UPRIGHT));
+      run();
+    }
+    stack.forEach((b, k) => expect(Math.abs(b.y - (0.5 + k))).toBeLessThan(0.1));
+    solids.remove(stack.shift()!);
+    run();
+    // They move at the same time, and bodies that move do not touch
+    stack.forEach((b, k) => expect(b.y).toBeLessThan(0.6 + k));
+  });
+
+  test('clearing forgets the bodies and keeps the buildings', () => {
+    const solids = new Solids();
+    solids.setBuildings(house);
+    const b = looseBody(-20, 0.5, 0, 2, 1, 2, UPRIGHT);
+    until(b, solids);
+    solids.track(b);
+    expect([solids.near(-20, 0, 1, []).length, solids.near(10, 0, 1, []).length]).toEqual([1, 1]);
+    solids.clear();
+    expect([solids.near(-20, 0, 1, []).length, solids.near(10, 0, 1, []).length]).toEqual([0, 1]);
+  });
+});
+
 describe('wrecks that move', () => {
-  interface Unit { tag: number; onFoot: boolean; x: number; y: number; z: number }
+  interface Unit { tag: number; onFoot: boolean; x: number; y: number; z: number; mesh?: number; size?: number[] }
   const pack = (units: Unit[]): Float32Array => {
     const out = new Float32Array(units.length * RENDER_UNIT_STRIDE_FLOATS);
     units.forEach((u, k) => {
-      out.set([u.x, u.y, u.z, 0, ...(u.onFoot ? [0.9, 1.8, 0.9] : [3, 2, 5]), 0, 0.2, 0.5, 0.9, 1], k * RENDER_UNIT_STRIDE_FLOATS);
+      out.set([u.x, u.y, u.z, 0, ...(u.onFoot ? [0.9, 1.8, 0.9] : u.size ?? [3, 2, 5]), 0, 0.2, 0.5, 0.9, u.mesh ?? 1], k * RENDER_UNIT_STRIDE_FLOATS);
       out[k * RENDER_UNIT_STRIDE_FLOATS + 15] = (u.onFoot ? 8 : 0) | (u.tag << 8);
     });
     return out;
@@ -125,6 +197,22 @@ describe('wrecks that move', () => {
       const [x, , z] = turn!;
       // Its up axis points sideways now.
       expect(Math.abs(1 - 2 * (x * x + z * z))).toBeLessThan(0.3);
+    }
+  });
+
+  test('a walking machine named to topple ends on its side, and one that is not stays up', () => {
+    for (const size of [[4, 6, 4], [3, 5, 6], [7, 7, 5], [2, 9, 2]]) {
+      const wrecks = new WreckManager();
+      wrecks.setToppling([20]);
+      const walkers = Array.from({ length: 40 }, (_, k): Unit => ({ tag: 1 + k, onFoot: false, x: k * 30, y: 0, z: 0, size, mesh: k % 2 ? 20 : 21 }));
+      wrecks.ingestUnits(1, pack(walkers), 40);
+      wrecks.ingestUnits(2, pack([]), 0);
+      run(wrecks, 8, FLAT).forEach(({ turn }, k) => {
+        const [x, , z] = turn!;
+        const up = Math.abs(1 - 2 * (x * x + z * z));
+        if (k % 2) expect(up).toBeLessThan(0.3);
+        else expect(up).toBeGreaterThan(0.95);
+      });
     }
   });
 
