@@ -7,7 +7,8 @@
 //   1.0  = Tracks / wheels / heavy foundation (dark undercarriage, static relative to hull_yaw)
 //   1.25 = Hull accent / glacis chevron / ground chevron (static relative to hull_yaw, emissive accent)
 //   2.0  = Turret / cupola / emitter yoke / trooper helmet (rotates by turret_yaw - hull_yaw)
-//   3.0  = Barrel / muzzle / weapon / emitter core (rotates by turret_yaw - hull_yaw + recoils along local -Z)
+//   3.0  = Barrel / muzzle / weapon / emitter core (rotates by turret_yaw - hull_yaw + recoils along local -Z by 0.45, or by what
+//          the id is above 3.0; see `barrelPartId` in parts.ts)
 
 export const UNIT_VERTEX_FLOATS = 9;
 

@@ -17,7 +17,8 @@ import {
   summarizeSamples,
 } from './benchmark';
 import { TacticalCamera } from './camera';
-import { POSE_BANKS, resolveCanonicalClipIndices, resolveUnitClip, selectUnitAnimation } from './clips';
+import { POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode, resolveUnitClip, selectUnitAnimation } from './clips';
+import { partIdForName, setRecoilTravel } from './parts';
 import {
   CULL_FLAG_SKIP_FAR,
   INDIRECT_ARGS_WORDS,
@@ -2511,6 +2512,66 @@ describe('per-unit animation', () => {
     expect([0, 1, 2, 3].map((p) => selectUnitAnimation((p << 6) | 63, 1, 0).phase)).toEqual([0, 1, 2, 3]);
   });
 
+  test('a unit with a turret bone keeps walking while it fires, and only stands still for a fire clip it has', () => {
+    const slot = (flags: number, recoil: number, mode: 0 | 1 | 2) => selectUnitAnimation(flags, 1, recoil, mode).clipSlot;
+    expect([slot(MOVING | FIRING, 1, 0), slot(MOVING | FIRING, 1, 1), slot(MOVING, 1, 2)]).toEqual([2, 1, 1]);
+    expect([slot(FIRING, 0, 1), slot(0, 0.5, 1), slot(FIRING, 1, 2)]).toEqual([2, 2, 0]);
+    expect(selectUnitAnimation(MOVING, 0, 0, 1).clipSlot).toBe(3);
+    expect(resolveTurretMode({ animations: named('fire') })).toBe(0);
+    expect(resolveTurretMode({ turretNode: 2, animations: named('walk', 'fire') })).toBe(1);
+    expect(resolveTurretMode({ turretNode: 2, animations: named('walk') })).toBe(2);
+  });
+
+  test('bones called turret and barrel say what aims, and every pose bank has where the turret is', () => {
+    const asset = parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('tank')).buffer);
+    const parts = new Map<number, Set<number>>();
+    for (let v = 0; v < asset.vertices.length / 9; v++) {
+      const joint = asset.skinning!.joints[v * 4]!;
+      parts.set(joint, (parts.get(joint) ?? new Set()).add(asset.vertices[v * 9 + 8]!));
+    }
+    expect(asset.turretNode).toBe(2);
+    expect(Array.from(parts.get(1)!)).toEqual([0]);
+    expect(Array.from(parts.get(2)!)).toEqual([2]);
+    const [barrel] = Array.from(parts.get(3)!);
+    expect(parts.get(3)!.size).toBe(1);
+    expect(barrel! - 3).toBeCloseTo(asset.recoilTravel! / Math.max(...asset.normScale!), 5);
+
+    const palette = new Float32Array(POSE_BANKS * (64 * 16 + 4));
+    const at = (bank: number) => Array.from(palette.slice(POSE_BANKS * 1024 + bank * 4, POSE_BANKS * 1024 + bank * 4 + 4));
+    evaluatePoseBanks(asset, createSkinningScratch(asset), 0, resolveCanonicalClipIndices(asset.animations), null, palette);
+    const [x, y, z, mode] = at(0);
+    const longest = Math.max(...asset.normScale!);
+    expect([x, z, mode]).toEqual([0, 0, 1]);
+    expect(y).toBeCloseTo((0.68 * asset.normScale![1]) / longest, 4);
+    expect(at(5)[1]).toBeCloseTo(y! + (0.03 * asset.normScale![1]) / longest, 3); // the walk lifts the hull
+
+    const walker = parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('mech')).buffer);
+    expect([walker.turretNode, walker.recoilTravel]).toEqual([undefined, undefined]);
+  });
+
+  test('objects called part_<kind> get that part, except that bones decide what aims on a skinned one', () => {
+    expect(['hull', 'dark', 'emissive', 'turret', 'weapon'].map((kind) => partIdForName(`tank_lod0_part_${kind}`, undefined))).toEqual([0, 1, 1.25, 2, 3]);
+    expect([partIdForName('Part_Turret.001', undefined), partIdForName('Cube', 'part_weapon'), partIdForName('part_dark', 'part_weapon')]).toEqual([2, 3, 1]);
+    expect(['counterpart_turret', 'part_turrets', 'turret', ''].map((name) => partIdForName(name, undefined))).toEqual([0, 0, 0, 0]);
+    expect(['dark', 'turret', 'weapon'].map((kind) => partIdForName(`part_${kind}`, undefined, true))).toEqual([1, 0, 0]);
+  });
+
+  test('barrels recoil a fifth of their own length however long the unit is, or as far as the model says', () => {
+    // A barrel 2 long on a hull 10 long, in the unit box
+    const model = () => ({
+      vertices: new Float32Array([[-0.5, 0], [0.5, 0], [0.1, 3], [0.3, 3]].flatMap(([z, part]) => [0, 0, z!, 0, 1, 0, 0, 0, part!])),
+      skins: [], normScale: [3, 2, 10] as [number, number, number],
+    }) as unknown as Parameters<typeof setRecoilTravel>[0];
+    const partsOf = (authored?: number) => {
+      const asset = model();
+      setRecoilTravel(asset, authored);
+      return [asset.vertices[8]!, asset.vertices[26]!, asset.vertices[35]!, asset.recoilTravel!];
+    };
+    [0, 3.04, 3.04, 0.4].forEach((v, i) => expect(partsOf()[i]).toBeCloseTo(v, 5));
+    [0, 3.1, 3.1, 1].forEach((v, i) => expect(partsOf(1)[i]).toBeCloseTo(v, 5));
+    expect(partsOf(0)[1]).toBeGreaterThan(3); // 3 itself would mean the default of the built-in meshes
+  });
+
   test('fills 16 pose banks: one per clip and phase, or one pose when a clip is pinned', () => {
     const asset = parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('humanoid')).buffer);
     expect(asset.animations.map((a) => a.name)).toEqual(['idle', 'walk', 'fire', 'die']);
@@ -3297,7 +3358,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(9);
+    expect(SHADER_ABI_VERSION).toBe(10);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3504,7 +3565,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(9);
+    expect(sdk.SHADER_ABI_VERSION).toBe(10);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

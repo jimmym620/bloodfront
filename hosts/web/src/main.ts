@@ -36,7 +36,7 @@ import {
   saveGraphicsQuality,
   saveRenderScaleMode,
 } from './quality';
-import { resolveUnitClip } from './clips';
+import { resolveTurretMode, resolveUnitClip } from './clips';
 import { type DragOverlayState, type GridMode, WebGpuRenderer } from './renderer';
 import {
   type RigPreset,
@@ -1913,7 +1913,7 @@ async function boot(): Promise<void> {
           const uScale = Math.max(units[b + 4] ?? 1, units[b + 5] ?? 1, units[b + 6] ?? 1);
           // Meshes without a skin share one pose, which `auto` leaves on the first clip.
           const auto = activeRigClip === 'auto' && rigAsset.skins.length > 0
-            ? resolveUnitClip(rigAsset.animations, units[b + 15] ?? 0, units[b + 7] ?? 1, units[b + 17] ?? 0)
+            ? resolveUnitClip(rigAsset.animations, units[b + 15] ?? 0, units[b + 7] ?? 1, units[b + 17] ?? 0, resolveTurretMode(rigAsset))
             : null;
           const clipTime = nowMs * 0.001 + (auto?.timeOffset ?? 0);
           const part = buildSkeletonGizmoLines(rigAsset, clipTime, [wx, wy, wz], uScale, auto?.clip.name ?? activeRigClip, yaw);

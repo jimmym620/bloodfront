@@ -1,4 +1,5 @@
-import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices } from './clips';
+import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode } from './clips';
+import { barrelPartId, isGpuSkinnable, PART_BARREL } from './parts';
 import {
   BUCKET_TABLE_BYTES,
   CULL_FLAG_SKIP_FAR,
@@ -200,6 +201,8 @@ interface UnitMeshEntry {
   lods: [GpuLodMesh, GpuLodMesh, GpuLodMesh];
   /** True when LOD2 follows the unit's real shape rather than being the generic impostor prism. */
   hasAuthoredLod2?: boolean;
+  /** What a dead unit of a skinned mesh leaves, which fills its unit box like a static mesh. Others leave their LOD1. */
+  wreck?: GpuLodMesh;
   albedoTexture: GPUTexture | null;
   normalTexture: GPUTexture | null;
   mrTexture: GPUTexture | null;
@@ -315,8 +318,9 @@ const SKINNED_UNIT_VERTEX_FLOATS = 17;
 const LEGACY_UNIT_STRIDE_FLOATS = 16;
 const MAX_SKIN_JOINTS = 64;
 const POSE_BANK_FLOATS = MAX_SKIN_JOINTS * 16;
-/** One palette per clip and phase bucket: 16 banks of 64 joints, 64 KB. */
-const SKIN_JOINT_BUFFER_BYTES = POSE_BANKS * POSE_BANK_FLOATS * 4;
+/** `SkinPalette` in `tactical.wgsl`: 64 joints for each of 16 pose banks (64 KB), then where each has the turret bone. */
+const SKIN_TURRETS_AT = POSE_BANKS * POSE_BANK_FLOATS;
+const SKIN_PALETTE_FLOATS = SKIN_TURRETS_AT + POSE_BANKS * 4;
 const MAX_POINT_LIGHTS = 16;
 const CULL_WORKGROUP_SIZE = 64; // matches `cull_cs`
 const CULL_STATS_BYTES = 8; // visible and culled units, u32 each
@@ -687,16 +691,13 @@ function fillIdentityMatrices(out: Float32Array, matrixCount: number): void {
   }
 }
 
-function isGpuSkinnable(asset: PbrMeshAsset): boolean {
-  return Boolean(asset.skins[0]?.joints.length && asset.skinning?.joints.length && asset.skinning.weights.length);
-}
-
 /**
  * Re-expresses a static LOD in the normalized space its base mesh is drawn in. Each parsed GLB is
  * normalized to its own bounds, and skinned bases keep their proportions while static ones fill the
- * unit box, so without this an LOD would change size when it switches in.
+ * unit box, so without this an LOD would change size when it switches in. Wrecks of skinned bases are
+ * drawn like static ones, without `keepProportions`.
  */
-export function alignLodToBase(base: PbrMeshAsset, lod: PbrMeshAsset): UnitMeshGeometry {
+export function alignLodToBase(base: PbrMeshAsset, lod: PbrMeshAsset, keepProportions = isGpuSkinnable(base)): UnitMeshGeometry {
   const { indices } = lod;
   if (!base.normOffset || !base.normScale || !lod.normOffset || !lod.normScale) {
     return { vertices: lod.vertices, indices };
@@ -706,10 +707,33 @@ export function alignLodToBase(base: PbrMeshAsset, lod: PbrMeshAsset): UnitMeshG
   for (let i = 0; i < vertices.length; i += UNIT_VERTEX_FLOATS) {
     for (let k = 0; k < 3; k++) {
       const model = vertices[i + k]! * lod.normScale[k]! + lod.normOffset[k]!;
-      vertices[i + k] = (model - base.normOffset[k]!) / (isGpuSkinnable(base) ? uniformSpan : base.normScale[k]!);
+      vertices[i + k] = (model - base.normOffset[k]!) / (keepProportions ? uniformSpan : base.normScale[k]!);
+    }
+    if (vertices[i + 8]! >= PART_BARREL) {
+      vertices[i + 8] = barrelPartId((base.recoilTravel ?? lod.recoilTravel ?? 0) / (keepProportions ? uniformSpan : base.normScale[2]));
     }
   }
   return { vertices, indices };
+}
+
+/**
+ * A rigid LOD of a skinned base in the vertex layout of its skinned meshes: no weights, which the shader
+ * takes as rigid. Drawn this way it keeps the proportions and the turret axis of the base.
+ */
+function packRigidVertices({ vertices }: UnitMeshGeometry): Float32Array {
+  const vCount = vertices.length / UNIT_VERTEX_FLOATS;
+  const packed = new Float32Array(vCount * SKINNED_UNIT_VERTEX_FLOATS);
+  for (let i = 0; i < vCount; i++) {
+    packed.set(vertices.subarray(i * UNIT_VERTEX_FLOATS, (i + 1) * UNIT_VERTEX_FLOATS), i * SKINNED_UNIT_VERTEX_FLOATS);
+  }
+  return packed;
+}
+
+/** The far-away prism in the proportions of `base`. */
+function buildProportionedImpostor(base: PbrMeshAsset): UnitMeshGeometry {
+  const spans = base.normScale ?? [1, 1, 1];
+  const longest = Math.max(...spans, 1e-4);
+  return buildLod2ImpostorMesh(0.88 * spans[0] / longest, 0.86 * spans[1] / longest, 0.96 * spans[2] / longest);
 }
 
 function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
@@ -733,7 +757,7 @@ function packSkinnedVertices(asset: PbrMeshAsset): Float32Array {
     packed[dOff + 6] = asset.vertices[sOff + 6]!;
     packed[dOff + 7] = asset.vertices[sOff + 7]!;
     packed[dOff + 8] = asset.vertices[sOff + 8]!;
-    if (joints && weights) {
+    if (joints && weights && weights[jOff]! + weights[jOff + 1]! + weights[jOff + 2]! + weights[jOff + 3]! > 0) {
       packed[dOff + 9] = joints[jOff] ?? 0;
       packed[dOff + 10] = joints[jOff + 1] ?? 0;
       packed[dOff + 11] = joints[jOff + 2] ?? 0;
@@ -820,9 +844,10 @@ function computeGpuJointMatrices(
 }
 
 /**
- * Fills all 16 pose banks (`clip * 4 + phase`, see `anim_bank_offset` in `tactical.wgsl`) for one
+ * Fills all 16 pose banks (`clip * 4 + phase`, see `anim_bank` in `tactical.wgsl`) for one
  * skinned mesh. Phase buckets start a quarter of the clip apart. A pinned `overrideClip` puts the same
- * pose in every bank, so a previewed clip plays in step with its skeleton gizmo.
+ * pose in every bank, so a previewed clip plays in step with its skeleton gizmo. Where each pose has the
+ * turret bone follows the joints, for a skeleton that has one.
  */
 export function evaluatePoseBanks(
   asset: PbrMeshAsset,
@@ -832,19 +857,28 @@ export function evaluatePoseBanks(
   overrideClip: number | null,
   out: Float32Array,
 ): void {
+  // Written once, as matching the clip names again every frame would be wasted
+  const turretMode = asset.turretNode === undefined ? 0 : out[SKIN_TURRETS_AT + 3] || resolveTurretMode(asset);
   for (let bank = 0; bank < POSE_BANKS; bank++) {
     const phase = bank % ANIM_PHASES;
     const clipIdx = clipSlots[Math.floor(bank / ANIM_PHASES)]!;
     // Slots can share a clip: copy a bank that is already done instead of evaluating it again.
     const twin = overrideClip !== null ? 0 : clipSlots.indexOf(clipIdx) * ANIM_PHASES + phase;
+    const turretAt = SKIN_TURRETS_AT + bank * 4;
     if (twin < bank) {
       out.copyWithin(bank * POSE_BANK_FLOATS, twin * POSE_BANK_FLOATS, (twin + 1) * POSE_BANK_FLOATS);
+      if (turretMode > 0) out.copyWithin(turretAt, SKIN_TURRETS_AT + twin * 4, SKIN_TURRETS_AT + (twin + 1) * 4);
       continue;
     }
     const clip = asset.animations[overrideClip ?? clipIdx];
     if (clip) sampleAnimationClip(clip, timeSec + (phase / ANIM_PHASES) * clip.duration, scratch.trsPose);
     const worlds = computeNodeWorldMatrices(asset, scratch.trsPose, scratch.worldMatrices);
     computeGpuJointMatrices(asset, worlds, out, bank * POSE_BANK_FLOATS);
+    if (turretMode > 0) {
+      const longest = Math.max(...(asset.normScale ?? [1]), 1e-4);
+      for (let k = 0; k < 3; k++) out[turretAt + k] = (worlds[asset.turretNode! * 16 + 12 + k]! - (asset.normOffset?.[k] ?? 0)) / longest;
+      out[turretAt + 3] = turretMode;
+    }
   }
 }
 
@@ -1582,10 +1616,11 @@ export class WebGpuRenderer {
     };
   }
 
-  private uploadSkinnedMesh(label: string, asset: PbrMeshAsset): GpuLodMesh {
-    const indices = orderForVertexReuse(asset.indices, asset.vertices.length / UNIT_VERTEX_FLOATS, asset.submeshes);
+  /** `vertices` are packed by `packSkinnedVertices` or `packRigidVertices`. */
+  private uploadSkinnedMesh(label: string, asset: Pick<PbrMeshAsset, 'indices' | 'submeshes'>, vertices: Float32Array): GpuLodMesh {
+    const indices = orderForVertexReuse(asset.indices, vertices.length / SKINNED_UNIT_VERTEX_FLOATS, asset.submeshes);
     return {
-      vertexBuffer: this.createVertexBuffer(`${label} VB`, packSkinnedVertices(asset)),
+      vertexBuffer: this.createVertexBuffer(`${label} VB`, vertices),
       indexBuffer: this.createIndexBuffer32(`${label} IB`, indices),
       indexCount: asset.indices.length,
       isSkinned: true,
@@ -1595,7 +1630,7 @@ export class WebGpuRenderer {
   private destroyMeshEntry(entry: UnitMeshEntry): void {
     const seenVb = new Set<GPUBuffer>();
     const seenIb = new Set<GPUBuffer>();
-    for (const lod of entry.lods) {
+    for (const lod of entry.wreck ? [...entry.lods, entry.wreck] : entry.lods) {
       if (!seenVb.has(lod.vertexBuffer)) {
         seenVb.add(lod.vertexBuffer);
         lod.vertexBuffer.destroy();
@@ -1651,8 +1686,8 @@ export class WebGpuRenderer {
     const hasAuthoredLod2 = Boolean(extraLods.lod2);
 
     if (pbrAsset && isGpuSkinnable(pbrAsset)) {
-      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset), pbrAsset);
-      // LOD1 shares LOD0's joint matrices when its skeleton matches, otherwise it draws unskinned.
+      const skinnedLod0 = withSubmeshes(this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD0`, pbrAsset, packSkinnedVertices(pbrAsset)), pbrAsset);
+      // LOD1 shares LOD0's joint matrices when its skeleton matches, otherwise it is rigid, like LOD2.
       const sharesSkeleton = extraLods.lod1
         && isGpuSkinnable(extraLods.lod1)
         && extraLods.lod1.skins[0]!.joints.length === pbrAsset.skins[0]!.joints.length;
@@ -1660,15 +1695,23 @@ export class WebGpuRenderer {
         ? skinnedLod0
         : withSubmeshes(
             sharesSkeleton
-              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1)
-              : this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1, extraLods.lod1.submeshes),
+              ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1, packSkinnedVertices(extraLods.lod1))
+              : this.uploadSkinnedMesh(`Unit Mesh ${meshCode} LOD1`, extraLods.lod1, packRigidVertices(lodSet.lod1)),
             extraLods.lod1,
           );
-      const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2, extraLods.lod2?.submeshes), extraLods.lod2);
+      const lod2 = withSubmeshes(
+        this.uploadSkinnedMesh(`Unit Mesh ${meshCode} LOD2`, { indices: lodSet.lod2.indices, submeshes: extraLods.lod2?.submeshes }, packRigidVertices(lodSet.lod2)),
+        extraLods.lod2,
+      );
+      const wreckLod = extraLods.lod1 && !sharesSkeleton ? extraLods.lod1 : extraLods.lod2;
+      const wreck = withSubmeshes(
+        this.uploadLodMesh(`Unit Mesh ${meshCode} Wreck`, wreckLod ? alignLodToBase(pbrAsset, wreckLod, false) : buildLod2ImpostorMesh(), wreckLod?.submeshes),
+        wreckLod,
+      );
 
       const jointBuffer = this.device.createBuffer({
         label: `Unit Mesh ${meshCode} Skin Joint Matrices`,
-        size: SKIN_JOINT_BUFFER_BYTES,
+        size: SKIN_PALETTE_FLOATS * 4,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       const skinBindGroup = this.device.createBindGroup({
@@ -1678,15 +1721,16 @@ export class WebGpuRenderer {
       });
 
       const skinScratch = createSkinningScratch(pbrAsset);
-      const gpuJointMatrices = new Float32Array(POSE_BANKS * POSE_BANK_FLOATS);
+      const gpuJointMatrices = new Float32Array(SKIN_PALETTE_FLOATS);
       fillIdentityMatrices(gpuJointMatrices, POSE_BANKS * MAX_SKIN_JOINTS);
 
       // Initialize every bank so skinned meshes render cleanly immediately (with 0 clips, in bind pose)
       evaluatePoseBanks(pbrAsset, skinScratch, 0, clipSlots, null, gpuJointMatrices);
-      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, SKIN_JOINT_BUFFER_BYTES);
+      this.device.queue.writeBuffer(jointBuffer, 0, gpuJointMatrices.buffer, gpuJointMatrices.byteOffset, gpuJointMatrices.byteLength);
 
       this.meshes.set(meshCode, {
         lods: [skinnedLod0, lod1, lod2],
+        wreck,
         hasAuthoredLod2,
         albedoTexture: customTex,
         normalTexture: normalTex,
@@ -1769,7 +1813,7 @@ export class WebGpuRenderer {
     const geometry: UnitLodSet = {
       lod0: baseGeom,
       lod1: extraLods.lod1 ? alignLodToBase(asset, extraLods.lod1) : baseGeom,
-      lod2: extraLods.lod2 ? alignLodToBase(asset, extraLods.lod2) : buildLod2ImpostorMesh(),
+      lod2: extraLods.lod2 ? alignLodToBase(asset, extraLods.lod2) : isGpuSkinnable(asset) ? buildProportionedImpostor(asset) : buildLod2ImpostorMesh(),
     };
     const textures: TextureCache = new Map();
     const materials = await this.uploadAuthoredMaterials(asset, textures);
@@ -2970,10 +3014,7 @@ export class WebGpuRenderer {
       if (batch.count <= 0) continue;
       const unitEntry = this.meshes.get(batch.meshId) ?? this.meshes.get(0);
       const staticEntry = !unitEntry ? this.staticPropMeshes.get(batch.meshId) : undefined;
-      // Pick a non-skinned LOD (9-float vertex stride) so skinned glTF rigs render cleanly as corpses.
-      const mesh = unitEntry
-        ? (unitEntry.lods[1].isSkinned ? unitEntry.lods[2] : unitEntry.lods[1])
-        : staticEntry?.mesh;
+      const mesh = unitEntry ? unitEntry.wreck ?? unitEntry.lods[1] : staticEntry?.mesh;
       const bindGroup = unitEntry?.bindGroup ?? staticEntry?.bindGroup ?? this.defaultUnitMatBindGroup;
       if (!mesh) continue;
       pass.setVertexBuffer(0, mesh.vertexBuffer);
@@ -3802,7 +3843,7 @@ export class WebGpuRenderer {
           0,
           entry.gpuJointMatrices.buffer,
           entry.gpuJointMatrices.byteOffset,
-          SKIN_JOINT_BUFFER_BYTES,
+          entry.gpuJointMatrices.byteLength,
         );
         continue;
       }

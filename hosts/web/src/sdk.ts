@@ -145,7 +145,8 @@ export {
   type PbrMeshAsset,
   type SkinningScratch,
 } from './gltf_pbr';
-export { POSE_BANKS, resolveCanonicalClipIndices, resolveUnitClip, selectUnitAnimation } from './clips';
+export { partIdForName } from './parts';
+export { POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode, resolveUnitClip, selectUnitAnimation, type TurretMode } from './clips';
 export { PROP_INSTANCE_FLOATS, groundProps, sampleFieldHeight, scatterEnvironmentProps, type PropField, type PropKind, type PropSet } from './props';
 export {
   BENCHMARK_SEED,

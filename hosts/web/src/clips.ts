@@ -1,7 +1,8 @@
 // Which animation clip a unit plays: canonical clip matching by name, and the per-unit choice of
-// pose bank that `anim_bank_offset` in `tactical.wgsl` makes on the GPU.
+// pose bank that `anim_bank` in `tactical.wgsl` makes on the GPU.
 
 import type { GltfAnimationClip } from './gltf_pbr';
+import { nameWords } from './parts';
 
 /** In pose bank order. */
 export const CANONICAL_CLIPS = ['idle', 'walk', 'fire', 'die'] as const;
@@ -24,11 +25,6 @@ const CLIP_KEYWORDS: Record<CanonicalClip, string[]> = {
   die: ['die', 'death', 'dying', 'dead', 'fall', 'collapse', 'defeat', 'ragdoll'],
 };
 
-/** Splits `Armature|SwordAttack_01` into `armature`, `sword`, `attack`, so `soldier` never matches `die`. */
-function clipWords(name: string): string[] {
-  return name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/).filter(Boolean);
-}
-
 function keywordPattern(keyword: string): RegExp {
   const stem = keyword.replace(/e$/, '');
   return new RegExp(`^(${keyword}(s|d|ed|cycle|loop|anim)?|${stem}${stem.at(-1)}?ing)$`);
@@ -42,7 +38,7 @@ const CLIP_PATTERNS = CANONICAL_CLIPS.map((canonical) => ({
 /** Finds the clip that best fits each canonical name. No clip is used twice. */
 export function matchCanonicalClips(clips: readonly Pick<GltfAnimationClip, 'name'>[]): Map<CanonicalClip, number> {
   const candidates = clips.flatMap((clip, index) => {
-    const words = clipWords(clip.name);
+    const words = nameWords(clip.name);
     const hits = CLIP_PATTERNS.flatMap(({ canonical, patterns }) => {
       const rank = patterns.findIndex((p) => words.some((w) => p.test(w)));
       return rank >= 0 ? [{ canonical, rank }] : [];
@@ -84,13 +80,27 @@ export function resolveCanonicalClipIndices(
   return CANONICAL_CLIPS.map((c) => chosen.get(c) ?? 0) as [number, number, number, number];
 }
 
+/**
+ * How a skeleton aims: 0 has no turret bone, 1 has one, 2 has one and no fire clip. With a turret bone a unit
+ * keeps walking while it fires, as its turret and barrels then move by themselves.
+ */
+export type TurretMode = 0 | 1 | 2;
+
+export function resolveTurretMode(asset: { turretNode?: number; animations: readonly Pick<GltfAnimationClip, 'name'>[] }): TurretMode {
+  if (asset.turretNode === undefined) return 0;
+  return matchCanonicalClips(asset.animations).has('fire') ? 1 : 2;
+}
+
 /** The clip slot (an index into `CANONICAL_CLIPS`) and phase bucket a unit is drawn with. */
 export function selectUnitAnimation(
   flags: number,
   hpFrac: number,
   recoil: number,
+  turretMode: TurretMode = 0,
 ): { clipSlot: number; phase: number } {
-  const clipSlot = hpFrac <= 0.01 ? 3 : (flags & FLAG_FIRING) !== 0 || recoil > 0.15 ? 2 : (flags & FLAG_MOVING) !== 0 ? 1 : 0;
+  const moving = (flags & FLAG_MOVING) !== 0;
+  const firing = ((flags & FLAG_FIRING) !== 0 || recoil > 0.15) && turretMode < 2 && (turretMode === 0 || !moving);
+  const clipSlot = hpFrac <= 0.01 ? 3 : firing ? 2 : moving ? 1 : 0;
   return { clipSlot, phase: (flags >> ANIM_PHASE_SHIFT) & (ANIM_PHASES - 1) };
 }
 
@@ -100,8 +110,9 @@ export function resolveUnitClip(
   flags: number,
   hpFrac: number,
   recoil: number,
+  turretMode: TurretMode = 0,
 ): { clip: GltfAnimationClip; timeOffset: number } | null {
-  const { clipSlot, phase } = selectUnitAnimation(flags, hpFrac, recoil);
+  const { clipSlot, phase } = selectUnitAnimation(flags, hpFrac, recoil, turretMode);
   const clip = clips[resolveCanonicalClipIndices(clips)[clipSlot]!];
   return clip ? { clip, timeOffset: (phase / ANIM_PHASES) * clip.duration } : null;
 }

@@ -216,7 +216,7 @@ function assert(ok: boolean, label: string): void {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Scorch marks on uneven ground
+// Scorch marks and shockwave rings on uneven ground
 // ---------------------------------------------------------------------------------------------------
 {
   const [X, Z] = [stats.centerX - 24, stats.centerZ + 20];
@@ -233,8 +233,14 @@ function assert(ok: boolean, label: string): void {
     const at = (dx: number, dz: number): number => heights[(iz + dz) * columns + ix + dx]!;
     return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
   };
-  for (const [name, x, z] of [['the side of a hill', X + 6, Z + 3], ['the top of a hill', X, Z]] as const) {
+  camera.focusWorld(X, height(X, Z), Z, 30);
+  for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
+  const [towardsX, towardsZ] = [camera.eye[0]! - X, camera.eye[2]! - Z].map((v, _, all) => v / Math.hypot(...all)) as [number, number];
+  for (const [name, x, z] of [['the side of a hill', X + 6, Z + 3], ['the top of a hill', X, Z], ['a slope facing the camera', X + towardsX * 4, Z + towardsZ * 4]] as const) {
     const radius = 6;
+    // From steeply above, a slope facing the camera reaches furthest down the picture
+    const steep = name === 'a slope facing the camera';
+    (camera as unknown as { desired: { pitch: number } }).desired.pitch = steep ? 1.1 : 0.64;
     camera.focusWorld(x, height(x, z), z, 30);
     for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
     const draw = async (marks: number[]): Promise<Uint8Array> => {
@@ -248,20 +254,28 @@ function assert(ok: boolean, label: string): void {
     const bare = await draw([]);
     const marked = await draw([x, height(x, z) + 0.06, z, 0, 0.7, 0, 9, 0, 9, 1, radius, 7]);
     await check(`scorch mark on ${name}`);
-    let inside = 0;
-    let painted = 0;
+    const ring = await draw([x, height(x, z) + 0.06, z, x, height(x, z), z, 1, 1, 1, 1, radius, 3]);
+    await check(`shockwave ring on ${name}`);
+    const counts = { mark: [0, 0], ring: [0, 0] };
+    const count = (what: [number, number], picture: Uint8Array, at: number): void => {
+      what[0]++;
+      if (Math.abs(picture[at]! - bare[at]!) + Math.abs(picture[at + 1]! - bare[at + 1]!) + Math.abs(picture[at + 2]! - bare[at + 2]!) > 30) what[1]++;
+    };
     for (let py = 0; py < size.height; py += 3) {
       for (let px = 0; px < size.width; px += 3) {
         const { origin, dir } = camera.ndcToRay((px + 0.5) / size.width * 2 - 1, 1 - (py + 0.5) / size.height * 2);
         let t = 0;
         while (t < 200 && origin[1] + dir[1] * t > height(origin[0] + dir[0] * t, origin[2] + dir[2] * t)) t += 0.05;
-        if (Math.hypot(origin[0] + dir[0] * t - x, origin[2] + dir[2] * t - z) > radius * 0.45) continue;
-        inside++;
+        const away = Math.hypot(origin[0] + dir[0] * t - x, origin[2] + dir[2] * t - z) / radius;
+        const level = Math.abs(origin[1] + dir[1] * t - height(x, z)) / radius;
         const at = (py * size.width + px) * 3;
-        if (Math.abs(marked[at]! - bare[at]!) + Math.abs(marked[at + 1]! - bare[at + 1]!) + Math.abs(marked[at + 2]! - bare[at + 2]!) > 30) painted++;
+        if (away <= 0.45) count(counts.mark as [number, number], marked, at);
+        if (away > 0.88 && away < 0.97 && level < 0.52) count(counts.ring as [number, number], ring, at);
       }
     }
-    assert(inside > 500 && painted > inside * 0.98, `scorch mark on ${name}: ${painted} of ${inside} sampled pixels painted`);
+    for (const [what, [inside, painted]] of [['scorch mark', counts.mark], ['shockwave ring', counts.ring]] as const) {
+      assert(inside! > 200 && painted! > inside! * 0.995, `${what} on ${name}: ${painted} of ${inside} sampled pixels painted`);
+    }
   }
   renderer.setWaterEnabled(true, stats.minHeight + (stats.maxHeight - stats.minHeight) * 0.3);
   camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
@@ -834,6 +848,73 @@ await check('every particle look');
   assert(smooth < 0.15 && jagged > 0.3, `MSAA draws a pole half a pixel wide almost without gaps (${(smooth * 100).toFixed(0)}% of its height missing, ${(jagged * 100).toFixed(0)}% without MSAA)`);
   renderer.setStaticProps([]);
   await check('thin parts');
+
+  // Models with a skeleton: the same shape at every distance, and a turret that aims by itself
+  // -------------------------------------------------------------------------------------------------
+  renderer.setRenderScale(1, false);
+  interface Pose { yaw?: number; turret?: number; recoil?: number; flags?: number; lod?: 0 | 2; size?: readonly [number, number, number] }
+  interface Outline { left: number; right: number; top: number; bottom: number; barrelX: number; barrelY: number }
+  /** The box around what a unit of mesh 32 changes in the picture and the middle of its yellow barrel, in pixels. */
+  const outlineOf = async ({ yaw = 0, turret = 0, recoil = 0, flags = 0, lod = 0, size = [8, 8, 8] }: Pose): Promise<Outline> => {
+    const units = new Float32Array([...at, yaw, ...size, 1, ...RED, 32, 0.9, 0.7, 0.2, flags, turret, recoil, 0, 0]);
+    renderer.getLodDistances = () => (lod === 0 ? { lod0Dist: 1000, lod1Dist: 2000 } : { lod0Dist: 1, lod1Dist: 2 });
+    const shots = [];
+    for (const count of [0, 1]) {
+      renderer.uploadUnitsAndOverlays(units, count, new Float32Array(0), 0);
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, 0);
+      await device.queue.onSubmittedWorkDone();
+      shots.push(await readPixels());
+    }
+    const [{ width, height, rgb: empty }, { rgb }] = shots as [Awaited<ReturnType<typeof readPixels>>, Awaited<ReturnType<typeof readPixels>>];
+    const box = { left: width, right: 0, top: height, bottom: 0, barrelX: 0, barrelY: 0 };
+    let barrel = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 3;
+        if ([0, 1, 2].every((c) => Math.abs(rgb[i + c]! - empty[i + c]!) < 24)) continue;
+        box.left = Math.min(box.left, x); box.right = Math.max(box.right, x); box.top = Math.min(box.top, y); box.bottom = Math.max(box.bottom, y);
+        if (rgb[i]! < 130 || rgb[i + 1]! < 110 || rgb[i + 2]! > rgb[i + 1]! - 40) continue;
+        box.barrelX += x; box.barrelY += y; barrel++;
+      }
+    }
+    box.barrelX /= barrel; box.barrelY /= barrel;
+    return box;
+  };
+  const say = ({ left, right, top, bottom }: Outline): string => `${right - left}x${bottom - top}`;
+  const barrelApart = (a: Outline, b: Outline): number => Math.hypot(a.barrelX - b.barrelX, a.barrelY - b.barrelY);
+  const glb = (preset: 'mech' | 'tank') => parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb(preset)).buffer);
+  const mech = glb('mech');
+  mech.animations = [];
+  const narrow = [5, 8, 4] as const;
+  for (const [label, lods] of [['its own far model', { lod2: glb('mech') }], ['the stand-in box', {}]] as const) {
+    await renderer.registerPbrAsset(32, mech, lods);
+    const [near, far] = [await outlineOf({ size: narrow }), await outlineOf({ size: narrow, lod: 2 })];
+    const [wide, high] = [(far.right - far.left) / (near.right - near.left), (far.bottom - far.top) / (near.bottom - near.top)];
+    assert(Math.abs(wide - 1) < 0.15 && Math.abs(high - 1) < 0.15, `a skinned unit with ${label} keeps its shape far away (${say(near)} near, ${say(far)} far)`);
+  }
+
+  // The walk clip lifts the hull, so the picture tells which clip plays; the others hold still
+  const tank = glb('tank');
+  const hull = tank.skins[0]!.joints[1]!;
+  const rest = Array.from(tank.hierarchy!.restTranslations.subarray(hull * 3, hull * 3 + 3));
+  const hold = (name: string, lift: number) => ({ name, duration: 1, tracks: [{ nodeIndex: hull, path: 'translation' as const, times: new Float32Array([0]), values: new Float32Array([rest[0]!, rest[1]! + lift, rest[2]!]) }] });
+  tank.animations = [hold('idle', 0), hold('walk', 1), hold('fire', -0.3)];
+  await renderer.registerPbrAsset(32, tank, { lod2: glb('tank') });
+  const [ahead, aside] = [await outlineOf({}), await outlineOf({ turret: Math.PI / 2 })];
+  const turned = await outlineOf({ yaw: Math.PI / 2, turret: Math.PI / 2 });
+  const swing = barrelApart(ahead, aside);
+  assert(swing > 60 && barrelApart(aside, turned) < 8, `a turret bone turns to the aim (the barrel moves ${swing.toFixed(0)} pixels, and is ${barrelApart(aside, turned).toFixed(0)} from where it is with the whole unit turned)`);
+  const farAside = await outlineOf({ turret: Math.PI / 2, lod: 2 });
+  assert(barrelApart(farAside, aside) < 8, `and its far model aims the same way (${barrelApart(farAside, aside).toFixed(0)} pixels apart)`);
+  const [MOVING, FIRING] = [32, 16];
+  const walking = await outlineOf({ turret: Math.PI / 2, flags: MOVING });
+  const firing = await outlineOf({ turret: Math.PI / 2, flags: MOVING, recoil: 1 });
+  const standing = await outlineOf({ turret: Math.PI / 2, flags: FIRING });
+  assert(Math.abs(firing.bottom - walking.bottom) < 4 && standing.bottom > walking.bottom + 20, `it walks on while it fires (bottom at ${walking.bottom} walking, ${firing.bottom} walking and firing, ${standing.bottom} standing and firing)`);
+  const kick = barrelApart(firing, walking);
+  assert(kick > 4 && kick < swing / 3, `and its barrel recoils a little (${kick.toFixed(0)} pixels)`);
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  await check('units with skeletons');
 }
 
 // ---------------------------------------------------------------------------------------------------
