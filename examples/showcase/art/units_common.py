@@ -331,11 +331,16 @@ def _make_source_material(
     nt.links.new(r_sock, r_add_dirt.inputs[0])
     nt.links.new(dirt_fac, r_add_dirt.inputs[1])
 
+    r_edge_drop = nt.nodes.new("ShaderNodeMath")
+    r_edge_drop.operation = "MULTIPLY"
+    r_edge_drop.inputs[1].default_value = 0.35
+    nt.links.new(edge_scale.outputs["Value"], r_edge_drop.inputs[0])
+
     r_sub_edge = nt.nodes.new("ShaderNodeMath")
     r_sub_edge.operation = "SUBTRACT"
     r_sub_edge.use_clamp = True
     nt.links.new(r_add_dirt.outputs["Value"], r_sub_edge.inputs[0])
-    nt.links.new(edge_scale.outputs["Value"], r_sub_edge.inputs[1])
+    nt.links.new(r_edge_drop.outputs["Value"], r_sub_edge.inputs[1])
     nt.links.new(r_sub_edge.outputs["Value"], bsdf.inputs["Roughness"])
 
     # Metallic: base + bare steel exposed on chipped edges
@@ -376,44 +381,68 @@ def _make_source_material(
 def get_palette() -> dict[str, bpy.types.Material]:
     """Return the shared worn military scanned CC0 PBR material palette."""
     return {
-        # Painted & chipped olive-grey military armor (vehicles & heavy gear)
+        # Painted & chipped olive-drab / field-grey military armor (vehicles & heavy gear)
         "armor": _make_source_material(
-            "src_armor", (0.46, 0.48, 0.42),
-            scan_slug="green_metal_rust", tile_meters=1.15, scan_mix=0.82, scan_desat=0.52,
-            roughness=0.56, roughness_scan_weight=0.65, metallic=0.20,
-            edge_wear=0.38, edge_chip_metallic=0.72, dirt_strength=0.48, dirt_height=1.10,
-            normal_strength=1.10, team_mask=0.6,
+            "src_armor", (0.37, 0.40, 0.33),
+            scan_slug="green_metal_rust", tile_meters=1.15, scan_mix=0.82, scan_desat=0.45,
+            roughness=0.74, roughness_scan_weight=0.55, metallic=0.14,
+            edge_wear=0.38, edge_chip_metallic=0.55, dirt_strength=0.52, dirt_height=1.15,
+            normal_strength=1.15, team_mask=0.12,
         ),
-        # Darker slate painted armor plates / stowage / trim
+        # Darker slate-olive painted armor plates / stowage / trim
         "armor_dark": _make_source_material(
-            "src_armor_dark", (0.20, 0.21, 0.20),
-            scan_slug="green_metal_rust", tile_meters=1.0, scan_mix=0.85, scan_desat=0.65,
-            roughness=0.62, roughness_scan_weight=0.65, metallic=0.26,
-            edge_wear=0.36, edge_chip_metallic=0.72, dirt_strength=0.52, dirt_height=1.00,
-            normal_strength=1.10, team_mask=0.35,
+            "src_armor_dark", (0.19, 0.20, 0.18),
+            scan_slug="green_metal_rust", tile_meters=1.0, scan_mix=0.85, scan_desat=0.62,
+            roughness=0.78, roughness_scan_weight=0.55, metallic=0.18,
+            edge_wear=0.36, edge_chip_metallic=0.55, dirt_strength=0.55, dirt_height=1.05,
+            normal_strength=1.15, team_mask=0.06,
         ),
-        # Team-colored marking panels: light neutral painted metal + team_mask=1.0 so blue/orange pop cleanly
+        # Matte air-superiority tactical grey (fighter jet airframe & drone body)
+        "air_grey": _make_source_material(
+            "src_air_grey", (0.43, 0.46, 0.49),
+            scan_slug="metal_plate", tile_meters=1.40, scan_mix=0.70, scan_desat=0.82,
+            roughness=0.72, roughness_scan_weight=0.50, metallic=0.16,
+            edge_wear=0.28, edge_chip_metallic=0.45, dirt_strength=0.16, dirt_height=0.50,
+            normal_strength=0.90, team_mask=0.12,
+        ),
+        # Dark tactical composite / radome / ordnance / anti-glare coat
+        "air_dark": _make_source_material(
+            "src_air_dark", (0.15, 0.16, 0.17),
+            scan_slug="metal_plate", tile_meters=0.95, scan_mix=0.72, scan_desat=0.88,
+            roughness=0.76, roughness_scan_weight=0.50, metallic=0.16,
+            edge_wear=0.24, edge_chip_metallic=0.40, dirt_strength=0.10, dirt_height=0.30,
+            normal_strength=0.85, team_mask=0.0,
+        ),
+        # Heat-stained darkened titanium/steel for jet nozzles & rear exhaust fairing
+        "exhaust_heat": _make_source_material(
+            "src_exhaust_heat", (0.13, 0.11, 0.10),
+            scan_slug="metal_plate", tile_meters=0.45, scan_mix=0.86, scan_desat=0.55,
+            roughness=0.48, roughness_scan_weight=0.55, metallic=0.82,
+            edge_wear=0.24, edge_chip_metallic=0.15, dirt_strength=0.0, dirt_height=0.10,
+            normal_strength=1.05, team_mask=0.0,
+        ),
+        # Team-colored marking panels: light neutral matte painted metal + team_mask=1.0
         "team": _make_source_material(
             "src_team", (0.84, 0.84, 0.84),
-            scan_slug="metal_plate", tile_meters=0.85, scan_mix=0.42, scan_desat=0.92,
-            roughness=0.48, roughness_scan_weight=0.50, metallic=0.14,
-            edge_wear=0.18, edge_chip_metallic=0.45, dirt_strength=0.20, dirt_height=0.65,
-            normal_strength=0.70, team_mask=1.0,
+            scan_slug="metal_plate", tile_meters=0.85, scan_mix=0.38, scan_desat=0.92,
+            roughness=0.68, roughness_scan_weight=0.45, metallic=0.08,
+            edge_wear=0.16, edge_chip_metallic=0.30, dirt_strength=0.18, dirt_height=0.65,
+            normal_strength=0.65, team_mask=1.0,
         ),
         # Bare industrial steel: gun barrels, mounts, exhausts, drive sprockets
         "gunmetal": _make_source_material(
             "src_gunmetal", (0.21, 0.22, 0.24),
             scan_slug="metal_plate", tile_meters=0.60, scan_mix=0.80, scan_desat=0.88,
-            roughness=0.38, roughness_scan_weight=0.60, metallic=0.80,
-            edge_wear=0.34, edge_chip_metallic=0.20, dirt_strength=0.26, dirt_height=0.75,
+            roughness=0.50, roughness_scan_weight=0.50, metallic=0.80,
+            edge_wear=0.30, edge_chip_metallic=0.20, dirt_strength=0.26, dirt_height=0.75,
             normal_strength=0.95, team_mask=0.0,
         ),
         # Scanned rubber: tracks, tires, mudflaps, boots
         "rubber": _make_source_material(
-            "src_rubber", (0.08, 0.08, 0.08),
+            "src_rubber", (0.09, 0.09, 0.09),
             scan_slug="rubber_tiles", tile_meters=0.85, scan_mix=0.75, scan_desat=0.95,
-            roughness=0.86, roughness_scan_weight=0.45, metallic=0.02,
-            edge_wear=0.12, edge_chip_metallic=0.0, dirt_strength=0.72, dirt_height=0.65,
+            roughness=0.88, roughness_scan_weight=0.45, metallic=0.0,
+            edge_wear=0.10, edge_chip_metallic=0.0, dirt_strength=0.72, dirt_height=0.65,
             normal_strength=1.10, team_mask=0.0,
         ),
         # Dark tinted cockpit / optics / visor glass
@@ -423,25 +452,32 @@ def get_palette() -> dict[str, bpy.types.Material]:
             edge_wear=0.02, edge_chip_metallic=0.0, dirt_strength=0.05, dirt_height=0.3,
             normal_strength=0.0, team_mask=0.0,
         ),
-        # Infantry combat fatigues (scanned woven linen/uniform cloth)
+        # Infantry combat fatigues (weathered olive-khaki scanned linen)
         "cloth": _make_source_material(
-            "src_cloth", (0.48, 0.49, 0.44),
-            scan_slug="rough_linen", tile_meters=0.55, scan_mix=0.80, scan_desat=0.68,
-            roughness=0.86, roughness_scan_weight=0.50, metallic=0.0,
-            edge_wear=0.08, edge_chip_metallic=0.0, dirt_strength=0.46, dirt_height=0.85,
-            normal_strength=1.05, team_mask=0.75,
+            "src_cloth", (0.25, 0.28, 0.19),
+            scan_slug="rough_linen", tile_meters=0.55, scan_mix=0.82, scan_desat=0.45,
+            roughness=0.88, roughness_scan_weight=0.50, metallic=0.0,
+            edge_wear=0.08, edge_chip_metallic=0.0, dirt_strength=0.50, dirt_height=0.85,
+            normal_strength=1.05, team_mask=0.20,
         ),
-        # Infantry tactical vest / pouch / leather gear
+        # Infantry tactical vest / pouch / leather gear / webbing
         "gear": _make_source_material(
-            "src_gear", (0.20, 0.17, 0.13),
-            scan_slug="brown_leather", tile_meters=0.45, scan_mix=0.85, scan_desat=0.40,
-            roughness=0.64, roughness_scan_weight=0.55, metallic=0.04,
-            edge_wear=0.22, edge_chip_metallic=0.0, dirt_strength=0.36, dirt_height=0.80,
+            "src_gear", (0.21, 0.18, 0.13),
+            scan_slug="brown_leather", tile_meters=0.45, scan_mix=0.85, scan_desat=0.38,
+            roughness=0.72, roughness_scan_weight=0.50, metallic=0.0,
+            edge_wear=0.22, edge_chip_metallic=0.0, dirt_strength=0.38, dirt_height=0.80,
             normal_strength=1.00, team_mask=0.0,
+        ),
+        # Exposed skin (matte, zero team mask)
+        "skin": _make_source_material(
+            "src_skin", (0.46, 0.34, 0.26),
+            scan_slug=None, roughness=0.78, roughness_scan_weight=0.0, metallic=0.0,
+            edge_wear=0.0, edge_chip_metallic=0.0, dirt_strength=0.06, dirt_height=0.2,
+            normal_strength=0.0, team_mask=0.0,
         ),
         # Infantry visor / warm metallic accent
         "visor": _make_source_material(
-            "src_visor", (0.18, 0.13, 0.05),
+            "src_visor", (0.16, 0.12, 0.05),
             scan_slug=None, roughness=0.18, roughness_scan_weight=0.0, metallic=0.75,
             edge_wear=0.04, edge_chip_metallic=0.0, dirt_strength=0.0, dirt_height=0.2,
             normal_strength=0.0, team_mask=0.0,
@@ -450,7 +486,7 @@ def get_palette() -> dict[str, bpy.types.Material]:
         "rotor_blade": _make_source_material(
             "src_rotor_blade", (0.15, 0.16, 0.17),
             scan_slug="metal_plate", tile_meters=1.1, scan_mix=0.65, scan_desat=0.90,
-            roughness=0.44, roughness_scan_weight=0.45, metallic=0.40,
+            roughness=0.58, roughness_scan_weight=0.45, metallic=0.35,
             edge_wear=0.12, edge_chip_metallic=0.35, dirt_strength=0.0, dirt_height=0.1,
             normal_strength=0.55, team_mask=0.0,
         ),
@@ -646,6 +682,80 @@ class PartBuilder:
         faces = {f for v in verts for f in v.link_faces}
         self._tag_faces(faces, mat_key, smooth=smooth)
 
+    def add_extruded_poly(
+        self,
+        points_2d: Sequence[tuple[float, float]],
+        thickness: float,
+        axis: str = "Z",
+        center: Sequence[float] = (0.0, 0.0, 0.0),
+        mat_key: str = "armor",
+        rot_deg: Sequence[float] = (0.0, 0.0, 0.0),
+        bevel: float = 0.0,
+        smooth: bool = False,
+    ) -> None:
+        """Extrude a 2D polygon along axis ('X', 'Y', or 'Z') centered at 0, then transform."""
+        half = thickness * 0.5
+        if axis == "Z":
+            v0 = [self.bm.verts.new((u, v, -half)) for (u, v) in points_2d]
+            v1 = [self.bm.verts.new((u, v, half)) for (u, v) in points_2d]
+        elif axis == "X":
+            v0 = [self.bm.verts.new((-half, u, v)) for (u, v) in points_2d]
+            v1 = [self.bm.verts.new((half, u, v)) for (u, v) in points_2d]
+        else:
+            v0 = [self.bm.verts.new((u, -half, v)) for (u, v) in points_2d]
+            v1 = [self.bm.verts.new((u, half, v)) for (u, v) in points_2d]
+        n = len(points_2d)
+        faces = [
+            self.bm.faces.new(list(reversed(v0))),
+            self.bm.faces.new(v1),
+        ]
+        for i in range(n):
+            j = (i + 1) % n
+            faces.append(self.bm.faces.new([v0[i], v0[j], v1[j], v1[i]]))
+        verts = v0 + v1
+        if bevel > 0.0:
+            edges = list({e for f in faces for e in f.edges})
+            bevel_ret = bmesh.ops.bevel(
+                self.bm,
+                geom=edges,
+                offset=bevel,
+                offset_type="OFFSET",
+                segments=1,
+                profile=0.5,
+                affect="EDGES",
+                clamp_overlap=True,
+            )
+            verts = [v for v in (set(verts) | set(bevel_ret.get("verts", []))) if v.is_valid]
+            faces = list({f for v in verts for f in v.link_faces})
+        rot = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ").to_matrix().to_4x4()
+        xform = Matrix.Translation(center) @ rot
+        bmesh.ops.transform(self.bm, matrix=xform, verts=verts)
+        self._tag_faces(faces, mat_key, smooth=smooth)
+
+    def add_loft(
+        self,
+        rings: Sequence[Sequence[tuple[float, float, float]]],
+        mat_key: str = "armor",
+        cap_start: bool = True,
+        cap_end: bool = True,
+        smooth: bool = True,
+    ) -> None:
+        """Loft a smooth or faceted tube through N cross-section rings of equal vertex count."""
+        v_rings = [[self.bm.verts.new(pt) for pt in ring] for ring in rings]
+        faces = []
+        n = len(v_rings[0])
+        for r in range(len(v_rings) - 1):
+            a = v_rings[r]
+            b = v_rings[r + 1]
+            for i in range(n):
+                j = (i + 1) % n
+                faces.append(self.bm.faces.new([a[i], a[j], b[j], b[i]]))
+        if cap_start and len(v_rings[0]) >= 3:
+            faces.append(self.bm.faces.new(list(reversed(v_rings[0]))))
+        if cap_end and len(v_rings[-1]) >= 3:
+            faces.append(self.bm.faces.new(v_rings[-1]))
+        self._tag_faces(faces, mat_key, smooth=smooth)
+
     def add_wheel(
         self,
         center: Sequence[float],
@@ -677,10 +787,10 @@ class PartBuilder:
         height: float,
         width: float,
         num_wheels: int = 6,
+        add_links: bool = False,
     ) -> None:
-        """Complete armored vehicle track assembly (tread loop + road wheels + sprockets)."""
+        """Complete armored vehicle track assembly (tread loop + road wheels + sprockets + optional links)."""
         # Outer tread hull (chamfered front & rear)
-        length = abs(y_rear - y_front)
         y_mid = (y_front + y_rear) * 0.5
         z_top = z_bottom + height
         z_mid = z_bottom + height * 0.5
@@ -708,6 +818,31 @@ class PartBuilder:
             j = (i + 1) % n
             faces.append(self.bm.faces.new([v_left[i], v_left[j], v_right[j], v_right[i]]))
         self._tag_faces(faces, "rubber", smooth=False)
+
+        # Optional sculpted track links / grouser pads along top, front, and rear slopes
+        if add_links:
+            link_thick = 0.045
+            link_len = 0.14
+            # Top run links (visible in front/rear/top gaps)
+            y_top_s = y_front + chamfer * 0.45
+            y_top_e = y_rear - chamfer * 0.45
+            n_top = max(8, int(abs(y_top_e - y_top_s) / 0.34))
+            for i in range(n_top):
+                t = (i + 0.5) / n_top
+                ly = y_top_s + (y_top_e - y_top_s) * t
+                self.add_box((x_center, ly, z_top + link_thick * 0.4), (width * 1.04, link_len, link_thick), "gunmetal")
+            # Front & rear sloped track links (highly visible from front/rear/3/4!)
+            for (y0, z0), (y1, z1) in (
+                ((y_front, z_bottom + height * 0.55), (y_front + chamfer, z_bottom)),
+                ((y_front, z_bottom + height * 0.55), (y_front + chamfer * 0.4, z_top)),
+                ((y_rear, z_bottom + height * 0.55), (y_rear - chamfer, z_bottom)),
+                ((y_rear, z_bottom + height * 0.55), (y_rear - chamfer * 0.4, z_top)),
+            ):
+                ang = math.degrees(math.atan2(z1 - z0, y1 - y0))
+                for t in (0.28, 0.72):
+                    ly = y0 + (y1 - y0) * t
+                    lz = z0 + (z1 - z0) * t
+                    self.add_box((x_center, ly, lz), (width * 1.05, link_len, link_thick), "gunmetal", rot_deg=(ang, 0, 0))
 
         # Road wheels along bottom
         wheel_r = height * 0.36
@@ -1134,27 +1269,44 @@ def _setup_preview_lighting() -> list[bpy.types.Object]:
     return created
 
 
-def _toggle_team_preview(mat: bpy.types.Material, enable: bool, team_rgb=(0.14, 0.38, 0.82)) -> None:
+TEAM_BLUE_SRGB = (0.16, 0.36, 0.72)
+TEAM_ORANGE_SRGB = (1.0, 0.43, 0.05)
+
+
+def _srgb_to_linear(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _toggle_team_preview(
+    mat: bpy.types.Material,
+    enable: bool,
+    team_srgb: tuple[float, float, float] = TEAM_BLUE_SRGB,
+) -> None:
+    """Apply exact in-engine team mix: final = mix(base, team * luminance(base), alpha)."""
     nt = mat.node_tree
     bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
     tex_alb = next(n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image and "_albedo" in n.image.name)
+    for node_name in ("_TeamPreviewMix", "_TeamPreviewMul", "_TeamPreviewLum"):
+        old = nt.nodes.get(node_name)
+        if old:
+            nt.nodes.remove(old)
     if not enable:
-        mix = nt.nodes.get("_TeamPreviewMix")
-        if mix:
-            nt.nodes.remove(mix)
-        mul = nt.nodes.get("_TeamPreviewMul")
-        if mul:
-            nt.nodes.remove(mul)
         nt.links.new(tex_alb.outputs["Color"], bsdf.inputs["Base Color"])
         return
+
+    team_lin = tuple(_srgb_to_linear(c) for c in team_srgb)
+
+    lum = nt.nodes.new("ShaderNodeRGBToBW")
+    lum.name = "_TeamPreviewLum"
+    nt.links.new(tex_alb.outputs["Color"], lum.inputs["Color"])
 
     mul = nt.nodes.new("ShaderNodeMix")
     mul.name = "_TeamPreviewMul"
     mul.data_type = "RGBA"
     mul.blend_type = "MULTIPLY"
     mul.inputs["Factor"].default_value = 1.0
-    mul.inputs["B"].default_value = (*team_rgb, 1.0)
-    nt.links.new(tex_alb.outputs["Color"], mul.inputs["A"])
+    mul.inputs["B"].default_value = (*team_lin, 1.0)
+    nt.links.new(lum.outputs["Val"], mul.inputs["A"])
 
     mix = nt.nodes.new("ShaderNodeMix")
     mix.name = "_TeamPreviewMix"
@@ -1171,12 +1323,11 @@ def render_contact_sheet(
     out_jpeg: str,
     tile_w: int = 800,
     tile_h: int = 450,
+    ingame_jpeg: str | None = None,
 ) -> None:
-    """Render 2x2 contact sheet (1600x900 JPEG):
-      TL: Low 3/4 front-right (hero view)
-      TR: Low 3/4 rear-left
-      BL: 50 deg game view (un-tinted)
-      BR: 50 deg game view (Azure team tint preview)
+    """Render 2x2 contact sheet (1600x900 JPEG) showing front, side, rear, and high 3/4
+    in both real team colours (sRGB 0.16 0.36 0.72 and 1.0 0.43 0.05), plus optional
+    in-game angle render (35 deg down, 40 m away) side-by-side in both team colours.
     """
     scene = bpy.context.scene
     scene.render.engine = "BLENDER_EEVEE"
@@ -1188,7 +1339,10 @@ def render_contact_sheet(
 
     bmin, bmax = _scene_bounds(objs)
     center = (bmin + bmax) * 0.5
-    radius = max((bmax - bmin).length * 0.5, 0.5)
+    extents = bmax - bmin
+    radius = max(extents.length * 0.5, 0.5)
+    # Tall narrow silhouettes (infantry) need a bit more framing headroom in 16:9 tiles
+    tall_pad = 1.38 if extents.z > max(extents.x, extents.y) * 1.25 else 1.0
 
     helpers = _setup_preview_lighting()
     cam_data = bpy.data.cameras.new("_PreviewCam")
@@ -1198,24 +1352,24 @@ def render_contact_sheet(
     scene.camera = cam_obj
     helpers.append(cam_obj)
 
-    # Views: (azimuth_deg from -Y forward, elevation_deg, dist_mult, team_preview)
+    # Views: (azimuth_deg from -Y forward, elevation_deg, dist_mult, team_srgb)
+    # TL: Front 3/4 (Blue), TR: Side profile (Blue), BL: Rear 3/4 (Orange), BR: High 3/4 (Orange)
     views = [
-        (38.0, 18.0, 2.75, False),
-        (215.0, 20.0, 2.85, False),
-        (35.0, 50.0, 3.25, False),
-        (35.0, 50.0, 3.25, True),
+        (32.0, 16.0, 2.75, TEAM_BLUE_SRGB),
+        (90.0, 10.0, 2.85, TEAM_BLUE_SRGB),
+        (212.0, 18.0, 2.80, TEAM_ORANGE_SRGB),
+        (35.0, 52.0, 3.05, TEAM_ORANGE_SRGB),
     ]
 
     tiles: list[np.ndarray] = []
     tmp_png = out_jpeg + ".tmp.png"
     os.makedirs(os.path.dirname(out_jpeg), exist_ok=True)
 
-    for az_deg, el_deg, dist_mult, team_on in views:
-        _toggle_team_preview(final_mat, team_on)
+    def _render_view(az_deg: float, el_deg: float, dist: float, team_srgb: tuple[float, float, float]) -> np.ndarray:
+        scene.render.image_settings.file_format = "PNG"
+        _toggle_team_preview(final_mat, True, team_srgb)
         az = math.radians(az_deg)
         el = math.radians(el_deg)
-        dist = radius * dist_mult
-        # Forward is -Y; az=0 looks from -Y towards +Y
         cam_pos = center + Vector((
             dist * math.cos(el) * math.sin(az),
             -dist * math.cos(el) * math.cos(az),
@@ -1233,18 +1387,17 @@ def render_contact_sheet(
         buf = np.empty(tile_w * tile_h * 4, dtype=np.float32)
         img.pixels.foreach_get(buf)
         bpy.data.images.remove(img)
-        tiles.append(buf.reshape((tile_h, tile_w, 4)))
+        return buf.reshape((tile_h, tile_w, 4))
 
-    _toggle_team_preview(final_mat, False)
-    if os.path.exists(tmp_png):
-        os.remove(tmp_png)
+    for az_deg, el_deg, dist_mult, team_srgb in views:
+        tiles.append(_render_view(az_deg, el_deg, radius * dist_mult * tall_pad, team_srgb))
 
     # Assemble 2x2 grid (Blender image Y=0 is bottom, so row 0 = bottom, row 1 = top)
     grid = np.zeros((tile_h * 2, tile_w * 2, 4), dtype=np.float32)
-    grid[tile_h:, :tile_w, :] = tiles[0]  # Top-Left
-    grid[tile_h:, tile_w:, :] = tiles[1]  # Top-Right
-    grid[:tile_h, :tile_w, :] = tiles[2]  # Bottom-Left
-    grid[:tile_h, tile_w:, :] = tiles[3]  # Bottom-Right
+    grid[tile_h:, :tile_w, :] = tiles[0]  # Top-Left: Front 3/4 (Blue)
+    grid[tile_h:, tile_w:, :] = tiles[1]  # Top-Right: Side (Blue)
+    grid[:tile_h, :tile_w, :] = tiles[2]  # Bottom-Left: Rear 3/4 (Orange)
+    grid[:tile_h, tile_w:, :] = tiles[3]  # Bottom-Right: High 3/4 (Orange)
 
     out_img = bpy.data.images.new("_ContactSheet", width=tile_w * 2, height=tile_h * 2, alpha=False)
     out_img.pixels.foreach_set(grid.ravel())
@@ -1252,6 +1405,26 @@ def render_contact_sheet(
     scene.render.image_settings.quality = 88
     out_img.save_render(out_jpeg, scene=scene)
     bpy.data.images.remove(out_img)
+
+    # Optional in-game angle render: 35 degrees down, 40 m away, side-by-side Blue | Orange
+    if ingame_jpeg is None and out_jpeg.endswith("_sheet.jpg"):
+        ingame_jpeg = out_jpeg[:-10] + "_ingame.jpg"
+    if ingame_jpeg:
+        t_blue = _render_view(35.0, 35.0, 40.0, TEAM_BLUE_SRGB)
+        t_orange = _render_view(35.0, 35.0, 40.0, TEAM_ORANGE_SRGB)
+        ig = np.zeros((tile_h, tile_w * 2, 4), dtype=np.float32)
+        ig[:, :tile_w, :] = t_blue
+        ig[:, tile_w:, :] = t_orange
+        ig_img = bpy.data.images.new("_IngameView", width=tile_w * 2, height=tile_h, alpha=False)
+        ig_img.pixels.foreach_set(ig.ravel())
+        scene.render.image_settings.file_format = "JPEG"
+        scene.render.image_settings.quality = 88
+        ig_img.save_render(ingame_jpeg, scene=scene)
+        bpy.data.images.remove(ig_img)
+
+    _toggle_team_preview(final_mat, False)
+    if os.path.exists(tmp_png):
+        os.remove(tmp_png)
 
     # Cleanup preview helpers
     for h in helpers:

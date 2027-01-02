@@ -84,6 +84,62 @@
         ]
       },
       "fallbackKind": 0
+    },
+    "aa_gun": {
+      "uri": "aa_gun_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "aa_gun_lod0.glb",
+        "lod1": "aa_gun_lod1.glb",
+        "lod2": "aa_gun_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
+    },
+    "jet": {
+      "uri": "jet_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "jet_lod0.glb",
+        "lod1": "jet_lod1.glb",
+        "lod2": "jet_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
+    },
+    "drone_operator": {
+      "uri": "drone_operator_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "drone_operator_lod0.glb",
+        "lod1": "drone_operator_lod1.glb",
+        "lod2": "drone_operator_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 1
+    },
+    "drone": {
+      "uri": "drone_lod0.glb",
+      "kind": "mesh",
+      "lod": {
+        "lod0": "drone_lod0.glb",
+        "lod1": "drone_lod1.glb",
+        "lod2": "drone_lod2.glb",
+        "distances": [
+          75,
+          165
+        ]
+      },
+      "fallbackKind": 0
     }
   }
 }

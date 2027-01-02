@@ -37,11 +37,13 @@ the address starts at that second.
 
 The models were made for this example by the scripts in `art/` and share the repository's licence. Their
 textures are baked from CC0 1K/2K scanned PBR material sets downloaded outside the repository and passed
-via `--textures-dir` (each script lists the exact subfolders it expects in its header; the soldier and the
-rocketeer are imported with `--budget infantry`):
+via `--textures-dir` (each script lists the exact subfolders it expects in its header; `soldier`,
+`rocketeer` and `drone_operator` are imported with `--budget infantry`, `drone` with `--max-tris 900`):
 
 ```sh
 blender -b --factory-startup -P examples/showcase/art/units_vehicles.py -- \
+  --textures-dir /tmp/pbr-scans --out-dir /tmp/raw
+blender -b --factory-startup -P examples/showcase/art/units_air.py -- \
   --textures-dir /tmp/pbr-scans --out-dir /tmp/raw
 ./bloodfront import-glb /tmp/raw/tank.glb --name tank --out-dir examples/showcase/page/public/assets/units \
   --budget vehicle --lod1-tris 900 --lod2-tris 240 --compress
@@ -79,12 +81,12 @@ material sets:
 | `pine_a`, `pine_b` (pine bark) | <https://polyhaven.com/a/pine_bark> |
 | `sandbags`, `hay_bale` (burlap cloth & twine) | <https://polyhaven.com/a/hessian_230> |
 | `hay_bale` (straw) | <https://polyhaven.com/a/thatch_roof_angled> |
-| `tank`, `carrier`, `howitzer`, `gunship`, `soldier`, `rocketeer`, `crates` (painted & chipped metal) | <https://polyhaven.com/a/green_metal_rust> |
+| `tank`, `carrier`, `howitzer`, `aa_gun`, `gunship`, `jet`, `drone`, `soldier`, `rocketeer`, `drone_operator`, `crates` (painted & chipped metal) | <https://polyhaven.com/a/green_metal_rust> |
 | `tank_trap`, `cart`, `crates` (rusted steel) | <https://polyhaven.com/a/rusty_metal_02> |
-| `tank`, `carrier`, `howitzer`, `gunship`, `soldier`, `rocketeer`, `lamp_post`, `tank_trap` (bare steel) | <https://polyhaven.com/a/metal_plate> |
-| `tank`, `carrier`, `howitzer`, `soldier`, `rocketeer` (rubber) | <https://polyhaven.com/a/rubber_tiles> |
-| `soldier`, `rocketeer` (uniform cloth) | <https://polyhaven.com/a/rough_linen> |
-| `soldier`, `rocketeer` (tactical leather gear) | <https://polyhaven.com/a/brown_leather> |
+| `tank`, `carrier`, `howitzer`, `aa_gun`, `gunship`, `jet`, `drone`, `soldier`, `rocketeer`, `drone_operator`, `lamp_post`, `tank_trap` (bare steel & airframe metal) | <https://polyhaven.com/a/metal_plate> |
+| `tank`, `carrier`, `howitzer`, `aa_gun`, `jet`, `drone`, `soldier`, `rocketeer`, `drone_operator` (rubber) | <https://polyhaven.com/a/rubber_tiles> |
+| `soldier`, `rocketeer`, `drone_operator` (uniform cloth) | <https://polyhaven.com/a/rough_linen> |
+| `tank`, `drone`, `soldier`, `rocketeer`, `drone_operator` (tactical leather & stowage gear) | <https://polyhaven.com/a/brown_leather> |
 
 ## Sounds
 
