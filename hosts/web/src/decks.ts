@@ -2,6 +2,7 @@
 // or GPU access. The simulation's side is `engine/ground/deck.blood`.
 
 import type { GroundHeight, LooseBody } from './bodies';
+import type { BridgeSpan } from './collapse';
 import { createBridgeGeometry, createDeckJointGeometry, createTunnelPortalGeometry } from './deck_meshes';
 import type { MapDeck } from './layers';
 import type { UnitMeshGeometry } from './meshes';
@@ -17,6 +18,9 @@ type Vec3 = [number, number, number];
 
 /** Ids of the built-in deck meshes among the static props. A game's own stay below it. */
 export const DECK_MESH_BASE = 0x4000_0000;
+
+/** Where the ids of the wedges in bends begin, past those of the decks themselves. */
+const JOINT_IDS = 0x10_0000;
 
 const CONCRETE: [number, number, number] = [0.47, 0.46, 0.43];
 /** How far a portal's floor lies above the ground before it, so that the two do not flicker. */
@@ -119,6 +123,8 @@ export interface DeckScene {
   cleared: Float32Array;
   /** Those of the decks that are bridges and stand, for `bridgeFooting`. */
   bridges: readonly MapDeck[];
+  /** The bridges that stand with what draws each, for `CollapseManager.noteBridges`. */
+  spans: BridgeSpan[];
   /** The roadways, for wrecks to come to rest on. */
   slabs: Pick<LooseBody, 'x' | 'y' | 'z' | 'hx' | 'hy' | 'hz' | 'turn'>[];
 }
@@ -130,13 +136,17 @@ export interface DeckScene {
  * the origin and faces +Z, drawn at each end that opens on the ground.
  */
 export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight): DeckScene {
-  const scene: DeckScene = { meshes: [], props: [], cleared: new Float32Array(0), bridges: decks.filter(isBridge), slabs: [] };
+  const scene: DeckScene = { meshes: [], props: [], cleared: new Float32Array(0), bridges: decks.filter(isBridge), spans: [], slabs: [] };
   const cleared: number[] = [];
-  const draw = (geometry: UnitMeshGeometry, x: number, y: number, z: number, yaw = 0): void => {
-    const id = DECK_MESH_BASE + scene.meshes.length;
+  const draw = (id: number, geometry: UnitMeshGeometry, x: number, y: number, z: number, yaw = 0): void => {
     scene.meshes.push({ id, geometry });
     scene.props.push({ meshId: id, x, y, z, yaw, primary: CONCRETE, flags: STATIC_PROP_GROUND });
   };
+  // A deck's meshes keep their ids whatever becomes of the others, so that the wreckage of a fallen
+  // bridge is still there to draw.
+  let joints = 0;
+  const joint = (geometry: UnitMeshGeometry, x: number, y: number, z: number): void =>
+    draw(DECK_MESH_BASE + JOINT_IDS + joints++, geometry, x, y, z);
   const clear = (x: number, z: number, size: number): void => {
     cleared.push(x, 0, z, size, 1, size, ...new Array<number>(OBSTACLE_STRIDE_FLOATS - 6).fill(0));
   };
@@ -171,6 +181,7 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
         let cover = 0;
         while (cover < way.length / 2 && ground(end === 0 ? cover : way.length - cover, Math.min) < roof(cover)) cover += SAMPLE;
         draw(
+          DECK_MESH_BASE + k * 2 + end,
           createTunnelPortalGeometry({
             width: d.width, height: d.headroom, depth, footing: FOOTING, cover, coverRise: Math.max(0, roof(cover) - roof(0)),
           }),
@@ -198,6 +209,7 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
       scene.props.push({ meshId: d.mesh, x: middle[0], y: middle[1], z: middle[2], yaw, turn: tilt, flags: STATIC_PROP_GROUND });
     } else {
       draw(
+        DECK_MESH_BASE + k * 2,
         createBridgeGeometry({
           length: way.length, width: d.width, thickness: d.thickness,
           startHeight: d.from[1] - middle[1], endHeight: d.to[1] - middle[1], clearance: clearance + FOOTING,
@@ -205,8 +217,12 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
         }),
         ...middle, yaw,
       );
+    }
+    const { from, to, width, thickness } = d;
+    scene.spans.push({ level: k + 1, from, to, width, thickness, prop: scene.props[scene.props.length - 1]! });
+    if (d.mesh === 0) {
       decks.slice(k + 1).forEach((other) => {
-        if (isBridge(other) && other.mesh === 0) fillBend(d, other, draw);
+        if (isBridge(other) && other.mesh === 0) fillBend(d, other, joint);
       });
     }
     // The slab, turned to the way and then tilted: the same as tilting it along Z first

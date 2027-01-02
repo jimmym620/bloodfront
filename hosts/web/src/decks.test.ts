@@ -166,3 +166,13 @@ test('the built-in ship floats at its waterline and fills the size of its unit',
   expect(min[1]).toBeLessThan(0);
   expect([max[0]! - min[0]!, max[2]! - min[2]!].map((v) => Math.round(v * 100) / 100)).toEqual([1, 1]);
 });
+
+describe('what a falling bridge needs', () => {
+  test('each bridge that stands comes with its prop, and keeps its mesh id as others fall', () => {
+    const before = buildDeckScene([RAMP, SPAN], () => 0);
+    expect(before.spans.map((s) => s.level)).toEqual([1, 2]);
+    for (const s of before.spans) expect(before.meshes.some((m) => m.id === s.prop.meshId)).toBe(true);
+    const after = buildDeckScene([{ ...RAMP, standing: false }, SPAN], () => 0);
+    expect(after.spans.map((s) => s.prop.meshId)).toEqual([before.spans[1]!.prop.meshId]);
+  });
+});
