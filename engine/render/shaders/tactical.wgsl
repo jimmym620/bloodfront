@@ -19,7 +19,8 @@ struct FrameUniforms {
   fieldBounds: vec4<f32>,
   // x: shadowStrength (0..1), y: shadowBias, z: fogOfWarEnabled (0|1), w: pointLightCount (0..16)
   pbrParams: vec4<f32>,
-  // x: waterLevel (-1.8), y: waterEnabled (0|1)
+  // x: waterLevel (-1.8), y: 0 for no water, 1 to shade it onto the ground under it, 2 when `water_fs`
+  // draws its surface
   // zw: projection terms P10 and P14, for `linear_depth`
   extraParams: vec4<f32>,
   // Dynamic point lights from active explosions, muzzle flashes & orbital beams:
@@ -800,6 +801,32 @@ fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, 
   return vec4<f32>(col, roughness);
 }
 
+// Which way the water's surface faces at `xz`: two drifting noise fields crossing at different speeds;
+// regular sine waves would reflect as stripes
+fn water_ripple(xz: vec2<f32>, t: f32, dist: f32) -> vec3<f32> {
+  let swell = xz * 0.55 + vec2<f32>(t * 0.42, t * 0.17);
+  let chop = xz * 1.9 - vec2<f32>(t * 0.38, -t * 0.61);
+  let h0 = value_noise(swell) + value_noise(chop) * 0.32;
+  let hx = value_noise(swell + vec2<f32>(0.2, 0.0)) + value_noise(chop + vec2<f32>(0.2, 0.0)) * 0.32 - h0;
+  let hz = value_noise(swell + vec2<f32>(0.0, 0.2)) + value_noise(chop + vec2<f32>(0.0, 0.2)) * 0.32 - h0;
+  let rippleAmp = 0.34 * (1.0 - 0.75 * smoothstep(40.0, 180.0, dist));
+  return normalize(vec3<f32>(-hx * rippleAmp, 1.0, -hz * rippleAmp));
+}
+
+// The water's own colour where the bed lies `depth` metres down
+fn water_scatter(depth: f32) -> vec3<f32> {
+  return mix(vec3<f32>(0.030, 0.165, 0.175), vec3<f32>(0.006, 0.024, 0.062), smoothstep(0.2, 2.6, depth));
+}
+
+// Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
+fn water_foam(xz: vec2<f32>, t: f32, depth: f32) -> f32 {
+  let shore = 1.0 - smoothstep(0.02, 0.38, depth);
+  let lace = value_noise(xz * 2.3 + vec2<f32>(t * 0.35, -t * 0.28)) * 0.6
+    + value_noise(xz * 6.1 - vec2<f32>(t * 0.5, t * 0.3)) * 0.4;
+  let roll = 0.5 + 0.5 * sin(depth * 30.0 + t * 1.9 + lace * 3.0);
+  return smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, depth);
+}
+
 @fragment
 fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   let baseN = normalize(input.worldNormal);
@@ -830,37 +857,24 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
 
   // Optional animated water surface in deep low basins (y < waterLevel, default -1.8)
   let waterLevel = frame.extraParams.x;
-  let waterEnabled = frame.extraParams.y > 0.5;
+  let waterEnabled = frame.extraParams.y == 1.0;
   let waterDepth = waterLevel - input.worldPos.y;
   var ao = craterAo;
   var submerge = 0.0;
   if (waterEnabled && waterDepth > 0.0) {
     let t = frame.fxParams.y;
-    // Two drifting noise fields crossing at different speeds; regular sine waves would reflect as stripes
-    let swell = input.worldPos.xz * 0.55 + vec2<f32>(t * 0.42, t * 0.17);
-    let chop = input.worldPos.xz * 1.9 - vec2<f32>(t * 0.38, -t * 0.61);
-    let h0 = value_noise(swell) + value_noise(chop) * 0.32;
-    let hx = value_noise(swell + vec2<f32>(0.2, 0.0)) + value_noise(chop + vec2<f32>(0.2, 0.0)) * 0.32 - h0;
-    let hz = value_noise(swell + vec2<f32>(0.0, 0.2)) + value_noise(chop + vec2<f32>(0.0, 0.2)) * 0.32 - h0;
-    let rippleAmp = 0.34 * (1.0 - 0.75 * smoothstep(40.0, 180.0, dist));
-    let rippleN = normalize(vec3<f32>(-hx * rippleAmp, 1.0, -hz * rippleAmp));
+    let rippleN = water_ripple(input.worldPos.xz, t, dist);
     submerge = smoothstep(0.0, 0.3, waterDepth);
 
     // Beer-Lambert: red is absorbed first, so the bed fades to teal and then to deep navy
     let transmit = exp(-waterDepth * vec3<f32>(2.6, 0.95, 0.75));
-    let scatterCol = mix(vec3<f32>(0.030, 0.165, 0.175), vec3<f32>(0.006, 0.024, 0.062), smoothstep(0.2, 2.6, waterDepth));
-    albedo = mix(albedo, mix(scatterCol, albedo, transmit), submerge);
+    albedo = mix(albedo, mix(water_scatter(waterDepth), albedo, transmit), submerge);
     n = normalize(mix(n, rippleN, submerge));
     roughness = mix(roughness, 0.09, submerge);
     metallic = mix(metallic, 0.0, submerge);
     ao = mix(ao, 1.0, submerge);
 
-    // Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
-    let shore = 1.0 - smoothstep(0.02, 0.38, waterDepth);
-    let lace = value_noise(input.worldPos.xz * 2.3 + vec2<f32>(t * 0.35, -t * 0.28)) * 0.6
-      + value_noise(input.worldPos.xz * 6.1 - vec2<f32>(t * 0.5, t * 0.3)) * 0.4;
-    let roll = 0.5 + 0.5 * sin(waterDepth * 30.0 + t * 1.9 + lace * 3.0);
-    let foam = smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, waterDepth);
+    let foam = water_foam(input.worldPos.xz, t, waterDepth);
     albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.86), foam);
     roughness = mix(roughness, 0.85, foam);
     submerge *= 1.0 - foam;
@@ -921,6 +935,48 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   color = mix(color, frame.fogColor.rgb, fogT * 0.92);
 
   return vec4<f32>(color, 1.0);
+}
+
+// The surface of the simulation's water, drawn over the ground and all that stands in it: the ground's
+// own mesh laid flat at the water's level. Ground above the water hides it by depth.
+struct WaterVsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldPos: vec3<f32>,
+  @location(1) bed: f32,
+}
+
+@vertex
+fn water_vs(input: TerrainVsIn) -> WaterVsOut {
+  var out: WaterVsOut;
+  out.worldPos = vec3<f32>(input.pos.x, frame.extraParams.x, input.pos.z);
+  out.clipPos = frame.viewProj * vec4<f32>(out.worldPos, 1.0);
+  out.bed = input.pos.y;
+  return out;
+}
+
+@fragment
+fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
+  let depth = max(input.worldPos.y - input.bed, 0.0);
+  let viewVec = frame.cameraPos.xyz - input.worldPos;
+  let dist = length(viewVec);
+  let viewDir = viewVec / max(dist, 1e-4);
+  let t = frame.fxParams.y;
+  let foam = water_foam(input.worldPos.xz, t, depth);
+  let n = water_ripple(input.worldPos.xz, t, dist);
+  let albedo = mix(water_scatter(depth), vec3<f32>(0.78, 0.84, 0.86), foam);
+  let roughness = mix(0.09, 0.85, foam);
+
+  let shadowVis = sample_shadow_pcf(input.worldPos, vec3<f32>(0.0, 1.0, 0.0), input.clipPos.xy);
+  var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, 1.0);
+  color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
+  let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
+  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * (1.0 - foam));
+  color = apply_fog_of_war(color, input.worldPos);
+  color = mix(color, frame.fogColor.rgb, smoothstep(frame.fxParams.z, frame.fxParams.w, dist) * 0.92);
+
+  // What is under it shows through where it is shallow
+  let murk = 1.0 - exp(-depth * 1.15);
+  return vec4<f32>(color, smoothstep(0.0, 0.1, depth) * max(mix(0.25, 1.0, murk), foam));
 }
 
 // ============================================================================

@@ -135,6 +135,18 @@ Three optional fields of `ArchetypeDef` (also in the registry JSON, and as `arch
 - `mass` (any unit of your choice, default 1): in a crowd the heavier of two units gives less way. Only the ratio counts, so either give every archetype a mass or none.
 - `slope_slowdown` (default 0): uphill the unit keeps `1 / (1 + slope_slowdown * rise over run)` of its speed. At 2, a slope of 1 in 4 costs a third.
 
+### Water, ships and wading
+
+Set `Terrain.set_water(.Some(level))` in your scenario (or `terrain.water=<level>` as a tuning parameter) and the ground below `level` is under water for the simulation too. A map that does not is dry, as before, and its state hashes and speed stay the same; the theme's water is then only painted on.
+
+- `Locomotion.Foot` and `.Vehicle` wade up to `wade_depth` metres (default 0.5). Structures need ground no deeper than that default.
+- `Locomotion.Ship` (`"ship"`) needs `draught` metres of water (default 1) and never goes ashore. It rides at the water's level, so build its model with the waterline at y = 0.
+- `Locomotion.Amphibious` (`"amphibious"`) goes anywhere. Afloat, its feet are `draught` metres under the surface, which must be less than its `eye_height`.
+- Everything else follows: routes, formations, drop pods, training and `Battle.spawn` put each unit where it can be, a crater can let water in, and shells burst on the surface. Sight is not affected by water.
+- Kinds with different needs follow different routes. Each such class of movement costs one byte per cell and flow fields of its own. `Battle.move_class(archetype)` is what `Terrain.nearest_open` and `FlowField.build` take to answer for one kind.
+- **Your own `match` on `Locomotion` needs arms for `.Ship` and `.Amphibious`.** Everywhere the engine tells only flyers or infantry apart, both count as vehicles.
+- Your `web.blood` needs the two exports `bf_layer_floats` and `bf_write_layers` (see `tools/scaffold.ts`). The web host then draws a real surface at the simulated level (`renderer.setSimulatedWater(sim.layers.water)`) instead of the theme's water. A WASM without them is tolerated, and its water is not drawn.
+
 ### Blasts that shove
 
 - `WeaponDef.knockback` (default 0) and `SupportDef.knockback` for strikes: the speed in m/s a hit gives a unit of mass 1. A blast shoves outwards and fades to its edge, a direct hit shoves along the shot, and heavier units get less in proportion. Units slide to a halt, stop at walls and keep their orders. Only hostile units are shoved, as only they are harmed.
@@ -147,7 +159,7 @@ Turning any of these on changes how battles go, so check your balance afterwards
 - **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
 - **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
 - **Muzzle speed of `Arcing` weapons:** they take the high arc, so more speed means a longer flight. Set `muzzle_speed` to 1.1 to 1.3 times `sqrt(9.81 * range)`. At 146 m/s, a shell aimed 85 m away stays up for 30 seconds and misses anything that moves.
-- **Snapshots are written as `BFS5`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7) and how fast each unit is going. `BFS2` to `BFS4` saves still load, with defaults for what they lack.
+- **Snapshots are written as `BFS6`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going and the map's water. `BFS2` to `BFS5` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
 
 ## 7. Your Game's Own Commands

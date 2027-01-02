@@ -113,3 +113,27 @@ test "a flyer banks into its turn, and a long pause between frames shakes nothin
     paused.advance(mut c, [], 40.0 / 30.0)
     assert drawn(paused, c).0 == spot(0.0, 0.0)
 }
+
+test "what floats lies level on the water, and on the slope of the bank once ashore" {
+    for kind in [bfsim.Locomotion.Ship, bfsim.Locomotion.Amphibious] {
+        let b = on_slope(0.3, kind, 0.0)
+        // The ground at the unit lies 0.15 m up.
+        b.terrain.set_water(.Some(6.0))
+        b.world.pos_y[0] = bfground.unit_footing(b.terrain, b.registry.archetype(0), spot(0.5, 0.5)).y
+        assert drawn(rendering(b, .None), b).0 == spot(0.0, 0.0)
+    }
+    let b = on_slope(0.3, .Amphibious, 0.0)
+    b.terrain.set_water(.Some(-5.0))
+    assert drawn(rendering(b, .None), b).0.x < -0.2
+}
+
+test "the map's water is handed to the host" {
+    let b = on_slope(0.0, .Vehicle, 0.0)
+    let out: Vec<f32> = Vec.filled(layer_floats(b.terrain), 9.0f32)
+    assert write_layers(b.terrain, mut out) == 2 && out[0] == 0.0
+    let version = b.terrain.version
+    b.terrain.set_water(.Some(1.5))
+    assert b.terrain.version != version
+    assert write_layers(b.terrain, mut out) == 2 && out[0] == 1.0 && out[1] == 1.5
+    assert write_layers(b.terrain, mut out[0..1]) == 0
+}

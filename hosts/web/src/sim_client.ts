@@ -10,6 +10,7 @@
 //   - Everything in `SIM_API` is an async method (`await sim.pickUnit(...)`). Calls and ticks are
 //     executed in the order they were issued.
 
+import { type MapLayers, NO_LAYERS, decodeLayers } from './layers';
 import { type MatchGuard, SHARED_STATE_CALLS } from './match_guard';
 import { EMPTY_TICK_PROFILE, TICK_PROFILE_U32S, decodeTickProfile } from './profiler';
 import {
@@ -154,6 +155,7 @@ export class SimClient {
   public latestFrame: FramePacket;
   public heights: Float32Array;
   public obstacles: Float32Array;
+  public layers: MapLayers = NO_LAYERS;
   public stateHash: bigint;
   public hudSnapshot: HudSnapshot | null;
   /** True when a call since the last tick request may have changed what the frame shows. */
@@ -212,6 +214,7 @@ export class SimClient {
     this.visionBytes = first.visionBytes;
     this.heights = boot.initialHeights;
     this.obstacles = boot.obstacles;
+    if (first.layers) this.layers = decodeLayers(first.layers);
     this.stateHash = first.stateHash;
     this.hudSnapshot = first.hudSnapshot;
     this.terrainVersion = first.terrainVersion;
@@ -464,6 +467,7 @@ export class SimClient {
     if (frame.stateHash !== null) this.stateHash = frame.stateHash;
     if (frame.hudSnapshot) this.hudSnapshot = frame.hudSnapshot;
     if (frame.heights) this.heights = frame.heights;
+    if (frame.layers) this.layers = decodeLayers(frame.layers);
     if (frame.obstacles) this.obstacles = frame.obstacles;
     for (const chunk of frame.chunks ?? []) this.freshChunks.set(chunk.info.index, chunk);
   }
@@ -739,6 +743,12 @@ function tickHashes(req: TickRequest): boolean {
   return req.wantHash || (req.steps > 0 && !req.useFastStep);
 }
 
+/** Absent from older native servers, and empty when nothing changed. */
+function decodeLayerList(r: ByteReader): Float32Array | null {
+  const floats = r.remaining() >= 4 ? r.f32Vec() : null;
+  return floats?.length ? floats : null;
+}
+
 export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
   const tick = Number(r.u64());
   const hash = r.u64();
@@ -770,6 +780,7 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     deaths = new Uint32Array(r.u32());
     for (let i = 0; i < deaths.length; i++) deaths[i] = r.u32();
   }
+  const layers = decodeLayerList(r);
   return {
     tick,
     stateHash: tickHashes(req) ? hash : null,
@@ -790,6 +801,7 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     terrainVersion,
     chunks: terrainVersion !== req.terrainVersionKnown ? chunks : null,
     heights,
+    layers,
     obstacleCount,
     obstacles,
     losBytes: req.wantLos ? losBytes : null,
@@ -829,6 +841,7 @@ export function decodeInit(r: ByteReader): NativeBootPacket {
   const chunks = r.chunks();
   const obstacles = r.f32Vec();
   const frame = decodeFrame(r, NATIVE_WORLD_REQUEST);
+  const layers = decodeLayerList(r);
   return {
     simThreads,
     gridWidth,
@@ -845,7 +858,7 @@ export function decodeInit(r: ByteReader): NativeBootPacket {
     initialHeights: heights,
     initialChunks: chunks,
     obstacles,
-    initialFrame: { ...frame, stateHash: frame.stateHash ?? 0n, chunks, heights, obstacles },
+    initialFrame: { ...frame, stateHash: frame.stateHash ?? 0n, chunks, heights, layers, obstacles },
   };
 }
 

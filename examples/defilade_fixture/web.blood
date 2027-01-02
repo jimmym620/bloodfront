@@ -48,6 +48,12 @@ pub fn bf_write_heights(handle: u64, mut out: [f32]) -> u32 { bfweb.write_height
 @export("bf_write_instances")
 pub fn bf_write_instances(handle: u64, mut out: [f32]) -> u32 { bfweb.write_instances(handle, mut out) }
 
+@export("bf_layer_floats")
+pub fn bf_layer_floats(handle: u64) -> u32 { bfweb.layer_floats(handle) }
+
+@export("bf_write_layers")
+pub fn bf_write_layers(handle: u64, mut out: [f32]) -> u32 { bfweb.write_layers(handle, mut out) }
+
 @export("bf_chunk_count")
 pub fn bf_chunk_count(handle: u64) -> u32 { bfweb.chunk_count(handle) }
 

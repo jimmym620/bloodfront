@@ -61,6 +61,8 @@ export interface FramePacket {
   terrainVersion: bigint;
   chunks: ChunkPacket[] | null;
   heights: Float32Array | null;
+  /** The map's layers (see `decodeLayers`) when the terrain changed; absent if the simulation has none. */
+  layers?: Float32Array | null;
   obstacleCount: number;
   obstacles: Float32Array | null;
   losBytes: Uint8Array | null;
@@ -180,6 +182,11 @@ export class FrameBufferPool {
   }
 }
 
+/** A stand-in for `WasmSim` need not have layers. */
+function readLayers(sim: WasmSim): Float32Array | null {
+  return typeof sim.readLayers === 'function' ? sim.readLayers() : null;
+}
+
 export class SimHost {
   public readonly buffers = new FrameBufferPool();
   /** Chunks whose WASM dirty flag an explicit `readAllChunks` cleared before a frame sent them. */
@@ -235,6 +242,7 @@ export class SimHost {
     const terrainStartMs = performance.now();
     const chunks = terrainChanged ? this.takeDirtyChunks() : null;
     const heights = terrainChanged ? sim.readHeights() : null;
+    const layers = terrainChanged ? readLayers(sim) : null;
     const workerTerrainMs = terrainChanged ? performance.now() - terrainStartMs : 0;
 
     const obstacles = obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null;
@@ -268,6 +276,7 @@ export class SimHost {
       terrainVersion,
       chunks,
       heights,
+      layers,
       obstacleCount,
       obstacles,
       losBytes,
@@ -285,6 +294,7 @@ export class SimHost {
       stateHash: frame.stateHash ?? this.sim.stateHash(),
       chunks,
       heights: this.sim.readHeights(),
+      layers: readLayers(this.sim),
       obstacles: frame.obstacles ?? new Float32Array(0),
     };
   }

@@ -142,7 +142,7 @@ export interface FrameRenderStats {
 
 /** Everything drawn into the 3D scene pass, all for one number of samples per pixel. */
 type ScenePipelines = Record<
-  | 'skybox' | 'terrain' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
+  | 'skybox' | 'terrain' | 'water' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
   | 'overlay' | 'orderLine' | 'rigGizmo',
   GPURenderPipeline
 >;
@@ -1224,6 +1224,8 @@ export class WebGpuRenderer {
   private orderOverlayEnabled = true;
   private waterEnabled = true;
   private waterLevel = -1.8;
+  /** Surface of the simulation's own water, which takes the place of the theme's. */
+  private simWater: number | null = null;
 
   private cellSize = 2.0;
   private minHeight = 0.0;
@@ -2262,7 +2264,7 @@ export class WebGpuRenderer {
     const createScenePipelines = async (sampleCount: number): Promise<ScenePipelines> => {
       const make = (descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> =>
         device.createRenderPipelineAsync({ ...descriptor, multisample: { count: sampleCount } });
-      const [skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo] = await Promise.all([
+      const [skybox, terrain, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo] = await Promise.all([
         make({
           label: 'Atmospheric Skybox Pipeline',
           layout: sharedLayout,
@@ -2277,6 +2279,15 @@ export class WebGpuRenderer {
           vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'terrain_fs', targets: [{ format: hdrFormat }] },
           primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        make({
+          label: 'Water Surface Pipeline',
+          layout: sharedLayout,
+          vertex: { module: shaderModule, entryPoint: 'water_vs', buffers: [terrainVbLayout] },
+          fragment: { module: shaderModule, entryPoint: 'water_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
+          // Flattened, a steep bank may turn a triangle over.
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
         }),
         make({
@@ -2360,7 +2371,7 @@ export class WebGpuRenderer {
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
         }),
       ]);
-      return { skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo };
+      return { skybox, terrain, water, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo };
     };
 
     const [
@@ -2830,6 +2841,13 @@ export class WebGpuRenderer {
     this.propsRefreshImmediate = true;
   }
 
+  /** Draws the water the simulation has (see `MapLayers.water`), or the theme's again for `null`. */
+  public setSimulatedWater(level: number | null): void {
+    if (level === this.simWater) return;
+    this.simWater = level;
+    this.setWaterEnabled(this.waterEnabled, this.waterLevel);
+  }
+
   /** Shows or hides the environment rocks and foliage. */
   public setEnvironmentPropsEnabled(enabled: boolean): void {
     this.propsEnabled = enabled;
@@ -3244,8 +3262,26 @@ export class WebGpuRenderer {
     this.uploadPropBatch('foliage', foliage);
   }
 
+  /** The surface of the simulation's water, over every part of the ground that dips below it. */
+  private drawWater(pass: GPURenderPassEncoder): number {
+    const level = this.simWater;
+    if (level === null) return 0;
+    pass.setPipeline(this.scenePipelines.water);
+    pass.setBindGroup(0, this.frameBindGroup);
+    let draws = 0;
+    for (const chunk of this.terrainChunks) {
+      if (chunk.minY >= level) continue;
+      if (!isAabbInFrustum(this.renderFrustumPlanes, chunk.minX, level, chunk.minZ, chunk.maxX, level, chunk.maxZ)) continue;
+      pass.setVertexBuffer(0, chunk.vertexBuffer);
+      pass.setIndexBuffer(chunk.indexBuffer, 'uint32');
+      pass.drawIndexed(chunk.indexCount);
+      draws++;
+    }
+    return draws;
+  }
+
   private propWaterLevel(): number {
-    return this.waterEnabled ? this.waterLevel : Number.NEGATIVE_INFINITY;
+    return this.simWater ?? (this.waterEnabled ? this.waterLevel : Number.NEGATIVE_INFINITY);
   }
 
   private uploadPropBatch(kind: PropKind, data: Float32Array): void {
@@ -4265,8 +4301,8 @@ export class WebGpuRenderer {
     u[86] = this.fogOfWarEnabled ? 1.0 : 0.0;
     u[87] = this.pointLightCount;
 
-    u[88] = this.waterLevel;
-    u[89] = this.waterEnabled ? 1.0 : 0.0;
+    u[88] = this.simWater ?? this.waterLevel;
+    u[89] = this.simWater !== null ? 2.0 : this.waterEnabled ? 1.0 : 0.0;
     u[90] = this.ssaoUniformData[2]!;
     u[91] = this.ssaoUniformData[3]!;
 
@@ -4413,6 +4449,7 @@ export class WebGpuRenderer {
     drawCalls += this.drawProps(scenePass, 'foliage', this.scenePipelines.foliage);
 
     drawCalls += this.drawUnits(scenePass, 'camera');
+    drawCalls += this.drawWater(scenePass);
 
     if (this.orderLineCount > 0 && this.orderLineBuffer) {
       scenePass.setPipeline(this.scenePipelines.orderLine);

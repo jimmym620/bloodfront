@@ -63,7 +63,7 @@ Create a standalone external game repo:
 | `hosts/native` | `bfnative` | Deterministic diagnostic CPU 3D AOV rasterizer (`albedo`/`id`/`depth`/`los`), pixel pick, entity inspect |
 | `hosts/web` | `bfweb` (`abi/`) | WebGPU PBR + Shadow + Bloom runtime, glTF 2.0 PBR loader, visual particles, Audio v2 mix buses, lockstep client, authenticated WS bridge |
 | `tools/` | `bfcli` | `bloodfront` JSON CLI, `bloodfront new` scaffolder, hardened `engine-mcp` stdio server, `tools/net/lockstep-relay.ts`, optional AI commander sidecar |
-| `examples/` | `defilade_fixture`, `skirmish_demo` | Minimal engine verification & showcase scenarios |
+| `examples/` | `defilade_fixture`, `crossing_fixture`, `skirmish_demo` | Minimal engine verification & showcase scenarios |
 
 ## Status
 

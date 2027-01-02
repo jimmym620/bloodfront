@@ -16,6 +16,8 @@ export {
   type Rgb3,
 } from './theme';
 
+export { NO_LAYERS, decodeLayers, type MapLayers } from './layers';
+
 export {
   STATIC_PROP_INSTANCE_FLOATS,
   WebGpuRenderer,

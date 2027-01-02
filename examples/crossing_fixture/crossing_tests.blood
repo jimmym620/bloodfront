@@ -1,0 +1,31 @@
+namespace crossing_fixture
+
+test "the fixture's data is valid" {
+    let b = build(1)
+    assert b.registry.problems().len() == 0 && bfqa.problems(b).len() == 0
+    assert b.alive(WEST.index) == 8 && b.alive(EAST.index) == 11
+}
+
+test "boats stay afloat, tanks take the ford and the swimmer crosses" {
+    let b = build(1)
+    let (forded, swam) = (false, false)
+    for _ in 0..1200 {
+        b.step()
+        for i in 0..b.world.capacity() {
+            if !b.world.is_live_at(i) { continue }
+            let at = b.world.ground_position(i)
+            let depth = b.terrain.water_depth(at)
+            let def = b.registry.archetype(b.world.archetype[i])
+            match def.locomotion {
+                .Ship => { assert depth >= def.draught - 0.6 && b.world.pos_y[i] == WATER },
+                .Foot | .Vehicle => {
+                    assert depth <= bfsim.WADE_DEPTH + 1.5
+                    if i < 4 && at.x.abs() < 10.0 && (at.y - FORD_Z).abs() < 8.0 { forded = true }
+                },
+                .Amphibious | .Air => if depth > 3.0 { swam = true },
+            }
+        }
+    }
+    assert forded && swam && b.stats.craters > 0 && b.stats.kills > 0
+    assert bfqa.problems(b).len() == 0
+}

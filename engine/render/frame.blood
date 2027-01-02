@@ -824,7 +824,7 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
             match battle.world.order[i] {
                 .Idle => (),
                 .Move { to } => {
-                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.height_at(to.x, to.y) + 0.5, z: to.y }
+                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.on_surface(to).y + 0.5, z: to.y }
                     let at = written * OVERLAY_LINE_FLOATS
                     out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
                     out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
@@ -832,7 +832,7 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
                     written += 1
                 },
                 .AttackMove { to } => {
-                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.height_at(to.x, to.y) + 0.5, z: to.y }
+                    let end = bfcore.Vec3 { x: to.x, y: battle.terrain.on_surface(to).y + 0.5, z: to.y }
                     let at = written * OVERLAY_LINE_FLOATS
                     out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
                     out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z
@@ -854,7 +854,7 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
                     let fwd = bfcore.forward(yaw).scale(6.0)
                     let ex = start.x + fwd.x
                     let ez = start.z + fwd.y
-                    let end = bfcore.Vec3 { x: ex, y: battle.terrain.height_at(ex, ez) + 0.5, z: ez }
+                    let end = bfcore.Vec3 { x: ex, y: battle.terrain.on_surface(bfcore.Vec2 { x: ex, y: ez }).y + 0.5, z: ez }
                     let at = written * OVERLAY_LINE_FLOATS
                     out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z
                     out[at + 3] = end.x; out[at + 4] = end.y; out[at + 5] = end.z

@@ -13,7 +13,7 @@ ticks=1200
 
 failed=0
 hashes=()
-for name in defilade_fixture skirmish_demo; do
+for name in defilade_fixture skirmish_demo crossing_fixture; do
   hash="$(./bloodfront sim "examples/$name" --seed "$seed" --ticks "$ticks" --metrics json | sed -n 's/.*"state_hash":"\([0-9a-f]*\)".*/\1/p')"
   [ -n "$hash" ] || { echo "$name: no state hash in the metrics" >&2; exit 1; }
   hashes+=("  \"$name\": \"$hash\"")
@@ -27,6 +27,6 @@ for name in defilade_fixture skirmish_demo; do
 done
 
 if [ "${1:-}" = "--update" ]; then
-  printf '{\n%s,\n%s\n}\n' "${hashes[0]}" "${hashes[1]}" > "$golden"
+  { echo '{'; printf '%s,\n' "${hashes[@]}" | sed '$ s/,$//'; echo '}'; } > "$golden"
 fi
 exit "$failed"

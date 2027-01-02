@@ -701,3 +701,24 @@ test "explosions in the fog are neither seen nor heard" {
     // Beside the player's own units.
     assert shell_at(-28.0, 0) == (2, 1)
 }
+
+test "the host learns of the water, and units put on the map keep to what they can cross" {
+    let b = small(3)
+    b.registry.archetypes[0].locomotion = .Ship
+    b.terrain.set_height(0, 0, -3.0)
+    b.terrain.set_height(1, 0, -3.0)
+    b.terrain.set_water(.Some(0.0))
+    b.step()
+    let handle = adopt(b)
+    let out: Vec<f32> = Vec.filled(layer_floats(handle).to_u64(), 0.0f32)
+    assert write_layers(handle, mut out) == 2 && out[0] == 1.0 && out[1] == 0.0
+    assert write_layers(handle, mut out[0..1]) == 0 && layer_floats(0) == 0
+    // Ordered ashore, the ship appears on the two cells of water there are.
+    let id = spawn_unit(handle, 0, 1, 2.0, 4.0, 0.0)
+    let units: Vec<f32> = Vec.filled(1000, 0.0f32)
+    let n = write_instances(handle, mut units).to_u64()
+    let found = false
+    for k in 0..n { if units[k * INSTANCE_STRIDE + 2] == -4.0 && units[k * INSTANCE_STRIDE + 1] == 0.0 { found = true } }
+    assert id != 0 && found
+    assert destroy(handle) == 1
+}

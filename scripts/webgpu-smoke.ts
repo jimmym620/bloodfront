@@ -4,9 +4,11 @@
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
 // how textured units are coloured, lit and lean, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
+// At the end, water with boats on it.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
+//   ./scripts/build-wasm.sh examples/crossing_fixture target/crossing.wasm
 //   mkdir -p /tmp/dawn && (cd /tmp/dawn && bun add webgpu)
 //   BF_DAWN=/tmp/dawn/node_modules/webgpu bun scripts/webgpu-smoke.ts [captureDir]
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -46,6 +48,7 @@ const { VisualParticleSystem } = await import(join(web, 'src/particles.ts'));
 const { WasmSim, RENDER_UNIT_STRIDE_FLOATS } = await import(join(web, 'src/wasm.ts'));
 const { parseGlbPbrAsset } = await import(join(web, 'src/gltf_pbr.ts'));
 const { generateRiggedPresetGlb } = await import(join(web, 'src/rigging.ts'));
+const { decodeLayers } = await import(join(web, 'src/layers.ts'));
 const { RENDER_SCALE_MODES, DynamicScaleController } = await import(join(web, 'src/quality.ts'));
 
 const size = { width: 1280, height: 720 };
@@ -1030,6 +1033,39 @@ for (const count of [1000, 10000]) {
   console.log(`     ${count} units: CPU ${median(cpu).toFixed(2)} ms, frame ${median(frame).toFixed(2)} ms, GPU timer ${gpu === null ? 'n/a' : `${gpu.toFixed(2)} ms`}`);
 }
 assert(errors.length === 0, `no late validation errors${errors.length ? `: ${errors.join('\n')}` : ''}`);
+
+// ---------------------------------------------------------------------------------------------------
+// What lies over and under the ground: examples/crossing_fixture
+// ---------------------------------------------------------------------------------------------------
+{
+  const crossing = readFileSync(resolve(import.meta.dir, '../target/crossing.wasm'));
+  globalThis.fetch = (async () => new Response(crossing)) as unknown as typeof fetch;
+  const map = await WasmSim.load('crossing.wasm');
+  const layers = decodeLayers(map.readLayers()!);
+  assert(Math.abs(layers.water! + 0.4) < 1e-6, `the simulation's water reaches the host (${layers.water})`);
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setGraphicsQuality('high');
+  renderer.setSimulatedWater(layers.water);
+  const field = renderer.initTerrainChunks(map, map.readHeights());
+  renderer.uploadObstacles(map.readObstacles());
+  camera.configureBounds(field.centerX, field.centerY, field.centerZ, field.spanX, field.spanZ);
+  const look = async (label: string, x: number, y: number, z: number, distance: number, yaw: number, pitch: number): Promise<void> => {
+    Object.assign((camera as unknown as { desired: object }).desired, { yaw, pitch });
+    camera.focusWorld(x, y, z, distance);
+    for (let i = 0; i < 90; i++) camera.update(1 / 30, renderer.resize().aspect);
+    for (let i = 0; i < 4; i++) {
+      const units = map.readRenderUnits();
+      renderer.uploadUnitsAndOverlays(units.data, units.count, new Float32Array(0), 0);
+      renderer.uploadVfx(new Float32Array(0), 0);
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    }
+    await check(label);
+  };
+  map.stepFast(150);
+  await look('crossing the river', 0, 0, 0, 110, 0.7, 0.75);
+  await look('boats afloat', 0, -1, 45, 30, 0.9, 0.4);
+  await look('the ford', -6, 0, -52, 40, 0.3, 0.5);
+}
 
 renderer.destroy();
 console.log(failed ? 'webgpu smoke FAILED' : 'webgpu smoke ok: no validation errors');

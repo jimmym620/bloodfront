@@ -395,7 +395,10 @@ async function boot(): Promise<void> {
     const far = h01 + (h11 - h01) * fx;
     return near + (far - near) * fz;
   };
-  camera.setHeightSampler(sampleHeight);
+  /** The ground, or the water over it: what the camera stays above and a click lands on. */
+  const sampleSurface = (wx: number, wz: number): number =>
+    Math.max(sampleHeight(wx, wz), sim.layers.water ?? Number.NEGATIVE_INFINITY);
+  camera.setHeightSampler(sampleSurface);
 
   const focusOnSelection = async (): Promise<void> => {
     const c = await sim.selectionCenter();
@@ -517,7 +520,7 @@ async function boot(): Promise<void> {
       dispatchCommand({ kind: 'StartResearch', techId: techIndex });
     },
     onMinimapPan: (wx, wz) => {
-      camera.focusWorld(wx, sampleHeight(wx, wz), wz);
+      camera.focusWorld(wx, sampleSurface(wx, wz), wz);
     },
     onMinimapOrder: (wx, wz) => {
       audio.unlock(sim);
@@ -810,6 +813,7 @@ async function boot(): Promise<void> {
   void startUpdater({ onToast: notify });
 
   const syncTerrainFull = (reframeCamera: boolean): void => {
+    renderer.setSimulatedWater(sim.layers.water);
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
     sim.releaseChunks();
     collapses.noteStructures(sim.obstacles);
@@ -849,6 +853,7 @@ async function boot(): Promise<void> {
 
     const terrainApplyStartMs = performance.now();
     let chunksUpdated = 0;
+    if (frame.layers) renderer.setSimulatedWater(sim.layers.water);
     if (frame.chunks || frame.heights) {
       chunksUpdated = renderer.syncDirtyTerrainChunks(sim.terrainSource());
       sim.releaseChunks();

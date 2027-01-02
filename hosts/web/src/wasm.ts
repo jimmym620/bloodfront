@@ -214,6 +214,8 @@ export interface BloodWasmExports {
   bf_audio_sfx_len: (handle: bigint, kind: number) => number;
   bf_write_audio_sfx: (handle: bigint, kind: number, ptr: number, len: number) => number;
   // Deaths the player saw, for wrecks (optional for older WASMs)
+  bf_layer_floats?: (handle: bigint) => number;
+  bf_write_layers?: (handle: bigint, ptr: number, len: number) => number;
   bf_death_count?: (handle: bigint) => number;
   bf_drain_deaths?: (handle: bigint, ptr: number, len: number) => number;
   bf_audio_cue_count: (handle: bigint) => number;
@@ -772,6 +774,16 @@ export class WasmSim {
     const copy = new Float32Array(count);
     copy.set(new Float32Array(this.exports.memory.buffer, ptr, Math.min(count, written)));
     return copy;
+  }
+
+  /** The map's layers for `decodeLayers`, or `null` from a WASM build that predates them. */
+  public readLayers(): Float32Array | null {
+    const { bf_layer_floats, bf_write_layers } = this.exports;
+    if (typeof bf_layer_floats !== 'function' || typeof bf_write_layers !== 'function') return null;
+    const count = bf_layer_floats(this.handle);
+    const ptr = this.ensureScratch(this.scratchF32, count * 4);
+    const written = bf_write_layers(this.handle, ptr, count);
+    return new Float32Array(this.exports.memory.buffer, ptr, written).slice();
   }
 
   public chunkCount(): number {

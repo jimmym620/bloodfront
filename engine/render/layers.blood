@@ -1,0 +1,19 @@
+namespace bfrender
+
+// What lies over and under the ground, for the host to draw: the water the simulation knows of.
+
+/// Floats `write_layers` begins with: 1 if the map has water (else 0), and the height of its surface.
+pub const LAYER_HEAD_FLOATS: u64 = 2
+
+/// Floats `write_layers` needs for `terrain`.
+pub fn layer_floats(terrain: bfground.Terrain) -> u64 { LAYER_HEAD_FLOATS }
+
+/// Writes the map's layers. Returns how many floats, or 0 when `out` is too short. They change only
+/// together with `Terrain.version`.
+pub fn write_layers(terrain: bfground.Terrain, mut out: [f32]) -> u64 {
+    let needed = layer_floats(terrain)
+    if out.len() < needed { return 0 }
+    out[0] = if terrain.water.is_some() { 1.0 } else { 0.0 }
+    out[1] = terrain.water ?? 0.0
+    needed
+}

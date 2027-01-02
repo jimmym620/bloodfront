@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds a scenario to hosts/web/public/bloodfront_sim.wasm and smoke-tests its exports.
-# Usage: scripts/build-wasm.sh [package-dir]   (default: examples/skirmish_demo)
+# Builds a scenario to hosts/web/public/bloodfront_sim.wasm (or `out-file`) and smoke-tests its exports.
+# Usage: scripts/build-wasm.sh [package-dir] [out-file]   (default: examples/skirmish_demo)
 # The package must export the bf_* ABI; see examples/skirmish_demo/web.blood.
 set -euo pipefail
 
@@ -9,7 +9,7 @@ source "$root/scripts/setup.sh"
 cd "$root"
 
 target="${1:-examples/skirmish_demo}"
-out="hosts/web/public/bloodfront_sim.wasm"
+out="${2:-hosts/web/public/bloodfront_sim.wasm}"
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
 blood build "$target" --release --opt 3 --lto thin --target wasm32-unknown-unknown --emit cdylib -o "$out"
