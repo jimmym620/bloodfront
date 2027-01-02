@@ -54,6 +54,48 @@ const MAX_POSTS = 24;
 
 const PART_MAIN = 0.0;
 const PART_DARK = 1.0;
+/** Drawn like `PART_MAIN` and `PART_DARK` until the game gives decks materials, see `splitDeckSurfaces`. */
+const PART_ROAD = 0.1;
+const PART_PIER = 0.9;
+
+/** What the faces of a bridge or portal are made of. `plain` ones, such as railings and girders, have no pictures. */
+export type DeckSurface = 'road' | 'concrete' | 'plain';
+
+const SURFACES: readonly DeckSurface[] = ['road', 'concrete', 'plain'];
+
+const surfaceOf = (part: number): DeckSurface => {
+  const near = Math.fround(part);
+  if (near === Math.fround(PART_ROAD)) return 'road';
+  return near === PART_MAIN || near === Math.fround(PART_PIER) ? 'concrete' : 'plain';
+};
+
+/**
+ * A copy of a deck's mesh with its triangles in one run per surface, and its uv, which is in metres, divided by
+ * the surface's `tileSize`.
+ */
+export function splitDeckSurfaces(
+  { vertices, indices }: UnitMeshGeometry,
+  tileSize: Readonly<Record<DeckSurface, number>>,
+): { geometry: UnitMeshGeometry; ranges: { surface: DeckSurface; firstIndex: number; indexCount: number }[] } {
+  const scaled = vertices.slice();
+  const surfaces: DeckSurface[] = [];
+  for (let o = 0; o < scaled.length; o += UNIT_VERTEX_FLOATS) {
+    const surface = surfaceOf(scaled[o + 8]!);
+    surfaces.push(surface);
+    scaled[o + 6]! /= tileSize[surface];
+    scaled[o + 7]! /= tileSize[surface];
+  }
+  const sorted: number[] = [];
+  const ranges = SURFACES.map((surface) => {
+    const firstIndex = sorted.length;
+    // A face's corners are all its own, so one of them speaks for the triangle
+    for (let i = 0; i < indices.length; i += 3) {
+      if (surfaces[indices[i]!] === surface) sorted.push(indices[i]!, indices[i + 1]!, indices[i + 2]!);
+    }
+    return { surface, firstIndex, indexCount: sorted.length - firstIndex };
+  }).filter((r) => r.indexCount > 0);
+  return { geometry: { vertices: scaled, indices: new Uint32Array(sorted) }, ranges };
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -189,9 +231,9 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
     PART_MAIN, // right kerb inner slope
     PART_MAIN, // right kerb top
     PART_MAIN, // right outer cheek
-    PART_DARK, // right lower chamfer
-    PART_DARK, // soffit underside
-    PART_DARK, // left lower chamfer
+    PART_PIER, // right lower chamfer
+    PART_PIER, // soffit underside
+    PART_PIER, // left lower chamfer
     PART_MAIN, // left outer cheek
     PART_MAIN, // left kerb top
     PART_MAIN, // left kerb inner slope
@@ -209,7 +251,7 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
     const to = z0 + ((s + 1) * length) / slabs - (s + 1 < slabs ? JOINT_WIDTH * 0.5 : 0);
     const strip = (a: number, b: number, part: number): void =>
       pushFace(v, idx, [[-innerX, roadY(a), a], [-innerX, roadY(b), b], [innerX, roadY(b), b], [innerX, roadY(a), a]], part);
-    strip(from, to, PART_MAIN);
+    strip(from, to, PART_ROAD);
     if (s + 1 < slabs) strip(to, to + JOINT_WIDTH, PART_DARK);
   }
 
@@ -330,7 +372,7 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
     const capBotY = Math.max(pierBottomY + 0.25, capTopY - capH);
 
     // Transverse pier cap beam (embeds cleanly into lower girders, zero coplanar faces)
-    pushBox(v, idx, -capHalfW, capBotY, pz0, capHalfW, capTopY, pz1, PART_DARK);
+    pushBox(v, idx, -capHalfW, capBotY, pz0, capHalfW, capTopY, pz1, PART_PIER);
 
     // Pier columns and flared footing plinths reaching down to `soffitY(pz) - clearance`
     const colAvailH = capBotY - pierBottomY;
@@ -350,7 +392,7 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
           cx + colW * 0.5 + footPad,
           colStartY,
           pz + colD * 0.5 + footPad,
-          PART_DARK,
+          PART_PIER,
         );
       }
       if (capBotY - colStartY > 1e-4) {
@@ -364,7 +406,7 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
           cx + colW * 0.5,
           capBotY,
           pz + colD * 0.5,
-          PART_DARK,
+          PART_PIER,
           { top: true, bottom: footH > 0 },
         );
       }
@@ -387,8 +429,8 @@ export function createDeckJointGeometry(corners: readonly (readonly [number, num
   const at = (y: number): Vec3[] => around.map(([x, z]) => [x, y, z] as const);
   const top = at(-0.01);
   const bottom = at(-thickness);
-  pushFace(v, idx, top, PART_MAIN);
-  pushFace(v, idx, [...bottom].reverse(), PART_DARK);
+  pushFace(v, idx, top, PART_ROAD);
+  pushFace(v, idx, [...bottom].reverse(), PART_PIER);
   for (let i = 0; i < 3; i++) {
     const j = (i + 1) % 3;
     pushFace(v, idx, [bottom[i]!, bottom[j]!, top[j]!, top[i]!], PART_MAIN);

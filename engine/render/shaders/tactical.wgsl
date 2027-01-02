@@ -97,6 +97,8 @@ struct UnitMaterial {
   hasAlbedoMap: u32,
   // What takes the team's colour in the brightness of the texture: 0 nothing, 1 everything, 2 by its alpha
   teamColor: u32,
+  // How much the red of `mrTexture` darkens corners, 0 when it means nothing (glTF's occlusion strength)
+  occlusion: f32,
 }
 @group(1) @binding(5) var<uniform> unitMaterial: UnitMaterial;
 
@@ -1936,7 +1938,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let underAo = mix(0.72, 1.0, smoothstep(-0.45, 0.25, baseN.y));
   let groundContact = mix(0.76, 1.0, smoothstep(0.0, 0.16, input.localHeight));
   let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy) * groundContact;
-  let baseAo = heightAo * underAo;
+  let baseAo = heightAo * underAo * mix(1.0, mrSample.r, unitMaterial.occlusion);
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, baseAo);
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
 
@@ -2955,7 +2957,11 @@ fn six_way(d: vec3<f32>, plus: vec3<f32>, minus: vec3<f32>) -> f32 {
   return dot(select(minus, plus, d > vec3<f32>(0.0)), d * d);
 }
 
-/// A tumbling chunk: the nearest side of a box the line of sight meets. Glows where `brightness` says it is hot.
+// How many corners are broken off a chunk of debris
+const DEBRIS_CUTS: i32 = 5;
+
+/// A tumbling chunk: the nearest side the line of sight meets of a box with its corners broken off. Glows in
+/// cracks where `brightness` says it is hot.
 fn debris_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
   let seed = input.extra.z;
   let half = vec3<f32>(1.0, 0.45 + 0.5 * fract(seed * 7.3), 0.35 + 0.45 * fract(seed * 19.9));
@@ -2965,19 +2971,38 @@ fn debris_color(input: ParticleVsOut, soft: f32) -> vec4<f32> {
   let enter = middle - reach;
   let nearest = max(enter.x, max(enter.y, enter.z));
   let leave = middle + reach;
-  // How far the line of sight runs through the box, which is nothing at its outline
-  let inside = min(leave.x, min(leave.y, leave.z)) - nearest;
+  var first = nearest;
+  var last = min(leave.x, min(leave.y, leave.z));
+  var normal = -sign(dir) * step(vec3<f32>(nearest), enter);
+  for (var i = 0; i < DEBRIS_CUTS; i++) {
+    let roll = fract(vec3<f32>(seed * 31.7, seed * 57.1, seed * 83.3) + vec3<f32>(0.618, 0.755, 0.570) * f32(i)) - 0.5;
+    // Away from the box's own sides, so that it takes corners and edges
+    let cut = normalize(roll + sign(roll) * 0.35);
+    let depth = dot(abs(cut), half) * 0.68 - dot(cut, input.place);
+    let slope = dot(cut, dir);
+    if (slope < -1e-4 && depth / slope > first) {
+      first = depth / slope;
+      normal = cut;
+    } else if (slope > 1e-4) {
+      last = min(last, depth / slope);
+    } else if (depth < 0.0 && abs(slope) <= 1e-4) {
+      discard;
+    }
+  }
+  // How far the line of sight runs through the chunk, which is nothing at its outline
+  let inside = last - first;
   if (inside <= 0.0) {
     discard;
   }
-  let normal = -sign(dir) * step(vec3<f32>(nearest), enter);
-  let place = input.place + dir * nearest;
+  let place = input.place + dir * first;
   var light = frame.sunRadiance.rgb * (max(dot(normal, input.sun.xyz), 0.0) * input.sun.w);
   let up = dot(normal, input.upward) * 0.5 + 0.5;
   light += mix(frame.groundBounce.rgb, frame.skyHorizon.rgb + frame.skyZenith.rgb, up);
   light += input.blastColor * (0.3 + max(dot(normal, input.blastDir), 0.0)) * 2.0;
   let grain = 0.65 + 0.7 * value_noise(place.xy * 3.1 + place.z * 2.3 + seed * 50.0);
-  let cooling = input.extra.y * (1.0 - input.traits.y * 2.2) * (0.55 + 0.45 * grain);
+  let vein = value_noise(place.xz * 2.6 + place.y * 1.9 + seed * 23.0);
+  let crack = smoothstep(0.5, 1.0, 1.0 - abs(vein * 2.0 - 1.0));
+  let cooling = input.extra.y * (1.0 - input.traits.y * 2.2) * crack;
   let color = mix(input.colorAlpha.rgb * light * grain, frame.fogColor.rgb, input.extra.x) + fire_color(cooling * 0.75);
   let cover = input.colorAlpha.a * soft * min(1.0, inside / input.traits.w);
   return vec4<f32>(color * cover, cover);

@@ -4,6 +4,7 @@ import {
   createBridgeGeometry,
   createShipGeometry,
   createTunnelPortalGeometry,
+  splitDeckSurfaces,
 } from './deck_meshes';
 import type { MapPiers } from './layers';
 import { UNIT_VERTEX_FLOATS, type UnitMeshGeometry } from './meshes';
@@ -192,8 +193,8 @@ describe('createBridgeGeometry', () => {
       const o0 = mesh.indices[t]! * UNIT_VERTEX_FLOATS;
       const o1 = mesh.indices[t + 1]! * UNIT_VERTEX_FLOATS;
       const o2 = mesh.indices[t + 2]! * UNIT_VERTEX_FLOATS;
-      // Roadway top faces are PART_MAIN (0), point upward (ny > 0.9), and span the interior roadway
-      if (mesh.vertices[o0 + 8]! !== 0) continue;
+      // Roadway top faces are PART_ROAD (0.1), point upward (ny > 0.9), and span the interior roadway
+      if (mesh.vertices[o0 + 8]! !== Math.fround(0.1)) continue;
       const ny = mesh.vertices[o0 + 4]!;
       if (ny <= 0.9) continue;
       const avgX = (mesh.vertices[o0]! + mesh.vertices[o1]! + mesh.vertices[o2]!) / 3;
@@ -207,6 +208,26 @@ describe('createBridgeGeometry', () => {
       }
     }
     expect(foundRoad).toBe(true);
+  });
+
+  test('is split into roadway, concrete and the rest, with every triangle kept and its uv in tiles', () => {
+    const mesh = createBridgeGeometry({
+      length: 40, width: 10, thickness: 1, startHeight: 0, endHeight: 0, clearance: 5, piers: piersOf(40, 3),
+    });
+    const { geometry, ranges } = splitDeckSurfaces(mesh, { road: 4, concrete: 2, plain: 1 });
+    expect(ranges.map((r) => r.surface)).toEqual(['road', 'concrete', 'plain']);
+    expect(ranges.reduce((end, r) => (r.firstIndex === end ? end + r.indexCount : NaN), 0)).toBe(mesh.indices.length);
+    const triangles = (indices: Uint32Array): string[] =>
+      Array.from({ length: indices.length / 3 }, (_, t) => indices.subarray(t * 3, t * 3 + 3).join()).sort();
+    expect(triangles(geometry.indices)).toEqual(triangles(mesh.indices));
+    const [road, concrete] = ranges;
+    for (const [range, tile] of [[road!, 4], [concrete!, 2]] as const) {
+      for (let i = range.firstIndex; i < range.firstIndex + range.indexCount; i++) {
+        const o = geometry.indices[i]! * UNIT_VERTEX_FLOATS;
+        if (tile === 4) expect([geometry.vertices[o + 1], geometry.vertices[o + 4]]).toEqual([0, 1]);
+        expect(geometry.vertices[o + 6]! * tile).toBeCloseTo(mesh.vertices[o + 6]!, 4);
+      }
+    }
   });
 
   test('stands its columns exactly where the piers of the simulation are', () => {

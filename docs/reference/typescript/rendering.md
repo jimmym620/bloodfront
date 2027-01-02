@@ -470,6 +470,11 @@ class WebGpuRenderer {
   async registerStaticPropPbrAsset(meshId: number, asset: PbrMeshAsset): Promise<void>;
   /** Draws the bridges and tunnels of `buildDeckScene`, in place of those before. */
   setDecks({ meshes, props, cleared, bridges }: DeckScene): void;
+  /**
+   * Gives the built-in bridges and tunnel portals, those standing and those to come, pictures in place of their
+   * plain colours. Resolves when they are on screen; of several calls the latest wins.
+   */
+  async setDeckMaterials(materials: DeckMaterials): Promise<void>;
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
   setStaticProps(props: readonly StaticPropInstance[]): void;
   /** The props of a loaded map, beside the game's own of `setStaticProps`. */

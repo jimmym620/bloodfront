@@ -17,7 +17,7 @@ export {
 } from './theme';
 
 export { NO_LAYERS, decodeLayers, type MapDeck, type MapLayers, type MapPiers } from './layers';
-export { bridgeLevelAt, inTunnel, pickBridge } from './decks';
+export { bridgeLevelAt, inTunnel, pickBridge, type DeckMaterial, type DeckMaterials } from './decks';
 
 export {
   STATIC_PROP_INSTANCE_FLOATS,

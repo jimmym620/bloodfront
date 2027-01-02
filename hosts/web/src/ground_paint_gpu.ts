@@ -20,17 +20,24 @@ interface LayerArt {
   roughness?: GPUTexture;
 }
 
+/** A picture from a URL or from file bytes, as a texture with all its mip levels. */
+export async function loadPicture(
+  device: GPUDevice,
+  source: string | Uint8Array | undefined,
+  format: GPUTextureFormat,
+): Promise<GPUTexture | undefined> {
+  if (source === undefined) return undefined;
+  let bytes = source;
+  if (typeof bytes === 'string') {
+    const response = await fetch(bytes);
+    if (!response.ok) throw new Error(`Picture ${bytes}: HTTP ${response.status}`);
+    bytes = new Uint8Array(await response.arrayBuffer());
+  }
+  return createGltfGpuTexture(device, bytes, undefined, format);
+}
+
 export async function loadGroundArt(device: GPUDevice, layers: readonly GroundLayer[]): Promise<LayerArt[]> {
-  const load = async (source: string | Uint8Array | undefined, format: GPUTextureFormat): Promise<GPUTexture | undefined> => {
-    if (source === undefined) return undefined;
-    let bytes = source;
-    if (typeof bytes === 'string') {
-      const response = await fetch(bytes);
-      if (!response.ok) throw new Error(`Ground layer picture ${bytes}: HTTP ${response.status}`);
-      bytes = new Uint8Array(await response.arrayBuffer());
-    }
-    return createGltfGpuTexture(device, bytes, undefined, format);
-  };
+  const load = (source: string | Uint8Array | undefined, format: GPUTextureFormat) => loadPicture(device, source, format);
   return Promise.all(layers.map(async (layer) => {
     const [albedo, normal, roughness] = await Promise.all([
       load(layer.albedo, 'rgba8unorm-srgb'),

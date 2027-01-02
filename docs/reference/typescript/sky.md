@@ -176,7 +176,7 @@ type Rgb3 = readonly [number, number, number];
 ## SHADER_ABI_VERSION
 
 ```ts
-const SHADER_ABI_VERSION = 16
+const SHADER_ABI_VERSION = 17
 ```
 
 Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
