@@ -45,17 +45,17 @@ What used to need an edit, and what replaces it:
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 11
+import { SHADER_ABI_VERSION } from './sdk'; // currently 12
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 11` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 12` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 11`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 12`)
 - `tactical.wgsl`:
-  - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
-  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
+  - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 12, replacing the two arrays of 16 lights), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
+  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 12) (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
@@ -254,3 +254,50 @@ await game.sim.callExport('bf_my_reinforce', 2, 100n); // changes the battle
 - A JSON export returns the length of the whole text in bytes and writes it only when `out` is long enough. Returning 0 gives `null`.
 - The desktop's native simulation has no WASM exports, so these calls reject there.
 
+## 10. Time of Day, Weather and Lights
+
+All three are drawing only: nothing here reaches the simulation. A game that wants rain to slow units does that in its own rules, from the values it set. Call them on `game.renderer` (or your `WebGpuRenderer`). Until you do, the picture is the theme's own, as before.
+
+### Time of day
+
+```ts
+// In `onFrame`: a day that lasts ten minutes, starting at 8 in the morning. The engine runs no clock.
+game.renderer.setTimeOfDay(8 + seconds * (24 / 600));
+game.renderer.setTimeOfDay(null); // back to the theme's fixed sun and sky
+```
+
+- `0` to `24`, wrapping. The sun rises at 6, sets at 18 and passes through the theme's `sunDir` at noon; the moon is opposite it. Colours are the theme's, shifted for dusk and night, so biomes keep their own look.
+- Direct light and shadows fade out at the horizon, where sun and moon change. Shadows are drawn from at least 22 degrees up, so they never get longer than 2.5 times the height, and move in steps of half a degree.
+- `skyAt(theme, hours).daylight` (exported) is 1 by day and 0 by night, for switching your own lamps. Emissive parts of models glow at night by themselves; there are no automatic headlights.
+
+### Weather
+
+```ts
+game.renderer.setWeather({ rain: 0.8, wetness: 1, wind: [5, 2] }, 20); // blend over 20 s of render time
+game.renderer.setWeather({ rain: 0, snow: 1, snowCover: 0.7 }, 30);   // what you leave out stays
+game.renderer.setWeather({ rain: 0, snow: 0, fog: 0, wetness: 0, snowCover: 0, wind: [0, 0] }, 10);
+game.renderer.flash(1.5, [0.4, 1, 0.2]); // lightning from that direction
+```
+
+- Everything is `0` to `1` except `wind` (m/s over x and z); all is `0` until set. `getWeather()` is the weather as it is now.
+- `rain` and `snow` fall around where the camera looks and fade out when it is more than 90 m up (gone at 190 m). They are their own draw and take nothing from the particles of battle effects. Either also dims the sun, as does `fog`, which brings the theme's fog closer.
+- `wetness` and `snowCover` change the ground and do not follow from `rain` and `snow`: set them yourself, as slowly as they should gather. Snow settles on what faces up, units included.
+- `wind` leans rain and snow and carries smoke and dust, the same as `setWind`.
+- `flash` lasts about half a second and casts no shadows.
+
+### Lights
+
+```ts
+const lamp = game.renderer.addLight({ position: [x, y + 4, z], color: [1, 0.6, 0.25], intensity: 8, radius: 14 });
+const beam = game.renderer.addLight({
+  position: [x, y + 10, z], color: [0.8, 0.9, 1], intensity: 20, radius: 30,
+  cone: { direction: [0, -1, 0.3], angle: 0.5 }, // radians from the middle to the edge
+});
+lamp.set({ intensity: 2 });
+beam.remove();
+```
+
+- A light fades to nothing at its `radius`. Spotlights take a `cone`. **Lights cast no shadows**, spotlights included.
+- `maxLights` of the quality preset is how many are drawn: 64 (low), 160 (medium), 320 (high); `qualityProfiles` may raise it to 1024. Explosions and muzzle flashes share it. Your lights come first, and effects always have up to 16 places left for them; with more lights than room, the ones nearest the camera are drawn.
+- A pixel only reads the lights listed for its 1/64th by 1/64th of the field, up to 128 of them. The cost is in how much lights overlap, so prefer small radii.
+- `maxPrecipitation` of the preset is how many drops or flakes a `rain` or `snow` of 1 draws.

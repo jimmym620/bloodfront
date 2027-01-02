@@ -4,6 +4,7 @@
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
 // how textured units are coloured, lit and lean, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
+// Also lights, the time of day and the weather.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -998,6 +999,126 @@ await check('every particle look');
   assert(kick > 4 && kick < swing / 3, `and its barrel recoils a little (${kick.toFixed(0)} pixels)`);
   renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
   await check('units with skeletons');
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Lights, time of day and weather
+// ---------------------------------------------------------------------------------------------------
+{
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setRenderScale(1, true);
+  renderer.setGraphicsQuality('high');
+  // Dry ground, which shows what weather does to it
+  renderer.setWaterEnabled(false, 0);
+  renderer.setGridMode(2);
+  renderer.setStaticProps([]);
+  renderer.setEnvironmentPropsEnabled(false);
+  const [X, Y, Z] = [stats.centerX, stats.centerY, stats.centerZ];
+  const ground = sim.readHeights();
+  const columns = Math.round(sim.worldWidth / sim.cellSize) + 1;
+  const height = (x: number, z: number): number =>
+    ground[Math.round((z - sim.originZ) / sim.cellSize) * columns + Math.round((x - sim.originX) / sim.cellSize)] ?? Y;
+  // Two teams facing each other, and a bunker between them
+  const army = new Float32Array(48 * RENDER_UNIT_STRIDE_FLOATS);
+  for (let i = 0; i < 48; i++) {
+    const red = i >= 24;
+    const x = X + (red ? 10 : -10) + (red ? 1 : -1) * Math.floor((i % 24) / 6) * 4.5;
+    const z = Z + ((i % 6) - 2.5) * 4.5;
+    army.set([x, height(x, z), z, red ? -Math.PI / 2 : Math.PI / 2, 2.4, 2.4, 3.2, 1, ...(red ? [0.92, 0.24, 0.2] : [0.2, 0.52, 0.95]), i % 5, ...(red ? [1, 0.62, 0.42] : [0.55, 0.85, 1]), 0, red ? -Math.PI / 2 : Math.PI / 2, 0, 0, 0], i * RENDER_UNIT_STRIDE_FLOATS);
+  }
+  sim.addObstacle(X, Z - 16, 7, 5, 7);
+  camera.focusWorld(X, Y, Z, 48);
+  let clock = 100;
+  const draw = async (frames = 3, vfx = new Float32Array(0)): Promise<Uint8Array> => {
+    for (let i = 0; i < frames; i++) {
+      clock += 1 / 30;
+      camera.update(1 / 30, renderer.resize().aspect);
+      renderer.uploadObstacles(sim.readObstacles());
+      renderer.uploadUnitsAndOverlays(army, 48, new Float32Array(0), 0);
+      renderer.uploadVfx(vfx, vfx.length / 12);
+      particles.reactToSimVfx(new Float32Array(0), 0, 1 / 30);
+      renderer.uploadParticles(particles.takeGpuFrame());
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, clock);
+    }
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+  // Nothing of the battle before should be left burning, and the camera should have settled
+  for (let i = 0; i < 400; i++) renderFramesQuietly(1, 0.1);
+  await draw(60);
+  renderer.render(camera.viewProj, camera.invViewProj, camera.eye, clock);
+  await device.queue.onSubmittedWorkDone();
+  /** Mean difference per channel, and brightness. */
+  const differs = (a: Uint8Array, b: Uint8Array): number => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]!), 0) / a.length;
+  const brightness = (a: Uint8Array): number => a.reduce((sum, v) => sum + v, 0) / a.length;
+  // The same moment again, so that only what changed differs
+  const again = async (): Promise<Uint8Array> => {
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, clock);
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+  const plain = await again();
+
+  const lamp = renderer.addLight({ position: [X, height(X, Z) + 4, Z], color: [1, 0.6, 0.25], intensity: 12, radius: 16 });
+  const lit = await again();
+  lamp.set({ cone: { direction: [1, -0.6, 0], angle: 0.5 } });
+  const spot = await again();
+  assert(differs(lit, plain) > 0.15 && differs(spot, plain) > 0.005 && differs(spot, plain) < differs(lit, plain) * 0.7, `a light brightens its surroundings, and a cone less of them (${differs(lit, plain).toFixed(2)}, ${differs(spot, plain).toFixed(2)})`);
+  lamp.remove();
+  assert(differs(await again(), plain) === 0, 'a removed light leaves no trace');
+
+  renderer.setTimeOfDay(12);
+  await draw(2);
+  await check('noon');
+  renderer.setTimeOfDay(17.6);
+  await draw(2);
+  await check('dusk');
+  renderer.setTimeOfDay(0);
+  const night = await draw(2);
+  await check('night');
+  assert(brightness(night) > 14 && brightness(night) < brightness(plain) * 0.8, `night is darker than the theme's day, not black (${brightness(night).toFixed(0)} against ${brightness(plain).toFixed(0)})`);
+  const lamps = Array.from({ length: 200 }, (_, i) => {
+    const x = X + ((i % 20) - 9.5) * 7 + Math.sin(i * 7.3) * 2;
+    const z = Z + (Math.floor(i / 20) - 4.5) * 9 + Math.cos(i * 4.1) * 2;
+    const warm = i % 3 !== 0;
+    return renderer.addLight({
+      position: [x, height(x, z) + 3, z],
+      color: warm ? [1, 0.58, 0.22] : [0.35, 0.65, 1],
+      intensity: 7,
+      radius: 9,
+      cone: i % 8 === 0 ? { direction: [0.4, -1, 0.2], angle: 0.6 } : undefined,
+    });
+  });
+  await draw(2);
+  await check('night with 200 lights');
+  for (const handle of lamps) handle.remove();
+
+  renderer.setTimeOfDay(null);
+  renderer.setWeather({ rain: 1, wetness: 1, wind: [6, 2] });
+  await draw(30);
+  await check('rain on wet ground');
+  renderer.setWeather({ rain: 0, wetness: 0, snow: 1, snowCover: 1, wind: [2, 1] });
+  await draw(30);
+  await check('snow');
+  renderer.setWeather({ snow: 0, snowCover: 0, fog: 0.8, wind: [0, 0] });
+  await draw(2);
+  await check('fog');
+  renderer.setWeather({ fog: 0 });
+  await draw(2);
+  const calm = await again();
+  renderer.flash(1.5, [0.4, 1, 0.2]);
+  const flashed = await again();
+  assert(brightness(flashed) > brightness(calm) * 1.15, `lightning lights the scene (${brightness(calm).toFixed(0)} to ${brightness(flashed).toFixed(0)})`);
+  await draw(30);
+  assert(differs(await again(), calm) < 1.5, 'and is gone again');
+
+  // Weather blends over the time it is given
+  renderer.setWeather({ snowCover: 1 }, 2);
+  await draw(30);
+  const halfway = renderer.getWeather().snowCover;
+  assert(halfway > 0.4 && halfway < 0.6, `weather blends over the time given (snow cover ${halfway.toFixed(2)} after half of it)`);
+  renderer.setWeather({ snowCover: 0 });
+  renderer.setGridMode(0);
 }
 
 // ---------------------------------------------------------------------------------------------------
