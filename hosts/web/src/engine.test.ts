@@ -2451,6 +2451,45 @@ describe('multi-material GLB', () => {
   });
 });
 
+describe('audio start', () => {
+  test('opens the output before the first click, and unlocking puts that one to use', () => {
+    const opened: string[] = [];
+    // Stands in for every node and parameter: anything called on it gives another one
+    const node = (): unknown => new Proxy(() => {}, { get: (_, key) => (key === Symbol.toPrimitive ? () => 0 : node()), set: () => true, apply: node });
+    class FakeContext {
+      public state = 'suspended';
+      public sampleRate = 100;
+      public currentTime = 0;
+      public destination = null;
+      public constructor() {
+        opened.push('open');
+        return new Proxy(this, { get: (target, key) => Reflect.get(target, key) ?? node() });
+      }
+      public createBuffer(_: number, length: number): unknown {
+        return { getChannelData: () => new Float32Array(length) };
+      }
+      public async resume(): Promise<void> { opened.push('resume'); }
+      public async close(): Promise<void> { opened.push('close'); }
+    }
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { value: { AudioContext: FakeContext }, configurable: true });
+    try {
+      const audio = new sdk.WebAudioRuntime();
+      expect(opened).toEqual(['open']);
+      expect(audio.getAudioContext()).toBeNull();
+      audio.unlock({ audioSampleRate: 100, audioSfxCount: 0, synthesizeSfx: async () => null } as never);
+      expect(opened).toEqual(['open', 'resume']);
+      expect(audio.getAudioContext()).not.toBeNull();
+      audio.destroy();
+      new sdk.WebAudioRuntime().destroy();
+      expect(opened).toEqual(['open', 'resume', 'close', 'open', 'close']);
+    } finally {
+      if (before) Object.defineProperty(globalThis, 'window', before);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+});
+
 describe('per-unit animation', () => {
   const MOVING = 32;
   const FIRING = 16;

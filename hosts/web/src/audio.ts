@@ -65,6 +65,26 @@ export class WebAudioRuntime {
   private muted = false;
   private levels: MixLevels = { master: 0.78, sfx: 0.92, ui: 0.72, ambient: 0.35 };
   private unlocked = false;
+  /** Opened ahead of `unlock`, which puts it to use. */
+  private openedCtx: AudioContext | null;
+
+  /**
+   * Opens the browser's audio output right away, silent until `unlock`. The first time takes about a
+   * quarter of a second: better while the game loads than as a freeze on the player's first click.
+   */
+  public constructor() {
+    this.openedCtx = WebAudioRuntime.openContext();
+  }
+
+  private static openContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    try {
+      return AudioCtx ? new AudioCtx() : null;
+    } catch {
+      return null;
+    }
+  }
 
   public isMuted(): boolean {
     return this.muted;
@@ -418,11 +438,11 @@ export class WebAudioRuntime {
       }
       return;
     }
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    const ctx = this.openedCtx ?? WebAudioRuntime.openContext();
+    if (!ctx) return;
 
     try {
-      const ctx = new AudioCtx();
+      this.openedCtx = null;
       this.ctx = ctx;
 
       // Master compressor -> masterGain -> destination
@@ -721,6 +741,8 @@ export class WebAudioRuntime {
       this.ambientRig = null;
     }
 
+    void this.openedCtx?.close();
+    this.openedCtx = null;
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

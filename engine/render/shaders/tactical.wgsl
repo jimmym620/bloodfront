@@ -1142,7 +1142,8 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
 
   // Selection / hover / hull-down / suppression tactical Fresnel rim
-  let rimPow = pow(1.0 - max(dot(n, viewDir), 0.0), 2.5);
+  // Rounding can put the dot product above 1, and a power of a negative number is not a number
+  let rimPow = pow(clamp(1.0 - dot(n, viewDir), 0.0, 1.0), 2.5);
   var rimColor = mix(vec3<f32>(0.35, 0.55, 0.85), vetAccent, 0.45);
   var rimStrength = 0.22 + vetBoost * 0.16;
   if (isSelected) {
