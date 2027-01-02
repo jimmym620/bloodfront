@@ -19,6 +19,9 @@ target/
 *.ll
 *.bc
 
+# Blender scripts
+__pycache__/
+
 # Web host (TypeScript / bundler)
 node_modules/
 dist/

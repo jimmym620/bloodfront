@@ -98,10 +98,11 @@ export function skyAt(theme: BiomeTheme, hours: number): Atmosphere {
   const day = smoothstep(-0.1, 0.3, elevation);
   const dusk = Math.exp(-(((elevation - 0.04) / 0.18) ** 2));
   const direct = smoothstep(0, 0.22, Math.abs(elevation));
+  const nightLight = theme.nightLight ?? 1;
 
   // The glow is partly the theme's own colour and partly plain sunset, or a blue sky would only turn grey
   const sky = (noon: Rgb3, night: number, glow: Rgb3, share: number): Rgb3 =>
-    mix(mix(nightly(noon, night), noon, day), mix(times(noon, glow), times(glow, luma(noon)), 0.65), dusk * share);
+    mix(mix(nightly(noon, night * nightLight), noon, day), mix(times(noon, glow), times(glow, luma(noon)), 0.65), dusk * share);
 
   const sunRadiance: Rgb3 = moon
     ? times([0.2, 0.28, 0.46], luma(theme.sunRadiance) * direct)

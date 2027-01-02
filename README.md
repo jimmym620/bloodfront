@@ -8,20 +8,21 @@ and rules are yours.
 > Blood and Bloodfront are both young. Blood is pre-alpha and changes without backward
 > compatibility, so the engine pins one exact version of it. Expect the engine's API to move too.
 
-![A river with a bridge and a ship, and two armies on either side](docs/media/river-crossing.jpg)
+![A battle over a bridge: tanks and soldiers on both banks, explosions, gunships overhead](docs/media/showcase.jpg)
+
+*The [showcase](examples/showcase/README.md): about 3,000 simulated units in the browser. Run it with
+`./scripts/showcase.sh`.*
 
 ## Try it
 
 With [Blood, clang, `wasm-ld` and Bun installed](docs/SETUP.md), from a clone of this repository:
 
 ```sh
-bun pm pack --destination ..
-./bloodfront new ../my-game --engine "file:../bloodfront-0.9.0.tgz"
+./bloodfront new ../my-game
 cd ../my-game && bun install && bun run dev
 ```
 
-Open the address it prints. `0.9.0` is the version in [package.json](package.json). Once that version
-is released as a tag, `--engine` can be left out.
+Open the address it prints.
 
 ## Learn it
 

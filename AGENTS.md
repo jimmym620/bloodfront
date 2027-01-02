@@ -4,7 +4,7 @@ Read [PLAN.md](PLAN.md) and [ARCHITECTURE.md](ARCHITECTURE.md) before making str
 
 ## Hard Invariants
 
-1. **Engine-only repo (zero hardcoded game content)**: This repository builds the reusable **Bloodfront game engine**, not a specific game. Keep `engine/*` strictly generic and data-driven (archetype/weapon/faction/map registries supplied by callers). Any runnable demos in `examples/` exist strictly as minimal engine smoke-tests and verification fixtures.
+1. **Engine-only repo (zero hardcoded game content)**: This repository builds the reusable **Bloodfront game engine**, not a specific game. Keep `engine/*` strictly generic and data-driven (archetype/weapon/faction/map registries supplied by callers). Runnable demos in `examples/` are minimal engine smoke-tests and verification fixtures, with one exception: `examples/showcase` is made to be looked at, with its own models, textures and page. Keep it a demonstration, not a game.
    The engine's job is performance, physics and graphics for large-scale games, plus the hooks a game needs to add its own rules. Player commands and rules of play (patrol, repair and the like) belong to the game: do not add new ones here.
 2. **Keep the simulation pure**: `engine/core`, `engine/sim`, `engine/ground`, and `engine/orbital` must never depend on GPU drivers, audio devices, filesystem I/O, networking, or wall-clock time. All randomness flows through `std/tape` / seeded deterministic RNG.
 3. **Respect the module DAG**: `engine/*` never imports `examples/*`, `hosts/*`, or `tools/*`. Lower engine layers never import higher ones (see [ARCHITECTURE.md](ARCHITECTURE.md)).

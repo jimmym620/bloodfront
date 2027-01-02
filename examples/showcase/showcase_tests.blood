@@ -1,0 +1,88 @@
+namespace showcase
+
+/// Units a side in the tests: a tenth of the show's.
+priv const SMALL: u64 = 150
+
+priv fn small(seed: u64) -> bfground.Battle { build_sized(seed, SMALL) }
+
+priv fn blow_now() -> bfsim.Command {
+    .Game { call: bfsim.GameCommand { faction: AZURE.index, kind: BLOW_BRIDGE, unit: bfcore.EntityId.none(), arg: 0, at: v2(0.0, 0.0) } }
+}
+
+priv fn standing(b: bfground.Battle) -> u64 {
+    let n: u64 = 0
+    for d in b.terrain.decks {
+        if d.standing() { n += 1 }
+    }
+    n
+}
+
+test "the showcase's data is valid and the fords can be waded" {
+    let b = small(1)
+    assert b.registry.problems().len() == 0 && bfqa.problems(b).len() == 0
+    assert b.alive(AZURE.index) == b.alive(EMBER.index) && b.alive(AZURE.index) <= SMALL
+    for ford in [FORD_NORTH_Z, FORD_SOUTH_Z] {
+        let depth = b.terrain.water_depth(v2(river_x(ford), ford))
+        assert depth > 0.0 && depth < bfsim.WADE_DEPTH
+    }
+    assert b.terrain.water_depth(v2(river_x(60.0), 60.0)) > 3.0
+    // The bridge is on both banks, and the road is clear of buildings.
+    for d in b.terrain.decks { assert d.standing() }
+    assert b.terrain.decks[0].open_from && b.terrain.decks[2].open_to
+    for h in houses() { assert road_distance(v2(h.x, h.z)) > ROAD_HALF_WIDTH + std.f32.max(h.width, h.depth) * 0.5 }
+}
+
+test "the same seed gives the same battle" {
+    let one = small(3)
+    let two = small(3)
+    one.run(450, rules())
+    two.run(450, rules())
+    assert one.state_hash() == two.state_hash() && one.stats.shots > 0
+    let other = small(4)
+    other.run(450, rules())
+    assert other.state_hash() != one.state_hash()
+}
+
+test "a battle saved with the bridge down goes on as it would have" {
+    let b = small(5)
+    b.command(200, blow_now())
+    b.run(400, rules())
+    assert blown(b) && standing(b) == 0
+    let r = bfground.Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    assert r.state_hash() == b.state_hash() && r.game == b.game
+    for _ in 0..200 {
+        b.step(rules())
+        r.step(rules())
+        assert r.state_hash() == b.state_hash()
+    }
+}
+
+test "the bridge stands until it is blown, and both sides keep their strength" {
+    let b = small(1)
+    let least = SMALL * 8 / 10
+    for tick in 0..BLOW_TICK {
+        b.step(rules())
+        if tick % 300 == 0 {
+            for faction in 0u32..2 { assert b.alive(faction) >= least && b.alive(faction) <= SMALL }
+        }
+    }
+    assert standing(b) == 3 && !blown(b)
+    b.step(rules())
+    assert standing(b) == 0 && blown(b)
+    b.run(600, rules())
+    for faction in 0u32..2 { assert b.alive(faction) >= least && b.alive(faction) <= SMALL }
+    assert b.stats.kills > 0 && bfqa.problems(b).len() == 0
+    // The order to blow it counts once.
+    b.command(b.world.tick, blow_now())
+    b.step(rules())
+    assert b.stats.rejected == 1
+}
+
+test "the page's exports run the show's rules" {
+    let h = bf_create(7)
+    assert h != 0
+    assert bf_grid_width(h) == 241 && bf_custom_mesh_count(h) == 6
+    let _ = bf_step(h, 90)
+    assert bf_tick(h) == 90 && bf_game_word_count(h) == 2
+    assert bf_destroy(h) == 1
+}

@@ -9,12 +9,13 @@ import {
   type NodeTrsTransform,
   type PbrMaterialData,
   type PbrMeshAsset,
+  type PbrSubmesh,
   computeNodeWorldMatrices,
   sampleAnimationClip,
   writeMat4FromTrs,
 } from './gltf_pbr';
 import { KTX2_MIME } from './ktx2';
-import { markAimedBones, setRecoilTravel } from './parts';
+import { markAimedBones, partName, setRecoilTravel } from './parts';
 
 export type RigPreset = 'humanoid' | 'mech' | 'tank' | 'turret' | 'ship';
 
@@ -53,14 +54,10 @@ const GLB_VERSION = 2;
 const CHUNK_JSON = 0x4e4f534a;
 const CHUNK_BIN = 0x004e4942;
 
-/** Weak side-table storing node names for runtime-rigged assets without mutating `PbrMeshAsset`. */
-const ASSET_NODE_NAMES = new WeakMap<PbrMeshAsset, string[]>();
-
 export function getAssetBoneNames(asset: PbrMeshAsset): string[] {
-  const cached = ASSET_NODE_NAMES.get(asset);
-  if (cached && cached.length > 0) return cached.slice();
-  const count = asset.skins[0]?.joints.length ?? asset.nodeCount;
-  return Array.from({ length: count }, (_, i) => `bone_${i}`);
+  const names = asset.nodeNames;
+  const count = names?.length || (asset.skins[0]?.joints.length ?? asset.nodeCount);
+  return Array.from({ length: count }, (_, i) => names?.[i] ?? `bone_${i}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -913,7 +910,7 @@ export function autoRigAsset(
   };
 
   const nodeNames = [...bones.map((b) => b.name), 'SkinnedMesh'];
-  ASSET_NODE_NAMES.set(rigged, nodeNames);
+  rigged.nodeNames = nodeNames;
   markAimedBones(rigged, nodeNames);
   setRecoilTravel(rigged, undefined);
   return rigged;
@@ -1015,7 +1012,43 @@ function appendUint32IndexAccessor(b: BufferBuilder, data: Uint32Array): number 
   return b.accessors.length - 1;
 }
 
-export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
+/**
+ * The parts of a model without a skeleton, each with the triangles and vertices of its own: what turns
+ * with the aim is told by the names of objects, so each part has to be one. Null if it is all hull, or
+ * has bones or moving nodes.
+ */
+function aimedParts(asset: PbrMeshAsset): { name: string; asset: PbrMeshAsset }[] | null {
+  if (asset.skins.length > 0 || asset.animations.length > 0 || asset.hierarchy) return null;
+  const nameOf = (v: number): string => partName(asset.vertices[v * 9 + 8]!);
+  const vCount = asset.vertices.length / 9;
+  const names = [...new Set(Array.from(asset.indices, nameOf))].sort();
+  if (names.length === 0 || (names.length === 1 && names[0] === partName(0))) return null;
+  return names.map((name, n) => {
+    // A vertex no triangle uses keeps the bounds of the model; the first part takes those without one
+    const own = Array.from({ length: vCount }, (_, v) => v).filter((v) => nameOf(v) === name || (n === 0 && !names.includes(nameOf(v))));
+    const slot = new Map(own.map((v, i) => [v, i]));
+    const pick = (from: Float32Array): Float32Array => {
+      const out = new Float32Array(own.length * 9);
+      own.forEach((v, i) => out.set(from.subarray(v * 9, v * 9 + 9), i * 9));
+      return out;
+    };
+    const indices: number[] = [];
+    const submeshes = (asset.submeshes ?? [{ firstIndex: 0, indexCount: asset.indices.length, material: asset.material, materialIndex: 0 }]).map((s) => {
+      const firstIndex = indices.length;
+      for (let i = s.firstIndex; i < s.firstIndex + s.indexCount; i += 3) {
+        if (slot.has(asset.indices[i]!)) for (let k = 0; k < 3; k++) indices.push(slot.get(asset.indices[i + k]!)!);
+      }
+      return { ...s, firstIndex, indexCount: indices.length - firstIndex };
+    });
+    return {
+      name,
+      asset: { ...asset, vertices: pick(asset.vertices), rawBindVertices: asset.rawBindVertices && pick(asset.rawBindVertices), indices: Uint32Array.from(indices), submeshes },
+    };
+  });
+}
+
+/** Writes the geometry of `asset` and returns its glTF primitives. */
+function appendPrimitives(builder: BufferBuilder, asset: PbrMeshAsset, multiMaterial: readonly PbrSubmesh[] | null): Array<Record<string, unknown>> {
   const vCount = asset.vertices.length / 9;
   const src = asset.rawBindVertices ?? asset.vertices;
 
@@ -1035,13 +1068,6 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     uvs[i * 2 + 1] = src[off + 7]!;
   }
 
-  const builder: BufferBuilder = {
-    chunks: [],
-    byteLength: 0,
-    bufferViews: [],
-    accessors: [],
-  };
-
   const posAcc = appendFloatAccessor(builder, positions, 'VEC3', 3, true, 34962);
   const normAcc = appendFloatAccessor(builder, normals, 'VEC3', 3, false, 34962);
   const uvAcc = appendFloatAccessor(builder, uvs, 'VEC2', 2, false, 34962);
@@ -1059,14 +1085,28 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
 
   // Every submesh writes its material, so material indices agree between the LODs of one unit, but
   // one with no triangles left writes no primitive. The primitives share one set of vertices.
-  const multiMaterial = asset.submeshes && asset.submeshes.length > 1 ? asset.submeshes : null;
-  const primitives: Array<Record<string, unknown>> = multiMaterial
+  return multiMaterial
     ? multiMaterial.flatMap((s, material) => {
         if (s.indexCount === 0) return [];
         const range = asset.indices.subarray(s.firstIndex, s.firstIndex + s.indexCount);
         return [{ attributes, indices: appendUint32IndexAccessor(builder, range), material, mode: 4 }];
       })
     : [{ attributes, indices: appendUint32IndexAccessor(builder, asset.indices), material: 0, mode: 4 }];
+}
+
+export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
+  const builder: BufferBuilder = {
+    chunks: [],
+    byteLength: 0,
+    bufferViews: [],
+    accessors: [],
+  };
+
+  const multiMaterial = asset.submeshes && asset.submeshes.length > 1 ? asset.submeshes : null;
+  const parts = aimedParts(asset);
+  const meshes = parts
+    ? parts.map((part) => ({ name: part.name, primitives: appendPrimitives(builder, part.asset, multiMaterial && part.asset.submeshes!) }))
+    : [{ name: 'RiggedMesh', primitives: appendPrimitives(builder, asset, multiMaterial) }];
 
   // Materials & optional embedded PBR textures
   const images: Array<{ bufferView: number; mimeType: string }> = [];
@@ -1113,7 +1153,6 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
   const hasSkin = asset.skins.length > 0 && asset.skins[0]!.joints.length > 0;
   const jointSet = new Set<number>(hasSkin ? asset.skins[0]!.joints : []);
   const baseNodeCount = Math.max(asset.nodeCount, hasSkin ? Math.max(...asset.skins[0]!.joints) + 1 : 1);
-  const cachedNames = ASSET_NODE_NAMES.get(asset);
 
   // Pick a mesh node that is not a skeleton joint if possible
   let meshNodeIdx = -1;
@@ -1140,7 +1179,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
   const gltfNodes: Array<Record<string, unknown>> = [];
   for (let i = 0; i < totalNodes; i++) {
     const node: Record<string, unknown> = {
-      name: cachedNames?.[i] ?? (i === meshNodeIdx ? 'SkinnedMesh' : `bone_${i}`),
+      name: asset.nodeNames?.[i] ?? (i === meshNodeIdx ? 'SkinnedMesh' : `bone_${i}`),
     };
     if (asset.hierarchy && i < asset.hierarchy.parents.length) {
       const restMat = asset.hierarchy.restMatrices?.[i];
@@ -1170,9 +1209,19 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     if (i === meshNodeIdx) {
       node.mesh = 0;
       if (hasSkin) node.skin = 0;
+      const extras = {
+        ...(asset.recoilTravel !== undefined ? { recoil: asset.recoilTravel } : {}),
+        ...(asset.groundFeet !== undefined ? { groundFeet: asset.groundFeet } : {}),
+      };
+      if (Object.keys(extras).length > 0) node.extras = extras;
+      if (parts) Object.assign(node, { name: parts[0]!.name });
     }
     gltfNodes.push(node);
   }
+  parts?.slice(1).forEach((part, i) => {
+    rootNodes.push(gltfNodes.length);
+    gltfNodes.push({ name: part.name, mesh: i + 1 });
+  });
 
   // Skins
   const gltfSkins: Array<Record<string, unknown>> = [];
@@ -1208,7 +1257,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
       channels.push({ sampler: samplerIdx, target: { node: track.nodeIndex, path: track.path } });
     }
     if (channels.length > 0) {
-      gltfAnimations.push({ name: clip.name, samplers, channels });
+      gltfAnimations.push({ name: clip.name, samplers, channels, ...(clip.stride === undefined ? {} : { extras: { stride: clip.stride } }) });
     }
   }
 
@@ -1224,12 +1273,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     scene: 0,
     scenes: [{ name: 'Scene', nodes: rootNodes }],
     nodes: gltfNodes,
-    meshes: [
-      {
-        name: 'RiggedMesh',
-        primitives,
-      },
-    ],
+    meshes,
     materials,
     accessors: builder.accessors,
     bufferViews: builder.bufferViews,

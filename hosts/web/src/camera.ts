@@ -360,6 +360,16 @@ export class TacticalCamera {
     return { ...this.current };
   }
 
+  /** Cuts to a pose at once, without the glide of `focusWorld`. Call it every frame to fly a path of your own. */
+  public setPose(pose: Partial<CameraPose>): void {
+    this.stopCinematic();
+    const next = { ...this.desired, ...pose };
+    next.pitch = clamp(next.pitch, this.limits.minPitch, this.limits.maxPitch);
+    next.distance = clamp(next.distance, this.limits.minDistance, this.limits.maxDistance);
+    this.desired = next;
+    this.current = { ...next };
+  }
+
   public onKeyDown(e: KeyboardEvent): void {
     if (this.ignoreKey?.(e)) return;
     if (

@@ -34,13 +34,14 @@ struct FrameUniforms {
   wind: vec4<f32>,
   // xyz: direction lightning comes from, w: how bright it is now
   flash: vec4<f32>,
-  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 112..175; SHADER_ABI_VERSION = 12)
+  // Data-driven biome & atmosphere palette (16 x vec4<f32>, offsets 112..175)
   fogColor: vec4<f32>,
   sunRadiance: vec4<f32>,
   sunWarmth: vec4<f32>,
   skyZenith: vec4<f32>,
   skyHorizon: vec4<f32>,
   groundBounce: vec4<f32>,
+  // w of the six terrain colours: the water's deep colour (loam, grass, dark rock) and its shallow one
   terrainLoam: vec4<f32>,
   terrainGrass: vec4<f32>,
   terrainRockDark: vec4<f32>,
@@ -531,7 +532,9 @@ fn aim_part_local(
   );
 }
 
-// Shared local unit turret yaw + barrel recoil + procedural infantry stride bob/sway
+// Shared local unit turret yaw + barrel recoil + procedural infantry stride bob/sway. `across` is how much
+// more the mesh is stretched in x than in z afterwards: turning without regard to it would squash a turret
+// that points sideways on a long hull
 fn animate_unit_local(
   localPos: vec3<f32>,
   localNormal: vec3<f32>,
@@ -542,11 +545,13 @@ fn animate_unit_local(
   instPos: vec3<f32>,
   flags: u32,
   turretPivot: vec3<f32>,
+  across: f32,
 ) -> mat2x3<f32> {
   let relYaw = turretYaw - hullYaw;
   let ct = cos(relYaw);
   let st = sin(relYaw);
-  let aimed = aim_part_local(localPos, localNormal, partId, relYaw, recoil, turretPivot);
+  let even = vec3<f32>(across, 1.0, 1.0);
+  let aimed = aim_part_local(localPos * even, localNormal / even, partId, relYaw, recoil, turretPivot * even);
   var p = aimed[0];
   var n = aimed[1];
   // Procedural infantry stride bob/sway (FLAG_ON_FOOT) vs vehicle suspension recoil kickback & idle micro-bob
@@ -554,7 +559,7 @@ fn animate_unit_local(
     let localY = max(p.y, 0.0);
     let phase = frame.fxParams.y * 9.0 + instPos.x * 1.7 + instPos.z * 1.3;
     p.y += sin(phase) * 0.06 * localY;
-    p.x += cos(phase * 0.5) * 0.035 * localY;
+    p.x += cos(phase * 0.5) * 0.035 * localY * across;
   } else if (partId < 0.5 || partId >= 1.15) {
     // Sprung vehicle mass (chassis, glacis, turret, barrel — keeping tracks partId=1.0 planted on terrain)
     let idlePhase = frame.fxParams.y * 5.2 + instPos.x * 0.9 + instPos.z * 1.1;
@@ -577,7 +582,7 @@ fn animate_unit_local(
       n = normalize(vec3<f32>(n.x + nDelta * st, nAlong * sp + n.y * cp, n.z + nDelta * ct));
     }
   }
-  return mat2x3<f32>(p, n);
+  return mat2x3<f32>(p / even, n * even);
 }
 
 // First joint matrix of the pose bank a unit is in. `selectUnitAnimation` in `hosts/web/src/clips.ts`
@@ -658,6 +663,7 @@ fn animate_skinned_unit_local(
   if (weights.x + weights.y + weights.z + weights.w < 1e-5) {
     return animate_unit_local(
       localPos, localNormal, partId, unit.yaw, unit.turretYaw, unit.recoil, unit.pos, unit.flags, skin.turrets[0].xyz,
+      1.0,
     );
   }
   // Joints past the palette stay inside their own bank instead of reading the next pose
@@ -814,6 +820,7 @@ fn shadow_unit_vs(
     pos,
     unit.flags,
     vec3<f32>(0.0),
+    scale.x / max(scale.z, 0.01),
   );
   let scaled = anim[0] * scale;
   return frame.lightViewProj * vec4<f32>(pos + tip_over(rotate_yaw(scaled, yaw), unit.lean), 1.0);
@@ -1196,7 +1203,9 @@ fn water_ripple(xz: vec2<f32>, t: f32, dist: f32) -> vec3<f32> {
 
 // The water's own colour where the bed lies `depth` metres down
 fn water_scatter(depth: f32) -> vec3<f32> {
-  return mix(vec3<f32>(0.030, 0.165, 0.175), vec3<f32>(0.006, 0.024, 0.062), smoothstep(0.2, 2.6, depth));
+  let shallow = vec3<f32>(frame.terrainRockLight.w, frame.terrainRidgeBase.w, frame.terrainCrest.w);
+  let deep = vec3<f32>(frame.terrainLoam.w, frame.terrainGrass.w, frame.terrainRockDark.w);
+  return mix(shallow, deep, smoothstep(0.2, 2.6, depth));
 }
 
 // Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
@@ -1254,7 +1263,9 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   // Puddles lie on the flat, where the fine noise is low
   var puddle = 0.0;
   if (frame.weather.x > 0.0) {
-    puddle = dryLand * frame.weather.x * smoothstep(0.93, 0.995, baseN.y) * smoothstep(0.56, 0.38, d0);
+    puddle = dryLand * frame.weather.x * smoothstep(0.93, 0.995, baseN.y) * smoothstep(0.53, 0.38, d0);
+    // Seen from low down the ground hides most of them
+    puddle *= mix(0.25, 1.0, smoothstep(0.12, 0.7, viewDir.y));
     n = normalize(mix(n, baseN, puddle));
     albedo *= 1.0 - 0.3 * puddle;
     roughness = mix(roughness, 0.14, puddle);
@@ -1291,7 +1302,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * max(submerge, puddle * 0.9));
+  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * max(waterF * submerge, min(waterF, 0.3) * puddle);
 
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
@@ -1433,6 +1444,7 @@ fn unit_vs(input: UnitVsIn) -> UnitVsOut {
     pos,
     unit.flags,
     vec3<f32>(0.0),
+    scale.x / max(scale.z, 0.01),
   );
   let animPos = anim[0];
   let animNormal = anim[1];
@@ -1543,10 +1555,11 @@ fn static_prop_vs(input: StaticPropVsIn) -> UnitVsOut {
   out.uv = input.uv;
   out.partId = input.partId;
   out.hpAndFlags = vec2<f32>(input.instScaleHp.w, input.instPrimaryFlags.w);
-  // Ground does not darken towards its own y = 0. A suppression below zero tells `unit_fs` what it is
+  // Ground does not darken towards its own y = 0. A suppression below zero tells `unit_fs` what this is:
+  // -1 for ground, -0.5 for any other prop
   let isGround = (u32(round(input.instPrimaryFlags.w)) & STATIC_PROP_GROUND) != 0u;
   out.localHeight = select(clamp(input.localPos.y, 0.0, 1.0), 1.0, isGround);
-  out.vetAndSupp = vec2<f32>(input.instAccentEmissive.w, select(0.0, -1.0, isGround));
+  out.vetAndSupp = vec2<f32>(input.instAccentEmissive.w, select(-0.5, -1.0, isGround));
   return out;
 }
 
@@ -1658,7 +1671,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Combat wear / battle-damage darkening
   albedo = mix(vec3<f32>(0.06, 0.05, 0.045), albedo, 0.45 + 0.55 * hpFrac);
 
-  let likeGround = input.vetAndSupp.y < 0.0;
+  let likeGround = input.vetAndSupp.y < -0.75;
   if (frame.weather.y > 0.0 || likeGround) {
     let snowed = weathered(albedo, roughness, baseN.y, value_noise(input.worldPos.xz * 2.5), select(0.0, 0.8, likeGround), select(0.6, 1.0, likeGround));
     albedo = snowed.rgb;
@@ -1677,7 +1690,9 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Rounding can put the dot product above 1, and a power of a negative number is not a number
   let rimPow = pow(clamp(1.0 - dot(n, viewDir), 0.0, 1.0), 2.5);
   var rimColor = mix(vec3<f32>(0.35, 0.55, 0.85), vetAccent, 0.45);
-  var rimStrength = 0.22 + vetBoost * 0.16;
+  // It sets units apart from the scenery, so props have none. It is the sky's light and goes with the day
+  let isProp = input.vetAndSupp.y < 0.0;
+  var rimStrength = select(0.22 + vetBoost * 0.16, 0.0, isProp) * mix(0.12, 1.0, frame.weather.z);
   if (isSelected) {
     rimColor = vec3<f32>(0.35, 1.65, 0.85);
     rimStrength = 0.95;

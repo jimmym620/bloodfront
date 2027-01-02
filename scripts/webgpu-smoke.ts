@@ -1008,6 +1008,15 @@ await check('every particle look');
   };
   const [ex, ez] = [camera.eye[0]! - at[0], camera.eye[2]! - at[2]].map((v, _, all) => v / Math.hypot(...all)) as [number, number];
   renderer.registerUnitMesh(33, { vertices: new Float32Array([[-0.02, 0], [0.02, 0], [0.02, 1], [-0.02, 1]].flatMap(([x, y]) => [x!, y!, 0, 0, 0, 1, 0, 0, 1])), indices: new Uint32Array([0, 1, 2, 0, 2, 3]) });
+  // A bar that is all turret, on a unit three times as long as wide: aimed sideways it keeps its length
+  {
+    const bar = [[-0.1, -0.5], [-0.1, 0.5], [0.1, 0.5], [0.1, -0.5]].flatMap(([x, z]) => [x!, 0.5, z!, 0, 1, 0, 0, 1, 2]);
+    renderer.registerUnitMesh(34, { vertices: new Float32Array(bar), indices: new Uint32Array([0, 1, 2, 0, 2, 3]) });
+    const long = { mesh: 34, size: [3, 3, 9] } as const;
+    const [aimed, turnedWhole] = [await outlineOf({ ...long, turret: Math.PI / 2 }), await outlineOf({ ...long, yaw: Math.PI / 2, turret: Math.PI / 2 })];
+    const off = Math.max(...(['left', 'right', 'top', 'bottom'] as const).map((k) => Math.abs(aimed[k] - turnedWhole[k])));
+    assert(off < 4, `a turret on a long hull is not squashed when it aims sideways (${say(aimed)}, ${say(turnedWhole)} with the whole unit turned)`);
+  }
   const thinMech = (): ReturnType<typeof glb> => {
     const thin = glb('mech');
     thin.animations = [];

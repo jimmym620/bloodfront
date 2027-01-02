@@ -6,7 +6,7 @@
  * Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
  * Bump whenever uniform layouts or bind groups change so downstream games can assert sync parity.
  */
-export const SHADER_ABI_VERSION = 14;
+export const SHADER_ABI_VERSION = 15;
 
 export type Rgb3 = readonly [number, number, number];
 export type BiomeThemeName = 'temperate' | 'arid' | 'arctic' | 'ash';
@@ -55,6 +55,9 @@ export interface BiomeTheme {
   readonly waterEnabled: boolean;
   /** World Y height of the water plane when enabled. */
   readonly waterLevel: number;
+  /** Colour of the water over a shallow bed and over a deep one. Clear blue if left out. */
+  readonly waterShallow?: Rgb3;
+  readonly waterDeep?: Rgb3;
   /** Whether scattered boulders are shown for this biome. */
   readonly bouldersEnabled: boolean;
   /** Whether scattered wind-swaying foliage is shown for this biome. */
@@ -62,12 +65,17 @@ export interface BiomeTheme {
   /** Optional explicit fog distance overrides (when undefined, derived from field size). */
   readonly fogStart?: number;
   readonly fogEnd?: number;
+  /** Multiplies the light of the night sky, for `setTimeOfDay`. 1 if left out; a theme with a bright sky needs less. */
+  readonly nightLight?: number;
 }
 
 /** Float offset into `FrameUniforms` where the 16 biome `vec4<f32>` entries begin. */
 export const THEME_UNIFORM_OFFSET = 112;
 /** Number of floats written for theme uniforms (16 x `vec4<f32>`). */
 export const THEME_UNIFORM_FLOATS = 64;
+
+const WATER_SHALLOW: Rgb3 = [0.030, 0.165, 0.175];
+const WATER_DEEP: Rgb3 = [0.006, 0.024, 0.062];
 
 export const BIOME_THEMES: Readonly<Record<BiomeThemeName, BiomeTheme>> = {
   /** Canonical Bloodfront tactical highlands (exact match for the original engine look). */
@@ -209,18 +217,21 @@ export function writeThemeUniforms(
   out: Float32Array,
   offset = THEME_UNIFORM_OFFSET,
 ): void {
+  // The two water colours travel in the spare fourth values of the terrain's.
+  const deep = theme.waterDeep ?? WATER_DEEP;
+  const shallow = theme.waterShallow ?? WATER_SHALLOW;
   writeVec4(out, offset, theme.fogColor, 1.0);
   writeVec4(out, offset + 4, theme.sunRadiance, 1.0);
   writeVec4(out, offset + 8, theme.sunWarmth, 1.0);
   writeVec4(out, offset + 12, theme.skyZenith, 1.0);
   writeVec4(out, offset + 16, theme.skyHorizon, 1.0);
   writeVec4(out, offset + 20, theme.groundBounce, 1.0);
-  writeVec4(out, offset + 24, theme.terrainLoam, 1.0);
-  writeVec4(out, offset + 28, theme.terrainGrass, 1.0);
-  writeVec4(out, offset + 32, theme.terrainRockDark, 1.0);
-  writeVec4(out, offset + 36, theme.terrainRockLight, 1.0);
-  writeVec4(out, offset + 40, theme.terrainRidgeBase, 1.0);
-  writeVec4(out, offset + 44, theme.terrainCrest, 1.0);
+  writeVec4(out, offset + 24, theme.terrainLoam, deep[0]);
+  writeVec4(out, offset + 28, theme.terrainGrass, deep[1]);
+  writeVec4(out, offset + 32, theme.terrainRockDark, deep[2]);
+  writeVec4(out, offset + 36, theme.terrainRockLight, shallow[0]);
+  writeVec4(out, offset + 40, theme.terrainRidgeBase, shallow[1]);
+  writeVec4(out, offset + 44, theme.terrainCrest, shallow[2]);
   writeVec4(out, offset + 48, theme.boulderDark, theme.boulderLichenStrength);
   writeVec4(out, offset + 52, theme.boulderLight, 1.0);
   writeVec4(out, offset + 56, theme.foliagePrimary, 1.0);
