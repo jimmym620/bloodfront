@@ -80,6 +80,14 @@ priv fn get_ids(mut r: std.bytes.Reader) -> Vec<u64> fails { BadRequest } {
     ids
 }
 
+priv fn get_floats(mut r: std.bytes.Reader) -> Vec<f32> fails { BadRequest } {
+    let n = get_u32(mut r)?.to_u64()
+    if n * 4 > r.remaining() { fail BadRequest { reason: "request is too short" } }
+    let floats: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { floats.push(get_f32(mut r)?) }
+    floats
+}
+
 priv fn put_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(std.f32.to_bits(x)) }
 
 /// Appends a float list holding the first `n` of `floats`.
@@ -369,8 +377,33 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
             h, get_u32(mut r)?, get_ids(mut r)?, get_u32(mut r)?, get_u64(mut r)?, get_f32(mut r)?, get_f32(mut r)?
         ).to_u64(),
         36 => bfweb.select_units(h, get_ids(mut r)?, get_flag(mut r)?).to_u64(),
+        37 => bfweb.set_heights(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_floats(mut r)?).to_u64(),
         _ => fail BadRequest { reason: "unknown command $sub" },
     }
+}
+
+/// Loads a map: 1, the new grid and whether it differs from the old one, or 0 and why not.
+priv fn Server.load_map(mut s: Server, text: [u8]) {
+    let h = s.handle
+    let before = (bfweb.grid_width(h), bfweb.grid_depth(h), bfweb.cell_size(h), bfweb.origin_x(h), bfweb.origin_z(h))
+    if bfweb.load_map(h, text) == 0 {
+        s.out.push_byte(0u8)
+        s.room_u8(bfweb.map_bytes_len(h).to_u64())
+        let n = bfweb.write_map_json(h, mut s.bytes)
+        put_bytes(mut s.out, s.bytes, n.to_u64())
+        return
+    }
+    let (width, depth, cell, x, z) = (bfweb.grid_width(h), bfweb.grid_depth(h), bfweb.cell_size(h), bfweb.origin_x(h), bfweb.origin_z(h))
+    let rebuilt = width != before.0 || depth != before.1 || cell != before.2 || x != before.3 || z != before.4
+    if rebuilt { s.owed.clear() }
+    s.out.push_byte(1u8)
+    s.out.push_u32_le(width)
+    s.out.push_u32_le(depth)
+    put_f32(mut s.out, cell)
+    put_f32(mut s.out, x)
+    put_f32(mut s.out, z)
+    s.out.push_u32_le(bfweb.chunk_count(h))
+    s.out.push_byte(if rebuilt { 1u8 } else { 0u8 })
 }
 
 /// Answers one `OP_QUERY`.
@@ -440,6 +473,12 @@ priv fn Server.query(mut s: Server, mut r: std.bytes.Reader) fails { BadRequest 
         15 => s.put_los(),
         16 => s.put_vision(),
         17 => s.out.push_u64_le(bfweb.state_hash(h)),
+        18 => s.load_map(get_bytes(mut r)?),
+        19 => {
+            s.room_u8(bfweb.map_json_len(h, get_bytes(mut r)?).to_u64())
+            let n = bfweb.write_map_json(h, mut s.bytes)
+            put_bytes(mut s.out, s.bytes, n.to_u64())
+        },
         _ => fail BadRequest { reason: "unknown query $sub" },
     }
 }
