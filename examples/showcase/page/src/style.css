@@ -625,6 +625,10 @@ input:focus-visible {
   text-align: center;
 }
 
+#help a {
+  color: var(--ink);
+}
+
 #help kbd {
   display: inline-block;
   padding: 0 4px;
@@ -730,7 +734,7 @@ input:focus-visible {
     width: 90px;
   }
 
-  #help {
+  #help span {
     display: none;
   }
 }
