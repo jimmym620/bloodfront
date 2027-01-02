@@ -204,3 +204,63 @@ test "the grid lists every live unit by cell, then by slot" (seed: u64) {
     }
     assert at == world.live_count() && g.entries.len() == at
 }
+
+test "a flow field repaired after the ground changed is the one built anew" (seed: u64) {
+    let rng = bfcore.Rng.new(seed)
+    let repaired: u64 = 0
+    for round in 0..30u64 {
+        let t = rough(mut rng)
+        t.max_climb = 3.0
+        for i in 0..t.cost.len() {
+            if round % 3 != 0 && rng.next_u64() % 4 == 0 { t.cost[i] = (rng.next_u64() % 6).to_u8() }
+        }
+        let field = FlowField.build(t, t.cell_center(rng.next_u64() % t.cost.len()))
+        for _ in 0..12 {
+            // Several changes at a time, as a field can be a few ticks behind.
+            for _ in 0..1 + rng.next_u64() % 4 {
+                let x = rng.next_u64() % t.width
+                let z = rng.next_u64() % t.depth
+                let at = bfcore.Vec2 { x: rng.range_f32(-25.0, 25.0), y: rng.range_f32(-25.0, 25.0) }
+                match rng.next_u64() % 5 {
+                    0 => t.set_cost(x, z, (rng.next_u64() % 9).to_u8()),
+                    1 => t.set_height(x, z, rng.range_f32(-4.0, 4.0)),
+                    2 => t.set_footprints([Footprint { center: at, radius: rng.range_f32(1.0, 5.0) }]),
+                    _ => { let _ = t.crater(at, rng.range_f32(1.0, 7.0), rng.range_f32(0.2, 4.0)) },
+                }
+            }
+            let plain = FlowField.build(t, t.cell_center(field.goal))
+            let twin = FlowField { goal: field.goal, nav_version: field.nav_version, cost: field.cost.clone(), edits: field.edits }
+            if twin.repair(t) {
+                repaired += 1
+                assert twin.cost == plain.cost
+            }
+            field.refresh(t)
+            assert field.cost == plain.cost && field.nav_version == t.nav_version
+        }
+    }
+    assert repaired > 200
+}
+
+test "a flow field is built anew when nobody knows where the ground changed" {
+    let t = Terrain.flat(12, 12, 2.0, bfcore.Vec2 { x: 0.0, y: 0.0 }, 0.0)
+    let field = FlowField.build(t, bfcore.Vec2 { x: 2.0, y: 2.0 })
+    t.cost[40] = 9u8
+    t.nav_version += 1
+    field.refresh(t)
+    assert field.cost == FlowField.build(t, bfcore.Vec2 { x: 2.0, y: 2.0 }).cost
+    // A change that is known does not hide the one before it.
+    t.cost[41] = 7u8
+    t.nav_version += 1
+    t.set_cost(8, 8, 5)
+    field.refresh(t)
+    assert field.cost == FlowField.build(t, bfcore.Vec2 { x: 2.0, y: 2.0 }).cost
+    // Nor does a field lose touch when more changed than is kept.
+    for k in 0u64..5000 {
+        if k == 3000 { field.refresh(t) }
+        t.set_cost(k % 11 + 1, k % 7 + 4, (1 + k % 5).to_u8())
+    }
+    // Its changes are still there, if not those before.
+    assert t.edits_dropped > 0 && t.edits_dropped <= field.edits
+    field.refresh(t)
+    assert field.cost == FlowField.build(t, bfcore.Vec2 { x: 2.0, y: 2.0 }).cost
+}

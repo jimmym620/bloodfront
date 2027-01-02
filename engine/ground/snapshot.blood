@@ -413,6 +413,7 @@ pub fn Battle.load_snapshot_with_rts(
     }
     terrain.version = t_ver
     terrain.nav_version = nav_ver
+    terrain.edits_nav = nav_ver
 
     let b = Battle.new(move registry, move terrain, move theater, 0, dt, config)
     b.footprints_of = footprints_of
