@@ -166,3 +166,14 @@ export {
   type BenchmarkStageResult,
   type BenchmarkSystemInfo,
 } from './benchmark';
+
+export {
+  VirtualPointer,
+  attachControls,
+  lastInputDevice,
+  onInputDeviceChange,
+  type ControlsHost,
+  type InputDevice,
+} from './controls';
+export { GamepadControls, padLabel } from './gamepad';
+export { TouchControls } from './touch';

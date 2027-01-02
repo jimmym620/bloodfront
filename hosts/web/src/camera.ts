@@ -1,4 +1,4 @@
-import { type InputActionMap } from './input';
+import { type InputActionMap, isPadCode } from './input';
 
 export interface CameraPose {
   targetX: number;
@@ -230,6 +230,13 @@ export class TacticalCamera {
   private inputMap: InputActionMap | null = null;
 
   private readonly keys = new Set<string>();
+  // Analog input set by a controller with `steer`, each in `-1..1`.
+  private steerRight = 0;
+  private steerForward = 0;
+  private steerOrbit = 0;
+  private steerTilt = 0;
+  private steerZoom = 0;
+  private aspect = 1;
   private dragMode: 'none' | 'pan' | 'orbit' = 'none';
   private lastPointerX = 0;
   private lastPointerY = 0;
@@ -369,11 +376,55 @@ export class TacticalCamera {
     ) {
       return;
     }
+    // A controller's key events are for the page's shortcuts; its camera input comes by `steer`.
+    if (isPadCode(e.code)) return;
     this.keys.add(e.code);
   }
 
   public onKeyUp(e: KeyboardEvent): void {
     this.keys.delete(e.code);
+  }
+
+  /**
+   * Analog camera input that holds until the next call, each value in `-1..1`: pan right and
+   * forward, orbit, tilt (positive looks down more steeply) and zoom (positive moves closer).
+   */
+  public steer(right: number, forward: number, orbit: number, tilt: number, zoom: number): void {
+    this.steerRight = right;
+    this.steerForward = forward;
+    this.steerOrbit = orbit;
+    this.steerTilt = tilt;
+    this.steerZoom = zoom;
+  }
+
+  /** Tilts by `delta` radians. */
+  public tiltBy(delta: number): void {
+    this.stopCinematic();
+    this.desired.pitch = clamp(this.desired.pitch + delta, this.limits.minPitch, this.limits.maxPitch);
+  }
+
+  /**
+   * A direct touch gesture, without damping: the ground under screen point `from` comes to lie
+   * under `to`, with the camera turned by `yaw` radians and its distance multiplied by `zoom`.
+   */
+  public gesture(fromX: number, fromY: number, toX: number, toY: number, zoom = 1, yaw = 0): void {
+    this.stopCinematic();
+    const from = this.screenToRay(fromX, fromY);
+    const anchor = this.raycastGround(from.origin, from.dir);
+    Object.assign(this.desired, this.current);
+    this.desired.yaw += yaw;
+    this.desired.distance = clamp(this.desired.distance * zoom, this.limits.minDistance, this.limits.maxDistance);
+    Object.assign(this.current, this.desired);
+    this.compose(0, 0, 0);
+    if (!anchor) return;
+    // The anchor's own height, not the terrain's, so that a hill between does not move it.
+    const { origin, dir } = this.screenToRay(toX, toY);
+    const t = (anchor[1] - origin[1]) / dir[1];
+    if (!(t > 0)) return;
+    this.panWorld(anchor[0] - origin[0] - dir[0] * t, anchor[2] - origin[2] - dir[2] * t);
+    this.current.targetX = this.desired.targetX;
+    this.current.targetZ = this.desired.targetZ;
+    this.compose(0, 0, 0);
   }
 
   /** Adds explosion/impact camera trauma (`0..1`), decaying quadratically over time. */
@@ -492,6 +543,10 @@ export class TacticalCamera {
     const sinY = Math.sin(this.desired.yaw);
     const dx = cosY * rightDelta - sinY * forwardDelta;
     const dz = -sinY * rightDelta - cosY * forwardDelta;
+    this.panWorld(dx, dz);
+  }
+
+  private panWorld(dx: number, dz: number): void {
     this.desired.targetX = clamp(this.desired.targetX + dx, this.minBoundX, this.maxBoundX);
     this.desired.targetZ = clamp(this.desired.targetZ + dz, this.minBoundZ, this.maxBoundZ);
   }
@@ -635,6 +690,8 @@ export class TacticalCamera {
     let forwardInput = 0;
     let rightInput = 0;
     let orbitInput = 0;
+    let tiltInput = this.steerTilt;
+    let zoomInput = this.steerZoom;
 
     if (this.inputMap) {
       if (this.inputMap.matchesAny('panUp', this.keys)) forwardInput += 1;
@@ -643,6 +700,10 @@ export class TacticalCamera {
       if (this.inputMap.matchesAny('panLeft', this.keys)) rightInput -= 1;
       if (this.inputMap.matchesAny('orbitLeft', this.keys)) orbitInput -= 1;
       if (this.inputMap.matchesAny('orbitRight', this.keys)) orbitInput += 1;
+      if (this.inputMap.matchesAny('tiltDown', this.keys)) tiltInput += 1;
+      if (this.inputMap.matchesAny('tiltUp', this.keys)) tiltInput -= 1;
+      if (this.inputMap.matchesAny('zoomIn', this.keys)) zoomInput += 1;
+      if (this.inputMap.matchesAny('zoomOut', this.keys)) zoomInput -= 1;
     } else {
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forwardInput += 1;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forwardInput -= 1;
@@ -652,7 +713,8 @@ export class TacticalCamera {
       if (this.keys.has('KeyE')) orbitInput += 1;
     }
 
-    if (forwardInput !== 0 || rightInput !== 0 || orbitInput !== 0) {
+    const steering = this.steerRight !== 0 || this.steerForward !== 0 || this.steerOrbit !== 0;
+    if (forwardInput !== 0 || rightInput !== 0 || orbitInput !== 0 || tiltInput !== 0 || zoomInput !== 0 || steering) {
       this.stopCinematic();
     }
 
@@ -679,8 +741,22 @@ export class TacticalCamera {
         this.panLocal((rightInput / len) * speed, (forwardInput / len) * speed);
       }
 
+      // A stick pushed part of the way pans part of the speed, so this is not normalised.
+      if (this.steerRight !== 0 || this.steerForward !== 0) {
+        const speed = this.desired.distance * 0.72 * safeDt;
+        this.panLocal(this.steerRight * speed, this.steerForward * speed);
+      }
+
+      orbitInput += this.steerOrbit;
       if (orbitInput !== 0) {
         this.desired.yaw += orbitInput * 1.45 * safeDt;
+      }
+      if (tiltInput !== 0) {
+        this.desired.pitch = clamp(this.desired.pitch + tiltInput * 1.0 * safeDt, this.limits.minPitch, this.limits.maxPitch);
+      }
+      if (zoomInput !== 0) {
+        const factor = Math.exp(-zoomInput * 1.5 * safeDt);
+        this.desired.distance = clamp(this.desired.distance * factor, this.limits.minDistance, this.limits.maxDistance);
       }
 
       // Terrain-aware target elevation tracking
@@ -713,6 +789,12 @@ export class TacticalCamera {
       this.trauma = Math.max(0, this.trauma - this.limits.traumaDecayPerSec * safeDt);
     }
 
+    this.aspect = aspect;
+    this.compose(shakeRight, shakeUp, shakeForward);
+  }
+
+  /** Writes the eye and matrices for the current pose. */
+  private compose(shakeRight: number, shakeUp: number, shakeForward: number): void {
     const cosP = Math.cos(this.current.pitch);
     const sinP = Math.sin(this.current.pitch);
     const sinY = Math.sin(this.current.yaw);
@@ -734,7 +816,7 @@ export class TacticalCamera {
     this.eye[1] = eyeY;
     this.eye[2] = eyeZ;
 
-    perspectiveZO((this.limits.fovDegrees * Math.PI) / 180, aspect, this.limits.near, this.limits.far, this.projMat);
+    perspectiveZO((this.limits.fovDegrees * Math.PI) / 180, this.aspect, this.limits.near, this.limits.far, this.projMat);
     lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, this.viewMat);
     multiplyMat4(this.projMat, this.viewMat, this.viewProj);
     invertMat4(this.viewProj, this.invViewProj);

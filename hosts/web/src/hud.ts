@@ -19,8 +19,9 @@ import {
   formatSimMode,
   formatSystemScale,
 } from './benchmark';
+import { padLabel } from './gamepad';
 import { mountHudMarkup } from './hud_markup';
-import { DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
+import { isPadCode, DEFAULT_INPUT_BINDINGS, type InputAction, type InputActionMap } from './input';
 import { type LockstepStats } from './net';
 import { type ProfilerTelemetryView } from './profiler';
 import {
@@ -158,6 +159,13 @@ export const KEYBIND_ACTION_LABELS: Readonly<Record<InputAction, string>> = {
   ability2: 'Orbital Slot 2',
   ability3: 'Orbital Slot 3',
   ability4: 'Orbital Slot 4',
+  tiltUp: 'Tilt Toward Horizon',
+  tiltDown: 'Tilt Top-Down',
+  zoomIn: 'Zoom In',
+  zoomOut: 'Zoom Out',
+  cursorSelect: 'Controller Select',
+  cursorOrder: 'Controller Order',
+  cursorCancel: 'Controller Cancel',
 };
 
 const ALL_INPUT_ACTIONS = Object.keys(DEFAULT_INPUT_BINDINGS) as InputAction[];
@@ -174,6 +182,7 @@ const MODIFIER_CODES = new Set([
 ]);
 
 export function formatKeyCode(code: string): string {
+  if (isPadCode(code)) return padLabel(code);
   if (code.startsWith('Key')) return code.slice(3);
   if (code.startsWith('Digit')) return code.slice(5);
   if (code === 'ArrowUp') return '↑';

@@ -799,7 +799,14 @@ async function boot(): Promise<void> {
     }
   });
 
+  // The engine lets go of its own drags when a pointer is taken away; so does the editor.
+  canvas.addEventListener('pointercancel', () => {
+    editorDragging = false;
+  });
+
   game.on({
+    pointerArmed: () => editor.isActive(),
+    pointerBlocked: () => benchRunner !== null || theater.getMode() !== 'ground',
     onStateChange: () => {
       syncHudControls();
       syncTelemetry();

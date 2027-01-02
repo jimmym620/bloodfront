@@ -139,6 +139,7 @@ export function attachTacticalHud(game: Game, options: TacticalHudOptions = {}) 
     onModeBanner: (text) => hud.setModeBanner(text),
     onStateChange: syncSettings,
     onMapChanged: bakeMinimap,
+    pointerBlocked: () => hud.isKeybindModalOpen(),
     onHud: (snapshot) => {
       if (snapshot) {
         const { ability, attackMove, buildDefId } = game.armed;

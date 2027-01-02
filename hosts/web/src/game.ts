@@ -7,6 +7,7 @@ import { AssetManager, manifestUrlForMesh } from './assets';
 import { WebAudioRuntime } from './audio';
 import { type CameraLimits, TacticalCamera } from './camera';
 import { CollapseManager } from './collapse';
+import { attachControls } from './controls';
 import { pumpWhileHidden } from './hidden_pump';
 import { InputActionMap, type InputAction } from './input';
 import { LockstepMatch } from './lockstep_match';
@@ -137,6 +138,10 @@ export interface GameHooks {
   onPointerUp?: (event: PointerEvent) => boolean | void;
   /** Called before the engine's own shortcuts, and not while typing in a text field. */
   onKeyDown?: (event: KeyboardEvent) => boolean | void;
+  /** True while a left click of the game's own does more than select, as when it places things. */
+  pointerArmed?: () => boolean;
+  /** True while a dialog or another view covers the battlefield, so a controller must not act. */
+  pointerBlocked?: () => boolean;
 }
 
 /** Hooks whose `true` keeps the event from later listeners and from the engine. */
@@ -146,6 +151,8 @@ const CLAIMING_HOOKS: ReadonlySet<keyof GameHooks> = new Set([
   'onPointerMove',
   'onPointerUp',
   'onKeyDown',
+  'pointerArmed',
+  'pointerBlocked',
 ]);
 
 export interface GameOptions {
@@ -947,6 +954,27 @@ export async function createGame(options: GameOptions) {
     }
   }, { signal });
 
+  // A pointer the browser or a controller takes away lets go without selecting or ordering.
+  canvas.addEventListener('pointercancel', () => {
+    lmbDown = boxDragging = rmbDown = false;
+    rmbStartWorld = rmbCurrWorld = null;
+    showMarquee(false);
+  }, { signal });
+
+  // Controllers and touch select and order through the pointer handlers above.
+  const controls = attachControls(
+    canvas,
+    camera,
+    inputMap,
+    {
+      armed: () => call('pointerArmed') || armed.buildDefId !== null || armed.ability !== null || armed.attackMove,
+      blocked: () => call('pointerBlocked'),
+      lockstep: () => match !== null,
+      sim,
+    },
+    signal,
+  );
+
   // Configurable keyboard shortcuts via InputActionMap.
   let lastGroupKey = -1;
   let lastGroupTime = 0;
@@ -1300,6 +1328,7 @@ export async function createGame(options: GameOptions) {
 
   const tickLoop = (nowMs: number): void => {
     if (deviceLost || destroyed) return;
+    controls.gamepad.poll(nowMs);
     drawFrame(nowMs);
     frameHandle = requestAnimationFrame(tickLoop);
   };
@@ -1310,6 +1339,8 @@ export async function createGame(options: GameOptions) {
     sim,
     camera,
     inputMap,
+    /** The controller and touch support; `controls.gamepad.rumble` shakes the pad. */
+    controls,
     audio,
     particles,
     wrecks,
