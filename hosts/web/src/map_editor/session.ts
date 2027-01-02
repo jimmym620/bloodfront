@@ -1,7 +1,7 @@
 // What the editor's panels see of the editor: they read its state, call its methods, and draw again
 // when told. Nothing here knows the DOM, and the panels know nothing of the simulation or the renderer.
 
-import { type DataEntry, type DataSection, type MapDocument, type MapObject, type ObjectId } from './map_document';
+import { type DataEntry, type DataSection, type MapDocument, type MapObject, type ObjectId, type ObjectWithout } from './map_document';
 
 export type Workspace = 'map' | 'data' | 'fx' | 'rigging';
 
@@ -68,7 +68,7 @@ export type SessionChange =
   | 'document' | 'selection' | 'tool' | 'workspace' | 'history' | 'save' | 'play' | 'assets' | 'problems' | 'cursor';
 
 /** The fields of an object its inspector can change; `kind` and `id` never do. */
-export type ObjectPatch = { [K in MapObject['kind']]: Partial<Omit<Extract<MapObject, { kind: K }>, 'kind' | 'id'>> }[MapObject['kind']];
+export type ObjectPatch = MapObject extends infer T ? T extends MapObject ? Partial<ObjectWithout<'kind' | 'id', T>> : never : never;
 
 export interface EditorSession {
   readonly document: MapDocument;
@@ -112,6 +112,8 @@ export interface EditorSession {
   deleteSelected(): void;
   /** Brings the camera to an object. */
   focus(id: ObjectId): void;
+  /** Shows the whole map from above. */
+  resetCamera(): void;
 
   setWater(level: number | null): void;
   setEnvironment(patch: { hours?: number | null; weather?: Partial<MapDocument['environment']['weather']> }): void;
@@ -140,6 +142,9 @@ export interface EditorSession {
   stop(): Promise<void>;
   setPaused(paused: boolean): void;
   step(): void;
+  /** How fast Play runs. */
+  readonly speed: 0.5 | 1 | 2;
+  setSpeed(speed: 0.5 | 1 | 2): void;
 
   /** Where the pointer is on the ground. */
   readonly cursor: { x: number; y: number; z: number } | null;

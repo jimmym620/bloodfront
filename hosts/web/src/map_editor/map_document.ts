@@ -86,6 +86,9 @@ export interface MapDeck {
 
 export type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck;
 
+/** The fields of `T`, one kind at a time, without `K`. `Omit` of the union would keep only what all share. */
+export type ObjectWithout<K extends string, T = MapObject> = T extends MapObject ? Omit<T, K> : never;
+
 export type ObjectFieldType = 'text' | 'model' | 'number' | 'vec3';
 const AT = { x: 'number', z: 'number' } as const;
 const DECK = { from: 'vec3', to: 'vec3', width: 'number', thickness: 'number', headroom: 'number', maxHealth: 'number', model: 'model' } as const;
@@ -111,6 +114,15 @@ export const DATA_SECTIONS = ['armors', 'weapons', 'archetypes', 'factions', 're
 export type DataSection = (typeof DATA_SECTIONS)[number];
 export type MapData = Record<DataSection, readonly DataEntry[]>;
 
+/** A file the map brings along, so that it can be passed on as one file. */
+export interface MapFile {
+  /** What objects name; unique among the map's own and the game's. */
+  key: string;
+  name: string;
+  kind: 'model' | 'texture';
+  bytes: Uint8Array;
+}
+
 /** Never changed in place: an edit makes a new document that shares what it did not touch. */
 export interface MapDocument {
   readonly name: string;
@@ -124,6 +136,8 @@ export interface MapDocument {
   readonly groundLayers: readonly GroundLayer[] | null;
   readonly environment: Readonly<MapEnvironment>;
   readonly data: MapData;
+  /** Left out for none. In the file: `"assets": [ { "key", "name", "kind", "base64" } ]` of `map`. */
+  readonly assets?: readonly MapFile[];
   /** Keys of the file's `map` that this version does not know, to be written back. */
   readonly mapExtra?: Readonly<Record<string, unknown>>;
   /** Top-level sections of the file that are neither data nor the map, e.g. a game's own rules. */

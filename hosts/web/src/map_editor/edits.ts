@@ -3,8 +3,8 @@
 
 import { DATA_FIELDS, type FieldSpec } from './checks';
 import {
-  DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument, type MapObject,
-  type ObjectId, OBJECT_FIELDS,
+  DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument,
+  type ObjectId, type ObjectWithout, OBJECT_FIELDS,
 } from './map_document';
 import {
   checkEnvironment, checkObject, checkPaint, checkSection, checkWater, clearEnvironment, fail, flatTerrain, isRecord, nameRecipes,
@@ -19,7 +19,7 @@ export interface HeightRect {
   z1: number;
 }
 
-export type NewObject = { [K in MapObject['kind']]: Omit<Extract<MapObject, { kind: K }>, 'id'> }[MapObject['kind']];
+export type NewObject = ObjectWithout<'id'>;
 
 /** `width` and `depth` are grid points. The map starts flat, dry, empty and centred on the origin. */
 export function createMap({ name, width, depth, cellSize }: { name: string; width: number; depth: number; cellSize: number }): MapDocument {

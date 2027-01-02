@@ -260,6 +260,7 @@ export function createFakeSession(): EditorSession & FakeSessionExtras {
   let save: SaveState = { dirty: true, savedAt: null, autosavedAt: Date.now() - 14_000 };
   let play: PlayState = 'editing';
   let tick = 0;
+  let speed: 0.5 | 1 | 2 = 1;
   let playSnapshot: MapDocument | null = null;
   let playTimer: ReturnType<typeof setInterval> | null = null;
   let cursor: { x: number; y: number; z: number } | null = { x: 124.0, y: 14.2, z: 88.5 };
@@ -469,6 +470,7 @@ export function createFakeSession(): EditorSession & FakeSessionExtras {
       selection = new Set();
       commitDoc('Delete objects', { ...doc, objects: remaining }, ['selection']);
     },
+    resetCamera() {},
     focus(id) {
       const obj = doc.objects.find((o) => o.id === id);
       if (!obj) return;
@@ -607,6 +609,11 @@ export function createFakeSession(): EditorSession & FakeSessionExtras {
     step() {
       if (play !== 'paused') return;
       tick += 1;
+      emit('play');
+    },
+    get speed() { return speed; },
+    setSpeed(next) {
+      speed = next;
       emit('play');
     },
 

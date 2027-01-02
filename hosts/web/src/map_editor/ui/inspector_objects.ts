@@ -8,7 +8,7 @@ import {
   type MapStructure,
   type MapUnit,
 } from '../map_document';
-import { type EditorSession, type ObjectPatch } from '../session';
+import { type EditorSession } from '../session';
 import { createNumberField, type UndoHooks } from './controls';
 import { el } from './dom';
 import { degToRad, objectKindLabel, objectLabel, problemsForObject, radToDeg } from './logic';
@@ -354,9 +354,7 @@ function renderDeck(body: HTMLElement, session: EditorSession, obj: MapDeck): vo
   const undo = undoHooks(session);
   const isBridge = obj.kind === 'bridge';
   const models = session.assets.filter((a) => a.kind === 'model').map((a) => a.key);
-  // Note: ObjectPatch in session.ts omits MapDeck fields because Extract<MapObject, { kind: 'bridge' }> is never.
-  const patchDeck = (patch: Partial<Omit<MapDeck, 'kind' | 'id'>>) =>
-    session.updateObject(obj.id, patch as unknown as ObjectPatch);
+  const patchDeck = (patch: Partial<Omit<MapDeck, 'kind' | 'id'>>) => session.updateObject(obj.id, patch);
 
   const dims = el('div', 'bfe-section');
   const dimTitle = el('div', 'bfe-section-title');
