@@ -1848,7 +1848,8 @@ async function boot(): Promise<void> {
       renderer.setWrecks([]);
     } else {
       wrecks.ingestUnits(sim.tick, units, unitCount, RENDER_UNIT_STRIDE_FLOATS);
-      renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles));
+      wrecks.throwBy(particles.blasts);
+      renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles, sampleHeight));
     }
     if (!interpEnabled || paused || benchRunner) {
       // Show the exact tick, and start afresh later so the wait does not count as a slow tick.

@@ -57,7 +57,7 @@ pub fn registry() -> bfsim.Registry {
     let rail_cannon = r.add_weapon("HV cannon", bfsim.WeaponDef {
         trajectory: .Direct, range: 82.0, min_range: 0.0, muzzle_speed: 235.0, cooldown_ticks: 68
         damage: 92.0, penetration: 105.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
-        dispersion: 0.012, orbit_damage: 0.0
+        dispersion: 0.012, orbit_damage: 0.0, knockback: 12.0
     })
     let autocannon = r.add_weapon("autocannon", bfsim.WeaponDef {
         trajectory: .Direct, range: 54.0, min_range: 0.0, muzzle_speed: 260.0, cooldown_ticks: 24
@@ -73,7 +73,7 @@ pub fn registry() -> bfsim.Registry {
     let howitzer = r.add_weapon("heavy mortar", bfsim.WeaponDef {
         trajectory: .Arcing, range: 112.0, min_range: 18.0, muzzle_speed: 42.0, cooldown_ticks: 105
         damage: 78.0, penetration: 32.0, blast_radius: 6.5, crater_radius: 3.8, crater_depth: 1.4
-        dispersion: 0.016, orbit_damage: 0.0
+        dispersion: 0.016, orbit_damage: 0.0, knockback: 10.0
     })
     let ion_array = r.add_weapon("ion array", bfsim.WeaponDef {
         trajectory: .Direct, range: 1.0, min_range: 0.0, muzzle_speed: 1.0, cooldown_ticks: 85
@@ -186,7 +186,7 @@ pub fn theater() -> bforbital.OrbitalTheater {
             damage: 420.0, penetration: 320.0, blast_radius: 10.0, crater_radius: 7.2, crater_depth: 4.2
             altitude: 420.0, fall_speed: 240.0
         }
-        delay_ticks: 45, cooldown_ticks: 360, min_dominance: 0.50
+        delay_ticks: 45, cooldown_ticks: 360, min_dominance: 0.50, knockback: 40.0
     })
     let pod = t.add_support(bforbital.SupportDef {
         payload: .DropPod { archetype: ASSAULT_SQUAD.index, count: 4, altitude: 340.0, fall_speed: 95.0 }

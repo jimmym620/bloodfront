@@ -21,6 +21,7 @@ import {
   type Range,
 } from './particle_effects';
 import { ParticleStyleTable, ribbonOf } from './particle_styles';
+import type { Blast } from './bodies';
 import { VFX_STRIDE_FLOATS } from './wasm';
 
 export {
@@ -263,6 +264,8 @@ export function blastShake(vfxData: Float32Array, vfxCount: number, eye: ArrayLi
 }
 
 export class VisualParticleSystem {
+  /** The explosions that went off in the last `reactToSimVfx`, for `WreckManager.throwBy`. */
+  public readonly blasts: Blast[] = [];
   private readonly ring = new Float32Array(GPU_MAX_PARTICLES * GPU_PARTICLE_FLOATS);
   private readonly ringU32 = new Uint32Array(this.ring.buffer);
   /** Slots of the ring in use: fewer on the lower graphics presets. */
@@ -873,6 +876,7 @@ export class VisualParticleSystem {
     const spawnLimit = Math.min(this.capacity, this.pendingSpawns + MAX_EVENT_SPAWNS_PER_FRAME);
     const { knownEvents, nextEvents, effects } = this;
     nextEvents.clear();
+    this.blasts.length = 0;
 
     for (let i = 0; i < vfxCount; i++) {
       const b = i * VFX_STRIDE_FLOATS;
@@ -904,6 +908,7 @@ export class VisualParticleSystem {
       if (kind === VFX_EXPLOSION) {
         const groundY = sampleGroundHeight ? sampleGroundHeight(ax, az) : ay;
         const blast = radius / EXPLOSION_START_SHARE;
+        this.blasts.push({ x: ax, y: ay, z: az, radius: blast });
         const scale = Math.min(2.6, Math.max(0.35, blast / BLAST_RADIUS_AT_SCALE_1));
         this.spawnExplosionBurst(ax, ay, az, scale, nearGroundAt(ay, groundY), groundY, detail);
       } else if (kind === VFX_SHOCK_RING) {

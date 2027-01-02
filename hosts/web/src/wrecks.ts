@@ -1,6 +1,8 @@
-// Client-side fading corpses & burning vehicle wrecks for units the player saw die.
+// Client-side fading corpses & burning vehicle wrecks for units the player saw die. They fall, tumble
+// and are thrown about by blasts.
 // Purely visual (zero DOM/GPU dependency, never mutates Blood simulation state or replay hashes).
 
+import { footOf, heightOf, looseBody, stepBody, thenTurn, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 import type { ParticleEmitter, VisualParticleSystem } from './particles';
 import type { StaticPropInstance } from './renderer';
 import { COL_LEAN_X, COL_LEAN_Z } from './unit_interp';
@@ -11,6 +13,11 @@ const FLAG_ON_FOOT = 8;
 const UNIT_SLOT_SHIFT = 8;
 const UNIT_SLOT_MASK = 0xffff;
 const MAX_TICK_GAP = 15;
+const TICKS_PER_SEC = 30;
+/** Faster than this it was not driven but put there. */
+const MAX_UNIT_SPEED = 60;
+/** Standing soldiers go down with at least this much spin, in radians per second. */
+const KNOCKED_OVER = 2.8;
 
 interface TrackedUnit {
   meshId: number;
@@ -30,6 +37,10 @@ interface TrackedUnit {
   leanX: number;
   leanZ: number;
   onFoot: boolean;
+  /** Metres per second over the ticks since it was last seen. */
+  vx: number;
+  vy: number;
+  vz: number;
 }
 
 interface WreckRecord {
@@ -50,6 +61,8 @@ interface WreckRecord {
   life: number;
   sinkWindow: number;
   burnLife: number;
+  /** How it moves; only if `step` is told where the ground is. */
+  body: LooseBody;
   /** What burns on it, once `step` has lit it. */
   fire?: ParticleEmitter;
 }
@@ -140,6 +153,7 @@ export class WreckManager {
     const contiguous = this.lastTick >= 0 && tick > this.lastTick && tick - this.lastTick <= MAX_TICK_GAP;
 
     this.currUnits.clear();
+    const perSecond = contiguous ? TICKS_PER_SEC / (tick - this.lastTick) : 0;
     for (let i = 0; i < unitCount; i++) {
       const o = i * stride;
       const flags = Math.round(units[o + 15] ?? 0);
@@ -163,7 +177,12 @@ export class WreckManager {
         leanX: stride > COL_LEAN_Z ? units[o + COL_LEAN_X]! : 0,
         leanZ: stride > COL_LEAN_Z ? units[o + COL_LEAN_Z]! : 0,
         onFoot: (flags & FLAG_ON_FOOT) !== 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
       });
+      const before = perSecond > 0 ? this.prevUnits.get(slotTag) : undefined;
+      if (before) this.noteSpeed(this.currUnits.get(slotTag)!, before, perSecond);
     }
 
     if (contiguous) {
@@ -179,6 +198,45 @@ export class WreckManager {
     this.prevUnits = this.currUnits;
     this.currUnits = tmp;
     this.lastTick = tick;
+  }
+
+  private noteSpeed(now: TrackedUnit, before: TrackedUnit, perSecond: number): void {
+    const vx = (now.x - before.x) * perSecond;
+    const vy = (now.y - before.y) * perSecond;
+    const vz = (now.z - before.z) * perSecond;
+    if (Math.hypot(vx, vy, vz) > MAX_UNIT_SPEED) return;
+    now.vx = vx;
+    now.vy = vy;
+    now.vz = vz;
+  }
+
+  /**
+   * Throws every wreck and body near a blast, such as `particles.blasts`. Call it after `ingestUnits`, so
+   * that what just died is thrown by what killed it, and before `step`.
+   */
+  public throwBy(blasts: readonly Blast[]): void {
+    for (const blast of blasts) {
+      for (const w of this.wrecks) throwBody(w.body, blast, () => this.nextRand());
+    }
+  }
+
+  /** The body of a unit as it stood, going on as it went. */
+  private bodyOf(u: TrackedUnit, yaw: number, turn: readonly [number, number, number, number]): LooseBody {
+    const lies = thenTurn([0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)], turn);
+    const up = u.sy / 2;
+    const body = looseBody(u.x + u.leanX * up, u.y + Math.sqrt(Math.max(0, 1 - u.leanX ** 2 - u.leanZ ** 2)) * up, u.z + u.leanZ * up, u.sx, u.sy, u.sz, lies);
+    body.vx = u.vx;
+    body.vy = u.vy;
+    body.vz = u.vz;
+    if (u.onFoot) {
+      const way = this.nextRand() * 2 * Math.PI;
+      body.wx = Math.cos(way) * KNOCKED_OVER;
+      body.wz = Math.sin(way) * KNOCKED_OVER;
+      // About the feet, not the middle
+      body.vx -= body.wz * up;
+      body.vz += body.wx * up;
+    }
+    return body;
   }
 
   private spawnWreck(u: TrackedUnit): void {
@@ -198,6 +256,7 @@ export class WreckManager {
         primary: [u.r * 0.34, u.g * 0.32, u.b * 0.32],
         accent: [u.ar * 0.25, u.ag * 0.25, u.ab * 0.25],
         turn: leanToTurn(u.leanX, u.leanZ),
+        body: this.bodyOf(u, u.yaw, leanToTurn(u.leanX, u.leanZ)),
         onFoot: true,
         age: 0,
         life: 11.0 + this.nextRand() * 4.0,
@@ -219,6 +278,7 @@ export class WreckManager {
       primary: [u.r * 0.22, u.g * 0.20, u.b * 0.19],
       accent: [0.18, 0.12, 0.08],
       turn: leanToTurn(u.leanX, u.leanZ),
+      body: this.bodyOf(u, u.yaw, leanToTurn(u.leanX, u.leanZ)),
       onFoot: false,
       age: 0,
       life: 20.0 + this.nextRand() * 6.0,
@@ -229,9 +289,10 @@ export class WreckManager {
 
   /**
    * Advances active corpses & wrecks by `dtSec`, emits rising dark smoke plumes from burning
-   * vehicle wrecks, and rebuilds `instances`.
+   * vehicle wrecks, and rebuilds `instances`. With `ground` they fall, tumble and come to rest on it;
+   * without, each lies where its unit died.
    */
-  public step(dtSec: number, particles?: VisualParticleSystem): readonly StaticPropInstance[] {
+  public step(dtSec: number, particles?: VisualParticleSystem, ground?: GroundHeight): readonly StaticPropInstance[] {
     const dt = Math.max(0, Math.min(dtSec, 0.25));
     let write = 0;
     this.outInstances.length = 0;
@@ -240,35 +301,42 @@ export class WreckManager {
       const w = this.wrecks[i]!;
       w.age += dt;
       if (w.age >= w.life) continue;
+      const { body } = w;
+      if (ground && dt > 0) stepBody(body, dt, ground);
 
       // Vehicles burn: flames, smoke and sparks, until `burnLife`
+      const fireX = ground ? body.x : w.x;
+      const fireY = ground ? body.y : w.baseY + w.sy * 0.4;
+      const fireZ = ground ? body.z : w.z;
       if (!w.onFoot && particles && !w.fire && w.age < w.burnLife) {
-        w.fire = particles.play(particles.getEffects().burning, w.x, w.baseY + w.sy * 0.4, w.z, {
+        w.fire = particles.play(particles.getEffects().burning, fireX, fireY, fireZ, {
           scale: Math.min(2.5, Math.max(0.5, Math.max(w.sx, w.sz) / 3)),
           seconds: w.burnLife - w.age,
         });
       }
+      w.fire?.moveTo(fireX, fireY, fireZ);
 
       const remaining = w.life - w.age;
       const sinkT = remaining < w.sinkWindow ? 1 - remaining / w.sinkWindow : 0;
-      const sinkDepth = sinkT * sinkT * Math.max(w.sy, 0.6) * 1.15;
+      const sinkDepth = sinkT > 0 ? sinkT * sinkT * Math.max(ground ? heightOf(body) : w.sy, 0.6) * 1.15 : 0;
       const ember = !w.onFoot && w.age < w.burnLife ? (1 - w.age / w.burnLife) * 0.6 : 0;
+      const [x, y, z] = ground ? footOf(body) : [w.x, w.baseY, w.z];
 
       this.outInstances.push({
         meshId: w.meshId,
-        x: w.x,
-        y: w.baseY - sinkDepth,
-        z: w.z,
-        yaw: w.yaw,
-        sx: w.sx,
-        sy: w.sy,
-        sz: w.sz,
+        x,
+        y: y - sinkDepth,
+        z,
+        yaw: ground ? 0 : w.yaw,
+        sx: ground ? body.hx * 2 : w.sx,
+        sy: ground ? body.hy * 2 : w.sy,
+        sz: ground ? body.hz * 2 : w.sz,
         primary: w.primary,
         accent: ember > 0.05 ? [0.95 * ember, 0.34 * ember, 0.08 * ember] : w.accent,
         hpFrac: 0.05,
         flags: 0,
         emissiveBoost: 0,
-        turn: w.turn,
+        turn: ground ? body.turn : w.turn,
       });
       this.wrecks[write++] = w;
     }
