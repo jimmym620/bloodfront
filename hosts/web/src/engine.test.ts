@@ -3126,7 +3126,8 @@ describe('render scale', () => {
   test('a 90 Hz screen is not halved to 45', () => {
     const c = new DynamicScaleController();
     for (let t = 0; t < 60; t++) c.frame((t * 1000) / 90);
-    expect(new Set(play(c, 20, 20, 1000 / 90, 0.5, 700).refreshes).has(1)).toBe(true);
+    play(c, 20, 20, 1000 / 90, 0.5, 700);
+    expect(c['halfRate']).toBe(true);
     for (let now = 30_000, t = 0; t < 50; t++, now += 1000 / 90) {
       expect(c.due(now)).toBe(true);
       c.frame(now);
