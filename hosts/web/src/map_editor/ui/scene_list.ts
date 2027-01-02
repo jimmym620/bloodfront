@@ -21,6 +21,7 @@ const FILTER_CHIPS: readonly { id: SceneTypeFilter; label: string }[] = [
   { id: 'prop', label: 'Props' },
   { id: 'obstacle', label: 'Obstacles' },
   { id: 'deck', label: 'Decks' },
+  { id: 'zone', label: 'Zones' },
 ];
 
 export interface SceneListHandle {

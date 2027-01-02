@@ -340,3 +340,42 @@ test('draws the selection, the brush, the ghost and a deck under way, and nothin
   await e.session.start();
   expect(count()).toBe(0);
 });
+
+test('capture points and resource nodes are placed, picked by their circle, drawn and undone', async () => {
+  const e = await standInEditor();
+  e.session.setTool('place');
+  e.session.setSettings({ place: { kind: 'capture_point', radius: 6, owner: 'red', resource: null } });
+  e.drag([-10, -8]);
+  e.session.setSettings({ place: { kind: 'resource_node', radius: 2, resource: 'ore' } });
+  e.drag([-12, -8]);
+  const [point, node] = e.session.document.objects.slice(-2) as any[];
+  expect([point.kind, point.owner, point.resource, point.radius]).toEqual(['capture_point', 'red', null, 6]);
+  expect([node.kind, node.resource, node.x, node.z]).toEqual(['resource_node', 'ore', -12, -8]);
+  await e.session.settled();
+  expect(e.host.shown.objects.length).toBe(e.session.document.objects.length);
+
+  // The smallest circle under the pointer, and a unit in a circle before the circle
+  const doc = e.session.document;
+  const under = (x: number, z: number) => pickObject(doc, down(x, z), [x, 0, z]);
+  expect(under(-12, -8)).toBe(node.id);
+  expect(under(-6, -8)).toBe(point.id);
+  expect(pickObject(doc, down(-6, -8))).toBeNull();
+  const unit = addObjects(doc, [{ kind: 'unit', archetype: 'walker', faction: 'red', x: -12, z: -8, yaw: 0 }]);
+  expect(pickObject(unit.doc, down(-12, -8), [-12, 0, -8])).toBe(unit.ids[0]!);
+
+  // A click selects the circle; a drag that starts on it draws a box
+  e.session.setTool('select');
+  e.drag([-6, -8]);
+  expect([...e.session.selection]).toEqual([point.id]);
+  e.session.select([]);
+  e.drag([-6, -8], [15, -1]);
+  expect([...e.session.selection]).toEqual(['s1']);
+
+  const shapes = new ShapeList();
+  e.tools.draw(shapes);
+  expect(shapes.lines.count).toBeGreaterThan(0);
+
+  e.session.undo();
+  e.session.undo();
+  expect(e.session.document.objects.some((o) => o.id === point.id || o.id === node.id)).toBe(false);
+});

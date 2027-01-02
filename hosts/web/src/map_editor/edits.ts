@@ -161,8 +161,10 @@ const ONE: Record<DataSection, string> = {
   resources: 'resource', techs: 'research', structures: 'structure',
 };
 
-/** Which field of a map object names an entry of which section. */
-const OBJECT_REFERENCES: Partial<Record<DataSection, string>> = { archetypes: 'archetype', structures: 'structure', factions: 'faction' };
+/** Which fields of a map object name an entry of which section. */
+const OBJECT_REFERENCES: Partial<Record<DataSection, readonly string[]>> = {
+  archetypes: ['archetype'], structures: ['structure'], factions: ['faction', 'owner'], resources: ['resource'],
+};
 
 /**
  * `value` with every reference to `from` in `section`, as `fields` describes them, now naming `to`.
@@ -195,12 +197,12 @@ export function usedBy(doc: MapDocument, section: DataSection, name: string): st
       if (renameIn(entry, DATA_FIELDS[other], section, name, `${name}\0`) !== entry) out.push(`${ONE[other]} ${entry.name}`);
     }
   }
-  const key = OBJECT_REFERENCES[section];
-  if (key) {
+  const keys = OBJECT_REFERENCES[section];
+  if (keys) {
     for (const o of doc.objects) {
-      if ((o as unknown as Record<string, unknown>)[key] !== name) continue;
+      if (!keys.some((key) => (o as unknown as Record<string, unknown>)[key] === name)) continue;
       const { x, z } = o as { x: number; z: number };
-      out.push(`${o.kind} at (${Math.round(x)}, ${Math.round(z)})`);
+      out.push(`${o.kind.replace('_', ' ')} at (${Math.round(x)}, ${Math.round(z)})`);
     }
   }
   return out;
@@ -238,8 +240,11 @@ export function updateData(doc: MapDocument, section: DataSection, name: string,
     const entries = data[other].map((e) => renameIn(e, DATA_FIELDS[other], section, name, to) as DataEntry);
     if (entries.some((e, i) => e !== data[other][i])) data[other] = entries;
   }
-  const key = OBJECT_REFERENCES[section];
-  const objects = next.objects.map((o) => (key && (o as unknown as Record<string, unknown>)[key] === name ? { ...o, [key]: to } : o));
+  const keys = OBJECT_REFERENCES[section] ?? [];
+  const objects = next.objects.map((o) => {
+    const key = keys.find((k) => (o as unknown as Record<string, unknown>)[k] === name);
+    return key ? { ...o, [key]: to } : o;
+  });
   return { ...next, data, objects: objects.some((o, i) => o !== next.objects[i]) ? objects : next.objects };
 }
 

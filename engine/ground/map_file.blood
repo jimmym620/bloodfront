@@ -2,7 +2,7 @@ namespace bfground
 
 // A whole map in one JSON document: the data sections `bfsim.load_registry_json` and
 // `bfsim.load_rts_defs_json` read, and under `"map"` the ground, water, bridges, tunnels, obstacles,
-// units and structures. The web editor writes it (the format is described in
+// units, structures, capture points and resource nodes. The web editor writes it (the format is described in
 // `hosts/web/src/map_editor/map_file.ts`) and `Battle.map_json` writes a running battle as one.
 // Errors name the place in the file (`map.objects[3].archetype`), in the editor's words.
 
@@ -14,7 +14,9 @@ pub const MAX_MAP_SIDE: u64 = 4097
 /// file must not be able to ask for one the size of a country.
 pub const MAX_MAP_SPAN: f32 = 32768.0
 
-priv const OBJECT_KINDS: [str; 6] = ["unit", "structure", "obstacle", "prop", "bridge", "tunnel"]
+priv const OBJECT_KINDS: [str; 8] = ["unit", "structure", "obstacle", "prop", "bridge", "tunnel", "capture_point", "resource_node"]
+/// The resource index of a capture point that pays none: no battle has this many, so `grant` pays nothing.
+priv const NO_RESOURCE: u32 = 4294967295
 
 priv fn refused(path: str, reason: str) -> bfsim.LoadError { bfsim.LoadError { path: path.clone(), reason: reason.clone() } }
 
@@ -26,6 +28,8 @@ priv enum Placed {
     Structure { at: bfcore.Vec2, structure: str, faction: str }
     Obstacle { at: bfcore.Vec2, size: bfcore.Vec3 }
     Deck { deck: Deck, tunnel: bool }
+    Capture { at: bfcore.Vec2, radius: f32, owner: Option<str>, capture_rate: f32, resource: Option<str>, income: f32, victory_points: f32 }
+    Node { at: bfcore.Vec2, radius: f32, resource: str, amount: f32, harvest: f32 }
 }
 
 priv struct Entry {
@@ -50,6 +54,23 @@ priv fn vec3(n: std.json.DocNode, key: str, path: str) -> bfcore.Vec3 fails { bf
 
 priv fn ground_spot(n: std.json.DocNode, path: str) -> bfcore.Vec2 fails { bfsim.LoadError } {
     bfcore.Vec2 { x: bfsim.number(n, "x", path)?, y: bfsim.number(n, "z", path)? }
+}
+
+priv fn name_or_null(n: std.json.DocNode, key: str, path: str) -> Option<str> fails { bfsim.LoadError } {
+    let v = bfsim.required(n, key, path)?
+    if v.is_null() { .None } else { .Some(bfsim.to_text(v, "$path.$key")?) }
+}
+
+priv fn positive(n: std.json.DocNode, key: str, path: str) -> f32 fails { bfsim.LoadError } {
+    let v = bfsim.number(n, key, path)?
+    if !(v > 0.0) { fail refused("$path.$key", "must be positive") }
+    v
+}
+
+priv fn not_negative(n: std.json.DocNode, key: str, path: str) -> f32 fails { bfsim.LoadError } {
+    let v = bfsim.number(n, key, path)?
+    if v < 0.0 { fail refused("$path.$key", "must not be negative") }
+    v
 }
 
 /// The keys of `map.objects[index]` in the order the editor checks them. `.None` for a prop, which the
@@ -86,6 +107,21 @@ priv fn read_object(n: std.json.DocNode, path: str, mut ids: std.Set<str>, index
             let _ = bfsim.text_of(n, "model", path)?
             for key in ["x", "lift", "z", "yaw", "scale"] { let _ = bfsim.number(n, key, path)? }
             .None
+        },
+        "capture_point" => {
+            let at = ground_spot(n, path)?
+            .Some(Placed.Capture {
+                at, radius: positive(n, "radius", path)?, owner: name_or_null(n, "owner", path)?
+                capture_rate: not_negative(n, "capture_rate", path)?, resource: name_or_null(n, "resource", path)?
+                income: not_negative(n, "income", path)?, victory_points: not_negative(n, "victory_points", path)?
+            })
+        },
+        "resource_node" => {
+            let at = ground_spot(n, path)?
+            .Some(Placed.Node {
+                at, radius: positive(n, "radius", path)?, resource: bfsim.text_of(n, "resource", path)?
+                amount: not_negative(n, "amount", path)?, harvest: not_negative(n, "harvest", path)?
+            })
         },
         _ => {
             let from = vec3(n, "from", path)?
@@ -215,6 +251,7 @@ pub fn load_map_json(
         if !w.is_null() { terrain.set_water(.Some(bfsim.to_number(w, "map.water")?)) }
     }
 
+    let resource_names = [d.name.clone() for d in rts.resource_defs]
     // Names and places, then the ground's own parts, which units stand on and beside.
     for e in objects {
         let path = "map.objects[${e.index}]"
@@ -243,6 +280,15 @@ pub fn load_map_json(
                 if !(deck.width > 0.0) { fail refused("$path.width", "must be positive") }
                 if tunnel && !(deck.headroom > 0.0) { fail refused("$path.headroom", "must be positive") }
                 let _ = terrain.add_deck(deck)
+            },
+            .Capture { at, owner, resource, .. } => {
+                if owner is .Some(name) { let _ = index_of_name(registry.faction_names, name, "$path.owner")? }
+                if resource is .Some(name) { let _ = index_of_name(resource_names, name, "$path.resource")? }
+                if !terrain.contains(at) { fail refused("$path.x", "is outside the terrain") }
+            },
+            .Node { at, resource, .. } => {
+                let _ = index_of_name(resource_names, resource, "$path.resource")?
+                if !terrain.contains(at) { fail refused("$path.x", "is outside the terrain") }
             },
         }
     }
@@ -273,6 +319,20 @@ pub fn load_map_json(
                         break
                     }
                 }
+            },
+            .Capture { at, radius, owner, capture_rate, resource, income, victory_points } => {
+                let holder: Option<u32> = if owner is .Some(name) { bfsim.position_of(b.registry.faction_names, name) } else { .None }
+                let pays = if resource is .Some(name) { bfsim.position_of(resource_names, name) ?? NO_RESOURCE } else { NO_RESOURCE }
+                let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+                    pos: at, radius, owner: holder, progress: 0.0, capturing_faction: .None
+                    capture_rate_per_sec: capture_rate, resource: pays, income_per_sec: income, vp_per_sec: victory_points
+                })
+            },
+            .Node { at, radius, resource, amount, harvest } => {
+                let _ = b.rts.add_resource_node(bfsim.ResourceNode {
+                    pos: at, radius, resource: bfsim.position_of(resource_names, resource) ?? NO_RESOURCE
+                    remaining: amount, harvest_per_sec: harvest
+                })
             },
             .Obstacle { .. } | .Deck { .. } => (),
         }
@@ -434,11 +494,18 @@ priv fn deck_json(d: Deck, n: u64) -> str {
     object(fields)
 }
 
+/// The name at `index`, as JSON; `null` for an index that names nothing.
+priv fn name_json(names: Vec<str>, index: u32) -> str {
+    if index.to_u64() < names.len() { quoted(names[index.to_u64()]) } else { "null" }
+}
+
 /// The battle as a map file, for the editor: its definitions, ground, water, bridges and tunnels still
-/// standing, obstacles, live units and standing structures, as `load_map_json` reads them. Cover,
-/// movement costs and what is going on (orders, damage, economy) are not part of a map.
+/// standing, obstacles, live units, standing structures, capture points and resource nodes, as `load_map_json`
+/// reads them. Cover, movement costs and what is going on (orders, damage, economy, a capture under way)
+/// are not part of a map.
 pub fn Battle.map_json(b: Battle, name: str) -> str {
     let t = b.terrain
+    let resources = [d.name.clone() for d in b.rts.resource_defs]
     let objects: Vec<str> = []
     let decks: u64 = 0
     for d in t.decks {
@@ -454,6 +521,25 @@ pub fn Battle.map_json(b: Battle, name: str) -> str {
         objects.push(object([
             "\"kind\":\"structure\"", "\"id\":\"s$structures\"", "\"structure\":${quoted(b.rts.structure_defs[s.def.to_u64()].name)}"
             "\"faction\":${quoted(b.registry.faction_names[s.faction.to_u64()])}", "\"x\":${s.pos.x}", "\"z\":${s.pos.y}"
+        ]))
+    }
+    for k in 0..b.rts.capture_points.len() {
+        let cp = b.rts.capture_points[k]
+        let owner = if cp.owner is .Some(f) { name_json(b.registry.faction_names, f) } else { "null" }
+        objects.push(object([
+            "\"kind\":\"capture_point\"", "\"id\":\"c${k + 1}\"", "\"x\":${cp.pos.x}", "\"z\":${cp.pos.y}", "\"radius\":${cp.radius}"
+            "\"owner\":$owner", "\"capture_rate\":${cp.capture_rate_per_sec}"
+            "\"resource\":${name_json(resources, cp.resource)}", "\"income\":${cp.income_per_sec}", "\"victory_points\":${cp.vp_per_sec}"
+        ]))
+    }
+    let nodes: u64 = 0
+    for node in b.rts.resource_nodes {
+        // A node of no resource gives nobody anything, and the format has no way to say it
+        if node.resource.to_u64() >= resources.len() { continue }
+        nodes += 1
+        objects.push(object([
+            "\"kind\":\"resource_node\"", "\"id\":\"n$nodes\"", "\"x\":${node.pos.x}", "\"z\":${node.pos.y}", "\"radius\":${node.radius}"
+            "\"resource\":${name_json(resources, node.resource)}", "\"amount\":${node.remaining}", "\"harvest\":${node.harvest_per_sec}"
         ]))
     }
     let units: u64 = 0

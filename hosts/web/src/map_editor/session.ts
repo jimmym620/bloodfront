@@ -25,6 +25,8 @@ export interface ToolSettings {
     | { kind: 'structure'; structure: string; faction: string }
     | { kind: 'obstacle'; size: readonly [number, number, number] }
     | { kind: 'prop'; model: string }
+    | { kind: 'capture_point'; radius: number; owner: string | null; resource: string | null }
+    | { kind: 'resource_node'; radius: number; resource: string }
     | null;
   /** For new bridges and tunnels. */
   deck: { width: number; thickness: number; headroom: number; maxHealth: number };

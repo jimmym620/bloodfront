@@ -113,3 +113,18 @@ describe('data entries', () => {
     expect(removeData(doc, 'weapons', 'gun')).toEqual({ removed: false, usedBy: ['archetype walker'] });
   });
 });
+
+test('capture points and resource nodes follow a rename and protect what they name', () => {
+  const start = createMap({ name: 'm', width: 17, depth: 17, cellSize: 1 });
+  const data = { ...start.data, factions: [{ name: 'red', alliance: 0 }], resources: [{ name: 'ore' }] };
+  const { doc } = addObjects({ ...start, data }, [
+    { kind: 'capture_point', x: 1, z: 2, radius: 3, owner: 'red', captureRate: 0.2, resource: 'ore', income: 1, victoryPoints: 1 },
+    { kind: 'resource_node', x: -4, z: 0, radius: 2, resource: 'ore', amount: 10, harvest: 1 },
+  ]);
+  expect(usedBy(doc, 'factions', 'red')).toEqual(['capture point at (1, 2)']);
+  expect(usedBy(doc, 'resources', 'ore')).toEqual(['capture point at (1, 2)', 'resource node at (-4, 0)']);
+  expect(removeData(doc, 'resources', 'ore').removed).toBe(false);
+  expect(removeData(doc, 'factions', 'red').removed).toBe(false);
+  const renamed = updateData(updateData(doc, 'factions', 'red', { name: 'crimson' }), 'resources', 'ore', { name: 'iron' });
+  expect(renamed.objects.map((o: any) => [o.owner, o.resource])).toEqual([['crimson', 'iron'], [undefined, 'iron']]);
+});

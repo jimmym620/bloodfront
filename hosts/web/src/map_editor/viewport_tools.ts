@@ -2,6 +2,7 @@
 // drawn for them. One press-drag-release is one undo step. No DOM: the page passes pointer events on.
 
 import { type GroundBrush } from '../ground_paint';
+import { FACTION_HEX } from '../hud';
 import { type ShapeColor, type ShapeList, type ShapePoint } from '../shapes';
 import { addObjects, type HeightRect, type NewObject, patchObjects, setHeights, setPaint } from './edits';
 import { cutHeights, type LiveSession, union } from './live_session';
@@ -37,6 +38,14 @@ const SCULPT = new Set<ToolId>(['raise', 'lower', 'flatten', 'smooth']);
 // The editor's accent, drawn over a dark outline so that it shows on light and dark ground
 const ACCENT: ShapeColor = [0.3, 0.79, 0.94];
 const SHADE: ShapeColor = [0.04, 0.06, 0.09];
+/** A capture point nobody holds, as the minimap draws it, and a resource node. */
+const UNOWNED: ShapeColor = [0.6, 0.69, 0.77];
+const NODE: ShapeColor = [0.85, 0.72, 0.4];
+
+const rgb = (hex: string): ShapeColor => {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+};
 
 type Point = readonly [number, number, number];
 type Brush = Pick<ToolSettings, 'radius' | 'strength' | 'falloff'>;
@@ -117,6 +126,17 @@ export function placedObject(doc: MapDocument, place: ToolSettings['place'], x: 
       return { kind: 'obstacle', x, z, size: chosen.size };
     case 'prop':
       return { kind: 'prop', model: chosen.model, x, lift: 0, z, yaw: 0, scale: 1 };
+    // Rates to start from: five seconds to take, and one of the resource a second
+    case 'capture_point':
+      return {
+        kind: 'capture_point', x, z, radius: chosen.radius, owner: chosen.owner,
+        captureRate: 0.2, resource: chosen.resource, income: 1, victoryPoints: 1,
+      };
+    case 'resource_node':
+      // A node must name a resource, so a map without any has nothing to place
+      return chosen.resource
+        ? { kind: 'resource_node', x, z, radius: chosen.radius, resource: chosen.resource, amount: 1000, harvest: 2 }
+        : null;
   }
 }
 
@@ -144,7 +164,8 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
   let span: { from: Vec3; to: Vec3 } | null = null;
 
   const doc = (): MapDocument => session.document;
-  const pick = (input: PointerInput): ObjectId | null => pickObject(doc(), view.rayAt(input.clientX, input.clientY));
+  const pick = (input: PointerInput): ObjectId | null =>
+    pickObject(doc(), view.rayAt(input.clientX, input.clientY), ground(input));
   const ground = (input: PointerInput): Vec3 | null => view.groundAt(input.clientX, input.clientY);
 
   /** Finishes the drag under way, keeping or taking back what it did. */
@@ -186,7 +207,8 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
 
   // Select, Move, Rotate
 
-  const boxSelect = (down: PointerInput): void => {
+  /** A drag selects what is in the box; a press let go where it was selects `under`, or nothing. */
+  const boxSelect = (down: PointerInput, under: ObjectId | null): void => {
     let boxed = false;
     const box = (input: PointerInput) => ({
       x0: Math.min(down.clientX, input.clientX),
@@ -204,7 +226,8 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
         track(up);
         view.marquee(null);
         if (!boxed) {
-          if (!down.shiftKey) session.select([]);
+          if (under !== null) session.select([under], down.shiftKey ? 'add' : 'replace');
+          else if (!down.shiftKey) session.select([]);
           return;
         }
         const { x0, y0, x1, y1 } = box(up);
@@ -468,7 +491,9 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
     if (tool === 'select') {
       if (grabHandle(input)) return;
       const id = pick(input);
-      if (id === null) boxSelect(input);
+      // A circle covers much ground, and a box has to be able to start on it
+      const picked = doc().objects.find((o) => o.id === id);
+      if (id === null || picked?.kind === 'capture_point' || picked?.kind === 'resource_node') boxSelect(input, id);
       else click(input, () => session.select([id], input.shiftKey ? 'add' : 'replace'));
     } else if (tool === 'move' || tool === 'rotate') {
       const id = pick(input);
@@ -518,7 +543,7 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
   };
 
   /** A circle that follows the ground. */
-  const ring = (shapes: ShapeList, x: number, z: number, radius: number, alpha = 1, segments = 32): void => {
+  const ring = (shapes: ShapeList, x: number, z: number, radius: number, alpha = 1, segments = 32, colour = ACCENT): void => {
     const around = (r: number, colour: ShapeColor, a: number): void => {
       let from = onGround(x + r, z);
       for (let i = 1; i <= segments; i++) {
@@ -529,7 +554,14 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
       }
     };
     around(radius + Math.max(0.08, radius * 0.015), SHADE, alpha * 0.8);
-    around(radius, ACCENT, alpha);
+    around(radius, colour, alpha);
+  };
+
+  /** The circle of a capture point, in its owner's colour, or of a resource node. */
+  const zone = (shapes: ShapeList, o: Extract<NewObject, { radius: number }>, alpha = 1): void => {
+    const owner = o.kind === 'capture_point' ? doc().data.factions.findIndex((f) => f.name === o.owner) : -1;
+    const colour = o.kind === 'resource_node' ? NODE : owner < 0 ? UNOWNED : rgb(FACTION_HEX[owner % FACTION_HEX.length]!);
+    ring(shapes, o.x, o.z, o.radius, alpha, 48, colour);
   };
 
   /** The edges of a box standing on `base`, turned by `yaw`. */
@@ -577,6 +609,12 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
       case 'prop':
         ring(shapes, o.x, o.z, propRadius(o.scale), alpha, 24);
         break;
+      case 'capture_point':
+      case 'resource_node':
+        zone(shapes, o, alpha);
+        // Outside its own circle, which keeps its colour
+        ring(shapes, o.x, o.z, o.radius + Math.max(0.4, o.radius * 0.04), alpha, 48);
+        break;
     }
   };
 
@@ -586,6 +624,10 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
     const { tool, selection, settings } = session;
     const document = doc();
     const sizes = volumes(document);
+    // Nothing else draws these, so they all show, selected or not
+    for (const o of document.objects) {
+      if ((o.kind === 'capture_point' || o.kind === 'resource_node') && !selection.has(o.id)) zone(shapes, o);
+    }
     if (selection.size) for (const o of document.objects) if (selection.has(o.id)) outline(shapes, sizes, o);
     const deck = handled();
     if (deck) for (const [x, y, z] of [deck.from, deck.to]) shapes.ring([x, y + 0.3, z], 1.2, ACCENT, 1, 16);

@@ -1,10 +1,12 @@
 // Object inspector parts: one builder per MapObject kind plus empty and multi-selection views.
 
 import {
+  type MapCapturePoint,
   type MapDeck,
   type MapObject,
   type MapObstacle,
   type MapProp,
+  type MapResourceNode,
   type MapStructure,
   type MapUnit,
 } from '../map_document';
@@ -26,7 +28,7 @@ function factionNames(session: EditorSession): string[] {
   return names.length > 0 ? names : ['Vanguard', 'Dominion'];
 }
 
-function selectField(
+export function selectField(
   id: string,
   label: string,
   options: readonly string[],
@@ -196,6 +198,66 @@ function renderStructure(body: HTMLElement, session: EditorSession, obj: MapStru
   transform.append(title, xz);
 
   body.append(identity, transform, actionButtons(session));
+}
+
+/** The number fields of one object, each with its own undo step. */
+function numberFields(
+  session: EditorSession,
+  obj: MapCapturePoint | MapResourceNode,
+  fields: readonly (readonly [key: string, label: string, value: number, unit: string])[],
+): HTMLElement {
+  const grid = el('div', 'bfe-grid-2');
+  grid.append(...fields.map(([key, label, value, unit]) => createNumberField({
+    id: `bfe-obj-${key}`,
+    label,
+    value,
+    unit,
+    step: 0.5,
+    ...(key === 'x' || key === 'z' ? {} : { min: 0 }),
+    undo: undoHooks(session),
+    undoLabel: `Edit ${objectKindLabel(obj.kind).toLowerCase()}`,
+    onChange: (next) => session.updateObject(obj.id, { [key]: next }),
+  }).root));
+  return grid;
+}
+
+function renderZone(body: HTMLElement, session: EditorSession, obj: MapCapturePoint | MapResourceNode): void {
+  const resources = session.document.data.resources.map((r) => r.name);
+
+  const identity = el('div', 'bfe-section');
+  if (obj.kind === 'capture_point') {
+    const factions = session.document.data.factions.map((f) => f.name);
+    identity.append(
+      selectField('bfe-obj-owner', 'Owner', factions, obj.owner ?? '', (owner) =>
+        session.updateObject(obj.id, { owner: owner || null }), 'Neutral'),
+      selectField('bfe-obj-res', 'Resource', resources, obj.resource ?? '', (resource) =>
+        session.updateObject(obj.id, { resource: resource || null }), 'None'),
+    );
+  } else {
+    identity.appendChild(
+      selectField('bfe-obj-res', 'Resource', resources, obj.resource, (resource) =>
+        session.updateObject(obj.id, { resource })),
+    );
+  }
+
+  const circle = el('div', 'bfe-section');
+  const circleTitle = el('div', 'bfe-section-title');
+  circleTitle.textContent = 'Circle';
+  circle.append(circleTitle, numberFields(session, obj, [
+    ['x', 'X', obj.x, 'm'], ['z', 'Z', obj.z, 'm'], ['radius', 'Radius', obj.radius, 'm'],
+  ]));
+
+  const rules = el('div', 'bfe-section');
+  const rulesTitle = el('div', 'bfe-section-title');
+  rulesTitle.textContent = obj.kind === 'capture_point' ? 'Capture and pay' : 'Deposit';
+  rules.append(rulesTitle, numberFields(session, obj, obj.kind === 'capture_point'
+    ? [
+      ['captureRate', 'Capture rate', obj.captureRate, '/s'], ['income', 'Income', obj.income, '/s'],
+      ['victoryPoints', 'Victory points', obj.victoryPoints, '/s'],
+    ]
+    : [['amount', 'Amount', obj.amount, ''], ['harvest', 'Harvest per unit', obj.harvest, '/s']]));
+
+  body.append(identity, circle, rules, actionButtons(session));
 }
 
 function renderObstacle(body: HTMLElement, session: EditorSession, obj: MapObstacle): void {
@@ -575,6 +637,10 @@ export function renderObjectInspector(
       break;
     case 'obstacle':
       renderObstacle(body, session, obj);
+      break;
+    case 'capture_point':
+    case 'resource_node':
+      renderZone(body, session, obj);
       break;
     case 'prop':
       renderProp(body, session, obj);

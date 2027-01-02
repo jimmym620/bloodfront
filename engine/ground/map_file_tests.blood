@@ -36,7 +36,10 @@ priv const MF_FILE: str = """
 {"kind":"obstacle","id":"o1","x":-3,"z":-3,"size":[1,2,1]},
 {"kind":"prop","id":"p1","model":"tree","x":1,"lift":0,"z":1,"yaw":0,"scale":1},
 {"kind":"bridge","id":"b1","from":[-4,0,4],"to":[4,0,4],"width":2,"thickness":0.5,"headroom":0,"max_health":900,"model":"stone"},
-{"kind":"tunnel","id":"t1","from":[-4,0,-4],"to":[4,0,-4],"width":2,"thickness":0,"headroom":3,"max_health":0,"model":null}
+{"kind":"tunnel","id":"t1","from":[-4,0,-4],"to":[4,0,-4],"width":2,"thickness":0,"headroom":3,"max_health":0,"model":null},
+{"kind":"capture_point","id":"c1","x":1,"z":-1,"radius":2,"owner":"blue","capture_rate":0.2,"resource":"ore","income":3,"victory_points":1},
+{"kind":"capture_point","id":"c2","x":-2,"z":2,"radius":1,"owner":null,"capture_rate":0.5,"resource":null,"income":0,"victory_points":0},
+{"kind":"resource_node","id":"n1","x":-1,"z":1,"radius":1.5,"resource":"ore","amount":500,"harvest":2}
 ]
 }
 }
@@ -56,6 +59,13 @@ test "a map file makes a battle with everything it names" {
     assert b.rts.structures.len() == 1 && b.rts.structures[0].build_remaining == 0 && b.rts.balance(1, 0) == 100.0
     assert b.rts.economies[1].supply_cap == b.rts.base_supply_cap + 5
     assert b.state_hash() == mf_load(mf_running(), MF_FILE)?.state_hash()
+    // Capture points and nodes, with no capture under way.
+    assert b.rts.capture_points.len() == 2 && b.rts.resource_nodes.len() == 1
+    let cp = b.rts.capture_points[0]
+    assert cp.owner == .Some(1u32) && cp.progress == 0.0 && cp.capturing_faction.is_none() && cp.resource == 0
+    assert cp.capture_rate_per_sec == 0.2 && cp.income_per_sec == 3.0 && cp.vp_per_sec == 1.0
+    assert b.rts.capture_points[1].owner.is_none() && b.rts.capture_points[1].resource.to_u64() >= b.rts.resource_defs.len()
+    assert b.rts.resource_nodes[0].remaining == 500.0 && b.rts.resource_nodes[0].harvest_per_sec == 2.0
     // The running battle gives what a file does not hold.
     assert b.config.acquire_ticks == mf_running().config.acquire_ticks && b.world.dt == mf_running().world.dt
     b.run(30)
@@ -112,7 +122,38 @@ priv fn mf_battle(seed: u64) -> Battle {
         // A gap in the slots, and one the writer must skip.
         if k == 4 { let _ = b.world.despawn(unit) }
     }
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: sc_v2(rng.range_f32(-9.0, 9.0), 1.0 / 3.0), radius: 6.1, owner: .Some(SC_THEM.index), progress: 0.0, capturing_faction: .None
+        capture_rate_per_sec: 0.1, resource: ore.index, income_per_sec: 2.3, vp_per_sec: 0.7
+    })
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: sc_v2(-3.0, 4.0), radius: 2.0, owner: .None, progress: 0.0, capturing_faction: .None
+        capture_rate_per_sec: 1.0 / 3.0, resource: 4294967295, income_per_sec: 0.0, vp_per_sec: 0.0
+    })
+    let _ = b.rts.add_resource_node(bfsim.ResourceNode {
+        pos: sc_v2(5.5, -6.7), radius: 3.0, resource: ore.index, remaining: 812.3, harvest_per_sec: 1.7
+    })
     b
+}
+
+test "capture points and resource nodes of a saved battle capture and pay as before" (seed: u64) {
+    let b = Battle.new(sc_registry(), Terrain.flat(33, 33, 2.0, sc_v2(-32.0, -32.0), 0.0), bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, Config.default())
+    let ore = b.rts.add_resource("ore", 10.0, 0.0)
+    let _ = b.rts.add_capture_point(bfsim.CapturePoint {
+        pos: sc_v2(0.0, 0.0), radius: 8.0, owner: .None, progress: 0.0, capturing_faction: .None
+        capture_rate_per_sec: 0.4, resource: ore.index, income_per_sec: 3.0, vp_per_sec: 1.5
+    })
+    let _ = b.rts.add_resource_node(bfsim.ResourceNode {
+        pos: sc_v2(2.0, 0.0), radius: 4.0, resource: ore.index, remaining: 20.0, harvest_per_sec: 6.0
+    })
+    let _ = sc_place(mut b, SC_RIFLE, SC_US, 1.0, 0.0)
+    let loaded = mf_load(b, b.map_json("held"))?
+    b.run(200)
+    loaded.run(200)
+    assert b.rts.capture_points[0].owner == .Some(SC_US.index) && b.rts.resource_nodes[0].remaining == 0.0
+    assert loaded.rts.capture_points[0].owner == b.rts.capture_points[0].owner && loaded.rts.resource_nodes[0].remaining == 0.0
+    assert b.rts.balance(SC_US.index, ore.index) > 30.0 && loaded.rts.balance(SC_US.index, ore.index) == b.rts.balance(SC_US.index, ore.index)
+    assert b.rts.economies[0].victory_points > 0.0 && loaded.rts.economies[0].victory_points == b.rts.economies[0].victory_points
 }
 
 test "a battle written as a map and read back writes the same map" (seed: u64) {
@@ -122,6 +163,8 @@ test "a battle written as a map and read back writes the same map" (seed: u64) {
     assert loaded.map_json("round \"trip\"") == first
     assert loaded.world.live_count() == b.world.live_count() && loaded.terrain.decks.len() == 3
     assert loaded.terrain.decks[2].mesh == 7 && loaded.rts.structures.len() == 1
+    assert loaded.rts.capture_points.len() == 2 && loaded.rts.resource_nodes.len() == 1
+    assert loaded.rts.capture_points[0].owner == .Some(SC_THEM.index) && loaded.rts.capture_points[1].resource == 4294967295
     for i in 0..b.terrain.heights.len() { assert loaded.terrain.heights[i].to_bits() == b.terrain.heights[i].to_bits() }
     let n: u64 = 0
     for i in 0..b.world.capacity() {
@@ -175,6 +218,18 @@ test "each kind of broken map is refused with the place it is broken at" {
         ("\"headroom\":3", "\"headroom\":0", "map.objects[6].headroom: must be positive"),
         ("\"max_health\":900", "\"max_health\":null", "map.objects[5].max_health: expected a finite number"),
         ("\"model\":\"stone\"", "\"model\":7", "map.objects[5].model: expected a string"),
+        ("\"radius\":2,\"owner\"", "\"radius\":0,\"owner\"", "map.objects[7].radius: must be positive"),
+        ("\"owner\":\"blue\"", "\"owner\":\"green\"", "map.objects[7].owner: `green` is not defined"),
+        ("\"owner\":\"blue\"", "\"owner\":3", "map.objects[7].owner: expected a string"),
+        ("\"capture_rate\":0.2,", "", "map.objects[7].capture_rate: missing"),
+        ("\"capture_rate\":0.2", "\"capture_rate\":-1", "map.objects[7].capture_rate: must not be negative"),
+        ("\"resource\":\"ore\",\"income\"", "\"resource\":\"gold\",\"income\"", "map.objects[7].resource: `gold` is not defined"),
+        ("\"income\":3", "\"income\":-3", "map.objects[7].income: must not be negative"),
+        ("\"victory_points\":1}", "\"victory_points\":-1}", "map.objects[7].victory_points: must not be negative"),
+        ("\"x\":1,\"z\":-1", "\"x\":40,\"z\":-1", "map.objects[7].x: is outside the terrain"),
+        ("\"resource\":\"ore\",\"amount\"", "\"resource\":null,\"amount\"", "map.objects[9].resource: expected a string"),
+        ("\"amount\":500", "\"amount\":-1", "map.objects[9].amount: must not be negative"),
+        ("\"harvest\":2", "\"harvest\":-2", "map.objects[9].harvest: must not be negative"),
         ("\"alliance\":1", "\"alliance\":-1", "factions[1].alliance: expected a whole number from 0 to 4294967295"),
         ("\"prereq_tech\":\"first\"", "\"prereq_tech\":\"last\"", "structures[0].prereq_tech: `last` is not defined")
     ]

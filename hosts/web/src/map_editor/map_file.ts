@@ -18,6 +18,10 @@
 //         prop       model (asset key), x, lift, z, yaw, scale
 //         bridge, tunnel   from: [x,y,z], to: [x,y,z], width, thickness, headroom, max_health,
 //                          model (asset key | null)
+//         capture_point    x, z, radius, owner (faction name | null), capture_rate, resource (name | null),
+//                          income, victory_points; the last three rates are per second. A capture
+//                          under way is not kept.
+//         resource_node    x, z, radius, resource (name), amount, harvest (per unit and second)
 //     "paint": base64 | null,                   a `GroundPaint.save` file ("BFGP")
 //     "ground_layers": null | [ { "name", "albedo", "normal", "roughness", "color", "tile_size",
 //                                 "tint", "roughness_value", "bumps", "detail" } ],
@@ -52,7 +56,7 @@ type Json = Record<string, unknown>;
 type Keys = Readonly<Record<string, string>>;
 
 const TERRAIN_KEYS: Keys = { cellSize: 'cell_size', originX: 'origin_x', originZ: 'origin_z' };
-const OBJECT_KEYS: Keys = { maxHealth: 'max_health' };
+export const OBJECT_KEYS: Keys = { maxHealth: 'max_health', captureRate: 'capture_rate', victoryPoints: 'victory_points' };
 const LAYER_KEYS: Keys = { tileSize: 'tile_size', roughnessValue: 'roughness_value' };
 const WEATHER_KEYS: Keys = { snowCover: 'snow_cover' };
 const PICTURES = ['albedo', 'normal', 'roughness'] as const;
@@ -133,7 +137,7 @@ export function checkObject(value: unknown, path: string): MapObject {
     const at = `${path}.${OBJECT_KEYS[key] ?? key}`;
     if (type === 'number') num(o[key], at);
     else if (type === 'vec3') nums(o[key], 3, at);
-    else if (type !== 'model' || o[key] !== null) text(o[key], at);
+    else if (type !== 'text_or_null' || o[key] !== null) text(o[key], at);
   }
   checkFinite(o, path);
   return o as unknown as MapObject;
