@@ -1134,6 +1134,7 @@ export class WebGpuRenderer {
   private staticPropInstanceBuffer: GPUBuffer | null = null;
   private staticPropBatches: StaticPropBatch[] = [];
   private landmarkProps: StaticPropInstance[] = [];
+  private mapProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
   private deckProps: StaticPropInstance[] = [];
   /** Boxes of `DeckScene.cleared`. */
@@ -3130,6 +3131,12 @@ export class WebGpuRenderer {
     this.uploadCombinedStaticProps();
   }
 
+  /** The props of a loaded map, beside the game's own of `setStaticProps`. */
+  public setMapProps(props: readonly StaticPropInstance[]): void {
+    this.mapProps = props.slice();
+    this.uploadCombinedStaticProps();
+  }
+
   /** Binds `StructureDefId` indices to registered static prop mesh IDs for 3D RTS buildings. */
   public setStructureMeshMap(map: Readonly<Record<number, StructureMeshBinding>>): void {
     this.structureMeshMap = { ...map };
@@ -3174,7 +3181,7 @@ export class WebGpuRenderer {
   }
 
   private uploadCombinedStaticProps(): void {
-    const combined = [...this.landmarkProps, ...this.structureProps, ...this.deckProps];
+    const combined = [...this.landmarkProps, ...this.mapProps, ...this.structureProps, ...this.deckProps];
     this.noteStructureLooks();
     const packed = packStaticPropInstances(combined);
     this.staticPropBatches = packed.batches;
@@ -4164,6 +4171,11 @@ export class WebGpuRenderer {
    */
   public setTimeOfDay(hours: number | null): void {
     this.timeOfDay = hours;
+  }
+
+  /** What `setTimeOfDay` was last given. */
+  public getTimeOfDay(): number | null {
+    return this.timeOfDay;
   }
 
   /**

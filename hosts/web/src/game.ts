@@ -12,6 +12,9 @@ import { attachControls } from './controls';
 import { pumpWhileHidden } from './hidden_pump';
 import { InputActionMap, type InputAction } from './input';
 import { LockstepMatch } from './lockstep_match';
+import type { MapDocument } from './map_editor/map_document';
+import type { MapAsset } from './map_editor/map_host';
+import { createMapHost } from './map_host_game';
 import { MatchGuard } from './match_guard';
 import type { UnitLodSet, UnitMeshGeometry } from './meshes';
 import { LockstepClient, type NetCommand } from './net';
@@ -119,7 +122,7 @@ export interface GameHooks {
   onStateChange?: () => void;
   /** A packet of ticks arrived from the simulation. */
   onPacket?: (frame: FramePacket) => void;
-  /** A reset or a snapshot replaced the whole battle. */
+  /** A reset, a snapshot or a map replaced the whole battle. */
   onWorld?: (world: WorldPacket) => void;
   /** Terrain or obstacles changed enough to redraw a map of them. */
   onMapChanged?: () => void;
@@ -175,6 +178,10 @@ export interface GameOptions {
   /** The render scale; from `?scale=` or the player's saved one by default. */
   renderScale?: RenderScaleMode;
   meshes?: GameMeshes;
+  /** Models and textures that every map can name by key (`MapHost.mapAssets`). */
+  mapAssets?: readonly MapAsset[];
+  /** A map to start on, as a document or a file's text; the simulation build's own scenario otherwise. */
+  map?: MapDocument | string;
   /** Draw units between ticks. True by default. */
   interpolate?: boolean;
   /** Shake the camera for nearby blasts. True by default. */
@@ -535,6 +542,9 @@ export async function createGame(options: GameOptions) {
   };
 
   let shownDecks = '';
+  /** The grid the camera was last kept to. */
+  let boundsOf = '';
+  const gridKey = (): string => [sim.gridWidth, sim.gridDepth, sim.cellSize, sim.originX, sim.originZ].join();
   /** Draws the water, bridges and tunnels as the simulation has them now. */
   const syncLayers = (): void => {
     renderer.setSimulatedWater(sim.layers.water);
@@ -552,6 +562,7 @@ export async function createGame(options: GameOptions) {
     syncLayers();
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
     sim.releaseChunks();
+    boundsOf = gridKey();
     collapses.noteStructures(sim.obstacles);
     solids.setBuildings(sim.obstacles);
     if (ready) call('onMapChanged');
@@ -561,6 +572,20 @@ export async function createGame(options: GameOptions) {
     if (reframeCamera) {
       camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
     }
+  };
+
+  /** As `syncTerrainFull`, for a new battle on the same grid: only the chunks that differ are uploaded. */
+  const syncTerrainChanges = (): void => {
+    syncLayers();
+    renderer.syncDirtyTerrainChunks(sim.terrainSource());
+    sim.releaseChunks();
+    renderer.uploadObstacles(sim.obstacles);
+    collapses.noteStructures(sim.obstacles);
+    solids.setBuildings(sim.obstacles);
+    if (ready) call('onMapChanged');
+    losDirty = true;
+    fowDirty = true;
+    hudDirty = true;
   };
 
   // Audio cues and one-shot updates are consumed as each packet lands; units, VFX and order lines
@@ -647,7 +672,26 @@ export async function createGame(options: GameOptions) {
     match?.onFrame();
   };
 
-  sim.onWorld = (world) => {
+  const maps = createMapHost({
+    sim,
+    renderer,
+    assets,
+    mapAssets: options.mapAssets ?? [],
+    allow: () => guard.allow('LOADING A MAP'),
+    onBrushed: () => {
+      hashDirty = true;
+      hudDirty = true;
+      losDirty = true;
+      fowDirty = true;
+    },
+  });
+
+  sim.onWorld = (world, rebuilt) => {
+    maps.forget();
+    manualSteps = 0;
+    accumulator = 0;
+    cachedVisionBytes = null;
+    shownDecks = '';
     interpolator.reset();
     bodyAim.reset();
     profiler.reset();
@@ -665,13 +709,38 @@ export async function createGame(options: GameOptions) {
     solids.clear();
     renderer.setDebris([]);
     renderer.text.clear();
-    syncTerrainFull(reframeOnWorld);
-    call('onWorld', world);
+    if (rebuilt) syncTerrainFull(reframeOnWorld || boundsOf !== gridKey());
+    else syncTerrainChanges();
+    if (ready) call('onWorld', world);
   };
 
   sim.onError = (message) => {
     fail('Simulation Stopped', 'The battle simulation crashed. Reload to restart it.', message);
   };
+
+  // Initial sync
+  turnBodies(sim.latestFrame);
+  syncTerrainFull(true);
+  const initialSnap = sim.hudSnapshot;
+  if (initialSnap) {
+    lastHud = initialSnap;
+    currentFaction = initialSnap.player_faction;
+  }
+  if (initialSnap?.rts?.fog_of_war) {
+    fowEnabled = true;
+    renderer.setFogOfWarEnabled(true);
+    fowDirty = true;
+  }
+
+  if (options.map !== undefined) {
+    try {
+      await maps.loadMap(options.map);
+    } catch (err) {
+      sim.destroy();
+      renderer.destroy();
+      throw new GameStartError('sim', err);
+    }
+  }
 
   if (options.lockstep) {
     const { url, room = 'default' } = options.lockstep;
@@ -740,6 +809,7 @@ export async function createGame(options: GameOptions) {
     clearArmed();
     reframeOnWorld = reframe;
     try {
+      maps.clear();
       await sim.reset(seed, faction, fogOfWar);
     } finally {
       reframeOnWorld = false;
@@ -1088,20 +1158,6 @@ export async function createGame(options: GameOptions) {
     }
   }, { signal });
 
-  // Initial sync
-  turnBodies(sim.latestFrame);
-  syncTerrainFull(true);
-  const initialSnap = sim.hudSnapshot;
-  if (initialSnap) {
-    lastHud = initialSnap;
-    currentFaction = initialSnap.player_faction;
-  }
-  if (initialSnap?.rts?.fog_of_war) {
-    fowEnabled = true;
-    renderer.setFogOfWarEnabled(true);
-    fowDirty = true;
-  }
-
   const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => renderer.resize());
   resizeObserver?.observe(canvas);
 
@@ -1383,6 +1439,12 @@ export async function createGame(options: GameOptions) {
     text: renderer.text,
     /** Paints ground layers on the terrain, for looks only (`ground_paint.ts`). */
     ground: renderer.groundPaint,
+    /** Loading, updating and saving maps (`MapHost` of `map_editor/map_host.ts`). */
+    mapAssets: maps.mapAssets,
+    loadMap: maps.loadMap,
+    updateMap: maps.updateMap,
+    setMapHeights: maps.setMapHeights,
+    saveMap: maps.saveMap,
     sim,
     camera,
     inputMap,
