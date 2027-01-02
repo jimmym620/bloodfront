@@ -148,7 +148,6 @@ export class FakeGpu {
     createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
     createBindGroupLayout: () => ({}),
     createPipelineLayout: () => ({}),
-    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
     createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
     createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),

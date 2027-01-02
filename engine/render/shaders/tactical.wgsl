@@ -896,7 +896,7 @@ fn no_ground_paint() -> GroundPaint {
 }
 
 // How high one ground stands here, for blending borders; `seed` gives each layer its own.
-fn ground_height(xz: vec2<f32>, seed: vec2<f32>, detailed: bool) -> f32 {
+fn layer_height(xz: vec2<f32>, seed: vec2<f32>, detailed: bool) -> f32 {
   var height = 0.6 + 0.8 * value_noise(xz * 2.1 + seed);
   if (detailed) { height += 0.4 * value_noise(xz * 7.3 + seed) - 0.2; }
   return height;
@@ -947,10 +947,10 @@ fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPai
   var natural = max(1.0 - total, 0.0);
   var share = vec3<f32>(1.0, 0.0, 0.0);
   if (natural > 0.002 || weight.y > 0.002) {
-    if (natural > 0.002) { natural = pow8(natural * ground_height(xz, vec2<f32>(91.7, 13.1), detailed)); }
+    if (natural > 0.002) { natural = pow8(natural * layer_height(xz, vec2<f32>(91.7, 13.1), detailed)); }
     share = vec3<f32>(0.0);
     for (var k = 0; k < 3; k++) {
-      if (weight[k] > 0.002) { share[k] = pow8(weight[k] * ground_height(xz, f32(layer[k]) * vec2<f32>(19.7, 7.3), detailed)); }
+      if (weight[k] > 0.002) { share[k] = pow8(weight[k] * layer_height(xz, f32(layer[k]) * vec2<f32>(19.7, 7.3), detailed)); }
     }
     let sum = natural + share.x + share.y + share.z;
     share = share / sum;
