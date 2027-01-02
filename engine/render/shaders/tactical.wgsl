@@ -725,7 +725,7 @@ fn skybox_fs(input: SkyOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 2. Chunked Terrain Pipeline (4-Layer Splat + Water Basins + Shadows + Point Lights + FOW + LOS)
+// 2. Chunked Terrain Pipeline (4-Layer Splat + Painted Layers + Water Basins + Shadows + Point Lights + FOW + LOS)
 // ============================================================================
 
 struct TerrainVsIn {
@@ -760,8 +760,133 @@ fn line_factor(coord: f32, widthPx: f32) -> f32 {
   return 1.0 - smoothstep(0.0, widthPx, dist);
 }
 
+// ---- Painted ground (hosts/web/src/ground_paint.ts). Only `terrain_painted_fs` binds any of it. ----
+
+struct PaintLayer {
+  // rgb: tint, w: tiles per metre
+  tint: vec4<f32>,
+  // x: roughness without detail, y: how much of the natural bumps stay
+  look: vec4<f32>,
+}
+
+struct PaintUniforms {
+  // xy: world corner of the paint grid, zw: 1 / its size in metres
+  field: vec4<f32>,
+  // x: 1 = three layers a pixel with normal, roughness and a second tiling; 0 = two layers, colour only
+  settings: vec4<f32>,
+  layers: array<PaintLayer, 8>,
+}
+
+@group(2) @binding(0) var paintSampler: sampler;
+// Weights of layers 0-3 and 4-7 in two slices; what they leave of 1 is natural ground
+@group(2) @binding(1) var paintWeights: texture_2d_array<f32>;
+@group(2) @binding(2) var paintAlbedo: texture_2d_array<f32>;
+// r, g: normal, b: roughness
+@group(2) @binding(3) var paintSurface: texture_2d_array<f32>;
+@group(2) @binding(4) var<uniform> paintInfo: PaintUniforms;
+
+struct GroundPaint {
+  // Premultiplied by `coverage`, the share of the pixel that is paint
+  color: vec3<f32>,
+  coverage: f32,
+  // What to add to the normal's x and z
+  normal: vec2<f32>,
+  roughness: f32,
+  // Share of the natural ground's small bumps that stays
+  bumps: f32,
+}
+
+fn no_ground_paint() -> GroundPaint {
+  return GroundPaint(vec3<f32>(0.0), 0.0, vec2<f32>(0.0), 0.0, 1.0);
+}
+
+// `dx` and `dy` are the screen derivatives of `xz`, taken where every pixel of a quad runs the same code
+fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPaint {
+  var out = no_ground_paint();
+  // Borders wander by up to 0.4 m, so that they do not follow the texel grid
+  let wander = vec2<f32>(value_noise(xz * 1.3), value_noise(xz * 1.3 + vec2<f32>(17.3, 5.9))) - vec2<f32>(0.5);
+  let uv = (xz + wander * 0.8 - paintInfo.field.xy) * paintInfo.field.zw;
+  let low = textureSampleLevel(paintWeights, texSampler, uv, 0, 0.0);
+  let high = textureSampleLevel(paintWeights, texSampler, uv, 1, 0.0);
+  let total = dot(low + high, vec4<f32>(1.0));
+  if (total < 0.004) {
+    return out;
+  }
+
+  // The strongest layers, best first
+  var weight = vec3<f32>(0.0);
+  var layer = vec3<i32>(0);
+  for (var i = 0; i < 8; i++) {
+    var w = low[i & 3];
+    if (i >= 4) { w = high[i & 3]; }
+    if (w > weight.x) {
+      weight = vec3<f32>(w, weight.x, weight.y);
+      layer = vec3<i32>(i, layer.x, layer.y);
+    } else if (w > weight.y) {
+      weight = vec3<f32>(weight.x, w, weight.y);
+      layer = vec3<i32>(layer.x, i, layer.y);
+    } else if (w > weight.z) {
+      weight.z = w;
+      layer.z = i;
+    }
+  }
+  let detailed = paintInfo.settings.x > 0.5;
+  if (!detailed) { weight.z = 0.0; }
+
+  // Noise stands in for height: where two grounds meet one pokes through the other instead of fading
+  // into it. A high power keeps the band where they mix narrow.
+  var natural = max(1.0 - total, 0.0) * (0.4 + 1.2 * value_noise(xz * 2.1 + vec2<f32>(91.7, 13.1)));
+  natural = natural * natural * natural * natural;
+  var share = vec3<f32>(0.0);
+  for (var k = 0; k < 3; k++) {
+    let s = weight[k] * (0.4 + 1.2 * value_noise(xz * 2.1 + vec2<f32>(f32(layer[k]) * 19.7, f32(layer[k]) * 7.3)));
+    share[k] = s * s * s * s;
+  }
+  let sum = natural + share.x + share.y + share.z;
+  share = share / sum;
+  natural = natural / sum;
+
+  var normal = vec2<f32>(0.0);
+  var roughness = 0.0;
+  var bumps = natural;
+  var color = vec3<f32>(0.0);
+  for (var k = 0; k < 3; k++) {
+    let b = share[k];
+    if (b < 0.004) { continue; }
+    let i = layer[k];
+    let info = paintInfo.layers[i];
+    let tile = info.tint.w;
+    var texel = textureSampleGrad(paintAlbedo, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
+    var look = vec3<f32>(0.5, 0.5, info.look.x);
+    if (detailed) {
+      // A second copy, turned and a little larger, takes over in patches so that the tiling does not show
+      let turn = mat2x2<f32>(0.5403, 0.8415, -0.8415, 0.5403) * 0.81;
+      let patches = smoothstep(0.4, 0.6, value_noise(xz * tile * 0.43 + vec2<f32>(f32(i) * 3.1, 0.7)));
+      let other = textureSampleGrad(paintAlbedo, paintSampler, turn * (xz * tile) + vec2<f32>(0.37, 0.11), i, turn * (dx * tile), turn * (dy * tile)).rgb;
+      texel = mix(texel, other, patches);
+      // The turned copy's normals would need turning back, so the first one's fade out under it
+      let surface = textureSampleGrad(paintSurface, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
+      look = vec3<f32>(mix(surface.rg, vec2<f32>(0.5), patches), surface.b);
+    }
+    color += texel * info.tint.rgb * b;
+    // Green is up in the picture, which is -z on the ground
+    normal += vec2<f32>(look.x * 2.0 - 1.0, 1.0 - look.y * 2.0) * b;
+    roughness += look.z * b;
+    bumps += info.look.y * b;
+  }
+
+  // Broad light and dark patches, as the natural ground has, which hide tiling from far away
+  let macro_shade = 1.0 + (value_noise(xz * 0.071) + value_noise(xz * 0.23 + vec2<f32>(7.9, 3.3)) - 1.0) * 0.16;
+  out.color = color * macro_shade;
+  out.coverage = 1.0 - natural;
+  out.normal = normal;
+  out.roughness = roughness / max(out.coverage, 1e-4);
+  out.bumps = bumps;
+  return out;
+}
+
 // Rich 4-layer splat driven by biome theme uniforms: (1) valley ground, (2) slope strata, (3) ridge stone, (4) crater scorch
-fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, detail: f32) -> vec4<f32> {
+fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, detail: f32, paint: GroundPaint) -> vec4<f32> {
   // Layer 1: Valley ground & fertile loam / desert floor / snow plains
   let cLoam = frame.terrainLoam.rgb;
   let cGrass = frame.terrainGrass.rgb;
@@ -790,6 +915,8 @@ fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, 
   var col = mix(valleyCol, ridgeCol, ridgeMask);
   col = mix(col, strataCol, rockMask * 0.86);
   col *= 0.86 + detail * 0.28;
+  // Paint covers the natural ground; craters and scorch lie on top of both
+  col = col * (1.0 - paint.coverage) + paint.color;
   col = mix(col, craterCol, scorchMask * 0.90);
 
   let roughness = clamp(
@@ -802,6 +929,18 @@ fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, 
 
 @fragment
 fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
+  return shade_terrain(input, no_ground_paint());
+}
+
+// A pipeline of its own, so that a map without paint costs nothing for it
+@fragment
+fn terrain_painted_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
+  let dx = dpdx(input.worldPos.xz);
+  let dy = dpdy(input.worldPos.xz);
+  return shade_terrain(input, sample_ground_paint(input.worldPos.xz, dx, dy));
+}
+
+fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let baseN = normalize(input.worldNormal);
   let viewVec = frame.cameraPos.xyz - input.worldPos;
   let dist = length(viewVec);
@@ -815,17 +954,18 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   let dz = terrain_detail_fbm(input.worldPos.xz + vec2<f32>(0.0, eps)) - d0;
   let slope = 1.0 - clamp(baseN.y, 0.0, 1.0);
   let bumpAmp = (0.44 + slope * 0.98 + input.scorch * 0.88) * detailFade;
-  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp, 0.0, -dz * bumpAmp));
+  let paintFade = paint.normal * detailFade;
+  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp * paint.bumps + paintFade.x, 0.0, -dz * bumpAmp * paint.bumps + paintFade.y));
 
   let minH = frame.terrainParams.z;
   let maxH = max(frame.terrainParams.w, minH + 0.01);
   let hSpan = maxH - minH;
   let hNorm = clamp((input.worldPos.y - minH) / hSpan, 0.0, 1.0);
 
-  let splat = eval_terrain_splat(input.worldPos, hNorm, slope, input.scorch, d0);
+  let splat = eval_terrain_splat(input.worldPos, hNorm, slope, input.scorch, d0, paint);
   var albedo = splat.rgb;
   var metallic = 0.04;
-  var roughness = splat.w;
+  var roughness = mix(splat.w, paint.roughness, paint.coverage * (1.0 - clamp(input.scorch, 0.0, 1.0)));
   let craterAo = (1.0 - input.scorch * 0.42) * mix(1.0, 0.84, smoothstep(0.22, 0.72, slope) * (1.0 - hNorm));
 
   // Optional animated water surface in deep low basins (y < waterLevel, default -1.8)

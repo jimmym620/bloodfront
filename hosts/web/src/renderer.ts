@@ -63,6 +63,8 @@ import {
 } from './quality';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode } from './shaders';
+import { GroundPaintGpu, groundPaintLayout } from './ground_paint_gpu';
+import type { GroundPaint } from './ground_paint';
 import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
@@ -144,7 +146,7 @@ export interface FrameRenderStats {
 
 /** Everything drawn into the 3D scene pass, all for one number of samples per pixel. */
 type ScenePipelines = Record<
-  | 'skybox' | 'terrain' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
+  | 'skybox' | 'terrain' | 'terrainPainted' | 'decal' | 'unit' | 'skinnedUnit' | 'obstacle' | 'boulder' | 'foliage' | 'staticProp'
   | 'overlay' | 'orderLine' | 'rigGizmo' | 'shapeTriangle',
   GPURenderPipeline
 >;
@@ -1257,6 +1259,7 @@ export class WebGpuRenderer {
     frameBgl: GPUBindGroupLayout,
     decalBgl: GPUBindGroupLayout,
     auxBindGroupLayout: GPUBindGroupLayout,
+    private readonly groundPaintGpu: GroundPaintGpu,
     unitMatBindGroupLayout: GPUBindGroupLayout,
     skinBindGroupLayout: GPUBindGroupLayout,
     unitBindGroupLayout: GPUBindGroupLayout,
@@ -1458,6 +1461,11 @@ export class WebGpuRenderer {
   }
 
   /** Exposes the underlying WebGPU device for external asset loaders (e.g. AssetManager). */
+  /** Painted ground layers, for looks only. */
+  public get groundPaint(): GroundPaint {
+    return this.groundPaintGpu.paint;
+  }
+
   public getDevice(): GPUDevice {
     return this.device;
   }
@@ -2103,6 +2111,8 @@ export class WebGpuRenderer {
     const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl] });
     const shadowUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, emptyBgl, unitBgl] });
     const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl, unitBgl] });
+    const paintBgl = groundPaintLayout(device);
+    const paintedTerrainLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl, paintBgl] });
     const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
     const decalLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, decalBgl] });
     const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
@@ -2273,7 +2283,7 @@ export class WebGpuRenderer {
     const createScenePipelines = async (sampleCount: number): Promise<ScenePipelines> => {
       const make = (descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> =>
         device.createRenderPipelineAsync({ ...descriptor, multisample: { count: sampleCount } });
-      const [skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle] = await Promise.all([
+      const [skybox, terrain, terrainPainted, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle] = await Promise.all([
         make({
           label: 'Atmospheric Skybox Pipeline',
           layout: sharedLayout,
@@ -2287,6 +2297,14 @@ export class WebGpuRenderer {
           layout: texturedLayout,
           vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'terrain_fs', targets: [{ format: hdrFormat }] },
+          primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        }),
+        make({
+          label: 'Painted Terrain Pipeline',
+          layout: paintedTerrainLayout,
+          vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
+          fragment: { module: shaderModule, entryPoint: 'terrain_painted_fs', targets: [{ format: hdrFormat }] },
           primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
         }),
@@ -2379,7 +2397,7 @@ export class WebGpuRenderer {
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
         }),
       ]);
-      return { skybox, terrain, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle };
+      return { skybox, terrain, terrainPainted, decal, unit, skinnedUnit, obstacle, boulder, foliage, staticProp, overlay, orderLine, rigGizmo, shapeTriangle };
     };
 
     const [
@@ -2540,6 +2558,7 @@ export class WebGpuRenderer {
       frameBgl,
       decalBgl,
       auxBgl,
+      new GroundPaintGpu(device, paintBgl),
       unitMatBgl,
       skinBgl,
       unitBgl,
@@ -3421,6 +3440,7 @@ export class WebGpuRenderer {
     this.originZ = sim.originZ;
     this.fieldWidthWorld = sim.worldWidth;
     this.fieldDepthWorld = sim.worldDepth;
+    this.groundPaint.setMap({ originX: this.originX, originZ: this.originZ, width: this.fieldWidthWorld, depth: this.fieldDepthWorld });
 
     let minH = Number.POSITIVE_INFINITY;
     let maxH = Number.NEGATIVE_INFINITY;
@@ -4360,6 +4380,8 @@ export class WebGpuRenderer {
     let drawCalls = 0;
     let visibleChunks = 0;
 
+    // Submits uploads of its own, so it comes before the frame's encoder
+    const paintBindGroup = this.groundPaintGpu.sync(this.profile.groundPaintDetail);
     const encoder = this.device.createCommandEncoder({ label: 'Bloodfront PBR + 2-CSM + Bloom + FXAA Frame' });
     const shadowNearView = this.shadowTexture.createView({ dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 });
     const { shadowTileSize } = this.profile;
@@ -4435,9 +4457,10 @@ export class WebGpuRenderer {
     drawCalls++;
 
     if (this.terrainChunks.length > 0) {
-      scenePass.setPipeline(this.scenePipelines.terrain);
+      scenePass.setPipeline(paintBindGroup ? this.scenePipelines.terrainPainted : this.scenePipelines.terrain);
       scenePass.setBindGroup(0, this.frameBindGroup);
       scenePass.setBindGroup(1, this.losBindGroup);
+      if (paintBindGroup) scenePass.setBindGroup(2, paintBindGroup);
       for (let i = 0; i < this.terrainChunks.length; i++) {
         const chunk = this.terrainChunks[i]!;
         if (!isAabbInFrustum(this.renderFrustumPlanes, chunk.minX, chunk.minY, chunk.minZ, chunk.maxX, chunk.maxY, chunk.maxZ)) {
@@ -4679,6 +4702,7 @@ export class WebGpuRenderer {
     this.vfxInstanceBuffer.destroy();
     this.decalInstanceBuffer.destroy();
     this.particleGpu.destroy();
+    this.groundPaintGpu.destroy();
     this.orderLineBuffer?.destroy();
     this.shapeLines.buffer?.destroy();
     this.shapeTriangles.buffer?.destroy();
