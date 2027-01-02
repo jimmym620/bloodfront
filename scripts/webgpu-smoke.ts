@@ -67,6 +67,7 @@ const { WasmSim, RENDER_UNIT_STRIDE_FLOATS } = await import(join(web, 'src/wasm.
 const { parseGlbPbrAsset } = await import(join(web, 'src/gltf_pbr.ts'));
 const { generateRiggedPresetGlb } = await import(join(web, 'src/rigging.ts'));
 const { decodeLayers } = await import(join(web, 'src/layers.ts'));
+const { DEFAULT_GROUND_LAYERS } = await import(join(web, 'src/ground_paint.ts'));
 const { bridgeLevelAt, buildDeckScene, markTunnelUnits, pickBridge } = await import(join(web, 'src/decks.ts'));
 const { RENDER_SCALE_MODES, DynamicScaleController } = await import(join(web, 'src/quality.ts'));
 
@@ -286,6 +287,19 @@ function assert(ok: boolean, label: string): void {
   await check('paint taken off again');
 }
 
+/** The height of the simulation's ground as it is now. */
+function heightReader(): (x: number, z: number) => number {
+  const heights = sim.readHeights().slice();
+  const columns = Math.round(sim.worldWidth / sim.cellSize) + 1;
+  return (x, z) => {
+    const [gx, gz] = [(x - sim.originX) / sim.cellSize, (z - sim.originZ) / sim.cellSize];
+    const [ix, iz] = [Math.floor(gx), Math.floor(gz)];
+    const [fx, fz] = [gx - ix, gz - iz];
+    const at = (dx: number, dz: number): number => heights[(iz + dz) * columns + ix + dx]!;
+    return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
+  };
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Scorch marks and shockwave rings on uneven ground
 // ---------------------------------------------------------------------------------------------------
@@ -295,15 +309,7 @@ function assert(ok: boolean, label: string): void {
   renderer.setWaterEnabled(false, 0);
   sim.sculptTerrain(X, Z, 12, 9, 0);
   renderer.syncDirtyTerrainChunks(sim);
-  const heights = sim.readHeights();
-  const columns = Math.round(sim.worldWidth / sim.cellSize) + 1;
-  const height = (x: number, z: number): number => {
-    const [gx, gz] = [(x - sim.originX) / sim.cellSize, (z - sim.originZ) / sim.cellSize];
-    const [ix, iz] = [Math.floor(gx), Math.floor(gz)];
-    const [fx, fz] = [gx - ix, gz - iz];
-    const at = (dx: number, dz: number): number => heights[(iz + dz) * columns + ix + dx]!;
-    return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
-  };
+  const height = heightReader();
   camera.focusWorld(X, height(X, Z), Z, 30);
   for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
   const [towardsX, towardsZ] = [camera.eye[0]! - X, camera.eye[2]! - Z].map((v, _, all) => v / Math.hypot(...all)) as [number, number];
@@ -1527,7 +1533,6 @@ assert(withoutFeature.every((v) => v === 0), `firstInstance 4 without its featur
   assert(rebuilt.mean < missing.mean / 3, `a two-channel normal map reads like the three-channel one: ${rebuilt.mean.toFixed(2)} of 255, against ${missing.mean.toFixed(2)} without it`);
 
   // Painted ground takes compressed pictures too
-  const { DEFAULT_GROUND_LAYERS } = await import(join(web, 'src/ground_paint.ts'));
   const ground = renderer.groundPaint;
   const paintWith = async (picture: Uint8Array, normal: Uint8Array): Promise<Uint8Array> => {
     await ground.setLayers([{ name: 'picture', albedo: picture, normal }]);
@@ -1555,6 +1560,67 @@ assert(withoutFeature.every((v) => v === 0), `firstInstance 4 without its featur
     assert(!error, `KTX2 upload with ${feature ?? 'no compression'}: ${textures.map((t) => t.format).join(', ')}${error ? ` ${error.message}` : ''}`);
     other.destroy();
   }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Painted pictures on steep ground
+// ---------------------------------------------------------------------------------------------------
+{
+  // A hill 20 m high over 10 m, whose flanks are steeper than 60 degrees
+  const [X, Z, radius, rise] = [stats.centerX, stats.centerZ, 10, 20];
+  sim.sculptTerrain(X, Z, radius, rise, 0);
+  renderer.syncDirtyTerrainChunks(sim);
+  const heightAt = heightReader();
+  renderer.setWaterEnabled(false, 0);
+  renderer.setEnvironmentPropsEnabled(false);
+  renderer.setGridMode(2);
+  const ground = renderer.groundPaint;
+  // Stripes across the picture, one bright and one dark every 2 m
+  const side = 64;
+  const stripes = Uint8Array.from({ length: side * side * 4 }, (_, i) => (i % 4 === 3 || i < side * side * 2 ? 255 : 20));
+  await ground.setLayers([{ name: 'stripes', albedo: stripes, tileSize: 2 }]);
+  ground.fill('stripes');
+  for (const [name, yaw, ux, uz] of [['+x', Math.PI / 2, 1, 0], ['+z', 0, 0, 1]] as const) {
+    for (const quality of ['low', 'high'] as const) {
+      renderer.setGraphicsQuality(quality);
+      Object.assign((camera as unknown as { desired: object }).desired, { yaw, pitch: 0.3 });
+      camera.focusWorld(X + ux * 6, heightAt(X + ux * 6, Z + uz * 6), Z + uz * 6, 30);
+      for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
+      for (let i = 0; i < 4; i++) {
+        renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+        renderer.uploadVfx(new Float32Array(0), 0);
+        renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+      }
+      await check(`painted cliff facing ${name}, ${quality}`);
+      const { width, height, rgb } = await readPixels();
+      const m = camera.viewProj;
+      // Bright to dark changes down the middle of the flank
+      const shades = Array.from({ length: 400 }, (_, i) => {
+        const out = radius * (0.35 + 0.45 * (i / 399));
+        const p = [X + ux * out, heightAt(X + ux * out, Z + uz * out), Z + uz * out];
+        const clip = [0, 1, 3].map((row) => m[row]! * p[0]! + m[4 + row]! * p[1]! + m[8 + row]! * p[2]! + m[12 + row]!);
+        const px = Math.floor((clip[0]! / clip[2]! * 0.5 + 0.5) * width);
+        const py = Math.floor((0.5 - clip[1]! / clip[2]! * 0.5) * height);
+        return rgb[(py * width + px) * 3 + 1]!;
+      });
+      const [low, high] = [Math.min(...shades), Math.max(...shades)];
+      let changes = 0;
+      let bright: boolean | null = null;
+      for (const shade of shades) {
+        if (shade > low + (high - low) * 0.35 && shade < low + (high - low) * 0.65) continue;
+        const now = shade > (low + high) / 2;
+        if (bright !== null && now !== bright) changes++;
+        bright = now;
+      }
+      assert(high - low > 20 && changes >= 7, `pictures keep their size down a cliff facing ${name}, ${quality}: ${changes} changes of stripe down the flank`);
+    }
+  }
+  ground.fill(null);
+  await ground.setLayers(DEFAULT_GROUND_LAYERS);
+  renderer.setGridMode(0);
+  renderer.setEnvironmentPropsEnabled(true);
+  sim.sculptTerrain(X, Z, radius, -rise, 0);
+  renderer.syncDirtyTerrainChunks(sim);
 }
 
 // ---------------------------------------------------------------------------------------------------

@@ -119,34 +119,6 @@ async function toKtx2(image: Uint8Array, kind: TextureKind): Promise<{ bytes: Ui
   return { bytes: await encodeInWorker({ rgba: new Uint8Array(rgba), width: size.width, height: size.height, kind }), warning };
 }
 
-/** The material factors a file spells out; `writeBinary` leaves out those equal to 1, which the loader needs. */
-function restoreMaterialFactors(source: Uint8Array, out: Uint8Array): Uint8Array {
-  interface Doc { materials?: Array<{ name?: string; pbrMetallicRoughness?: Record<string, unknown> }> }
-  const read = (glb: Uint8Array): { doc: Doc; end: number } => {
-    const length = new DataView(glb.buffer, glb.byteOffset).getUint32(12, true);
-    return { doc: JSON.parse(new TextDecoder().decode(glb.subarray(20, 20 + length))) as Doc, end: 20 + length };
-  };
-  const before = read(source).doc;
-  const { doc, end } = read(out);
-  doc.materials?.forEach((material, i) => {
-    for (const factor of ['metallicFactor', 'roughnessFactor']) {
-      const value = before.materials?.[i]?.pbrMetallicRoughness?.[factor];
-      if (value !== undefined) (material.pbrMetallicRoughness ??= {})[factor] = value;
-    }
-  });
-  const json = new TextEncoder().encode(JSON.stringify(doc));
-  const padded = (json.length + 3) & ~3;
-  const result = new Uint8Array(20 + padded + (out.length - end));
-  result.set(out.subarray(0, 20));
-  result.fill(0x20, 20, 20 + padded);
-  result.set(json, 20);
-  result.set(out.subarray(end), 20 + padded);
-  const view = new DataView(result.buffer);
-  view.setUint32(8, result.length, true);
-  view.setUint32(12, padded, true);
-  return result;
-}
-
 export async function compressGlb(input: Uint8Array): Promise<{ bytes: Uint8Array; warnings: string[] }> {
   const { core, io, extensions, functions, MeshoptEncoder } = await loadCompressor();
   const document = (await io.readBinary(input)).setLogger(new core.Logger(core.Logger.Verbosity.WARN));
@@ -170,5 +142,5 @@ export async function compressGlb(input: Uint8Array): Promise<{ bytes: Uint8Arra
   }
 
   await document.transform(functions.meshopt({ encoder: MeshoptEncoder, level: 'high' }));
-  return { bytes: restoreMaterialFactors(input, await io.writeBinary(document)), warnings };
+  return { bytes: await io.writeBinary(document), warnings };
 }

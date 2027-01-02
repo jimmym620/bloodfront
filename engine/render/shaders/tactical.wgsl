@@ -947,15 +947,15 @@ struct GroundPaint {
   // Premultiplied by `coverage`, the share of the pixel that is paint
   color: vec3<f32>,
   coverage: f32,
-  // What to add to the normal's x and z
-  normal: vec2<f32>,
+  // What to add to the ground's normal
+  normal: vec3<f32>,
   roughness: f32,
   // Share of the natural ground's small bumps that stays
   bumps: f32,
 }
 
 fn no_ground_paint() -> GroundPaint {
-  return GroundPaint(vec3<f32>(0.0), 0.0, vec2<f32>(0.0), 0.0, 1.0);
+  return GroundPaint(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 1.0);
 }
 
 // How high one ground stands here, for blending borders; `seed` gives each layer its own.
@@ -971,9 +971,78 @@ fn pow8(x: f32) -> f32 {
   return fourth * fourth;
 }
 
-// `dx` and `dy` are the screen derivatives of `xz`, taken where every pixel of a quad runs the same code
-fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPaint {
+// A layer's picture as one plane of the world shows it
+struct PaintPlane {
+  color: vec3<f32>,
+  // Along the plane's two coordinates
+  lean: vec2<f32>,
+  roughness: f32,
+}
+
+// `at` is the place in that plane, in metres, its second coordinate running down the picture
+fn paint_plane(i: i32, at: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, detailed: bool) -> PaintPlane {
+  let info = paintInfo.layers[i];
+  let tile = info.tint.w;
+  var texel = textureSampleGrad(paintAlbedo, paintSampler, at * tile, i, dx * tile, dy * tile).rgb;
+  var look = vec3<f32>(0.5, 0.5, info.look.x);
+  if (detailed) {
+    // A second copy, turned and a little larger, takes over in patches so that the tiling does not show
+    let turn = mat2x2<f32>(0.5403, 0.8415, -0.8415, 0.5403) * 0.81;
+    let patches = smoothstep(0.4, 0.6, value_noise(at * tile * 0.9 + vec2<f32>(f32(i) * 3.1, 0.7)));
+    let other = textureSampleGrad(paintAlbedo, paintSampler, turn * (at * tile) + vec2<f32>(0.37, 0.11), i, turn * (dx * tile), turn * (dy * tile)).rgb;
+    texel = mix(texel, other, patches);
+    // The turned copy's normals would need turning back, so the first one's fade out under it
+    let surface = textureSampleGrad(paintSurface, paintSampler, at * tile, i, dx * tile, dy * tile).rgb;
+    look = vec3<f32>(mix(surface.rg, vec2<f32>(0.5), patches), surface.b);
+  }
+  // Patches in world space, which never repeat; they go where they would be too small to draw
+  let spot = at * info.look.z + vec2<f32>(f32(i) * 13.7, f32(i) * 5.3);
+  var patch_noise = value_noise(spot);
+  if (detailed) { patch_noise = patch_noise * 0.65 + value_noise(spot * 2.7) * 0.35; }
+  // Metres a pixel covers
+  let footprint = max(length(dx), length(dy));
+  let shown = 1.0 - smoothstep(0.25, 0.9, footprint * info.look.z * 2.7);
+  let color = texel * (1.0 + (patch_noise - 0.5) * 1.6 * info.look.w * shown);
+  // Green is up in the picture, against the second coordinate
+  return PaintPlane(color, vec2<f32>(look.x * 2.0 - 1.0, 1.0 - look.y * 2.0), look.z);
+}
+
+struct PaintWall {
+  color: vec3<f32>,
+  // What to add to the ground's normal
+  slant: vec3<f32>,
+  roughness: f32,
+}
+
+// A layer's picture seen from the side: from the planes facing x (`toX` of it) and z. It stands upright,
+// so its second coordinate runs down the world.
+fn paint_wall(i: i32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, toX: f32, detailed: bool) -> PaintWall {
+  var out = PaintWall(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+  if (toX > 0.0) {
+    let face = paint_plane(i, vec2<f32>(pos.z, -pos.y), vec2<f32>(dx.z, -dx.y), vec2<f32>(dy.z, -dy.y), detailed);
+    out.color += face.color * toX;
+    out.slant += vec3<f32>(0.0, -face.lean.y, face.lean.x) * toX;
+    out.roughness += face.roughness * toX;
+  }
+  if (toX < 1.0) {
+    let face = paint_plane(i, vec2<f32>(pos.x, -pos.y), vec2<f32>(dx.x, -dx.y), vec2<f32>(dy.x, -dy.y), detailed);
+    out.color += face.color * (1.0 - toX);
+    out.slant += vec3<f32>(face.lean.x, -face.lean.y, 0.0) * (1.0 - toX);
+    out.roughness += face.roughness * (1.0 - toX);
+  }
+  return out;
+}
+
+// The pictures lie on the ground from above, which stretches them down a slope. Between these heights of
+// the normal's y (37 to 53 degrees) they give way to pictures seen from the side.
+const PAINT_SIDE_FROM: f32 = 0.8;
+const PAINT_SIDE_FULL: f32 = 0.6;
+
+// `dx` and `dy` are the screen derivatives of `pos`, taken where every pixel of a quad runs the same code.
+// `facing` is the ground's normal.
+fn sample_ground_paint(pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, facing: vec3<f32>) -> GroundPaint {
   var out = no_ground_paint();
+  let xz = pos.xz;
   let detailed = paintInfo.settings.x > 0.5;
   // Borders wander by up to 0.25 m, so that they do not follow the texel grid
   let wander = vec2<f32>(value_noise(xz * 1.3), value_noise(xz * 1.3 + vec2<f32>(17.3, 5.9))) - vec2<f32>(0.5);
@@ -1022,9 +1091,21 @@ fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPai
     natural = 0.0;
   }
 
-  // Metres a pixel covers
-  let footprint = max(length(dx), length(dy));
-  var normal = vec2<f32>(0.0);
+  // How much of the picture comes from the side, and of that how much from the planes facing x and z
+  let side = 1.0 - smoothstep(PAINT_SIDE_FULL, PAINT_SIDE_FROM, facing.y);
+  var toX = 0.0;
+  if (side > 0.0) {
+    // A high power keeps the band where the two planes mix narrow, as their pictures show through each other
+    let lean2 = facing.xz * facing.xz;
+    let lean4 = lean2 * lean2;
+    let lean8 = lean4 * lean4;
+    toX = lean8.x / (lean8.x + lean8.y);
+    // A plane that hardly shows is not sampled
+    if (toX < 0.01) { toX = 0.0; }
+    if (toX > 0.99) { toX = 1.0; }
+  }
+
+  var normal = vec3<f32>(0.0);
   var roughness = 0.0;
   var bumps = natural;
   var color = vec3<f32>(0.0);
@@ -1033,28 +1114,19 @@ fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPai
     if (b < 0.004) { continue; }
     let i = layer[k];
     let info = paintInfo.layers[i];
-    let tile = info.tint.w;
-    var texel = textureSampleGrad(paintAlbedo, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
-    var look = vec3<f32>(0.5, 0.5, info.look.x);
-    if (detailed) {
-      // A second copy, turned and a little larger, takes over in patches so that the tiling does not show
-      let turn = mat2x2<f32>(0.5403, 0.8415, -0.8415, 0.5403) * 0.81;
-      let patches = smoothstep(0.4, 0.6, value_noise(xz * tile * 0.9 + vec2<f32>(f32(i) * 3.1, 0.7)));
-      let other = textureSampleGrad(paintAlbedo, paintSampler, turn * (xz * tile) + vec2<f32>(0.37, 0.11), i, turn * (dx * tile), turn * (dy * tile)).rgb;
-      texel = mix(texel, other, patches);
-      // The turned copy's normals would need turning back, so the first one's fade out under it
-      let surface = textureSampleGrad(paintSurface, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
-      look = vec3<f32>(mix(surface.rg, vec2<f32>(0.5), patches), surface.b);
+    let top = paint_plane(i, xz, dx.xz, dy.xz, detailed);
+    var texel = top.color;
+    var slant = vec3<f32>(top.lean.x, 0.0, top.lean.y);
+    var rough = top.roughness;
+    if (side > 0.0) {
+      let wall = paint_wall(i, pos, dx, dy, toX, detailed);
+      texel = mix(texel, wall.color, side);
+      slant = mix(slant, wall.slant, side);
+      rough = mix(rough, wall.roughness, side);
     }
-    // Patches in world space, which never repeat; they go where they would be too small to draw
-    let spot = xz * info.look.z + vec2<f32>(f32(i) * 13.7, f32(i) * 5.3);
-    var patch_noise = value_noise(spot);
-    if (detailed) { patch_noise = patch_noise * 0.65 + value_noise(spot * 2.7) * 0.35; }
-    let shown = 1.0 - smoothstep(0.25, 0.9, footprint * info.look.z * 2.7);
-    color += texel * info.tint.rgb * b * (1.0 + (patch_noise - 0.5) * 1.6 * info.look.w * shown);
-    // Green is up in the picture, which is -z on the ground
-    normal += vec2<f32>(look.x * 2.0 - 1.0, 1.0 - look.y * 2.0) * b;
-    roughness += look.z * b;
+    color += texel * info.tint.rgb * b;
+    normal += slant * b;
+    roughness += rough * b;
     bumps += info.look.y * b;
   }
 
@@ -1144,9 +1216,9 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
 // A pipeline of its own, so that a map without paint costs nothing for it
 @fragment
 fn terrain_painted_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
-  let dx = dpdx(input.worldPos.xz);
-  let dy = dpdy(input.worldPos.xz);
-  return shade_terrain(input, sample_ground_paint(input.worldPos.xz, dx, dy));
+  let dx = dpdx(input.worldPos);
+  let dy = dpdy(input.worldPos);
+  return shade_terrain(input, sample_ground_paint(input.worldPos, dx, dy, normalize(input.worldNormal)));
 }
 
 fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
@@ -1164,7 +1236,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let slope = 1.0 - clamp(baseN.y, 0.0, 1.0);
   let bumpAmp = (0.44 + slope * 0.98 + input.scorch * 0.88) * detailFade;
   let paintFade = paint.normal * detailFade;
-  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp * paint.bumps + paintFade.x, 0.0, -dz * bumpAmp * paint.bumps + paintFade.y));
+  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp * paint.bumps, 0.0, -dz * bumpAmp * paint.bumps) + paintFade);
 
   let minH = frame.terrainParams.z;
   let maxH = max(frame.terrainParams.w, minH + 0.01);

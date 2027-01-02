@@ -424,8 +424,9 @@ function readMaterial(
   const pbr = def?.pbrMetallicRoughness;
   const material: PbrMaterialData = {
     baseColorFactor: pbr?.baseColorFactor ?? [1, 1, 1, 1],
-    metallicFactor: pbr?.metallicFactor ?? 0.35,
-    roughnessFactor: pbr?.roughnessFactor ?? 0.55,
+    // glTF's defaults: a file that says nothing means fully metal and fully rough
+    metallicFactor: pbr?.metallicFactor ?? 1,
+    roughnessFactor: pbr?.roughnessFactor ?? 1,
     emissiveFactor: def?.emissiveFactor ?? [0, 0, 0],
   };
   const albedoTex = readTexture(pbr?.baseColorTexture?.index);
