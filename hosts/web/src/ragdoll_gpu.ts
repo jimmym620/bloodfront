@@ -187,6 +187,11 @@ export class RagdollLayer {
     this.device.queue.writeBuffer(this.instances, 0, data.buffer, 0, data.byteLength);
   }
 
+  /** Whether any are on screen to draw. */
+  public get active(): boolean {
+    return this.batches.length > 0;
+  }
+
   /** Draws them into the scene pass of `samples` per pixel, or a shadow pass with `samples` 0. Returns the draw calls. */
   public draw(
     pass: GPURenderPassEncoder,

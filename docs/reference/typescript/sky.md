@@ -175,6 +175,11 @@ interface LightSpec {
   radius: number;
   /** Makes it a spotlight. */
   cone?: LightCone;
+  /**
+   * Walls, trees and units cast shadows in its light, if it is among the `lightShadows` of the quality
+   * preset that matter most from where the camera is. Off without.
+   */
+  castShadow?: boolean;
 }
 ```
 

@@ -35,6 +35,11 @@ export interface LightSpec {
   radius: number;
   /** Makes it a spotlight. */
   cone?: LightCone;
+  /**
+   * Walls, trees and units cast shadows in its light, if it is among the `lightShadows` of the quality
+   * preset that matter most from where the camera is. Off without.
+   */
+  castShadow?: boolean;
 }
 
 export interface LightHandle {
@@ -76,6 +81,8 @@ export class LightSet {
   /** Set when a light was added, changed or removed since the last `compose`. */
   public dirty = false;
   private overflowed = false;
+  /** The game's lights in the order the last `compose` wrote them. */
+  public readonly shown: LightSpec[] = [];
 
   public get size(): number {
     return this.lights.size;
@@ -117,9 +124,11 @@ export class LightSet {
       lights = [...this.lights].sort((a, b) => far(a) - far(b));
     }
     let count = 0;
+    this.shown.length = 0;
     for (const light of lights) {
       if (count === own) break;
       packLight(out, count * LIGHT_FLOATS, light);
+      this.shown.push(light);
       count++;
     }
     const shown = Math.min(effectCount, room - count);

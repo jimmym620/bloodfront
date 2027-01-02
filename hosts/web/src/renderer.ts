@@ -34,6 +34,7 @@ import {
 import { TEXTURE_COMPRESSION_FEATURES } from './ktx2';
 import type { DeathPose, FallenUnit, RagdollManager } from './ragdoll';
 import { RagdollLayer } from './ragdoll_gpu';
+import { type CasterGroup, type DrawRange, type LampScene, LightShadows, meshReach } from './light_shadows';
 import {
   type UnitLodSet,
   type UnitMeshGeometry,
@@ -60,6 +61,7 @@ import {
   type PropSet,
   groundProps,
   scatterEnvironmentProps,
+  sampleFieldHeight,
 } from './props';
 import {
   DEFAULT_GRAPHICS_QUALITY,
@@ -287,6 +289,7 @@ interface PropBatch {
   mesh: GpuLodMesh;
   instanceBuffer: GPUBuffer | null;
   count: number;
+  data?: Float32Array;
 }
 
 /** One registered mesh for static world props or 3D structures. */
@@ -1248,6 +1251,14 @@ export class WebGpuRenderer {
   private lightGrid: LightGrid = lightGridFor(0, 0, 128, 128);
   private lightCount = 0;
   private lightsStale = true;
+  private readonly lampShadows: LightShadows;
+  // The instances on the CPU, from which each lamp picks its casters
+  private obstacleData: Float32Array = new Float32Array(0);
+  private staticPropData: Float32Array = new Float32Array(0);
+  private wreckData: Float32Array = new Float32Array(0);
+  private debrisData: Float32Array = new Float32Array(0);
+  /** Which of `effectLights` are explosions. */
+  private readonly explosionLights: number[] = [];
   private readonly lightBuffer: GPUBuffer;
   private readonly lightCellBuffer: GPUBuffer;
   // Time of day, weather, and what they make of the theme in the frame being drawn
@@ -1386,6 +1397,7 @@ export class WebGpuRenderer {
       device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.lightBuffer = storage('Point Lights', MAX_LIGHTS * LIGHT_FLOATS * 4);
     this.lightCellBuffer = storage('Light Grid', LIGHT_CELL_WORDS * 4);
+    this.lampShadows = new LightShadows(device, UNIFORM_BUFFER_FLOATS);
     this.decalBgl = decalBgl;
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
@@ -1707,6 +1719,7 @@ export class WebGpuRenderer {
         { binding: 6, resource: { buffer: this.lightCellBuffer } },
         { binding: 7, resource: this.cloudTexture.createView() },
         { binding: 8, resource: this.cloudSampler },
+        ...this.lampShadows.bindings(),
       ],
     });
   }
@@ -2159,6 +2172,8 @@ export class WebGpuRenderer {
         { binding: 6, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
         { binding: 7, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
       ],
     });
 
@@ -3351,6 +3366,7 @@ export class WebGpuRenderer {
     this.noteStructureLooks();
     const packed = packStaticPropInstances(combined);
     this.staticPropBatches = packed.batches;
+    this.staticPropData = packed.data;
     if (packed.data.length === 0) return;
     const bytes = packed.data.byteLength;
     if (!this.staticPropInstanceBuffer || this.staticPropInstanceBuffer.size < bytes) {
@@ -3369,6 +3385,7 @@ export class WebGpuRenderer {
   public setWrecks(wrecks: readonly StaticPropInstance[]): void {
     const packed = packStaticPropInstances(wrecks);
     this.wreckBatches = packed.batches;
+    this.wreckData = packed.data;
     if (packed.data.length === 0) return;
     const bytes = packed.data.byteLength;
     if (!this.wreckInstanceBuffer || this.wreckInstanceBuffer.size < bytes) {
@@ -3503,6 +3520,7 @@ export class WebGpuRenderer {
     if (pieces.length === 0) return;
     const packed = packStaticPropInstances(pieces.map((p) => ({ ...p, meshId: p.meshId * PIECES_PER_BUILDING + p.piece })));
     this.debrisBatches = packed.batches;
+    this.debrisData = packed.data;
     const bytes = packed.data.byteLength;
     if (!this.debrisInstanceBuffer || this.debrisInstanceBuffer.size < bytes) {
       this.debrisInstanceBuffer?.destroy();
@@ -3619,6 +3637,7 @@ export class WebGpuRenderer {
   private uploadPropBatch(kind: PropKind, data: Float32Array): void {
     const batch = this.propBatches[kind];
     batch.count = Math.floor(data.length / PROP_INSTANCE_FLOATS);
+    batch.data = data;
     if (batch.count === 0) return;
     const bytes = batch.count * PROP_INSTANCE_FLOATS * 4;
     if (!batch.instanceBuffer || batch.instanceBuffer.size < bytes) {
@@ -4047,6 +4066,7 @@ export class WebGpuRenderer {
     this.obstacleCount = count;
     const partitioned = partitionObstaclesByVariant(drawn);
     this.obstacleBatches = partitioned.batches;
+    this.obstacleData = partitioned.data;
     if (count <= 0) return;
     if (count > this.obstacleCap) {
       this.obstacleCap = Math.max(count * 2, 32);
@@ -4253,6 +4273,7 @@ export class WebGpuRenderer {
     let dCount = 0;
     let largestDecal = 0;
     let lCount = 0;
+    this.explosionLights.length = 0;
 
     if (count > 0) {
       if (count > this.vfxCap) {
@@ -4311,6 +4332,7 @@ export class WebGpuRenderer {
             const isSkyBeam = kRound === VFX_SKY_BEAM && alpha > 0.20;
             const isFlash = kRound === VFX_MUZZLE && alpha > 0.65 && rad >= 0.3;
             if (isExplosion || isSkyBeam || isFlash) {
+              if (isExplosion) this.explosionLights.push(lCount);
               packLight(this.effectLights, lCount * LIGHT_FLOATS, {
                 position: [data[srcOff]!, data[srcOff + 1]! + (isSkyBeam ? 4.0 : 1.4), data[srcOff + 2]!],
                 color: [data[srcOff + 6]!, data[srcOff + 7]!, data[srcOff + 8]!],
@@ -4807,6 +4829,8 @@ export class WebGpuRenderer {
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
 
+    // Whatever dirties the far cascade has changed what the lamps' layers show too
+    if (this.farShadowDirty) this.lampShadows.invalidate();
     const updateFarShadow = this.farShadowDirty
       || this.lastFarShadowTimeSec < 0
       || timeSec < this.lastFarShadowTimeSec
@@ -4879,6 +4903,20 @@ export class WebGpuRenderer {
       drawCalls += this.drawShadowCasters(shadowFarPass, 'far');
       shadowFarPass.end();
     }
+
+    // Shadows of the lamps, for the lights that ask for them
+    drawCalls += this.lampShadows.encode(encoder, this.profile, {
+      lights: this.lightSet,
+      effects: this.effectLights,
+      explosions: this.explosionLights,
+      ownCount: this.lightSet.shown.length,
+      lightCount: this.lightCount,
+      eye: this.lastCameraEye,
+      view: this.renderFrustumPlanes,
+      seconds: timeSec,
+      uniforms: u,
+      groundHeight: (x, z) => (this.propField ? sampleFieldHeight(this.propField, x, z) : this.minHeight),
+    }, () => this.lampScene(), () => { this.frameBindGroup = this.createFrameBindGroup(); });
 
     // PASS 1C: GPU particle simulation. Its storage writes must stay outside the pass that draws the particles.
     this.particleGpu.encodeSimulation(encoder, this.renderFrustumPlanes, this.lastCameraEye, timeSec);
@@ -5137,6 +5175,75 @@ export class WebGpuRenderer {
     }
   }
 
+  /** What can cast a shadow in a lamp's light, drawn as for the sun. */
+  private lampScene(): LampScene {
+    const groups: CasterGroup[] = [];
+    const add = (
+      pipeline: GPURenderPipeline,
+      mesh: { vertexBuffer: GPUBuffer; indexBuffer: GPUBuffer; indexCount: number },
+      instances: GPUBuffer | null,
+      data: Float32Array,
+      stride: number,
+      first: number,
+      count: number,
+      sizeAt: number,
+      reach: number,
+      draws: readonly DrawRange[] = [{ firstIndex: 0, indexCount: mesh.indexCount }],
+    ): void => {
+      if (instances && count > 0) {
+        groups.push({ pipeline, vertices: mesh.vertexBuffer, indices: mesh.indexBuffer, instances, data, stride, first, count, sizeAt, reach, draws });
+      }
+    };
+    const prop = this.shadowStaticPropPipeline;
+    const PROP = STATIC_PROP_INSTANCE_FLOATS;
+    for (const b of this.obstacleBatches) {
+      const mesh = this.obstacleMeshes.get(b.variant) ?? this.fortificationMesh;
+      add(this.shadowObstaclePipeline, mesh, this.obstacleInstanceBuffer, this.obstacleData, OBSTACLE_STRIDE_FLOATS, b.firstInstance, b.count, 3, 1);
+    }
+    for (const b of this.staticPropBatches) {
+      const entry = this.staticPropMeshes.get(b.meshId);
+      if (entry) add(prop, entry.mesh, this.staticPropInstanceBuffer, this.staticPropData, PROP, b.firstInstance, b.count, 4, meshReach(entry.geometry));
+    }
+    for (const b of this.wreckBatches) {
+      const unit = this.meshes.get(b.meshId) ?? this.meshes.get(0);
+      const entry = unit ? undefined : this.staticPropMeshes.get(b.meshId);
+      const mesh = unit ? unit.wreck ?? unit.lods[1] : entry?.mesh;
+      if (mesh) add(prop, mesh, this.wreckInstanceBuffer, this.wreckData, PROP, b.firstInstance, b.count, 4, entry ? meshReach(entry.geometry) : 1);
+    }
+    for (const b of this.debrisBatches) {
+      const source = Math.floor(b.meshId / PIECES_PER_BUILDING);
+      const mesh = this.brokenMeshes.get(source);
+      const piece = mesh?.pieces[b.meshId - source * PIECES_PER_BUILDING];
+      const geometry = this.staticPropMeshes.get(source)?.geometry;
+      if (mesh && piece) add(prop, mesh, this.debrisInstanceBuffer, this.debrisData, PROP, b.firstInstance, b.count, 4, geometry ? meshReach(geometry) : 1, piece.draws);
+    }
+    const boulder = this.propBatches.boulder;
+    if (this.propsEnabled && this.bouldersEnabled && boulder.data) {
+      const drawn = Math.round(boulder.count * this.profile.boulderDensity);
+      add(this.shadowPropPipeline, boulder.mesh, boulder.instanceBuffer, boulder.data, PROP_INSTANCE_FLOATS, 0, drawn, 4, 1);
+    }
+    return {
+      terrain: { pipeline: this.shadowTerrainPipeline, chunks: this.terrainChunks },
+      groups,
+      units: {
+        count: this.unitCount,
+        f32: this.unitPacker.f32,
+        u32: this.unitPacker.u32,
+        bindGroup: this.unitBindGroup,
+        empty: this.emptyBindGroup,
+        mesh: (code) => {
+          const entry = this.meshes.get(code);
+          if (!entry) return undefined;
+          const mesh = entry.lods[1];
+          const skin = mesh.isSkinned ? entry.skinBindGroup ?? null : null;
+          const pipeline = skin ? this.shadowSkinnedUnitPipeline : this.shadowUnitPipeline;
+          return { pipeline, vertices: mesh.vertexBuffer, indices: mesh.indexBuffer, indexCount: mesh.indexCount, skin };
+        },
+      },
+      ragdolls: this.ragdollLayer.active ? (pass) => this.ragdollLayer.draw(pass, 0, this.meshes, this.frameBindGroup) : null,
+    };
+  }
+
   /** Uploads the lights and which of them reach each cell of the ground, if anything has changed. */
   private updateLights(eye: ArrayLike<number>): void {
     if (!this.lightsStale && !this.lightSet.dirty && !this.lightSet.crowded) return;
@@ -5176,6 +5283,7 @@ export class WebGpuRenderer {
     this.destroyed = true;
     this.lightBuffer.destroy();
     this.lightCellBuffer.destroy();
+    this.lampShadows.destroy();
     this.text.destroy();
     for (const chunk of this.terrainChunks) {
       chunk.vertexBuffer.destroy();

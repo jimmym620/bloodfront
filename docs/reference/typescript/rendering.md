@@ -122,6 +122,10 @@ interface GraphicsQualityProfile {
   maxParticles: number;
   /** Point lights and spotlights drawn at once, the game's and those of battle effects, up to 1024. */
   maxLights: number;
+  /** Lights with `castShadow` that may cast shadows at once, up to 8; 0 for none. */
+  lightShadows: number;
+  /** The brightest explosions take the places of `lightShadows` that the game's lights leave free. */
+  explosionShadows: boolean;
   /** Drops or flakes drawn at a rain or snow of 1. */
   maxPrecipitation: number;
   /** Hot air bends the view of what is behind it. */

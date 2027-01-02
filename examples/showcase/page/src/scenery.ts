@@ -130,7 +130,7 @@ export async function buildScenery(game: Game): Promise<Scenery> {
   for (const [x, z] of [[-118, 27], [-104, 21], [-90, 7], [-76, 14], [-62, 7], [62, -8], [78, -9], [92, -24], [112, -28]] as const) {
     add('lamp_post', x, z, 0);
     const y = game.sampleHeight(x, z) + 5.4;
-    lamps.push(renderer.addLight({ position: [x, y, z], color: [1, 0.62, 0.28], intensity: 0, radius: 19 }));
+    lamps.push(renderer.addLight({ position: [x, y, z], color: [1, 0.62, 0.28], intensity: 0, radius: 19, castShadow: true }));
   }
   renderer.setStaticProps(props);
 
@@ -138,7 +138,7 @@ export async function buildScenery(game: Game): Promise<Scenery> {
   return {
     light(hours) {
       const night = 1 - skyAt(renderer.getTheme(), hours).daylight;
-      const intensity = Math.round(night * night * 10) / 2;
+      const intensity = Math.round(night * night * 48) / 2;
       if (intensity === lit) return;
       lit = intensity;
       for (const lamp of lamps) lamp.set({ intensity });
