@@ -15,6 +15,7 @@ import { LockstepMatch } from './lockstep_match';
 import { MatchGuard } from './match_guard';
 import { applyNetCommand } from './net_commands';
 import { TacticalCamera } from './camera';
+import { attachControls } from './controls';
 import { MapEditorController } from './editor';
 import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
 import { BenchmarkModal, TacticalHud } from './hud';
@@ -1517,6 +1518,13 @@ async function boot(): Promise<void> {
     }
   });
 
+  // A pointer the browser or a controller takes away lets go without selecting or ordering.
+  canvas.addEventListener('pointercancel', () => {
+    lmbDown = boxDragging = rmbDown = editorDragging = false;
+    rmbStartWorld = rmbCurrWorld = null;
+    marqueeEl.classList.add('hidden');
+  });
+
   // Drag-and-drop custom `.glb` mesh or `.bfsnap` binary snapshot onto viewport!
   canvas.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -1816,8 +1824,16 @@ async function boot(): Promise<void> {
     });
   }
 
+  const controls = attachControls(canvas, camera, inputMap, {
+    armed: () => editor.isActive() || armedBuildDefId !== null || armedAbility !== null || attackMoveArmed,
+    blocked: () => hud.isKeybindModalOpen() || benchRunner !== null || theater.getMode() !== 'ground',
+    lockstep: () => match !== null,
+    sim,
+  });
+
   const tickLoop = (nowMs: number): void => {
     if (deviceLost) return;
+    controls.gamepad.poll(nowMs);
     const frameDeltaMs = nowMs - lastFrameMs;
     const dt = advanceClock(nowMs);
 
