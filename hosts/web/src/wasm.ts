@@ -53,6 +53,7 @@ export interface BloodWasmExports {
   bf_map_bytes_len?: (handle: bigint) => number;
   bf_write_map_json?: (handle: bigint, ptr: number, len: number) => number;
   bf_set_heights?: (handle: bigint, x0: number, z0: number, x1: number, z1: number, ptr: number, len: number) => number;
+  bf_set_costs?: (handle: bigint, x0: number, z0: number, x1: number, z1: number, ptr: number, len: number) => number;
   // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
   bf_selected_count?: (handle: bigint) => number;
   bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
@@ -1419,6 +1420,15 @@ export class WasmSim {
     if (!set) throw new Error(OLD_EXPORTS);
     const ptr = this.ensureScratch(this.scratchF32, values.length * 4);
     new Float32Array(this.exports.memory.buffer, ptr, values.length).set(values);
+    return set(this.handle, x0, z0, x1, z1, ptr, values.length);
+  }
+
+  /** Sets the movement costs of the same points as `setHeights`, row by row. Returns how many were given. */
+  public setCosts(x0: number, z0: number, x1: number, z1: number, values: Uint8Array): number {
+    const set = this.exports.bf_set_costs;
+    if (!set) throw new Error(OLD_EXPORTS);
+    const ptr = this.ensureScratch(this.scratchU8, values.length);
+    new Uint8Array(this.exports.memory.buffer, ptr, values.length).set(values);
     return set(this.handle, x0, z0, x1, z1, ptr, values.length);
   }
 

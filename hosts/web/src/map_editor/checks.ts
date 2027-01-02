@@ -2,8 +2,8 @@
 // `Registry.problems` in `engine/sim/registry.blood`, and those of the map itself. The fields of the data
 // sections are described once, here, and the Data form is drawn from the same table.
 
-import { isRecord, OBJECT_KEYS } from './map_file';
-import { DATA_SECTIONS, type DataEntry, type DataSection, type MapDocument } from './map_document';
+import { checkCellGrid, isRecord, MapError, OBJECT_KEYS } from './map_file';
+import { CELL_GRID_KEYS, DATA_SECTIONS, type DataEntry, type DataSection, type MapDocument } from './map_document';
 import { type Problem } from './session';
 
 export type FieldType =
@@ -233,6 +233,17 @@ function checkMap(doc: MapDocument, names: Names, out: Problem[]): void {
   const { width, depth, cellSize, originX, originZ } = doc.terrain;
   const [farX, farZ] = [originX + (width - 1) * cellSize, originZ + (depth - 1) * cellSize];
   const outside = (x: number, z: number): boolean => x < originX || x > farX || z < originZ || z > farZ;
+  for (const key of CELL_GRID_KEYS) {
+    const grid = doc[key];
+    if (!grid) continue;
+    try {
+      checkCellGrid(grid, key, width, depth);
+    } catch (error) {
+      if (!(error instanceof MapError)) throw error;
+      // The error's own text begins with the path, which a problem gives apart
+      out.push({ path: error.path, message: error.message.slice(error.path.length + 2) });
+    }
+  }
   doc.objects.forEach((o, i) => {
     const report = (key: string, message: string): void => {
       out.push({ path: `map.objects[${i}].${OBJECT_KEYS[key] ?? key}`, message, object: o.id, field: key });

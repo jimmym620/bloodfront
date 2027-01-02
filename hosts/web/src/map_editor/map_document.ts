@@ -23,6 +23,25 @@ export interface MapTerrain {
   heights: Float32Array;
 }
 
+/**
+ * A byte for every grid point, row by row along x: its movement cost (0 closes it) and the percent of
+ * damage units on foot shrug off there. `untouched` is what ground nobody has changed holds.
+ */
+export const CELL_GRIDS = { cost: { untouched: 1, most: 255 }, cover: { untouched: 0, most: 100 } } as const;
+export type CellGridKey = keyof typeof CELL_GRIDS;
+export const CELL_GRID_KEYS = Object.keys(CELL_GRIDS) as readonly CellGridKey[];
+
+/** The grid `key` of a map whether or not the map keeps one. Not to be changed. */
+export function cellGrid(doc: MapDocument, key: CellGridKey): Uint8Array {
+  return doc[key] ?? new Uint8Array(doc.terrain.width * doc.terrain.depth).fill(CELL_GRIDS[key].untouched);
+}
+
+/** `doc` with `grid` as its `key`. A map keeps no grid that says nothing, so that it reads as before. */
+export function withCellGrid(doc: MapDocument, key: CellGridKey, grid: Uint8Array | undefined): MapDocument {
+  const { [key]: _old, ...others } = doc;
+  return grid?.some((v) => v !== CELL_GRIDS[key].untouched) ? { ...others, [key]: grid } : others;
+}
+
 export interface MapUnit {
   kind: 'unit';
   id: ObjectId;
@@ -167,6 +186,9 @@ export interface MapDocument {
   /** Height of the water's surface, or `null` for a dry map. */
   readonly water: number | null;
   readonly objects: readonly Readonly<MapObject>[];
+  /** See `CELL_GRIDS`; each is left out when every cell is untouched. Base64 in the file. */
+  readonly cost?: Uint8Array;
+  readonly cover?: Uint8Array;
   /** What `GroundPaint.save` gave, or `null` for unpainted ground. */
   readonly paint: Uint8Array | null;
   /** Layers of the map's own; `null` for the game's. */

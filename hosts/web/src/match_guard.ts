@@ -13,6 +13,7 @@ export const SHARED_STATE_CALLS: Partial<Record<SimMethod, string>> = {
   loadSnapshot: 'LOADING A SNAPSHOT',
   loadMap: 'LOADING A MAP',
   setHeights: 'THE MAP EDITOR',
+  setCosts: 'THE MAP EDITOR',
   setFogOfWar: 'THE FOG TOGGLE',
   setParam: 'LIVE PARAMETER OVERRIDES',
   sculptTerrain: 'THE MAP EDITOR',

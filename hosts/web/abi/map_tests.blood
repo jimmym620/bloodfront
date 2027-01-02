@@ -115,6 +115,26 @@ test "brushed heights give the battle that loading the result gives" {
     assert destroy(handle) == 1 && destroy(other) == 1
 }
 
+test "brushed costs give the battle that loading the result gives" {
+    let handle = adopt(wide(3))
+    assert load_text(handle, map_of(handle)) == 1
+    // Over the obstacle, which keeps its ground closed.
+    let values: Vec<u8> = []
+    for k in 0..(20u64 * 24) { values.push((k % 5).to_u8()) }
+    assert set_costs(handle, 10, 10, 30, 34, values.view_of()) == 480
+    assert set_costs(handle, 0, 0, 2, 1, [1u8]) == 0 && set_costs(handle, 64, 0, 66, 1, [1u8, 1]) == 0
+    assert set_costs(handle, 2, 2, 1, 3, [1u8]) == 0
+    let checked = std.hot.try_with_box<HostSession, bool>(handle) { s =>
+        let t = s.battle.terrain
+        t.cost[t.index(11, 10)] == 1 && t.cost[t.index(13, 10)] == 3 && t.cost[t.index_at(bfcore.Vec2 { x: 0.0, y: 0.0 })] == 0
+    }
+    assert checked == .Some(true)
+    let other = adopt(wide(3))
+    assert load_text(other, map_of(handle)) == 1
+    assert state_hash(other) == state_hash(handle)
+    assert destroy(handle) == 1 && destroy(other) == 1
+}
+
 priv fn mesh_of(handle: u64, archetype: u32) -> u32 {
     std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.visuals.archetype_style(archetype).mesh.code() } ?? 99
 }

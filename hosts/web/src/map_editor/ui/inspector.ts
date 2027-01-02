@@ -5,7 +5,7 @@ import { clear, el, isEditingInside } from './dom';
 import { renderObjectInspector } from './inspector_objects';
 import {
   renderDeckToolInspector,
-  renderPaintInspector,
+  renderPaintInspector, renderPassageInspector,
   renderPlaceToolInspector,
   renderSkyInspector,
   renderTerrainSculptInspector,
@@ -114,6 +114,8 @@ export function createInspector(session: EditorSession, slots?: InspectorSlots):
       renderTerrainSculptInspector(titleEl, subEl, body, session);
     } else if (tool === 'paint') {
       renderPaintInspector(titleEl, subEl, body, session);
+    } else if (tool === 'passage') {
+      renderPassageInspector(titleEl, subEl, body, session);
     } else if (tool === 'water') {
       renderWaterInspector(titleEl, subEl, body, session);
     } else if (tool === 'bridge' || tool === 'tunnel') {

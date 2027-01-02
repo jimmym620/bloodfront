@@ -378,6 +378,7 @@ priv fn Server.command(mut s: Server, mut r: std.bytes.Reader, create: u64 -> u6
         ).to_u64(),
         36 => bfweb.select_units(h, get_ids(mut r)?, get_flag(mut r)?).to_u64(),
         37 => bfweb.set_heights(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_floats(mut r)?).to_u64(),
+        38 => bfweb.set_costs(h, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_u32(mut r)?, get_bytes(mut r)?).to_u64(),
         _ => fail BadRequest { reason: "unknown command $sub" },
     }
 }

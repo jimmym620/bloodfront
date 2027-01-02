@@ -568,6 +568,7 @@ export const NATIVE_CMD = {
   gameCommandFor: 35,
   selectUnits: 36,
   setHeights: 37,
+  setCosts: 38,
 } as const;
 
 /** `OP_QUERY` subqueries. */
@@ -1113,6 +1114,8 @@ class NativeSim {
     },
     setHeights: (x0, z0, x1, z1, values) =>
       this.count('setHeights', (w) => w.u32(x0, z0, x1, z1).floats(values)),
+    setCosts: (x0, z0, x1, z1, values) =>
+      this.count('setCosts', (w) => w.u32(x0, z0, x1, z1).blob(values)),
     writeMap: async (name) => (await this.query(NATIVE_QUERY.writeMap, (w) => w.string(name))).string(),
   };
 }

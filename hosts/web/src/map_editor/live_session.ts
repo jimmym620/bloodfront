@@ -11,7 +11,7 @@ import {
   renameMap, same, setEnvironment, setWater, updateData, updateObjects,
 } from './edits';
 import { type EditorFiles, type FileRef } from './files';
-import { changedParts, History } from './history';
+import { changedParts, cut, History } from './history';
 import { type DataEntry, type DataSection, type MapDocument, type MapFile, type ObjectId, type Vec3 } from './map_document';
 import { decodeMap, encodeMap, MapError } from './map_file';
 import { type MapHost } from './map_host';
@@ -65,6 +65,8 @@ const DEFAULT_SETTINGS: ToolSettings = {
   strength: 0.5,
   falloff: 'soft',
   flattenTo: null,
+  passage: 'blocked',
+  slowCost: 3,
   paintLayer: null,
   place: null,
   deck: { width: 8, thickness: 1, headroom: 5, maxHealth: 900 },
@@ -74,13 +76,6 @@ const DEFAULT_SETTINGS: ToolSettings = {
 export const union = (a: HeightRect | null, b: HeightRect): HeightRect => (a
   ? { x0: Math.min(a.x0, b.x0), z0: Math.min(a.z0, b.z0), x1: Math.max(a.x1, b.x1), z1: Math.max(a.z1, b.z1) }
   : b);
-
-/** The values of `rect`, row by row. */
-export function cutHeights(heights: Float32Array, width: number, { x0, z0, x1, z1 }: HeightRect): Float32Array {
-  const out = new Float32Array((x1 - x0) * (z1 - z0));
-  for (let z = z0; z < z1; z++) out.set(heights.subarray(z * width + x0, z * width + x1), (z - z0) * (x1 - x0));
-  return out;
-}
 
 const sameShape = (a: MapDocument['terrain'], b: MapDocument['terrain']): boolean =>
   a.width === b.width && a.depth === b.depth && a.cellSize === b.cellSize && a.originX === b.originX && a.originZ === b.originZ;
@@ -196,7 +191,7 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
     const { width } = shown.terrain;
     // A map of another shape that was never sent has no place for these
     if (!sameShape(shown.terrain, history.document.terrain)) return;
-    const values = cutHeights(heights, width, rect);
+    const values = cut(heights, width, rect);
     try {
       await host.setMapHeights(rect, values);
     } catch (error) {

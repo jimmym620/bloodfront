@@ -26,6 +26,7 @@ const TOOL_GROUPS: readonly (readonly ToolItem[])[] = [
     { id: 'flatten', icon: 'flatten', shortLabel: 'Flatten', description: 'Flatten ground', shortcut: '3' },
     { id: 'smooth', icon: 'smooth', shortLabel: 'Smooth', description: 'Smooth ground', shortcut: '4' },
     { id: 'paint', icon: 'paint', shortLabel: 'Paint', description: 'Paint ground', shortcut: '5' },
+    { id: 'passage', icon: 'passage', shortLabel: 'Passage', description: 'Slow or block ground', shortcut: '0' },
   ],
   [
     { id: 'water', icon: 'water', shortLabel: 'Water', description: 'Water level', shortcut: '6' },
@@ -47,6 +48,7 @@ export const TOOL_HINTS: Readonly<Record<ToolId, readonly [title: string, hint: 
   flatten: ['Flatten ground', 'Hold left button to flatten to target height'],
   smooth: ['Smooth ground', 'Hold left button to smooth slopes'],
   paint: ['Paint ground', 'Hold left button to paint active texture layer'],
+  passage: ['Passage', 'Hold left button to brush · Scroll to resize brush'],
   water: ['Water level', 'Drag up or down, or set the height in the inspector'],
   bridge: ['Place bridge', 'Drag start to end on the map'],
   tunnel: ['Place tunnel', 'Drag start to end on the map'],
