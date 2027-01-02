@@ -31,6 +31,12 @@ pub struct Config {
     /// ground open to them. For rules of its own a game sets 0 and acts on `Event.DeckChanged`, or
     /// does what it likes before it calls `Battle.damage_deck`.
     pub fall_damage: f32 = 0.1
+    /// Share of the earth a shell digs out of a crater that is thrown up into a rim around it, see
+    /// `Terrain.crater`. 0 digs the bowl alone.
+    pub crater_rim: f32 = 0.0
+    /// Percent of cover a blast of 100 damage takes from the cell at its centre, fading to nothing at
+    /// its radius, so that woods thin out under shelling. 0 leaves cover alone.
+    pub cover_strip: f32 = 0.0
 }
 
 /// The usual settings, with Fog of War off. Change fields of the result.
@@ -76,6 +82,8 @@ pub fn TickProfile.zero() -> TickProfile {
 pub enum Cargo {
     /// Does damage where it lands.
     Shell
+    /// A shell that also goes off within `fuse` metres of a hostile flyer. See `WeaponDef.fuse_radius`.
+    Flak { fuse: f32 }
     /// Lands `count` units of `archetype` where it comes down.
     Pod { archetype: u16, count: u16 }
 }
@@ -185,6 +193,8 @@ pub enum Event {
     OrbitFire { from: bfcore.Vec3, faction: u32, hit: bool }
     /// The bridge or tunnel of `level` was destroyed, or stands again. `at` is its middle.
     DeckChanged { level: u32, at: bfcore.Vec3, standing: bool }
+    /// The obstacle of `Terrain.obstacles[index]` fell. `at` is the middle of its foot.
+    ObstacleDestroyed { index: u32, at: bfcore.Vec3, size: bfcore.Vec3 }
 }
 
 /// Slots handled by one `Lane`: the unit of work the parallel phases hand to a thread.
@@ -390,6 +400,8 @@ pub struct Battle {
     priv query_scratch: Vec<u64>
     priv lanes: Vec<Lane>
     priv hostiles: Roster
+    /// Where each slot's unit stood before this tick's movement; empty unless a weapon leads.
+    priv was_at: Vec<bfcore.Vec2>
     /// The unit behind each entry of `spatial`, where it stood when separation began.
     priv spots: Marks
     priv spot_reach: f32
@@ -454,6 +466,7 @@ pub fn Battle.new(
         query_scratch: []
         lanes: []
         hostiles: Roster { alliances: [], side_of: [], starts: [], marks: [], homes: [] }
+        was_at: []
         spots: Marks.default()
         spot_reach: 0.0
         flights: []
@@ -606,6 +619,7 @@ pub fn Battle.events_seen_by(b: Battle, viewer: u32, events: [Event]) -> Vec<Eve
             .PodLanded { at, faction, .. } => (faction, at),
             .OrbitFire { from, faction, .. } => (faction, from),
             .DeckChanged { at, .. } => (std.u32.MAX, at),
+            .ObstacleDestroyed { at, .. } => (std.u32.MAX, at),
         }
         if b.sees_at(viewer, owner, at) {
             out.push(match event {
@@ -797,7 +811,7 @@ priv fn Battle.order_group(
 }
 
 /// Makes the unit's current position the one its `Defensive` leash is measured from.
-priv fn Battle.anchor_here(mut b: Battle, i: u64) {
+fn Battle.anchor_here(mut b: Battle, i: u64) {
     b.world.leash_anchor[i] = b.world.ground_position(i)
     b.world.leash_level[i] = b.world.level[i]
 }
@@ -822,7 +836,7 @@ pub fn Battle.apply(mut b: Battle, command: bfsim.Command) -> bool {
         .Move { unit, to, level } => b.order_group(unit, to, false, .None, level),
         .AttackMove { unit, to, level } => b.order_group(unit, to, true, .None, level),
         .MoveFacing { unit, to, yaw, attack, level } => b.order_group(unit, to, attack, .Some(yaw), level),
-        .FocusTarget { .. } => b.world.apply(command),
+        .FocusTarget { unit, target } => !b.cannot_aim(unit, target) && b.world.apply(command),
         // Told to hold here: this is the spot a defensive unit now keeps to.
         .SetFacing { unit, .. } | .Stop { unit } | .SetStance { unit, .. } => {
             let applied = b.world.apply(command)
@@ -900,16 +914,27 @@ priv fn Battle.aim_point(b: Battle, shooter_faction: u32, j: u64, weapon: bfsim.
         return .Some(raised(target, hull))
     }
     if distance > sight { return .None }
-    match b.terrain.exposure(muzzle, target, hull, seen.eye_height) {
-        .Hidden => .None,
-        .Exposed => .Some(raised(target, hull)),
-        .HullDown => .Some(raised(target, seen.eye_height - 0.15 * (seen.eye_height - hull))),
+    let at = match b.terrain.exposure(muzzle, target, hull, seen.eye_height) {
+        .Hidden => return .None,
+        .Exposed => raised(target, hull),
+        .HullDown => raised(target, seen.eye_height - 0.15 * (seen.eye_height - hull)),
     }
+    .Some(b.led(j, at, muzzle, weapon))
 }
 
-/// Lobbed shells come down on the ground, so they are never aimed at a flyer.
+/// Whether the weapon is never aimed at unit `j`: not at its kind (`targets_ground`, `targets_air`), or
+/// lobbed at a flyer, as lobbed shells come down on the ground.
 priv fn Battle.out_of_reach(b: Battle, j: u64, weapon: bfsim.WeaponDef) -> bool {
-    weapon.trajectory == bfsim.Trajectory.Arcing && b.flies(j)
+    if b.flies(j) { !weapon.targets_air || weapon.trajectory == bfsim.Trajectory.Arcing } else { !weapon.targets_ground }
+}
+
+/// Whether unit `unit` has a weapon that may not be aimed at `target`'s kind.
+priv fn Battle.cannot_aim(b: Battle, unit: bfcore.EntityId, target: bfcore.EntityId) -> bool {
+    let .Some(i) = b.world.index_of(unit) else { return false }
+    let .Some(j) = b.world.index_of(target) else { return false }
+    let .Some(weapon) = b.registry.archetype(b.world.archetype[i]).weapon else { return false }
+    let def = b.registry.weapon(weapon)
+    def.orbit_damage <= 0.0 && b.out_of_reach(j, def)
 }
 
 /// Sightlines tried per look for a target, nearest valid-range candidate first.
@@ -1067,6 +1092,7 @@ priv fn Battle.pick_structure(b: Battle, faction: u32, def: bfsim.ArchetypeDef, 
     let arcing = weapon.trajectory == bfsim.Trajectory.Arcing
     let reach = if arcing { weapon.range } else { std.f32.min(weapon.range, def.sight_range) }
     let best: Option<bfcore.Vec3> = .None
+    if !weapon.targets_ground { return best }
     let nearest = std.f32.MAX
     for s in b.rts.structures {
         if !s.alive || !b.registry.hostile(faction, s.faction) { continue }
@@ -1189,7 +1215,7 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64, target: Option<bfcore.Vec3>) {
         blast_radius: weapon.blast_radius
         crater_radius: weapon.crater_radius
         crater_depth: weapon.crater_depth
-        cargo: .Shell
+        cargo: if weapon.fuse_radius > 0.0 { Cargo.Flak { fuse: weapon.fuse_radius } } else { Cargo.Shell }
         age: 0
         shooter: b.world.id_at(i)
         knockback: weapon.knockback
@@ -1525,7 +1551,8 @@ priv fn Battle.finish_march(mut b: Battle, i: u64, res: Advance) {
 /// Whether unit `i` is a `Defensive` one, idle or attack-moving, past its leash. An explicit
 /// `Move` or `Focus` is obeyed at any distance.
 priv fn Battle.past_leash(b: Battle, i: u64, def: bfsim.ArchetypeDef) -> bool {
-    if b.world.stance[i] != bfsim.Stance.Defensive || def.speed <= 0.0 { return false }
+    // What cannot stop is not held to a spot.
+    if b.world.stance[i] != bfsim.Stance.Defensive || def.speed <= 0.0 || fixed_wing(def) { return false }
     match b.world.order[i] {
         .Idle | .AttackMove { .. } => b.world.ground_position(i).dist(b.world.leash_anchor[i]) > DEFENSIVE_LEASH,
         .Move { .. } | .Focus { .. } | .Face { .. } => false,
@@ -1556,6 +1583,7 @@ priv fn missing_field(stride: Option<Stride>) -> Option<u64> {
 priv fn Battle.plan_unit(b: Battle, i: u64) -> Option<Stride> {
     if !b.world.is_live_at(i) { return .None }
     let def = b.registry.archetype(b.world.archetype[i])
+    if fixed_wing(def) { return .None }
     let arrive = arrival_radius(def)
     if b.past_leash(i, def) { return .Some(b.stride(i, def, b.world.leash_anchor[i], b.world.leash_level[i], arrive)) }
     match b.world.order[i] {
@@ -1619,6 +1647,10 @@ priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks
 /// was asked.
 priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
     let def = b.registry.archetype(b.world.archetype[i])
+    if fixed_wing(def) {
+        b.fly_wing(i, def)
+        return
+    }
     if b.past_leash(i, def) {
         b.world.order[i] = bfsim.Order.Move { to: b.world.leash_anchor[i], level: b.world.leash_level[i] }
         b.world.arrive_facing[i] = .None
@@ -1713,7 +1745,10 @@ priv fn Battle.note_spots(mut b: Battle) {
 }
 
 /// The `Marks.layer` of an archetype where there are no decks.
-priv fn layer_of(def: bfsim.ArchetypeDef) -> f32 { if def.locomotion == bfsim.Locomotion.Air { AIR_LAYER } else { 0.0 } }
+priv fn layer_of(def: bfsim.ArchetypeDef) -> f32 {
+    // Fixed-wing aircraft on a layer of their own: they push nobody either.
+    if fixed_wing(def) { AIR_LAYER * 2.0 } else if def.locomotion == bfsim.Locomotion.Air { AIR_LAYER } else { 0.0 }
+}
 
 /// Above anything on the ground.
 priv const AIR_LAYER: f32 = 100000.0
@@ -1731,7 +1766,8 @@ priv fn Battle.layer_at(b: Battle, slot: u64) -> f32 {
 priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let total = bfcore.Vec2 { x: 0.0, y: 0.0 }
     let a = b.registry.archetype(b.world.archetype[i])
-    if a.speed <= 0.0 { return total }
+    // Aircraft that cannot stop keep out of everyone's way by themselves.
+    if a.speed <= 0.0 || fixed_wing(a) { return total }
     let here = b.world.ground_position(i)
     let margin = a.radius + b.spot_reach
     let reach = bfcore.Vec2 { x: margin, y: margin }
@@ -1866,6 +1902,13 @@ priv fn Battle.fall(mut b: Battle, w: Wreck) -> Option<Wreck> {
     let energy = crash_energy(def, step.1)
     if building is .Some(si) { let _ = b.damage_structure(si, energy * def.crash_damage) }
     if building.is_none() && contact.level > 0 { let _ = b.damage_deck(contact.level, energy * def.crash_damage) }
+    if building.is_none() && contact.level == 0 {
+        for k in 0..b.terrain.obstacles.len() {
+            if b.terrain.obstacles[k].max_health > 0.0 && b.terrain.obstacles[k].distance(at) <= 0.1 {
+                let _ = b.damage_obstacle(k, energy * def.crash_damage)
+            }
+        }
+    }
     let _ = b.run_into(down, def)
     b.go_off(down, def)
     // It stays where it hit a building, and sinks where it hit water.
@@ -1988,6 +2031,46 @@ pub fn Battle.damage_structure(mut b: Battle, si: u64, damage: f32) -> bool {
     true
 }
 
+/// Damages obstacle `index`, all of it counting as on a structure. Returns true when this hit brings
+/// it down: it no longer blocks anything, its ground turns to rubble and those beside it take the
+/// `Rubble.collapse_damage`. Shells and blasts do so by themselves, whoever fired them. Nothing
+/// happens to one without `max_health`, or to one already down.
+pub fn Battle.damage_obstacle(mut b: Battle, index: u64, damage: f32) -> bool {
+    if index >= b.terrain.obstacles.len() || !(damage > 0.0) { return false }
+    let o = b.terrain.obstacles[index]
+    if o.max_health <= 0.0 || o.health <= 0.0 { return false }
+    b.terrain.obstacles[index].health = std.f32.max(0.0, o.health - damage)
+    if b.terrain.obstacles[index].health > 0.0 { return false }
+    b.terrain.strew_rubble(index)
+    // Shots traced before may fly on through where it stood.
+    b.upheaval = true
+    let (low, high) = (o.bounds.min, o.bounds.max)
+    b.emit(.ObstacleDestroyed {
+        index: index.to_u32()
+        at: bfcore.Vec3 { x: (low.x + high.x) * 0.5, y: low.y, z: (low.z + high.z) * 0.5 }
+        size: high.sub(low)
+    })
+    b.crush_beside(o)
+    true
+}
+
+/// How far from a falling obstacle a unit's edge can be and still be hit.
+priv const BESIDE: f32 = 1.0
+
+priv fn Battle.crush_beside(mut b: Battle, o: Obstacle) {
+    if !(o.rubble.collapse_damage > 0.0) { return }
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) || b.flies(i) || b.world.level[i] != 0 { continue }
+        let at = b.world.position(i)
+        let reach = b.registry.archetype(b.world.archetype[i]).radius + BESIDE
+        let flat = bfcore.Vec3 { y: o.bounds.min.y, ..at }
+        if o.distance(flat) > reach || at.y > o.bounds.max.y { continue }
+        b.world.health[i] = b.world.health[i] - o.rubble.collapse_damage
+        b.world.suppression[i] = std.f32.min(1.0, b.world.suppression[i] + SUPPRESS_HIT)
+        if b.world.health[i] <= 0.0 { b.remove_dead(i, NO_SHOOTER) }
+    }
+}
+
 /// Distance from `p` to the nearest point of structure `si`'s solid volume.
 priv fn Battle.structure_distance(b: Battle, si: u64, p: bfcore.Vec3) -> f32 {
     let s = b.rts.structures[si]
@@ -2018,6 +2101,10 @@ priv enum Struck {
     Unit { slot: u64 }
     Building { index: u64 }
     Bridge { level: u32 }
+    /// A destructible obstacle.
+    Wall { index: u64 }
+    /// Nothing: its fuse set it off in the air, near the flyer in `slot`.
+    Flak { slot: u64 }
 }
 
 /// Resolves a shot that came down at `at` travelling along `travel`. Blast and direct hits
@@ -2030,7 +2117,7 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
             b.emit(.PodLanded { at, faction: shot.faction, count: count.to_u32() })
             return
         },
-        .Shell => (),
+        .Shell | .Flak { .. } => (),
     }
     let deflected = false
     match struck {
@@ -2049,6 +2136,8 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
         .Building { index } => { let _ = b.damage_structure(index, shot.damage) },
         // Once the blast has reached those on it.
         .Bridge { .. } => (),
+        .Wall { index } => { let _ = b.damage_obstacle(index, shot.damage) },
+        .Flak { .. } => (),
     }
     if struck is .Unit { slot } { b.shove(slot, travel, shot.knockback) }
     b.emit(.Impact {
@@ -2059,8 +2148,10 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
         hit_unit: struck is .Unit { .. } || struck is .Building { .. }
         deflected
     })
+    // A burst in the air digs nothing.
+    let spent = if struck is .Flak { .. } { Shot { crater_radius: 0.0, ..shot } } else { shot }
     // Just off whatever it hit, so that this does not count as standing in its way.
-    b.burst(shot, at, at.sub(travel.normalized().scale(0.1)), struck, false)
+    b.burst(spent, at, at.sub(travel.normalized().scale(0.1)), struck, false)
 }
 
 /// The blast of `shot` at `at`, and what it does to bridges and the ground. `burst` is the point that has
@@ -2088,6 +2179,16 @@ priv fn Battle.burst(mut b: Battle, shot: Shot, at: bfcore.Vec3, burst: bfcore.V
                 if fade > 0.0 { let _ = b.damage_structure(si, shot.damage * fade) }
             }
         }
+        for k in 0..b.terrain.obstacles.len() {
+            if struck != (Struck.Wall { index: k }) && b.terrain.obstacles[k].max_health > 0.0 {
+                let fade = 1.0 - b.terrain.obstacles[k].distance(at) / shot.blast_radius
+                if fade > 0.0 { let _ = b.damage_obstacle(k, shot.damage * fade) }
+            }
+        }
+        // Only a blast near the ground reaches what grows on it.
+        if b.config.cover_strip > 0.0 && at.y - b.terrain.height_at(at.x, at.z) < shot.blast_radius {
+            b.terrain.strip_cover(at.ground(), shot.blast_radius, b.config.cover_strip * shot.damage / 100.0)
+        }
     }
     b.batter_bridges(shot, at, struck)
     // A burst digs only if its crater reaches the ground: not when it goes off high on an obstacle, on
@@ -2095,9 +2196,9 @@ priv fn Battle.burst(mut b: Battle, shot: Shot, at: bfcore.Vec3, burst: bfcore.V
     let reaches_ground = at.y < b.terrain.height_at(at.x, at.z) + shot.crater_radius
         && !(struck is .Bridge { .. }) && (b.terrain.decks.len() == 0 || b.terrain.tunnel_at(burst) == 0)
     if shot.crater_radius > 0.0 && reaches_ground && b.terrain.contains(at.ground()) {
-        if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth) > 0 {
+        if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth, b.config.crater_rim) > 0 {
             b.stats.craters += 1
-            b.note_scar(at.ground(), shot.crater_radius)
+            b.note_scar(at.ground(), shot.crater_radius * (if b.config.crater_rim > 0.0 { RIM_REACH } else { 1.0 }))
             b.emit(.Crater { at, radius: shot.crater_radius, depth: shot.crater_depth })
         }
     }
@@ -2145,10 +2246,25 @@ priv fn Battle.trace(b: Battle, shot: Shot) -> Flight {
     let contact = b.terrain.first_contact(shot.pos, step.0) ?? Contact { at: 2.0, level: 0 }
     let nearest: f32 = contact.at
     let struck = if contact.level == 0 { Struck.Nothing } else { Struck.Bridge { level: contact.level } }
-    if shot.cargo is .Shell {
+    let pod = shot.cargo is .Pod { .. }
+    if !pod {
+        // The terrain's own contact has found it already: this only says which box it was.
+        for k in 0..b.terrain.obstacles.len() {
+            let o = b.terrain.obstacles[k]
+            if o.max_health <= 0.0 || !o.standing() { continue }
+            if o.bounds.segment_hit(shot.pos, step.0) is .Some(at) {
+                if at <= nearest {
+                    nearest = at
+                    struck = .Wall { index: k }
+                }
+            }
+        }
         if b.nearest_struck(shot, step.0, nearest) is .Some(hit) {
-            nearest = hit.0
-            struck = .Unit { slot: hit.1 }
+            // A fused shell goes off beside a flyer before it could strike it.
+            if !(shot.cargo is .Flak { .. } && b.flies(hit.1)) {
+                nearest = hit.0
+                struck = .Unit { slot: hit.1 }
+            }
         }
         for si in 0..b.rts.structures.len() {
             let s = b.rts.structures[si]
@@ -2161,6 +2277,12 @@ priv fn Battle.trace(b: Battle, shot: Shot) -> Flight {
                     }
                 }
             }
+        }
+    }
+    if shot.cargo is .Flak { fuse } {
+        if b.nearest_flyer(shot, step.0, fuse, nearest) is .Some(near) {
+            nearest = near.0
+            struck = .Flak { slot: near.1 }
         }
     }
     Flight { pos: step.0, vel: step.1, at: nearest, struck }
@@ -2207,9 +2329,10 @@ priv fn Battle.still_holds(b: Battle, shot: Shot, f: Flight) -> bool {
     if b.upheaval { return false }
     let standing = match f.struck {
         .Nothing => true,
-        .Unit { slot } => b.world.is_live_at(slot),
+        .Unit { slot } | .Flak { slot } => b.world.is_live_at(slot),
         .Building { index } => b.rts.structures[index].alive,
         .Bridge { .. } => true,
+        .Wall { index } => b.terrain.obstacles[index].standing(),
     }
     if !standing { return false }
     if b.scars.len() == 0 { return true }
@@ -2281,6 +2404,7 @@ pub fn Battle.step(mut b: Battle, rules: GameRules = GameRules.none()) {
     b.fire_units(lanes)
     b.refresh_stale_flows()
     b.plan_moves_serial(mut lanes)
+    b.note_places()
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { b.move_unit(i, lanes[i / LANE_SLOTS].strides[i % LANE_SLOTS]) }
     }
@@ -2290,6 +2414,7 @@ pub fn Battle.step(mut b: Battle, rules: GameRules = GameRules.none()) {
         b.separate_lane(k, mut lanes[k])
     }
     b.push_apart(lanes)
+    b.note_motion()
     b.fly_shots([])
     b.step_wrecks()
     b.add_lanes(mut lanes)
@@ -2316,6 +2441,7 @@ pub fn Battle.step_parallel(mut b: Battle, rules: GameRules = GameRules.none()) 
     b.fire_units(lanes)
     b.refresh_stale_flows_parallel()
     b.plan_moves(mut lanes)
+    b.note_places()
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { b.move_unit(i, lanes[i / LANE_SLOTS].strides[i % LANE_SLOTS]) }
     }
@@ -2323,6 +2449,7 @@ pub fn Battle.step_parallel(mut b: Battle, rules: GameRules = GameRules.none()) 
     b.note_spots()
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.separate_lane(k, mut lane[0]) }
     b.push_apart(lanes)
+    b.note_motion()
     let flights = std.mem.take(mut b.flights)
     b.trace_shots(mut flights)
     b.fly_shots(flights)
@@ -2477,6 +2604,9 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
     h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.max_shot_ticks.to_u64()), b.config.flow_cache)
     h = bfcore.mix_u64(h, if b.config.fog_of_war { 1u64 } else { 0u64 })
     if b.terrain.decks.len() > 0 { h = bfcore.mix_f32(h, b.config.fall_damage) }
+    if b.config.crater_rim != 0.0 || b.config.cover_strip != 0.0 {
+        h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.crater_rim), b.config.cover_strip)
+    }
     // Units may still follow a field older than the ground, so which ones are cached matters.
     h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.flow_refresh_budget), b.flow_next)
     for f in b.flows {
@@ -2494,6 +2624,7 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
         if s.knockback != 0.0 { h = bfcore.mix_f32(h, s.knockback) }
         match s.cargo {
             .Shell => { h = bfcore.mix_u64(h, 0) },
+            .Flak { fuse } => { h = bfcore.mix_f32(bfcore.mix_u64(h, 2), fuse) },
             .Pod { archetype, count } => {
                 h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 1), archetype.to_u64()), count.to_u64())
             },

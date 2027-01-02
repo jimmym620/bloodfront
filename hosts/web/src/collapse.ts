@@ -7,7 +7,7 @@ import type { ParticleEffect } from './particle_effects';
 import { VFX_EXPLOSION, type VisualParticleSystem } from './particles';
 import type { StaticPropInstance } from './renderer';
 import { Solids } from './solids';
-import { OBSTACLE_STRIDE_FLOATS, VFX_STRIDE_FLOATS } from './wasm';
+import { OBSTACLE_STRIDE_FLOATS, VFX_STRIDE_FLOATS, boxFallen } from './wasm';
 
 /** A building as it stood, and the pieces its mesh breaks into. */
 export interface BrokenStructure {
@@ -47,12 +47,16 @@ export interface BridgeSpan {
 /** What `CollapseManager` asks of the renderer. */
 export interface StructureBreaker {
   breakStructure(box: ArrayLike<number>): BrokenStructure | null;
-  /** The pieces of a prop's mesh, for bridges. */
+  /** The pieces of a prop's mesh, for bridges and for the props that stand for obstacles. */
   breakProp?(prop: StaticPropInstance): BrokenStructure | null;
+  /** The props that draw the obstacle of this index, in place of its box. */
+  obstacleProps?(index: number): readonly StaticPropInstance[];
 }
 
 /** Most pieces lying about; the oldest make way. */
 export const MAX_RUBBLE = 640;
+/** Walls and roofs are thin but heavy: a blast moves them this many times less than their boxes say. */
+const MASONRY = 2.5;
 /** Seconds within which a building that vanished and an explosion in its middle belong together. */
 const MATCH_WITHIN = 0.6;
 const SAME_PLACE = 0.75;
@@ -92,6 +96,12 @@ const WATER_DRAG_PER_SEC = 2.2;
 /** A structure's box, as the renderer got it. */
 type Box = Float32Array;
 
+interface Standing {
+  box: Box;
+  /** The index of the obstacle it is, if it is one. */
+  obstacle?: number;
+}
+
 interface Rubble {
   from: BrokenStructure;
   piece: number;
@@ -117,12 +127,12 @@ interface Vanished {
 }
 
 /**
- * Watches the structure boxes the renderer draws, and the bridges. One that vanishes as an explosion goes
+ * Watches the structure and obstacle boxes the renderer draws, and the bridges. One that vanishes as an explosion goes
  * off in its middle (for a bridge, anywhere along it) has been destroyed, and falls down in pieces; one
  * that vanishes without is only hidden by the Fog of War, or was taken off the map.
  */
 export class CollapseManager {
-  private standing = new Map<string, Box>();
+  private standing = new Map<string, Standing>();
   private bridges = new Map<number, BridgeSpan>();
   private readonly vanished: Vanished[] = [];
   private readonly rubble: Rubble[] = [];
@@ -155,25 +165,37 @@ export class CollapseManager {
    * mesh of a new kind of building is broken up here, which takes about 2 ms per 1,000 triangles, once.
    */
   public noteStructures(boxes: Float32Array): void {
-    const now = new Map<string, Box>();
+    const now = new Map<string, Standing>();
     for (let o = 0; o + OBSTACLE_STRIDE_FLOATS <= boxes.length; o += OBSTACLE_STRIDE_FLOATS) {
-      if (boxes[o + 7]! >= 0) continue;
+      // A fallen obstacle is one that has vanished
+      if (boxFallen(boxes, o)) continue;
       const box = boxes.slice(o, o + OBSTACLE_STRIDE_FLOATS);
-      const key = `${box[0]},${box[2]},${box[7]}`;
-      now.set(key, box);
+      // Obstacles come first, so their place in the list is their index
+      const obstacle = box[7]! >= 0 ? o / OBSTACLE_STRIDE_FLOATS : undefined;
+      const key = obstacle === undefined ? `${box[0]},${box[2]},${box[7]}` : `o${obstacle}`;
+      const stands = { box, obstacle };
+      now.set(key, stands);
       // So that its mesh is in pieces long before they are needed
-      if (!this.standing.has(key)) this.breaker.breakStructure(box);
+      if (!this.standing.has(key)) this.looksOf(stands);
     }
-    for (const [key, box] of this.standing) {
+    for (const [key, stands] of this.standing) {
       if (now.has(key)) continue;
-      const look = this.breaker.breakStructure(box);
+      const { box } = stands;
+      const looks = this.looksOf(stands);
       this.vanished.push({
         destroyed: (vfx, count) => explodedAt(vfx, count, () => [box[0]!, box[2]!]),
-        fall: (ground, _water, solids, particles) => this.collapse(box, look, ground, solids, particles),
+        fall: (ground, _water, solids, particles) => this.collapse(box, looks, ground, solids, particles),
         age: 0,
       });
     }
     this.standing = now;
+  }
+
+  /** The broken meshes of what is drawn where a box stands: the props that stand for it, or its own. */
+  private looksOf({ box, obstacle }: Standing): BrokenStructure[] {
+    const props = obstacle === undefined ? [] : (this.breaker.obstacleProps?.(obstacle) ?? []);
+    const looks = props.length > 0 ? props.map((p) => this.breaker.breakProp?.(p)) : [this.breaker.breakStructure(box)];
+    return looks.filter((look): look is BrokenStructure => Boolean(look));
   }
 
   /**
@@ -203,7 +225,7 @@ export class CollapseManager {
   /** Throws the pieces near a blast, such as `particles.blasts`. */
   public throwBy(blasts: readonly Blast[]): void {
     for (const blast of blasts) {
-      for (const r of this.rubble) if (r.wait <= 0 && !r.stuck) throwBody(r.body, blast, this.random);
+      for (const r of this.rubble) if (r.wait <= 0 && !r.stuck) throwBody(r.body, blast, this.random, MASONRY);
     }
   }
 
@@ -246,14 +268,13 @@ export class CollapseManager {
     return this.out;
   }
 
-  private collapse(box: Box, look: BrokenStructure | null, ground: GroundHeight, solids: Solids, particles?: VisualParticleSystem): void {
+  private collapse(box: Box, looks: readonly BrokenStructure[], ground: GroundHeight, solids: Solids, particles?: VisualParticleSystem): void {
     const [x, z] = [box[0]!, box[2]!];
     const [width, height, depth] = [box[3]!, box[4]!, box[5]!];
     const across = Math.max(width, depth);
     const base = ground(x, z);
     particles?.emit(COLLAPSE_DUST, x, base, z, { scale: Math.min(3, Math.max(0.5, across / 6)) });
-    if (!look) return;
-    for (const { piece, body } of piecesOf(look)) {
+    for (const look of looks) for (const { piece, body } of piecesOf(look)) {
       const high = Math.min(1, Math.max(0, (body.y - base) / Math.max(height, 0.1)));
       // What was at the bottom is crushed the most
       body.firm = 0.6 + 0.3 * high;

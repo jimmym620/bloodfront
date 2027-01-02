@@ -8,6 +8,8 @@ import { type Problem } from './session';
 
 export type FieldType =
   | 'text' | 'number' | 'count' | 'choice'
+  /** True or false. */
+  | 'flag'
   /** `[width, height, length]`. */
   | 'size'
   /** The name of an entry of `section`. */
@@ -26,6 +28,8 @@ export interface FieldSpec {
   required: boolean;
   /** What the engine takes when the field is left out. */
   default?: number;
+  /** The same for a flag. */
+  on?: boolean;
   choices?: readonly string[];
   section?: DataSection;
   fields?: readonly FieldSpec[];
@@ -86,6 +90,10 @@ export const DATA_FIELDS: Record<DataSection, readonly FieldSpec[]> = {
     firing('dispersion', 'number', 'Aim error', { ...amount(0), unit: 'rad' }),
     damage('orbit_damage', 'number', 'Damage to orbit', amount(0)),
     damage('knockback', 'number', 'Knockback', { ...amount(0), unit: 'm/s' }),
+    firing('targets_ground', 'flag', 'Fires at ground targets', { on: true }),
+    firing('targets_air', 'flag', 'Fires at aircraft', { on: true }),
+    firing('lead', 'flag', 'Leads moving targets', { on: false }),
+    firing('fuse_radius', 'number', 'Proximity fuse', { ...amount(0), unit: 'm' }),
   ],
   archetypes: [
     NAME,
@@ -109,6 +117,7 @@ export const DATA_FIELDS: Record<DataSection, readonly FieldSpec[]> = {
     movement('draught', 'number', 'Draught', { default: 1, unit: 'm' }),
     combat('death_weapon', 'reference', 'Goes off when destroyed', { section: 'weapons' }),
     combat('crash_damage', 'number', 'Damage of its wreck', amount(0)),
+    movement('min_speed', 'number', 'Slowest flying speed', { ...amount(0), unit: 'm/s' }),
   ],
   factions: [NAME, general('alliance', 'count', 'Alliance', { required: true })],
   resources: [
@@ -178,6 +187,9 @@ function checkFields(entry: Record<string, unknown>, path: string, fields: reado
           report(at, `expected a whole number from 0 to ${MAX_COUNT}`, key);
         } else if (spec.rule === 'positive' && value === 0) report(at, 'must be at least 1', key);
         break;
+      case 'flag':
+        if (typeof value !== 'boolean') report(at, 'expected true or false', key);
+        break;
       case 'choice':
         if (!spec.choices!.includes(value as string)) {
           const quoted = spec.choices!.map((c) => `"${c}"`);
@@ -221,12 +233,24 @@ function checkTogether(section: DataSection, entry: DataEntry, path: string, rep
   if (section === 'weapons') {
     const [near, far] = [get('min_range', 0), get('range')];
     if (near !== null && far !== null && far > 0 && near >= far) report(`${path}.min_range`, 'must be less than range', 'min_range');
+    const [ground, air, orbit] = [entry.targets_ground ?? true, entry.targets_air ?? true, get('orbit_damage', 0)];
+    if (ground === false && air === false && !(orbit !== null && orbit > 0)) report(`${path}.targets_air`, 'needs targets_ground or targets_air', 'targets_air');
+    if (entry.lead === true && entry.trajectory === 'arcing') report(`${path}.lead`, 'lead is only for direct fire', 'lead');
+    const [fuse, blast] = [get('fuse_radius', 0), get('blast_radius', 0)];
+    if (fuse !== null && blast !== null && fuse > Math.max(blast, 0)) report(`${path}.fuse_radius`, 'must be at most blast_radius', 'fuse_radius');
   } else if (section === 'archetypes') {
     const [hull, eye, draught] = [get('hull_height'), get('eye_height'), get('draught', 1)];
     if (hull !== null && eye !== null && eye < hull) report(`${path}.eye_height`, 'must be at least hull_height', 'eye_height');
     if (entry.locomotion === 'ship' && draught !== null && !(draught > 0)) report(`${path}.draught`, 'a ship needs a positive draught', 'draught');
     if (entry.locomotion === 'amphibious' && draught !== null && !(draught > 0 && draught < (eye ?? Infinity))) {
       report(`${path}.draught`, 'needs 0 < draught < eye_height to swim', 'draught');
+    }
+    const [slowest, speed, turn] = [get('min_speed', 0), get('speed'), get('turn_rate')];
+    if (slowest !== null && slowest > 0) {
+      const wrong = (message: string): void => report(`${path}.min_speed`, message, 'min_speed');
+      if (entry.locomotion !== 'air') wrong('only air units have a min_speed');
+      if (speed !== null && slowest > speed) wrong('must not be above speed');
+      if (turn !== null && !(turn > 0)) wrong('needs a turn_rate');
     }
   }
 }

@@ -1,7 +1,7 @@
 // What loose bodies bump into besides the ground: buildings, and other bodies that lie still.
 
 import { axesOf, wake, type LooseBody } from './bodies';
-import { OBSTACLE_STRIDE_FLOATS } from './wasm';
+import { OBSTACLE_STRIDE_FLOATS, boxFallen } from './wasm';
 
 const CELL = 4;
 /** How far apart two bodies may be for one to be thought to hold up the other. */
@@ -47,7 +47,7 @@ export class Solids {
     const now = new Map<string, Solid>();
     for (let o = 0; o + OBSTACLE_STRIDE_FLOATS <= boxes.length; o += OBSTACLE_STRIDE_FLOATS) {
       const key = boxes.subarray(o, o + 6).join();
-      if (now.has(key)) continue;
+      if (now.has(key) || boxFallen(boxes, o)) continue;
       let solid = this.buildings.get(key);
       if (!solid) {
         const [hx, hy, hz] = [boxes[o + 3]! / 2, boxes[o + 4]! / 2, boxes[o + 5]! / 2];

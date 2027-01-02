@@ -70,6 +70,11 @@ export interface MapObstacle {
   x: number;
   z: number;
   size: Vec3;
+  /** Left out, nothing can destroy it. The rest says what it leaves when it falls. */
+  maxHealth?: number;
+  rubbleCover?: number;
+  rubbleCost?: number;
+  collapseDamage?: number;
 }
 
 /** A model that is only drawn. */

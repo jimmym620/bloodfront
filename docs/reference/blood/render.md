@@ -573,7 +573,8 @@ Uses a reference target hull height of `1.0m` and eye height of `2.2m` (generic 
 pub fn bfrender.write_obstacles(terrain: bfground.Terrain, mut out: [f32]) -> u64
 ```
 
-Writes `OBSTACLE_FLOATS` per rigid obstacle box in `battle.terrain.obstacles`.
+Writes `OBSTACLE_FLOATS` per rigid obstacle box in `battle.terrain.obstacles`, fallen ones with a
+size of 0, so that a box's place in the list is its index.
 
 ### write_order_lines
 

@@ -54,6 +54,10 @@ pub struct ArchetypeDef {
     /// `mass` times its speed squared. Armor does not help. A wreck goes on as the unit went, one in the
     /// air falls. 0 leaves no wreck that could hit anyone.
     pub crash_damage: f32 = 0.0
+    /// Above 0 an `Air` unit flies like a fixed-wing aircraft, never slower than this, in metres per second.
+    /// It cannot stop or turn on the spot: it turns at `turn_rate` in an arc, passes over the point it was
+    /// ordered to and comes round again, and circles when it has nothing to do. See `docs/sync-guide.md`.
+    pub min_speed: f32 = 0.0
 }
 ```
 
@@ -944,6 +948,15 @@ pub struct WeaponDef {
     /// How hard a hit shoves: metres per second given to a unit of mass 1, a heavier one getting
     /// less in proportion. A blast shoves outwards, fading to its edge; a direct hit along the shot.
     pub knockback: f32 = 0.0
+    /// Whether it may be aimed at what stands or drives, structures included, and at units that fly
+    /// (`Locomotion.Air`). Only aiming: its blast hurts whoever is in it.
+    pub targets_ground: bool = true
+    pub targets_air: bool = true
+    /// A `Direct` weapon aims where a moving target will be when the shell gets there.
+    pub lead: bool = false
+    /// Its shell goes off, in the air and without a crater, when it passes this near to an enemy that
+    /// flies: flak. 0 has no such fuse. At most `blast_radius`, which does the harm.
+    pub fuse_radius: f32 = 0.0
 }
 ```
 
@@ -976,11 +989,15 @@ pub struct World {
     /// Radians about +Y; 0 faces +Z.
     pub yaw: Vec<f32>
     /// Metres per second along its facing, backwards if negative. Only kept for archetypes with an
-    /// `acceleration`; 0 for all others, however fast they go.
+    /// `acceleration` or a `min_speed`; 0 for all others, however fast they go.
     pub speed: Vec<f32>
     /// Metres per second at which a blast has it sliding over the ground, whatever it drives.
     pub slide_x: Vec<f32>
     pub slide_z: Vec<f32>
+    /// Metres per second the unit moved over the ground in the last tick, however it moved. Kept only while
+    /// a weapon of the registry leads its target, else 0.
+    pub vel_x: Vec<f32>
+    pub vel_z: Vec<f32>
     /// Independent turret / weapon azimuth in radians; tracks aimed target separately from hull.
     pub turret_yaw: Vec<f32>
     /// Visual/kinematic barrel recoil in `[0, 1]`, bumped on fire and decaying each tick.
@@ -1162,6 +1179,17 @@ pub fn bfsim.count_or(
     path: str,
     fallback: u32,
 ) -> u32 fails { LoadError }
+```
+
+### flag_or
+
+```blood
+pub fn bfsim.flag_or(
+    n: std.json.DocNode,
+    key: str,
+    path: str,
+    fallback: bool,
+) -> bool fails { LoadError }
 ```
 
 ### load_registry_json

@@ -28,6 +28,12 @@ export interface GraphicsQualityProfile {
   softShadows: boolean;
   /** Painted ground shows three layers a pixel with normals, roughness and anti-tiling; two in colour only otherwise. */
   groundPaintDetail: boolean;
+  /**
+   * Fallen soldiers with a skeleton that move as ragdolls at once, and the distance from the camera in
+   * metres within which one dying becomes one. The rest fall as one box. 0 turns ragdolls off.
+   */
+  ragdolls: number;
+  ragdollDistance: number;
   /** Share of the environment rocks and foliage that is drawn, 0..1. */
   boulderDensity: number;
   foliageDensity: number;
@@ -45,14 +51,17 @@ export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonl
   low: {
     shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, maxLights: 64, maxPrecipitation: 4000, heatShimmer: false, msaa: false,
     ssaoEnabled: false, softShadows: false, groundPaintDetail: false, boulderDensity: 80 / 220, foliageDensity: 0,
+    ragdolls: 0, ragdollDistance: 0,
   },
   medium: {
     shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, maxLights: 160, maxPrecipitation: 9000, heatShimmer: true, msaa: false,
     ssaoEnabled: true, softShadows: true, groundPaintDetail: true, boulderDensity: 0.5, foliageDensity: 0.5,
+    ragdolls: 24, ragdollDistance: 80,
   },
   high: {
     shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
     ssaoEnabled: true, softShadows: true, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
+    ragdolls: 72, ragdollDistance: 120,
   },
 };
 

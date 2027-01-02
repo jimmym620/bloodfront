@@ -1,9 +1,42 @@
 namespace bfground
 
-/// Rigid box on the map (a bunker, a wall, a wreck): blocks sight, shots and movement.
+/// Rigid box on the map (a bunker, a wall, a wreck): blocks sight, shots and movement. With a
+/// `max_health` it can be shot down, see `Battle.damage_obstacle`; once down it blocks nothing, but
+/// stays in `Terrain.obstacles`, so that the others keep their indices.
 @derive(Copy)
 pub struct Obstacle {
     pub bounds: bfcore.Aabb
+    /// 0 for one that nothing can destroy.
+    pub max_health: f32 = 0.0
+    pub health: f32 = 0.0
+    /// What is left where it stood once it falls.
+    pub rubble: Rubble = Rubble { cover: 30, cost: 2, collapse_damage: 0.0 }
+}
+
+/// What a destructible obstacle leaves behind.
+@derive(Copy)
+pub struct Rubble {
+    /// Cover of the cells it stood on, as `Terrain.set_cover` takes it.
+    pub cover: u8 = 30
+    /// Movement cost of those cells; 0 leaves them closed.
+    pub cost: u8 = 2
+    /// Hit points every unit on the ground within or right beside it loses as it falls, whatever its
+    /// armor and side.
+    pub collapse_damage: f32 = 0.0
+}
+
+/// Half cover and rough going, and nobody hurt.
+pub fn Rubble.default() -> Rubble { Rubble { cover: 30, cost: 2, collapse_damage: 0.0 } }
+
+/// False once it has been destroyed.
+pub fn Obstacle.standing(o: Obstacle) -> bool { !(o.max_health > 0.0) || o.health > 0.0 }
+
+/// Metres from `p` to the nearest point of the box.
+pub fn Obstacle.distance(o: Obstacle, p: bfcore.Vec3) -> f32 {
+    let dx = std.f32.max(0.0, std.f32.max(o.bounds.min.x - p.x, p.x - o.bounds.max.x))
+    let dy = std.f32.max(0.0, std.f32.max(o.bounds.min.y - p.y, p.y - o.bounds.max.y))
+    let dz = std.f32.max(0.0, std.f32.max(o.bounds.min.z - p.z, p.z - o.bounds.max.z))
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 /// A cell closed by a structure standing on it, and the cost it goes back to.
@@ -45,6 +78,8 @@ pub struct Terrain {
     /// Movement cost multiplier of the cell; 0 means nothing can enter it.
     pub cost: Vec<u8>
     pub obstacles: Vec<Obstacle>
+    /// Whether the battle has changed any `cover` (rubble, stripped woods), which `hash` then folds in.
+    pub cover_changed: bool
     /// Height of the water's surface: ground below it is under water. `.None` on a dry map. Change it
     /// with `set_water`.
     pub water: Option<f32>
@@ -91,6 +126,7 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         cover: Vec.filled(width * depth, 0u8)
         cost: Vec.filled(width * depth, 1u8)
         obstacles: []
+        cover_changed: false
         water: .None
         decks: []
         max_climb: 1000000.0
@@ -317,6 +353,7 @@ pub fn Terrain.set_costs(mut t: Terrain, r: CellRect, values: [u8])
         }
     }
     for k in 0..t.obstacles.len() {
+        if !t.obstacles[k].standing() { continue }
         for cell in t.box_cells(t.obstacles[k].bounds) {
             let (ix, iz) = (cell % t.width, cell / t.width)
             if ix >= r.min_x && ix <= r.max_x && iz >= r.min_z && iz <= r.max_z { t.put_cost(cell, 0) }
@@ -409,13 +446,59 @@ fn Terrain.box_cells(t: Terrain, bounds: bfcore.Aabb) -> Vec<u64> {
     out
 }
 
-/// Adds a rigid box and closes every cell whose sample lies inside its footprint.
-pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb) {
-    t.obstacles.push(Obstacle { bounds })
+/// Adds a rigid box and closes every cell whose sample lies inside its footprint. With a `max_health`
+/// above 0 it can be destroyed, and leaves `rubble`.
+pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb, max_health: f32 = 0.0, rubble: Rubble = Rubble.default()) {
+    let health = std.f32.max(0.0, max_health)
+    t.obstacles.push(Obstacle { bounds, max_health: health, health, rubble })
     for cell in t.box_cells(bounds) { t.put_cost(cell, 0) }
+    t.changed(t.under(bounds), true)
+}
+
+/// The cells around the footprint of `bounds`.
+priv fn Terrain.under(t: Terrain, bounds: bfcore.Aabb) -> CellRect {
     let lo = t.cell_at(bfcore.Vec2 { x: bounds.min.x, y: bounds.min.z })
     let hi = t.cell_at(bfcore.Vec2 { x: bounds.max.x, y: bounds.max.z })
-    t.changed(CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 }, true)
+    CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 }
+}
+
+/// Turns the ground under obstacle `k`, which no longer stands, into its rubble. Cells another
+/// standing obstacle covers stay closed.
+fn Terrain.strew_rubble(mut t: Terrain, k: u64) {
+    let o = t.obstacles[k]
+    let cells = t.box_cells(o.bounds)
+    for cell in cells {
+        t.cover[cell] = std.num.min(o.rubble.cover, 100u8)
+        t.put_cost(cell, o.rubble.cost)
+    }
+    for j in 0..t.obstacles.len() {
+        if !t.obstacles[j].standing() { continue }
+        for cell in t.box_cells(t.obstacles[j].bounds) {
+            if cells.contains(cell) { t.put_cost(cell, 0) }
+        }
+    }
+    t.cover_changed = true
+    t.changed(t.under(o.bounds), true)
+}
+
+/// Takes up to `amount` percent of cover from the cells within `radius` of `at`, less the further off
+/// they are.
+fn Terrain.strip_cover(mut t: Terrain, at: bfcore.Vec2, radius: f32, amount: f32) {
+    if !(radius > 0.0 && amount > 0.0) { return }
+    let lo = t.cell_at(bfcore.Vec2 { x: at.x - radius, y: at.y - radius })
+    let hi = t.cell_at(bfcore.Vec2 { x: at.x + radius, y: at.y + radius })
+    for iz in lo.1..=hi.1 {
+        for ix in lo.0..=hi.0 {
+            let cell = t.index(ix, iz)
+            if t.cover[cell] == 0 { continue }
+            let fade = 1.0 - t.cell_center(cell).dist(at) / radius
+            if !(fade > 0.0) { continue }
+            let off = std.f32.min(amount * fade, 100.0).round().to_u64()
+            if off == 0 { continue }
+            t.cover[cell] = t.cover[cell] - std.num.min(off, t.cover[cell].to_u64()).to_u8()
+            t.cover_changed = true
+        }
+    }
 }
 
 priv fn Terrain.too_steep(t: Terrain, a: u64, b: u64) -> bool {
@@ -467,13 +550,18 @@ priv fn Terrain.steep_count(t: Terrain, r: CellRect) -> u64 {
     n
 }
 
+/// How far out a crater's rim reaches, in radii of the bowl.
+pub const RIM_REACH: f32 = 1.6
+
 /// Digs a bowl into the ground: `depth` metres at `center`, fading smoothly to nothing at
-/// `radius`. Returns how many samples moved. Routes are re-planned only if the dig made a
-/// step too steep to cross (or opened one), or went below the water.
-pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f32) -> u64 {
+/// `radius`. With a `rim` above 0, that share of the dug earth (1 for all of it) is thrown up into a
+/// ring around the bowl, out to `RIM_REACH` radii. Returns how many samples moved. Routes are
+/// re-planned only if the dig made a step too steep to cross (or opened one), or went below the water.
+pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f32, rim: f32 = 0.0) -> u64 {
     if !(radius > 0.0 && depth > 0.0 && center.x.is_finite() && center.y.is_finite()) { return 0 }
-    let lo = t.cell_at(bfcore.Vec2 { x: center.x - radius, y: center.y - radius })
-    let hi = t.cell_at(bfcore.Vec2 { x: center.x + radius, y: center.y + radius })
+    let reach = if rim > 0.0 { radius * RIM_REACH } else { radius }
+    let lo = t.cell_at(bfcore.Vec2 { x: center.x - reach, y: center.y - reach })
+    let hi = t.cell_at(bfcore.Vec2 { x: center.x + reach, y: center.y + reach })
     let around = CellRect {
         min_x: if lo.0 > 0 { lo.0 - 1 } else { 0 }
         min_z: if lo.1 > 0 { lo.1 - 1 } else { 0 }
@@ -483,6 +571,9 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
     let steep_before = t.steep_count(around)
     let moved: u64 = 0
     let wet = false
+    // Metres dug, summed over the samples, and the weights of the ring's.
+    let dug_sum: f32 = 0.0
+    let weights: f32 = 0.0
     for iz in lo.1..=hi.1 {
         for ix in lo.0..=hi.0 {
             let d = bfcore.Vec2 { x: t.world_x(ix), y: t.world_z(iz) }.dist(center) / radius
@@ -490,8 +581,27 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
                 let fall = 1.0 - d * d
                 let at = t.index(ix, iz)
                 t.heights[at] = t.heights[at] - depth * fall * fall
+                dug_sum += depth * fall * fall
                 moved += 1
                 if t.depth_over(t.heights[at]) > 0.0 { wet = true }
+            } else if rim > 0.0 {
+                weights += rim_weight(d)
+            }
+        }
+    }
+    if rim > 0.0 && weights > 0.0 {
+        let per_weight = dug_sum * std.f32.min(rim, 1.0) / weights
+        for iz in lo.1..=hi.1 {
+            for ix in lo.0..=hi.0 {
+                let d = bfcore.Vec2 { x: t.world_x(ix), y: t.world_z(iz) }.dist(center) / radius
+                let weight = if d >= 1.0 { rim_weight(d) } else { 0.0 }
+                if weight > 0.0 {
+                    let at = t.index(ix, iz)
+                    // Earth on ground under water can dry it, which changes routes too.
+                    if t.depth_over(t.heights[at]) > 0.0 { wet = true }
+                    t.heights[at] = t.heights[at] + per_weight * weight
+                    moved += 1
+                }
             }
         }
     }
@@ -502,6 +612,11 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
         t.changed(dug, wet || t.steep_count(around) != steep_before)
     }
     moved
+}
+
+/// How the earth of a rim is shared out: nothing at the bowl's edge and at `RIM_REACH`, most between.
+priv fn rim_weight(d: f32) -> f32 {
+    std.f32.max(0.0, (d - 1.0) * (RIM_REACH - d))
 }
 
 /// Folds everything a battle can change, plus the grid shape, into `seed`.
@@ -518,5 +633,17 @@ pub fn Terrain.hash(t: Terrain, seed: u64) -> u64 {
     }
     if t.water is .Some(level) { h = bfcore.mix_f32(h, level) }
     h = t.hash_decks(h)
-    bfcore.mix_u64(h, t.obstacles.len())
+    h = bfcore.mix_u64(h, t.obstacles.len())
+    for k in 0..t.obstacles.len() {
+        let o = t.obstacles[k]
+        if o.max_health > 0.0 {
+            h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(h, k), o.max_health), o.health)
+            h = bfcore.mix_u64(bfcore.mix_u64(h, o.rubble.cover.to_u64()), o.rubble.cost.to_u64())
+            h = bfcore.mix_f32(h, o.rubble.collapse_damage)
+        }
+    }
+    if t.cover_changed {
+        for c in t.cover { h = bfcore.mix_u64(h, c.to_u64()) }
+    }
+    h
 }

@@ -105,6 +105,11 @@ pub struct House {
     pub height: f32
 }
 
+/// What a house takes before it falls: stray rounds wear it down over the show, a few heavy shells
+/// bring it down. Whoever stands beside it then is hurt.
+pub const HOUSE_HEALTH: f32 = 300.0
+pub const HOUSE_COLLAPSE_DAMAGE: f32 = 40.0
+
 pub fn houses() -> [House; 13] {
     [
         House { x: -118.0, z: 34.0, width: 10.0, depth: 8.5, height: 8.0 }
@@ -273,7 +278,7 @@ pub fn terrain() -> bfground.Terrain {
         t.add_obstacle(bfcore.Aabb {
             min: v3(h.x - h.width * 0.5, 0.0, h.z - h.depth * 0.5)
             max: v3(h.x + h.width * 0.5, LAND + h.height, h.z + h.depth * 0.5)
-        })
+        }, HOUSE_HEALTH, bfground.Rubble { cover: COVER_VILLAGE + 20, cost: COST_ROUGH, collapse_damage: HOUSE_COLLAPSE_DAMAGE })
     }
     t.set_water(.Some(WATER))
     let west = v3(0.0 - RAMP_END, LAND, BRIDGE_Z)

@@ -89,6 +89,12 @@ test "render state packs instances, obstacles, order lines, VFX emitters, and LO
 
     let obs = Vec.filled(b.terrain.obstacles.len() * OBSTACLE_FLOATS, 0.0f32)
     assert write_obstacles(b.terrain, mut obs) == 1
+    // A fallen one keeps its place, without a size.
+    let felled = Vec.filled(OBSTACLE_FLOATS, 0.0f32)
+    let ruin = bfground.Terrain.flat(9, 9, 1.0, v2(-4.0, -4.0), 0.0)
+    ruin.add_obstacle(bfcore.Aabb { min: v3(-1.0, 0.0, -1.0), max: v3(1.0, 2.0, 1.0) }, 10.0)
+    ruin.obstacles[0].health = 0.0
+    assert write_obstacles(ruin, mut felled) == 1 && felled[3] == 0.0 && felled[4] == 0.0 && felled[5] == 0.0
 
     let vfx_n = rs.vfx_count(b)
     let vfx = Vec.filled(std.num.max(1u64, vfx_n) * VFX_FLOATS, 0.0f32)

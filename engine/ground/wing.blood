@@ -1,0 +1,217 @@
+namespace bfground
+
+// Fixed-wing flight: what an `Air` unit with an `ArchetypeDef.min_speed` does instead of marching, and
+// the measuring of how fast units move for weapons that lead their target. Nothing here is state of its
+// own: where to steer follows from the order, the unit's yaw and speed, and `World.leash_anchor`.
+
+/// Turn radii an aircraft with nothing to do keeps from the point it circles.
+const LOITER_RADII: f32 = 3.0
+/// Turn radii it flies on past its goal before it comes round again.
+const RUN_IN_RADII: f32 = 3.0
+/// Turn radii from both edges it keeps in a corner.
+const CORNER_RADII: f32 = 2.0
+
+fn fixed_wing(def: bfsim.ArchetypeDef) -> bool { def.locomotion == bfsim.Locomotion.Air && def.min_speed > 0.0 }
+
+/// `at`, at least `margin` inside the map where the map is wide enough.
+priv fn Terrain.inset(t: Terrain, at: bfcore.Vec2, margin: f32) -> bfcore.Vec2 {
+    let far = t.far_corner()
+    bfcore.Vec2 { x: within(at.x, t.origin.x, far.x, margin), y: within(at.y, t.origin.y, far.y, margin) }
+}
+
+priv fn within(v: f32, lo: f32, hi: f32, margin: f32) -> f32 {
+    if lo + margin < hi - margin { std.f32.clamp(v, lo + margin, hi - margin) } else { (lo + hi) * 0.5 }
+}
+
+/// `has_turn` once it has flown `stride` on at `yaw`.
+priv fn Terrain.turn_after(t: Terrain, pos: bfcore.Vec2, yaw: f32, stride: f32, radius: f32) -> bool {
+    t.has_turn(pos.add(bfcore.forward(yaw).scale(stride)), yaw, radius)
+}
+
+/// The point an aircraft that turns on `radius` flies over to pass `goal`: a radius inside the edges, and
+/// further from both in a corner, where there is no room to turn at one radius from each.
+priv fn Terrain.run_over(t: Terrain, goal: bfcore.Vec2, radius: f32) -> bfcore.Vec2 {
+    let at = t.inset(goal, radius)
+    let cornered = t.inset(goal, CORNER_RADII * radius)
+    if at.x != cornered.x && at.y != cornered.y { cornered } else { at }
+}
+
+/// The middle of the circle an aircraft at `pos` would fly by turning towards +yaw on `radius`, or towards
+/// -yaw on a negative one.
+priv fn turning_centre(pos: bfcore.Vec2, yaw: f32, radius: f32) -> bfcore.Vec2 {
+    bfcore.Vec2 { x: pos.x + yaw.cos() * radius, y: pos.y - yaw.sin() * radius }
+}
+
+priv fn Terrain.circle_fits(t: Terrain, centre: bfcore.Vec2, radius: f32) -> bool {
+    let reach = bfcore.Vec2 { x: radius, y: radius }
+    t.contains(centre.sub(reach)) && t.contains(centre.add(reach))
+}
+
+/// Whether an aircraft there has room to turn to one side or the other and stay on the map.
+priv fn Terrain.has_turn(t: Terrain, pos: bfcore.Vec2, yaw: f32, radius: f32) -> bool {
+    t.circle_fits(turning_centre(pos, yaw, radius), radius) || t.circle_fits(turning_centre(pos, yaw, 0.0 - radius), radius)
+}
+
+/// The yaw that takes an aircraft at `pos`, turning on a radius of `radius`, over `goal` and, once past,
+/// back again. It flies on while the goal is inside the circle it would turn on, where it could only
+/// circle it, and for a while after passing it, so that it has room to line up.
+priv fn pass_over(pos: bfcore.Vec2, yaw: f32, goal: bfcore.Vec2, radius: f32) -> f32 {
+    let way = goal.sub(pos)
+    let bearing = bfcore.yaw_of(way)
+    let off = bfcore.wrap_angle(bearing - yaw)
+    let pivot = turning_centre(pos, yaw, if off >= 0.0 { radius } else { 0.0 - radius })
+    let behind = off.abs() > std.f32.PI * 0.5 && way.len() < RUN_IN_RADII * radius
+    if behind || pivot.dist(goal) < radius { yaw } else { bearing }
+}
+
+/// The yaw that takes an aircraft into a circle of `radius` around `centre` and keeps it there.
+priv fn circle(pos: bfcore.Vec2, yaw: f32, centre: bfcore.Vec2, radius: f32) -> f32 {
+    let from = pos.sub(centre)
+    let distance = from.len()
+    if distance < 0.5 { return yaw }
+    let out = from.scale(1.0 / distance)
+    let pull = std.f32.clamp((distance - radius) / radius, -1.0, 1.0)
+    bfcore.yaw_of(bfcore.Vec2 { x: out.y - out.x * pull, y: 0.0 - out.x - out.y * pull })
+}
+
+/// Flies aircraft `i` on for a tick. A `Move` or `AttackMove` stands until another order replaces it,
+/// the aircraft passing over its point time after time; so does `Focus`, over the target.
+fn Battle.fly_wing(mut b: Battle, i: u64, def: bfsim.ArchetypeDef) {
+    let goal: Option<bfcore.Vec2> = match b.world.order[i] {
+        .Move { to, .. } | .AttackMove { to, .. } => .Some(to),
+        .Focus { target } => {
+            if b.world.index_of(target) is .Some(j) {
+                .Some(b.world.ground_position(j))
+            } else {
+                b.anchor_here(i)
+                b.world.order[i] = bfsim.Order.Idle
+                .None
+            }
+        },
+        // There is no facing to hold on to.
+        .Face { .. } => {
+            b.world.order[i] = bfsim.Order.Idle
+            .None
+        },
+        .Idle => .None,
+    }
+    b.world.arrive_facing[i] = .None
+    let pos = b.world.ground_position(i)
+    let yaw = b.world.yaw[i]
+    let slowest = def.min_speed
+    let fastest = std.f32.max(def.speed * b.rts.modifiers(b.world.faction[i]).speed_mult, slowest)
+    let speed = std.f32.max(b.world.speed[i], slowest)
+    let radius = speed / def.turn_rate
+    let wanted = match goal {
+        .Some(to) => pass_over(pos, yaw, b.terrain.run_over(to, fastest / def.turn_rate), radius),
+        .None => {
+            let far = b.terrain.far_corner()
+            let room = std.f32.min(far.x - b.terrain.origin.x, far.y - b.terrain.origin.y)
+            let wide = std.f32.min(LOITER_RADII * slowest / def.turn_rate, room * 0.3)
+            circle(pos, yaw, b.terrain.inset(b.world.leash_anchor[i], wide), wide)
+        },
+    }
+    let most = def.turn_rate * b.world.dt
+    let turned = bfcore.turn_toward(yaw, wanted, most)
+    // Flying straight on does before turning the other way, which would have it wriggle along the edge.
+    let stride = speed * b.world.dt
+    if !b.terrain.turn_after(pos, turned, stride, radius) && b.terrain.turn_after(pos, yaw, stride, radius) { turned = yaw }
+    // It stays on the map by always having a circle it could fly there: the turn asked for is only taken
+    // if one is left after it, and else it goes round that circle, which leaves the circle where it is.
+    let penned = !b.terrain.turn_after(pos, turned, stride, radius)
+    if penned {
+        let right = b.terrain.circle_fits(turning_centre(pos, yaw, radius), radius)
+        let left = b.terrain.circle_fits(turning_centre(pos, yaw, 0.0 - radius), radius)
+        turned = if right && (!left || bfcore.wrap_angle(wanted - yaw) >= 0.0) {
+            bfcore.wrap_angle(yaw + most)
+        } else if left {
+            bfcore.wrap_angle(yaw - most)
+        } else {
+            // No room either way, as where it started at the edge.
+            let far = b.terrain.far_corner()
+            bfcore.turn_toward(yaw, bfcore.yaw_of(b.terrain.origin.add(far).scale(0.5).sub(pos)), most)
+        }
+    }
+    // It slows for the turns, which tightens them, and never below `min_speed`.
+    let want = if goal is .None || penned { slowest } else {
+        slowest + (fastest - slowest) * std.f32.max(0.0, bfcore.wrap_angle(wanted - turned).cos())
+    }
+    let now = std.f32.max(gain_speed(speed, want, def.acceleration, b.world.dt), slowest)
+    b.put(i, b.terrain.clamp(pos.add(bfcore.forward(turned).scale(now * b.world.dt))))
+    b.world.yaw[i] = turned
+    b.world.speed[i] = now
+}
+
+/// Whether any weapon leads its target, and so the units' movement has to be measured.
+priv fn Battle.leads(b: Battle) -> bool { b.registry.weapons.any() { w => w.lead } }
+
+/// Notes where everyone stands before moving, for `note_motion`.
+fn Battle.note_places(mut b: Battle) {
+    b.was_at.clear()
+    if !b.leads() { return }
+    for i in 0..b.world.capacity() {
+        b.was_at.push(b.world.ground_position(i))
+    }
+}
+
+/// Sets `World.vel_x` and `vel_z` to what this tick's movement came to.
+fn Battle.note_motion(mut b: Battle) {
+    for i in 0..std.num.min(b.was_at.len(), b.world.capacity()) {
+        if b.world.is_live_at(i) {
+            let moved = b.world.ground_position(i).sub(b.was_at[i]).scale(1.0 / b.world.dt)
+            b.world.vel_x[i] = moved.x
+            b.world.vel_z[i] = moved.y
+        }
+    }
+}
+
+/// `at`, moved on by as far as unit `j` gets while a shell of `weapon` flies there from `muzzle`.
+fn Battle.led(b: Battle, j: u64, at: bfcore.Vec3, muzzle: bfcore.Vec3, weapon: bfsim.WeaponDef) -> bfcore.Vec3 {
+    let vel = bfcore.Vec2 { x: b.world.vel_x[j], y: b.world.vel_z[j] }
+    if !weapon.lead || (vel.x == 0.0 && vel.y == 0.0) { return at }
+    let aim = at
+    // The further ahead, the longer the shell flies: three rounds of that settle it.
+    for _ in 0..3 {
+        let .Some(shot) = launch_velocity(muzzle, aim, weapon.muzzle_speed, b.config.gravity, false) else { break }
+        let flat = shot.ground().len()
+        if !(flat > 0.0) { break }
+        let ahead = vel.scale(aim.ground().dist(muzzle.ground()) / flat)
+        aim = bfcore.Vec3 { x: at.x + ahead.x, y: at.y, z: at.z + ahead.y }
+    }
+    aim
+}
+
+/// The first hostile flyer a shell passes within `fuse` metres of on its way to `to`, before fraction
+/// `limit` of it, and where it is nearest. One it is still closing in on is left for the next tick.
+fn Battle.nearest_flyer(b: Battle, shot: Shot, to: bfcore.Vec3, fuse: f32, limit: f32) -> Option<(f32, u64)> {
+    if b.hostiles.marks.len() == 0 || !shot.pos.is_finite() || !to.is_finite() { return .None }
+    let a = shot.pos.ground()
+    let z = to.ground()
+    let lo = bfcore.Vec2 { x: std.f32.min(a.x, z.x), y: std.f32.min(a.y, z.y) }
+    let hi = bfcore.Vec2 { x: std.f32.max(a.x, z.x), y: std.f32.max(a.y, z.y) }
+    let reach = bfcore.Vec2 { x: fuse, y: fuse }
+    let c = cell_box(b.spatial, lo.sub(reach), hi.add(reach))
+    let own = b.hostiles.side_of[shot.faction.to_u64()]
+    let way = to.sub(shot.pos)
+    let length = way.dot(way)
+    let first: Option<(f32, u64)> = .None
+    for side in 0..b.hostiles.alliances.len() {
+        if side == own { continue }
+        for cz in c.min_z..(c.max_z + 1) {
+            let row = (side * b.spatial.rows + cz) * b.spatial.cols
+            for m in b.hostiles.marks[b.hostiles.starts[row + c.min_x]..b.hostiles.starts[row + c.max_x + 1]] {
+                let j = m.slot.to_u64()
+                if !b.world.is_live_at(j) || !b.flies(j) || !b.registry.hostile(shot.faction, b.world.faction[j]) { continue }
+                let def = b.registry.archetype(b.world.archetype[j])
+                let centre = raised(b.world.position(j), def.hull_height)
+                let along = if length > 0.0 { centre.sub(shot.pos).dot(way) / length } else { 0.0 }
+                if along > 1.0 { continue }
+                let at = std.f32.max(along, 0.0)
+                if shot.pos.lerp(to, at).sub(centre).len() > fuse { continue }
+                let best = first ?? (limit, 0u64)
+                if at < best.0 || (at == best.0 && j < best.1) { first = .Some((at, j)) }
+            }
+        }
+    }
+    first
+}

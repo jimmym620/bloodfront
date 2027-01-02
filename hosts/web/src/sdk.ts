@@ -77,6 +77,7 @@ export { CollapseManager, MAX_RUBBLE, type BridgeSpan, type BrokenStructure, typ
 export { breakMesh, type BrokenMesh, type MeshPiece } from './fracture';
 export { Solids, type Solid } from './solids';
 export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';
+export { RagdollManager, buildRagdollRig, type DeathPose, type FallenUnit, type PoseSource, type RagdollInstance, type RagdollRig } from './ragdoll';
 export { footOf, looseBody, stepBody, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';
 export type { FramePacket, SavedSnapshot, WorldPacket } from './sim_worker';

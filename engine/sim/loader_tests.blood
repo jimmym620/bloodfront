@@ -378,3 +378,27 @@ test "registry JSON reads ships and amphibious units, whose draught must make se
     assert (try load_registry_json(text.replace("1.5", "0"))).is_err()
     assert (try load_registry_json(text.replace("1.2", "-1"))).is_err()
 }
+
+test "registry JSON reads fixed-wing flight and anti-air weapons, off by default and must make sense" {
+    let plain = load_registry_json(DOCUMENT)?
+    assert plain.archetypes[0].min_speed == 0.0
+    let w = plain.weapons[0]
+    assert w.targets_ground && w.targets_air && !w.lead && w.fuse_radius == 0.0
+    let flak = DOCUMENT.replace("\"penetration\": 80", "\"penetration\": 80, \"blast_radius\": 6, \"fuse_radius\": 4, \"lead\": true, \"targets_ground\": false")
+    let r = load_registry_json(flak)?
+    assert !r.weapons[0].targets_ground && r.weapons[0].targets_air && r.weapons[0].lead && r.weapons[0].fuse_radius == 4.0
+    let jet = DOCUMENT.replace("\"locomotion\": \"vehicle\"", "\"locomotion\": \"air\", \"min_speed\": 3")
+    assert load_registry_json(jet)?.archetypes[1].min_speed == 3.0
+    let refused = [
+        (DOCUMENT.replace("\"penetration\": 80", "\"penetration\": 80, \"lead\": 1"), "true or false")
+        (DOCUMENT.replace("\"penetration\": 80", "\"penetration\": 80, \"fuse_radius\": 2"), "fuse_radius")
+        (DOCUMENT.replace("\"penetration\": 80", "\"penetration\": 80, \"targets_air\": false, \"targets_ground\": false"), "targets_ground or targets_air")
+        (DOCUMENT.replace("\"locomotion\": \"vehicle\"", "\"locomotion\": \"vehicle\", \"min_speed\": 3"), "only air units")
+        (DOCUMENT.replace("\"locomotion\": \"vehicle\"", "\"locomotion\": \"air\", \"min_speed\": 8"), "must not be above speed")
+        (DOCUMENT.replace("\"penetration\": 20", "\"penetration\": 20, \"lead\": true"), "only for direct fire")
+    ]
+    for (text, why) in refused {
+        let .Err(e) = try load_registry_json(text) else { assert false }
+        assert e.reason.contains(why)
+    }
+}

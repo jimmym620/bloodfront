@@ -1,10 +1,14 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+// @ts-ignore -- as is node:fs
+import { readFileSync } from 'node:fs';
 import { FakeGpu } from './fake_gpu';
+import { loadMeshoptDecoder } from './gltf_compression';
+import { RagdollManager } from './ragdoll';
 import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
 import { buildBoulderMesh } from './meshes';
 import { type RigPreset, generateRiggedPresetGlb } from './rigging';
-import { type StaticPropInstance, WebGpuRenderer, withoutMeshedStructures } from './renderer';
+import { type StaticPropBatch, type StaticPropInstance, WebGpuRenderer, withoutMeshedStructures } from './renderer';
 import { UnitInterpolator } from './unit_interp';
 import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 
@@ -89,6 +93,21 @@ describe('buffers across sizes', () => {
       renderer.setStaticProps(props(count));
       render();
     }
+  });
+
+  test('a prop goes when its obstacle falls, and its rubble comes', () => {
+    renderer.registerStaticPropMesh(1, buildBoulderMesh());
+    renderer.registerStaticPropMesh(2, buildBoulderMesh());
+    const house = { ...props(1)[0]!, meshId: 1, obstacle: 0 };
+    const rubble = { ...house, meshId: 2, afterFall: true };
+    const drawn = (): number[] => (renderer as unknown as { staticPropBatches: StaticPropBatch[] }).staticPropBatches.map((b) => b.meshId);
+    renderer.uploadObstacles(new Float32Array([0, 0, 0, 4, 4, 4, 0, 0]));
+    renderer.setStaticProps([house, rubble]);
+    expect(drawn()).toEqual([1]);
+    expect(renderer.obstacleProps(0)).toEqual([house]);
+    renderer.uploadObstacles(new Float32Array(8));
+    expect(drawn()).toEqual([2]);
+    render();
   });
 
   test('wrecks draw at 1, 4 and past the first buffer', () => {
@@ -413,4 +432,28 @@ describe('lights, time of day and weather', () => {
     expect(renderer.getWeather()).toMatchObject({ rain: 1, snow: 1 });
     renderer.setTimeOfDay(null);
   });
+});
+
+test('a dead soldier with a skeleton is drawn as a ragdoll, in the scene and in the shadows', async () => {
+  await loadMeshoptDecoder();
+  const file = readFileSync(new URL('../../../examples/showcase/page/public/assets/units/soldier_lod0.glb', import.meta.url));
+  await renderer.registerPbrAsset(16, parseGlbPbrAsset(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer));
+  const ragdolls = new RagdollManager((unit) => renderer.ragdollPose(unit));
+  ragdolls.setLimits(4, 100);
+  ragdolls.step(1 / 60, () => 0);
+  const died = { meshId: 16, tag: 1, flags: 8, hpFrac: 1, recoil: 0, x: 0, y: 0, z: 0, yaw: 0, sx: 2, sy: 2, sz: 2, r: 1, g: 0, b: 0, ar: 1, ag: 1, ab: 1, leanX: 0, leanZ: 0 };
+  expect(ragdolls.spawn(died, { x: 0, y: 1, z: 0, vx: 0, vy: 0, vz: 0, wx: 1, wy: 0, wz: 0 } as never, 10, 2)).toBe(true);
+  // A mesh with no skeleton is turned down
+  expect(ragdolls.spawn({ ...died, meshId: 1 }, {} as never, 10, 2)).toBe(false);
+  renderer.setRagdolls(ragdolls);
+  await Promise.resolve();
+  const draws = spyOn(renderer as unknown as { drawWrecks(pass: unknown, isShadow: boolean): number }, 'drawWrecks');
+  render();
+  expect(draws.mock.results.every((r: { value: unknown }) => (r.value as number) > 0)).toBe(true);
+  expect(draws.mock.results.length).toBeGreaterThan(1);
+  ragdolls.clear();
+  renderer.setRagdolls(ragdolls);
+  draws.mockClear();
+  render();
+  expect(draws.mock.results.every((r: { value: unknown }) => r.value === 0)).toBe(true);
 });

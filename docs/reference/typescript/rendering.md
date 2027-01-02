@@ -124,6 +124,12 @@ interface GraphicsQualityProfile {
   softShadows: boolean;
   /** Painted ground shows three layers a pixel with normals, roughness and anti-tiling; two in colour only otherwise. */
   groundPaintDetail: boolean;
+  /**
+   * Fallen soldiers with a skeleton that move as ragdolls at once, and the distance from the camera in
+   * metres within which one dying becomes one. The rest fall as one box. 0 turns ragdolls off.
+   */
+  ragdolls: number;
+  ragdollDistance: number;
   /** Share of the environment rocks and foliage that is drawn, 0..1. */
   boulderDensity: number;
   foliageDensity: number;
@@ -297,6 +303,14 @@ interface StaticPropInstance {
   emissiveBoost?: number;
   /** Unit quaternion `[x, y, z, w]` that turns it about its origin, after `yaw`. */
   turn?: readonly [number, number, number, number];
+  /**
+   * For a static prop that draws one of the simulation's destructible obstacles: that obstacle's index,
+   * in the order they were added. It goes when the obstacle falls, and `CollapseManager` breaks it
+   * instead of the box. Several props may draw one obstacle.
+   */
+  obstacle?: number;
+  /** Draws it only once its `obstacle` has fallen: the rubble left behind. It never breaks. */
+  afterFall?: boolean;
 }
 ```
 
@@ -489,6 +503,10 @@ class WebGpuRenderer {
   ): void;
   /** Uploads client-side fading corpses & burning vehicle wrecks (drawn with each unit's static mesh). */
   setWrecks(wrecks: readonly StaticPropInstance[]): void;
+  /** How a unit was drawn when it died, for its ragdoll; null if its mesh cannot be one. */
+  ragdollPose(unit: FallenUnit): DeathPose | null;
+  /** Uploads this frame's ragdolls, drawn with each unit's skinned mesh. */
+  setRagdolls(ragdolls: RagdollManager): void;
   /**
    * How the structure with this box (one of `uploadObstacles`) is drawn now, and the pieces its mesh
    * breaks into. `CollapseManager` asks for it. Null if it has no mesh yet.
@@ -496,6 +514,8 @@ class WebGpuRenderer {
   breakStructure(box: ArrayLike<number>): BrokenStructure | null;
   /** The same for a prop drawn on its own, such as a bridge. Null if its mesh is not registered. */
   breakProp(prop: StaticPropInstance): BrokenStructure | null;
+  /** The static props that draw obstacle `index`, fallen or not. `CollapseManager` asks for them. */
+  obstacleProps(index: number): readonly StaticPropInstance[];
   /** Uploads the pieces of collapsed buildings to draw, as `CollapseManager.step` returns them. */
   setDebris(pieces: readonly DebrisInstance[]): void;
   /**

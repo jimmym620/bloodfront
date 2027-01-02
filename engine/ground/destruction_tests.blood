@@ -1,0 +1,183 @@
+namespace bfground
+
+// Obstacles that can be shot down, crater rims, cover stripped by blasts, and what keeps them.
+
+priv fn de_box(x0: f32, z0: f32, x1: f32, z1: f32) -> bfcore.Aabb {
+    bfcore.Aabb { min: bfcore.Vec3 { x: x0, y: 0.0, z: z0 }, max: bfcore.Vec3 { x: x1, y: 3.0, z: z1 } }
+}
+
+/// A 64 m field with a destructible house over the middle, 100 health, and an indestructible block east of it.
+priv fn de_battle(seed: u64, collapse: f32 = 0.0) -> Battle {
+    let b = sc_battle(33, seed)
+    b.terrain.add_obstacle(de_box(-3.0, -3.0, 3.0, 3.0), 100.0, Rubble { cover: 45, cost: 3, collapse_damage: collapse })
+    b.terrain.add_obstacle(de_box(15.0, 15.0, 19.0, 19.0))
+    b
+}
+
+/// A shell on its way, with nobody's unit behind it.
+priv fn de_shell(mut b: Battle, pos: bfcore.Vec3, vel: bfcore.Vec3, damage: f32, blast: f32) {
+    b.shots.push(Shot {
+        pos, vel, faction: 0, damage, penetration: 50.0, blast_radius: blast, crater_radius: 0.0, crater_depth: 0.0
+        cargo: .Shell, age: 0
+    })
+}
+
+priv fn de_v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+test "an obstacle without health cannot be damaged, and one with health falls at zero" (seed: u64) {
+    let b = de_battle(seed)
+    b.record_events = true
+    assert !b.damage_obstacle(1, 1000000.0) && b.terrain.obstacles[1].standing()
+    assert !b.damage_obstacle(7, 5.0) && !b.damage_obstacle(0, 0.0) && !b.damage_obstacle(0, -5.0)
+    let middle = b.terrain.index_at(sc_v2(0.0, 0.0))
+    let eye = de_v3(-10.0, 1.0, 0.0)
+    let far = de_v3(10.0, 1.0, 0.0)
+    assert b.terrain.cost[middle] == 0 && !b.terrain.sight_clear(eye, far) && b.terrain.first_hit(eye, far).is_some()
+
+    assert !b.damage_obstacle(0, 60.0) && b.terrain.obstacles[0].health == 40.0
+    let nav = b.terrain.nav_version
+    assert b.damage_obstacle(0, 60.0)
+    assert !b.terrain.obstacles[0].standing() && !b.damage_obstacle(0, 60.0)
+    // The others keep their places.
+    assert b.terrain.obstacles.len() == 2 && b.terrain.obstacles[1].bounds.min.x == 15.0
+    assert b.terrain.nav_version > nav
+    assert b.terrain.cost[middle] == 3 && b.terrain.cover[middle] == 45
+    assert b.terrain.sight_clear(eye, far) && b.terrain.first_hit(eye, far).is_none()
+    assert b.terrain.cost[b.terrain.index_at(sc_v2(17.0, 17.0))] == 0
+    // Setting costs again leaves the rubble open.
+    b.terrain.set_cost(middle % b.terrain.width, middle / b.terrain.width, 2)
+    assert b.terrain.cost[middle] == 2
+    let told = b.take_events()
+    assert told.len() == 1
+    assert told[0] is .ObstacleDestroyed { index: 0, .. }
+}
+
+test "a cell two obstacles cover stays closed until both are gone" (seed: u64) {
+    let b = de_battle(seed)
+    b.terrain.add_obstacle(de_box(1.0, -3.0, 7.0, 3.0), 50.0)
+    let shared = b.terrain.index_at(sc_v2(2.0, 0.0))
+    assert b.damage_obstacle(0, 500.0)
+    assert b.terrain.cost[shared] == 0 && b.terrain.cost[b.terrain.index_at(sc_v2(-2.0, 0.0))] == 3
+    assert b.damage_obstacle(2, 500.0)
+    assert b.terrain.cost[shared] == 2
+}
+
+test "units find their way through where a house fell" (seed: u64) {
+    let b = sc_battle(33, seed)
+    // A wall right across the field.
+    b.terrain.add_obstacle(de_box(-1.0, -32.0, 1.0, 32.0), 50.0)
+    let walker = sc_place(mut b, SC_WALKER, SC_US, -10.0, 0.0)
+    b.command(0, .Move { unit: walker, to: sc_v2(10.0, 0.0) })
+    b.run(150)
+    assert b.world.pos_x[0] < 0.0
+    assert b.damage_obstacle(0, 50.0)
+    b.command(b.world.tick, .Move { unit: walker, to: sc_v2(10.0, 0.0) })
+    b.run(400)
+    assert b.world.pos_x[0] > 8.0
+}
+
+test "shells that hit a house and blasts that reach it wear it down" (seed: u64) {
+    let b = de_battle(seed)
+    de_shell(mut b, de_v3(-10.0, 1.5, 0.0), de_v3(90.0, 0.0, 0.0), 30.0, 0.0)
+    b.run(10)
+    assert b.shots.len() == 0 && b.terrain.obstacles[0].health == 70.0
+    // It goes off 3 m from the wall, half way out of its blast.
+    de_shell(mut b, de_v3(6.0, 1.0, 0.0), de_v3(0.0, -30.0, 0.0), 40.0, 6.0)
+    b.run(5)
+    let health = b.terrain.obstacles[0].health
+    assert health > 49.0 && health < 51.0
+    de_shell(mut b, de_v3(-10.0, 1.5, 0.0), de_v3(90.0, 0.0, 0.0), 60.0, 4.0)
+    b.run(10)
+    assert !b.terrain.obstacles[0].standing()
+    // Now shells fly on through.
+    de_shell(mut b, de_v3(-10.0, 1.5, 0.0), de_v3(90.0, 0.0, 0.0), 30.0, 0.0)
+    b.run(4)
+    assert b.shots.len() == 1 && b.shots[0].pos.x > 0.0
+}
+
+test "those beside a falling house are hurt, whatever their side" (seed: u64) {
+    let b = de_battle(seed, 25.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, 4.0, 0.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_THEM, 0.0, -4.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, 10.0, 0.0)
+    assert b.damage_obstacle(0, 100.0)
+    assert b.world.health[0] == 35.0 && b.world.health[1] == 35.0 && b.world.health[2] == 60.0
+}
+
+test "a crater rim keeps the earth that was dug" {
+    let plain = Terrain.flat(33, 33, 1.0, sc_v2(-16.0, -16.0), 0.0)
+    let rimmed = Terrain.flat(33, 33, 1.0, sc_v2(-16.0, -16.0), 0.0)
+    assert plain.crater(sc_v2(0.0, 0.0), 5.0, 2.0) > 0
+    assert rimmed.crater(sc_v2(0.0, 0.0), 5.0, 2.0, 1.0) > 0
+    let dug: f32 = 0.0
+    let left: f32 = 0.0
+    let highest: f32 = 0.0
+    for h in plain.heights { dug += h }
+    for h in rimmed.heights {
+        left += h
+        highest = std.f32.max(highest, h)
+    }
+    assert dug < -10.0 && left.abs() < 0.01 && highest > 0.1
+    assert rimmed.height_at(0.0, 0.0) == plain.height_at(0.0, 0.0)
+}
+
+test "a crater dug below the water's surface floods" {
+    let t = Terrain.flat(17, 17, 1.0, sc_v2(-8.0, -8.0), 1.0)
+    t.set_water(.Some(0.5))
+    assert t.water_depth(sc_v2(0.0, 0.0)) == 0.0
+    assert t.crater(sc_v2(0.0, 0.0), 4.0, 2.0) > 0
+    assert t.water_depth(sc_v2(0.0, 0.0)) > 1.0
+}
+
+test "blasts strip cover only when asked to" (seed: u64) {
+    for strip in [0.0f32, 40.0] {
+        let b = sc_battle(33, seed)
+        for iz in 0u64..33 {
+            for ix in 0u64..33 { b.terrain.set_cover(ix, iz, 40) }
+        }
+        b.config.cover_strip = strip
+        de_shell(mut b, de_v3(0.0, 2.0, 0.0), de_v3(0.0, -60.0, 0.0), 100.0, 8.0)
+        b.run(5)
+        let middle = b.terrain.cover[b.terrain.index_at(sc_v2(0.0, 0.0))]
+        let edge = b.terrain.cover[b.terrain.index_at(sc_v2(20.0, 0.0))]
+        assert edge == 40
+        if strip == 0.0 { assert middle == 40 && !b.terrain.cover_changed }
+        if strip > 0.0 { assert middle == 0 && b.terrain.cover_changed }
+    }
+}
+
+test "fallen and damaged obstacles are saved, hashed and played on the same" (seed: u64) {
+    let b = de_battle(seed, 5.0)
+    b.config.crater_rim = 0.5
+    b.config.cover_strip = 10.0
+    let walker = sc_place(mut b, SC_WALKER, SC_US, -10.0, 0.0)
+    b.terrain.add_obstacle(de_box(-12.0, 8.0, -8.0, 12.0), 80.0)
+    b.command(0, .Move { unit: walker, to: sc_v2(10.0, 0.0) })
+    let whole = b.state_hash()
+    assert !b.damage_obstacle(2, 30.0)
+    assert b.state_hash() != whole
+    assert b.damage_obstacle(0, 100.0)
+    b.run(20)
+    let r = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    assert r.state_hash() == b.state_hash()
+    assert !r.terrain.obstacles[0].standing() && r.terrain.obstacles[2].health == 50.0
+    assert r.config.crater_rim == 0.5 && r.config.cover_strip == 10.0
+    for _ in 0..60 {
+        b.step()
+        r.step()
+        assert r.state_hash() == b.state_hash()
+    }
+}
+
+test "a map keeps which obstacles can fall, and leaves out those that did" (seed: u64) {
+    let b = de_battle(seed, 5.0)
+    b.terrain.add_obstacle(de_box(-12.0, 8.0, -8.0, 12.0), 80.0)
+    assert b.damage_obstacle(0, 100.0)
+    let r = load_map_json(b.map_json("town"), b, 7, b.theater.clone())?
+    assert r.terrain.obstacles.len() == 2
+    assert r.terrain.obstacles[0].max_health == 0.0
+    let o = r.terrain.obstacles[1]
+    assert o.max_health == 80.0 && o.health == 80.0 && o.rubble.cover == 30 && o.rubble.cost == 2
+    let middle = r.terrain.index_at(sc_v2(0.0, 0.0))
+    assert r.terrain.cost[middle] == 3 && r.terrain.cover[middle] == 45
+}

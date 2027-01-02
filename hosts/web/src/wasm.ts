@@ -240,6 +240,14 @@ export interface BloodWasmExports {
 export const RENDER_UNIT_STRIDE_FLOATS = 22;
 export const TERRAIN_VERTEX_FLOATS = 9;
 export const OBSTACLE_STRIDE_FLOATS = 8;
+
+/**
+ * Whether the box starting at float `o` is an obstacle that has been destroyed. It keeps its place in the
+ * list, with no size, until another battle is loaded.
+ */
+export function boxFallen(boxes: ArrayLike<number>, o: number): boolean {
+  return boxes[o + 3] === 0 && boxes[o + 7]! >= 0;
+}
 export const VFX_STRIDE_FLOATS = 12;
 export const OVERLAY_LINE_FLOATS = 10;
 export const AUDIO_CUE_FLOATS = 6;

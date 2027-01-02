@@ -127,6 +127,32 @@ describe('collapsing buildings', () => {
     expect(out.every((p) => p.emissiveBoost === 1.5)).toBe(true);
   });
 
+  test('a fallen obstacle breaks up the props that stand for it, and its box stays in the list', () => {
+    const asked: number[] = [];
+    const broke: number[] = [];
+    const prop = { meshId: 7, x: 10, y: 0, z: -6 };
+    const c = new CollapseManager({
+      breakStructure: () => { throw new Error('its own box is not drawn'); },
+      obstacleProps: (index) => { asked.push(index); return index === 0 ? [prop, { ...prop, meshId: 8 }] : []; },
+      breakProp: (p) => { broke.push(p.meshId); return { ...breaker.breakStructure(new Float32Array([10, 2, -6, 8, 4, 8, 0, 0])), source: p.meshId }; },
+    });
+    const house = new Float32Array([10, 2, -6, 8, 4, 8, 0, 0]);
+    c.noteStructures(house);
+    c.noteStructures(new Float32Array([10, 2, -6, 0, 0, 0, 0, 0]));
+    const out = c.step(1 / 60, explosion(10, -6), 1, flat);
+    expect(new Set(out.map((p) => p.meshId))).toEqual(new Set([7, 8]));
+    expect(asked).toContain(0);
+    expect(broke).toContain(8);
+  });
+
+  test('nothing is in the way where an obstacle fell', () => {
+    const solids = new Solids();
+    solids.setBuildings(new Float32Array([10, 2, -6, 8, 4, 8, 0, 0]));
+    expect(solids.near(10, -6, 1, []).length).toBe(1);
+    solids.setBuildings(new Float32Array([10, 2, -6, 0, 0, 0, 0, 0]));
+    expect(solids.near(10, -6, 1, []).length).toBe(0);
+  });
+
   test('many at once keep to the limit', () => {
     const c = new CollapseManager(breaker);
     const town = Float32Array.from({ length: 60 * 8 }, (_, k) => (k % 8 === 0 ? k * 3 : box[k % 8]!));

@@ -9,9 +9,13 @@ namespace bfground
 
 /// First bytes of a snapshot; its last byte counts up when the layout changes. "BFS1" saves are
 /// refused: they lack the economy, theater, handle generations and statistics.
-pub const SNAPSHOT_MAGIC: u32 = 0x42465337u32 // "BFS7"
+pub const SNAPSHOT_MAGIC: u32 = 0x42465338u32 // "BFS8"
 
 /// The oldest still loaded, "BFS2". What the older ones lack:
+/// - before 8: obstacle health and rubble, `Config.crater_rim` and `Config.cover_strip`. Their
+///   obstacles are indestructible.
+/// - before 8: `World.vel_x`/`vel_z` and shells with a proximity fuse. Weapons that lead aim at where
+///   their target is for the first tick.
 /// - before 7: `Battle.wrecks`. Those in the air come down on nobody.
 /// - before 6: the map's layers (`LAYER_WATER`, `LAYER_DECKS`). Theirs are dry, without bridges or tunnels.
 /// - before 5: `World.speed`, what slides and how hard shots shove. Units with an `acceleration` set
@@ -230,6 +234,44 @@ priv fn Battle.read_flows(mut b: Battle, mut r: SnapReader, bytes: [u8]) fails {
     b.flow_next = next
 }
 
+// --- Destruction (BFS8) ---
+
+priv fn push_destruction(mut out: std.bytes.Bytes, b: Battle) {
+    push_f32(mut out, b.config.crater_rim)
+    push_f32(mut out, b.config.cover_strip)
+    out.push_byte(if b.terrain.cover_changed { 1u8 } else { 0u8 })
+    let destructible: u64 = 0
+    for o in b.terrain.obstacles {
+        if o.max_health > 0.0 { destructible += 1 }
+    }
+    out.push_u64_le(destructible)
+    for k in 0..b.terrain.obstacles.len() {
+        let o = b.terrain.obstacles[k]
+        if !(o.max_health > 0.0) { continue }
+        out.push_u64_le(k)
+        push_f32(mut out, o.max_health)
+        push_f32(mut out, o.health)
+        out.push_byte(o.rubble.cover)
+        out.push_byte(o.rubble.cost)
+        push_f32(mut out, o.rubble.collapse_damage)
+    }
+}
+
+priv fn Battle.read_destruction(mut b: Battle, mut r: SnapReader, bytes: [u8]) fails { BadSnapshot } {
+    b.config.crater_rim = r.f32(bytes)?
+    b.config.cover_strip = r.f32(bytes)?
+    b.terrain.cover_changed = r.u8(bytes)? != 0u8
+    for _ in 0..r.count(bytes, 22)? {
+        let k = r.u64(bytes)?
+        if k >= b.terrain.obstacles.len() { fail BadSnapshot { at: r.at - 8 } }
+        b.terrain.obstacles[k].max_health = r.f32(bytes)?
+        b.terrain.obstacles[k].health = r.f32(bytes)?
+        let cover = r.u8(bytes)?
+        let cost = r.u8(bytes)?
+        b.terrain.obstacles[k].rubble = Rubble { cover, cost, collapse_damage: r.f32(bytes)? }
+    }
+}
+
 /// Commands of `b.log` already handed out. Ticks alone cannot tell: a unit finishing training
 /// files its rally order for the tick being played, to run on the next.
 priv fn Battle.commands_played(b: Battle) -> u64 {
@@ -363,6 +405,7 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
         push_f32(mut out, s.knockback)
         match s.cargo {
             .Shell => { out.push_byte(0u8) },
+            .Flak { fuse } => { out.push_byte(2u8); push_f32(mut out, fuse) },
             .Pod { archetype, count } => {
                 out.push_byte(1u8)
                 out.push_u32_le(archetype.to_u32())
@@ -393,7 +436,32 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
         out.push_byte((if w.falling { 1u8 } else { 0u8 }) | (if w.live { 2u8 } else { 0u8 }))
     }
 
+    push_destruction(mut out, b)
+    // Since BFS8: how fast the units that moved were going, for weapons that lead.
+    push_motion(mut out, b)
+
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_motion(mut out: std.bytes.Bytes, b: Battle) {
+    let moving: Vec<u64> = []
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) && (b.world.vel_x[i] != 0.0 || b.world.vel_z[i] != 0.0) { moving.push(i) }
+    }
+    out.push_u64_le(moving.len())
+    for i in moving {
+        out.push_u32_le(i.to_u32())
+        push_f32(mut out, b.world.vel_x[i])
+        push_f32(mut out, b.world.vel_z[i])
+    }
+}
+
+priv fn Battle.read_motion(mut b: Battle, mut r: SnapReader, bytes: [u8]) fails { BadSnapshot } {
+    for _ in 0..r.count(bytes, 12)? {
+        let i = r.below(bytes, b.world.capacity())?.to_u64()
+        b.world.vel_x[i] = r.f32(bytes)?
+        b.world.vel_z[i] = r.f32(bytes)?
+    }
 }
 
 /// `Battle.load_snapshot_with_rts` for a battle without RTS definitions. Fails, rather than
@@ -582,6 +650,8 @@ pub fn Battle.load_snapshot_with_rts(
         } else if ctag == 1u8 {
             let archetype = r.u16(bytes)?
             Cargo.Pod { archetype, count: r.u16(bytes)? }
+        } else if ctag == 2u8 && version >= 8 {
+            Cargo.Flak { fuse: r.f32(bytes)? }
         } else {
             fail BadSnapshot { at: r.at - 1 }
         }
@@ -623,6 +693,8 @@ pub fn Battle.load_snapshot_with_rts(
             b.wrecks.push(Wreck { pos, vel, archetype, faction, level, falling: state & 1 != 0, live: state & 2 != 0 })
         }
     }
+    if version >= 8 { b.read_destruction(mut r, bytes)? }
+    if version >= 8 { b.read_motion(mut r, bytes)? }
     if r.at != bytes.len() { fail BadSnapshot { at: r.at } }
     b.note_tunnels()
 

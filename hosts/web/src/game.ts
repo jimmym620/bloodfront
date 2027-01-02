@@ -40,6 +40,7 @@ import type { FramePacket, WorldPacket } from './sim_worker';
 import { Solids } from './solids';
 import { type UnitInterpView, UnitInterpolator } from './unit_interp';
 import { type AbilitySlotHud, type HudSnapshot, RENDER_UNIT_STRIDE_FLOATS } from './wasm';
+import { RagdollManager } from './ragdoll';
 import { WreckManager } from './wrecks';
 
 /** Simulation ticks per second. */
@@ -188,6 +189,11 @@ export interface GameOptions {
   map?: MapDocument | string;
   /** Draw units between ticks. True by default. */
   interpolate?: boolean;
+  /**
+   * Soldiers with a skeleton killed near the camera fall as ragdolls, as many as the graphics preset
+   * allows. True by default; false leaves them to fall as one box, like other wrecks.
+   */
+  ragdolls?: boolean;
   /** Shake the camera for nearby blasts; it gets used to a barrage. True by default. */
   cameraShake?: boolean;
   /** The element that shows the selection box; one is made if left out. */
@@ -302,6 +308,8 @@ export async function createGame(options: GameOptions) {
   const audio = new WebAudioRuntime();
   const particles = new VisualParticleSystem(options.effects);
   const wrecks = new WreckManager();
+  const ragdolls = new RagdollManager((unit) => renderer.ragdollPose(unit));
+  if (options.ragdolls ?? true) wrecks.setRagdolls(ragdolls);
   const collapses = new CollapseManager(renderer);
   const solids = new Solids();
   const assets = new AssetManager({
@@ -380,7 +388,9 @@ export async function createGame(options: GameOptions) {
 
   const applyGraphicsQuality = (quality: GraphicsQuality): void => {
     renderer.setGraphicsQuality(quality);
-    particles.setCapacity(renderer.getGraphicsProfile().maxParticles);
+    const profile = renderer.getGraphicsProfile();
+    particles.setCapacity(profile.maxParticles);
+    ragdolls.setLimits(profile.ragdolls, profile.ragdollDistance);
     stateChanged();
   };
   if (options.qualityProfiles) renderer.setProfileOverrides(options.qualityProfiles);
@@ -1306,12 +1316,14 @@ export async function createGame(options: GameOptions) {
       solids.clear();
       renderer.setDebris([]);
     } else {
+      ragdolls.setViewpoint(camera.eye);
       wrecks.ingestUnits(sim.tick, units, unitCount, RENDER_UNIT_STRIDE_FLOATS);
       wrecks.throwBy(particles.blasts);
       renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles, sampleHeight, solids));
       collapses.throwBy(particles.blasts);
       renderer.setDebris(collapses.step(paused ? 0 : dt, vfx, vfxCount, sampleHeight, particles, solids, sim.layers.water));
     }
+    renderer.setRagdolls(ragdolls);
     if (!interpEnabled || paused || exactView) {
       // Show the exact tick, and start afresh later so the wait does not count as a slow tick.
       interpolator.reset();

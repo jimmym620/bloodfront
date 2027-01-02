@@ -434,6 +434,20 @@ pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, even
                     lifetime: 0.45
                 })
             },
+            .ObstacleDestroyed { at, size, .. } => {
+                // Right in its middle: that is how the host knows which box fell.
+                let across = std.f32.max(size.x, size.z)
+                r.push_emitter(VfxEmitter {
+                    a: at
+                    b: bfcore.Vec3 { x: at.x, y: at.y + size.y * 0.5, z: at.z }
+                    color: Rgb.new(0.86, 0.68, 0.48)
+                    start_radius: across * 0.3
+                    end_radius: across * 0.8
+                    kind: VFX_EXPLOSION
+                    age: 0.0
+                    lifetime: 0.9
+                })
+            },
             .DeckChanged { level, standing, .. } => {
                 // It breaks up along its whole length.
                 let k = level.to_u64()
@@ -553,19 +567,22 @@ pub fn RenderState.write_unit_instances_for_faction(
     written
 }
 
-/// Writes `OBSTACLE_FLOATS` per rigid obstacle box in `battle.terrain.obstacles`.
+/// Writes `OBSTACLE_FLOATS` per rigid obstacle box in `battle.terrain.obstacles`, fallen ones with a
+/// size of 0, so that a box's place in the list is its index.
 pub fn write_obstacles(terrain: bfground.Terrain, mut out: [f32]) -> u64 {
     let count = terrain.obstacles.len()
     if out.len() < count * OBSTACLE_FLOATS { return 0 }
     for i in 0..count {
         let b = terrain.obstacles[i].bounds
         let at = i * OBSTACLE_FLOATS
+        // One that fell keeps its place in the list, and has no size.
+        let size: f32 = if terrain.obstacles[i].standing() { 1.0 } else { 0.0 }
         out[at] = (b.min.x + b.max.x) * 0.5
         out[at + 1] = (b.min.y + b.max.y) * 0.5
         out[at + 2] = (b.min.z + b.max.z) * 0.5
-        out[at + 3] = b.max.x - b.min.x
-        out[at + 4] = b.max.y - b.min.y
-        out[at + 5] = b.max.z - b.min.z
+        out[at + 3] = (b.max.x - b.min.x) * size
+        out[at + 4] = (b.max.y - b.min.y) * size
+        out[at + 5] = (b.max.z - b.min.z) * size
         out[at + 6] = 0.0
         out[at + 7] = 0.0
     }
@@ -690,7 +707,7 @@ pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle
         let f_col = r.visuals.faction_style(s.faction).accent
         let is_pod = match s.cargo {
             .Pod { .. } => true,
-            .Shell => false,
+            .Shell | .Flak { .. } => false,
         }
         // Only off-map orbital strikes (`NO_SHOOTER`) draw as vertical sky beams — never ground artillery!
         let is_orbital_strike = !is_pod && s.shooter.index == bfground.NO_SHOOTER.index && s.crater_radius > 0.0

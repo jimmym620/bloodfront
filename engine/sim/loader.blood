@@ -7,12 +7,13 @@ namespace bfsim
 //   { "armors":     [{ "name", "front", "side", "rear", "top" }],
 //     "weapons":    [{ "name", "trajectory": "direct" | "arcing", "range", "muzzle_speed",
 //                      "cooldown_ticks", "damage", "penetration", and optionally "min_range",
-//                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback" }],
+//                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback",
+//                      "targets_ground", "targets_air", "lead" (true or false), "fuse_radius" }],
 //     "archetypes": [{ "name", "locomotion": "foot" | "vehicle" | "air" | "ship" | "amphibious",
 //                      "max_health", "speed", "turn_rate", "radius", "hull_height", "eye_height",
 //                      "size": [width, height, length], "sight_range", "armor": name, and optionally
 //                      "reverse_speed", "weapon": name, "cruise_altitude", "acceleration", "mass",
-//                      "slope_slowdown", "wade_depth", "draught", "death_weapon": name, "crash_damage" }],
+//                      "slope_slowdown", "wade_depth", "draught", "death_weapon": name, "crash_damage", "min_speed" }],
 //     "factions":   [{ "name", "alliance" }],
 //     "resources":  [{ "name", and optionally "starting", "max_storage" }],
 //     "techs":      [{ "name", "research_ticks", and optionally "costs": { resource: amount },
@@ -89,6 +90,12 @@ pub fn number_or(n: std.json.DocNode, key: str, path: str, fallback: f32) -> f32
     to_number(v, "$path.$key")?
 }
 
+pub fn flag_or(n: std.json.DocNode, key: str, path: str, fallback: bool) -> bool fails { LoadError } {
+    let .Some(v) = n.get(key) else { return fallback }
+    let .Some(x) = v.as_bool() else { fail LoadError { path: "$path.$key", reason: "expected true or false" } }
+    x
+}
+
 pub fn count(n: std.json.DocNode, key: str, path: str) -> u32 fails { LoadError } {
     to_count(required(n, key, path)?, "$path.$key")?
 }
@@ -144,7 +151,7 @@ priv fn read_armor(n: std.json.DocNode, path: str) -> ArmorDef fails { LoadError
 priv fn read_weapon(n: std.json.DocNode, path: str) -> WeaponDef fails { LoadError } {
     check_entry(n, path, [
         "name", "trajectory", "range", "min_range", "muzzle_speed", "cooldown_ticks", "damage", "penetration"
-        "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback"
+        "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback", "targets_ground", "targets_air", "lead", "fuse_radius"
     ])?
     WeaponDef {
         trajectory: match text_of(n, "trajectory", path)? {
@@ -164,6 +171,10 @@ priv fn read_weapon(n: std.json.DocNode, path: str) -> WeaponDef fails { LoadErr
         crater_depth: number_or(n, "crater_depth", path, 0.0)?
         dispersion: number_or(n, "dispersion", path, 0.0)?
         orbit_damage: number_or(n, "orbit_damage", path, 0.0)?
+        targets_ground: flag_or(n, "targets_ground", path, true)?
+        targets_air: flag_or(n, "targets_air", path, true)?
+        lead: flag_or(n, "lead", path, false)?
+        fuse_radius: number_or(n, "fuse_radius", path, 0.0)?
     }
 }
 
@@ -183,6 +194,7 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         "name", "locomotion", "max_health", "speed", "reverse_speed", "turn_rate", "radius", "hull_height"
         "eye_height", "size", "sight_range", "armor", "weapon", "cruise_altitude"
         "acceleration", "mass", "slope_slowdown", "wade_depth", "draught", "death_weapon", "crash_damage"
+        "min_speed"
     ])?
     let .Some(armor) = reference(n, "armor", path, r.armor_names)? else {
         fail LoadError { path: "$path.armor", reason: "missing" }
@@ -219,6 +231,7 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         draught: number_or(n, "draught", path, 1.0)?
         death_weapon
         crash_damage: number_or(n, "crash_damage", path, 0.0)?
+        min_speed: number_or(n, "min_speed", path, 0.0)?
     }
 }
 

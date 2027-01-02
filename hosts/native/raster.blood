@@ -418,6 +418,7 @@ pub fn capture_frame(battle: bfground.Battle, visuals: bfrender.VisualRegistry, 
 
     // 2. Rasterize rigid obstacles.
     for obs in t.obstacles {
+        if !obs.standing() { continue }
         let b = obs.bounds
         let center = bfcore.Vec3 { x: (b.min.x + b.max.x) * 0.5, y: (b.min.y + b.max.y) * 0.5, z: (b.min.z + b.max.z) * 0.5 }
         let half = bfcore.Vec3 { x: (b.max.x - b.min.x) * 0.5, y: (b.max.y - b.min.y) * 0.5, z: (b.max.z - b.min.z) * 0.5 }

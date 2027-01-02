@@ -348,6 +348,13 @@ export class StrideOdometer {
     this.pass++;
   }
 
+  /** Where unit `tag` is in its stride, as of the last pack, or null if it has none. */
+  public at(tag: number): { cycle: number; run: number } | null {
+    return this.meshes && tag > 0 && this.stamp[tag]! >= this.pass - 1 && this.pass > 0
+      ? { cycle: this.cycles[tag]!, run: this.run[tag]! }
+      : null;
+  }
+
   /**
    * Moves unit `tag` on to where it now is, and returns its stride word for the shader: how far through
    * the cycle it is (0..1) plus its walk to run blend in whole `RUN_LEVELS`ths. 0 for a mesh without a

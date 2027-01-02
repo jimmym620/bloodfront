@@ -32,6 +32,8 @@ import {
   sampleAnimationClip,
 } from './gltf_pbr';
 import { TEXTURE_COMPRESSION_FEATURES } from './ktx2';
+import type { DeathPose, FallenUnit, RagdollManager } from './ragdoll';
+import { RagdollLayer } from './ragdoll_gpu';
 import {
   type UnitLodSet,
   type UnitMeshGeometry,
@@ -78,6 +80,7 @@ import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
   OBSTACLE_STRIDE_FLOATS,
+  boxFallen,
   OVERLAY_LINE_FLOATS,
   RENDER_UNIT_STRIDE_FLOATS,
   type StructureHud,
@@ -313,6 +316,14 @@ export interface StaticPropInstance {
   emissiveBoost?: number;
   /** Unit quaternion `[x, y, z, w]` that turns it about its origin, after `yaw`. */
   turn?: readonly [number, number, number, number];
+  /**
+   * For a static prop that draws one of the simulation's destructible obstacles: that obstacle's index,
+   * in the order they were added. It goes when the obstacle falls, and `CollapseManager` breaks it
+   * instead of the box. Several props may draw one obstacle.
+   */
+  obstacle?: number;
+  /** Draws it only once its `obstacle` has fallen: the rubble left behind. It never breaks. */
+  afterFall?: boolean;
 }
 
 export interface StructureMeshBinding {
@@ -1158,6 +1169,8 @@ export class WebGpuRenderer {
   private obstacleCap = 32;
   private obstacleCount = 0;
   private obstacleBoxes = new Float32Array(0);
+  /** Indices of the obstacles that have fallen. */
+  private fallenObstacles = new Set<number>();
   private obstacleBatches: ObstacleBatch[] = [];
 
   // First-class 3D static world props & RTS structure meshes (drawn via static_prop_vs + unit_fs)
@@ -1185,6 +1198,10 @@ export class WebGpuRenderer {
   private debrisInstanceBuffer: GPUBuffer | null = null;
   private debrisBatches: StaticPropBatch[] = [];
   private wreckBatches: StaticPropBatch[] = [];
+  /** Fallen soldiers, drawn along with the wrecks. */
+  private ragdollLayer!: RagdollLayer;
+  /** The animation time of the last frame drawn. */
+  private animClock = 0;
 
   // Data-driven biome & atmosphere theme
   private theme: BiomeTheme = BIOME_THEMES.temperate;
@@ -2731,6 +2748,14 @@ export class WebGpuRenderer {
       },
     );
     renderer.adapterLabel = describeAdapter(adapter);
+    renderer.ragdollLayer = new RagdollLayer(
+      device,
+      shaderModule,
+      hdrFormat,
+      { frame: frameBgl, shadowFrame: shadowFrameBgl, unitMaterial: unitMatBgl, empty: emptyBgl },
+      skinnedUnitMeshVbLayout,
+      emptyBindGroup,
+    );
     void device.lost.then((info) => {
       if (renderer.destroyed) return;
       console.error('[WebGPU device lost]', info.message);
@@ -3327,7 +3352,8 @@ export class WebGpuRenderer {
   }
 
   private uploadCombinedStaticProps(): void {
-    const combined = [...this.landmarkProps, ...this.mapProps, ...this.structureProps, ...this.deckProps];
+    const combined = [...this.landmarkProps, ...this.mapProps, ...this.structureProps, ...this.deckProps]
+      .filter((p) => p.obstacle === undefined || this.fallenObstacles.has(p.obstacle) === (p.afterFall ?? false));
     this.noteStructureLooks();
     const packed = packStaticPropInstances(combined);
     this.staticPropBatches = packed.batches;
@@ -3362,8 +3388,21 @@ export class WebGpuRenderer {
     this.device.queue.writeBuffer(this.wreckInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
   }
 
+  /** How a unit was drawn when it died, for its ragdoll; null if its mesh cannot be one. */
+  public ragdollPose(unit: FallenUnit): DeathPose | null {
+    const entry = this.meshes.get(unit.meshId) ?? this.meshes.get(0);
+    return entry ? this.ragdollLayer.pose(entry, unit, this.animClock, this.unitPacker.strides) : null;
+  }
+
+  /** Uploads this frame's ragdolls, drawn with each unit's skinned mesh. */
+  public setRagdolls(ragdolls: RagdollManager): void {
+    this.ragdollLayer.upload(ragdolls, this.meshes);
+  }
+
   private drawWrecks(pass: GPURenderPassEncoder, isShadow: boolean): number {
-    if (!this.wreckInstanceBuffer || this.wreckBatches.length === 0) return 0;
+    const samples = isShadow ? 0 : this.scenePipelines === this.singleSamplePipelines ? 1 : MSAA_SAMPLES;
+    const ragdolls = this.ragdollLayer.draw(pass, samples, this.meshes, this.frameBindGroup);
+    if (!this.wreckInstanceBuffer || this.wreckBatches.length === 0) return ragdolls;
     pass.setPipeline(isShadow ? this.shadowStaticPropPipeline : this.scenePipelines.staticProp);
     if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
     let calls = 0;
@@ -3389,7 +3428,7 @@ export class WebGpuRenderer {
         calls++;
       }
     }
-    return calls;
+    return calls + ragdolls;
   }
 
   private forgetBroken(source: number): void {
@@ -3457,6 +3496,11 @@ export class WebGpuRenderer {
       x: prop.x, y: prop.y, z: prop.z, yaw: prop.yaw ?? 0, turn: prop.turn, scale,
       primary, accent: prop.accent ?? primary, emissiveBoost: prop.emissiveBoost,
     };
+  }
+
+  /** The static props that draw obstacle `index`, fallen or not. `CollapseManager` asks for them. */
+  public obstacleProps(index: number): readonly StaticPropInstance[] {
+    return [...this.landmarkProps, ...this.mapProps].filter((p) => p.obstacle === index && !p.afterFall);
   }
 
   /** Uploads the pieces of collapsed buildings to draw, as `CollapseManager.step` returns them. */
@@ -3976,7 +4020,21 @@ export class WebGpuRenderer {
 
   public uploadObstacles(data: Float32Array): void {
     const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
-    this.obstacleBoxes = data.slice(0, count * OBSTACLE_STRIDE_FLOATS);
+    const kept = new Float32Array(count * OBSTACLE_STRIDE_FLOATS);
+    const fallen = new Set<number>();
+    let length = 0;
+    for (let i = 0; i < count; i++) {
+      const o = i * OBSTACLE_STRIDE_FLOATS;
+      if (boxFallen(data, o)) fallen.add(i);
+      else {
+        kept.set(data.subarray(o, o + OBSTACLE_STRIDE_FLOATS), length);
+        length += OBSTACLE_STRIDE_FLOATS;
+      }
+    }
+    this.obstacleBoxes = kept.slice(0, length);
+    const changed = fallen.size !== this.fallenObstacles.size || [...fallen].some((i) => !this.fallenObstacles.has(i));
+    this.fallenObstacles = fallen;
+    if (changed) this.uploadCombinedStaticProps();
     this.refreshPropObstacles();
     this.uploadObstacleInstances();
   }
@@ -4412,6 +4470,7 @@ export class WebGpuRenderer {
    * - Rigid animated meshes: evaluates hierarchical TRS transforms and updates vertex buffers.
    */
   private updateAnimatedPbrMeshes(timeSec: number): void {
+    this.animClock = timeSec;
     for (const entry of this.meshes.values()) {
       const asset = entry.pbrAsset;
       if (!asset || asset.animations.length === 0) {
@@ -5176,6 +5235,7 @@ export class WebGpuRenderer {
     }
     this.footingTerrain?.destroy();
     this.staticPropInstanceBuffer?.destroy();
+    this.ragdollLayer.destroy();
     this.wreckInstanceBuffer?.destroy();
     this.debrisInstanceBuffer?.destroy();
     for (const source of [...this.brokenMeshes.keys()]) this.forgetBroken(source);
