@@ -48,6 +48,25 @@ Ground and orbit affect each other at runtime, but the package dependency points
 
 Blood package names: `bfcore`, `bfsim`, `bforbital`, `bfground`, `bfspace`, `bfgalaxy`, `bfrender`, `bfui`, `bfaudio`, `bfqa`, `bfnative` (`hosts/native`), `bfweb` (`hosts/web/abi`), `bfcli` (`tools/cli`).
 
+### Folders and packages
+
+| Path | Package | What it holds |
+|---|---|---|
+| `engine/core` | `bfcore` | Vectors, `Mat4`, `Quat`, boxes, seeded RNG, FNV-1a hashing, generational entity handles |
+| `engine/sim` | `bfsim` | SoA `World` (turrets, stances, XP, suppression), caller-supplied `Registry`, `RtsState` (resources, buildings, capture points, tech tree), `CommandLog` |
+| `engine/orbital` | `bforbital` | `OrbitalTheater`: off-map assets, support slots, dominance, return fire |
+| `engine/ground` | `bfground` | Terrain, craters, LOS/defilade, shared flow fields, `SpatialGrid`, `VisionMap` (Fog of War), steering, ballistics, armor, `SkirmishAi`, binary `save_snapshot`/`load_snapshot`, `Battle` |
+| `engine/space` | `bfspace` | 2.5D/3D fleet combat, 4-arc directional shields, destructible hardpoints, finite hangars, `SpaceCommandLog`, `OrbitalTheater` sync |
+| `engine/galaxy` | `bfgalaxy` | Strategic 4X map graph, economy/build catalog, fleets, `DiplomacyMatrix`, `EmpireResearch`, upkeep, `GalaxyAi`, `StrategicCommandLog` |
+| `engine/render` | `bfrender` | `VisualRegistry`, `16x16` `ChunkGrid`, `RenderState`, VFX emitters, LOS/order overlays, PBR + shadow + HDR bloom WGSL |
+| `engine/ui` | `bfui` | Ray pick, box select, control groups, drag-facing command builders, JSON `HudSnapshot` |
+| `engine/audio` | `bfaudio` | 11 procedural stereo SFX clips (`pkg/audio` + `audio.sfx`) and spatial `AudioMixer` |
+| `engine/qa` | `bfqa` | Invariants, telemetry, replay verification, `--set` param overrides, golden PNG diff, `EngineCatalog` |
+| `hosts/native` | `bfnative` | Deterministic diagnostic CPU 3D AOV rasterizer (`albedo`/`id`/`depth`/`los`), pixel pick, entity inspect |
+| `hosts/web` | `bfweb` (`abi/`) | WebGPU PBR + Shadow + Bloom runtime, glTF 2.0 PBR loader, visual particles, Audio v2 mix buses, lockstep client, authenticated WS bridge |
+| `tools/` | `bfcli` | `bloodfront` JSON CLI, `bloodfront new` scaffolder, hardened `engine-mcp` stdio server, `tools/net/lockstep-relay.ts`, optional AI commander sidecar |
+| `examples/` | `defilade_fixture`, `crossing_fixture`, `skirmish_demo` | Minimal engine verification & showcase scenarios |
+
 ---
 
 ## 3. Core Subsystems
@@ -84,6 +103,12 @@ In Phases 1–4, `OrbitalTheater` is seeded from scenario configs. In Phase 5, `
 - **Procedural Audio (`engine/audio`)**: `bfaudio` synthesizes 11 deterministic stereo SFX clips via Blood's pure `audio` + `audio.sfx` packages and translates combat events into spatialized, equal-power-panned `AudioCue` records played by WebAudio.
 - **Web Host (`hosts/web`)**: Blood compiles to `wasm32-unknown` (`--emit cdylib`). Shared `HostSession` ABI behaviour lives in `hosts/web/abi`; each game or example adds thin `@export("bf_*")` wrappers plus `bf_create` (see `examples/skirmish_demo/web.blood`). The TypeScript WebGPU host uploads dirty terrain chunks and instance/VFX buffers, loads procedural kitbash or `.glb` static meshes, renders the data-driven HUD and radar minimap, plays WebAudio cues, and forwards RTS input into the command log.
 - **Native Diagnostic Host (`hosts/native`, Phase 3)**: Deterministic pure-Blood software AOV rasterizer (`albedo`, `id`, `depth`, `los`) reading the exact same `bfrender.RenderState` frame buffers for sub-second, driver-independent headless `--still`, `--aov`, and `--pick` CLI checks. Visual WebGPU shader regressions are verified directly in `hosts/web`.
+
+#### Render scale
+
+The F3 panel's `SCALE` row sets the resolution of the 3D scene, not of the HUD. `AUTO`, the default, starts at 100% and steps between 50% and 100% to keep the GPU under about 10 ms a frame; `100%`, `75%` and `50%` are fixed. Below 100% units also change to their simpler LOD1 models sooner, at the same size in pixels. On the `HIGH` preset, outlines are smoothed with 4x MSAA at 100%; `AUTO` switches that off before it lowers the resolution. The choice is saved. `?scale=auto|100|75|50` overrides it for one page load. Benchmark reports record the mode and the scale in use when the run ended; compare runs made at a fixed scale.
+
+`scripts/webgpu-smoke.ts` renders the web host headlessly on Dawn and checks culling, presets and scaling; its header explains how to run it.
 
 ---
 

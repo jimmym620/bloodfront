@@ -1,74 +1,81 @@
 # Bloodfront
 
-**An agent-native 3D RTS & 4X game engine written in [Blood](https://github.com/anomalyco/blood).**
+**A game engine for large strategy and simulation games.** You write the game in
+[Blood](https://github.com/anomalyco/blood); it runs in a browser with WebGPU. The engine brings the
+simulation, the graphics and the places to add your own rules. It is not a game: your units, maps
+and rules are yours.
 
-Inspired by the code-first, verifiable design of [Bloodshot](https://github.com/anomalyco/bloodshot) and the multi-theater tactical feel of *Defilade*, *Stellaris*, and *Star Wars: Empire at War*.
+> Blood and Bloodfront are both young. Blood is pre-alpha and changes without backward
+> compatibility, so the engine pins one exact version of it. Expect the engine's API to move too.
 
-## Vision
+![A river with a bridge and a ship, and two armies on either side](docs/media/river-crossing.jpg)
 
-- **General-purpose RTS & 4X foundation**: Deterministic 3D tactical ground combat (heightfield terrain, true line-of-sight & hull-down defilade, craters, shared flow-fields, spatial hash grid, Fog of War, directional armor, independent turrets, squads, arbitrary resources/buildings/production queues/capture points/tech trees, built-in skirmish AI, binary save/load snapshots) plus optional Space/Orbital and 4X Grand-Strategy layers (diplomacy, treaties, empire tech, upkeep, strategic AI).
-- **WebGPU PBR + Deterministic Diagnostic Native AOVs**: Canonical WGSL PBR shaders (`tactical.wgsl` + `postfx.wgsl`) power the 144 FPS browser WebGPU runtime (`hosts/web`) with 2-cascade Poisson soft shadows, procedural sky IBL, half-res GTAO, depth-tested soft particles, armored structures with scattered rocks and foliage, atmospheric skybox, HDR bloom + ACES tonemapping, a GPU particle system (up to 131,072 live particles with terrain collision, ribbons, GPU-spawned chain effects, heat shimmer, flipbooks and a live FX editor), multi-material glTF 2.0 PBR assets with per-unit idle/walk/fire/die animation, GPU-driven unit culling and LOD selection (`cull_compute.wgsl` + indirect draws over 48-byte units), dynamic render scaling, and live LOW/MED/HIGH graphics presets (F3 panel), alongside a pure-Blood deterministic software 4-AOV rasterizer (`hosts/native`) for driver-independent pixel-exact agent QA.
-- **Agent-native & provider-agnostic**: Pure fixed-tick simulation with zero hidden scene YAML/GUIDs, 200-seed balance sweeps, `std.Tape` property tests, `--set key=value` live tuning, deterministic `albedo`/`id`/`depth`/`los` captures, exact pixel picking, a self-describing JSON catalog, and `engine-mcp` (`tools/mcp`).
-- **Pure engine repo**: `bloodfront` contains only reusable engine subsystems, host adapters, agent tooling, and minimal verification fixtures (`examples/`). Actual games live in standalone repositories scaffolded with `./bloodfront new`.
+## Try it
 
-## Documents
-
-- [PLAN.md](PLAN.md) — Phased roadmap (Phases 0–5), deliverables, and exit gates.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Module DAG, simulation/rendering/audio architecture, `OrbitalTheater` contract, and MCP integration.
-- [docs/SETUP.md](docs/SETUP.md) — Cross-platform setup for macOS Apple Silicon, Linux x64/arm64, and Windows WSL2 + browser WebGPU.
-- [skills/bloodfront/SKILL.md](skills/bloodfront/SKILL.md) — Agent inner-loop and multi-provider T3 Code workflow.
-- [AGENTS.md](AGENTS.md) — Hard invariants and engineering rules for this repository.
-
-## Quick Start
+With [Blood, clang, `wasm-ld` and Bun installed](docs/SETUP.md), from a clone of this repository:
 
 ```sh
-./scripts/setup.sh          # Verifies Blood 0.0.30 + wasm-ld
-./scripts/dag.sh            # Verifies strict acyclic layer DAG & engine purity
+bun pm pack --destination ..
+./bloodfront new ../my-game --engine "file:../bloodfront-0.9.0.tgz"
+cd ../my-game && bun install && bun run dev
+```
+
+Open the address it prints. `0.9.0` is the version in [package.json](package.json). Once that version
+is released as a tag, `--engine` can be left out.
+
+## Learn it
+
+- **[The guide](docs/guide/README.md)**: from an empty folder to a small game of your own.
+- **[The reference](docs/reference/README.md)**: every public function and type.
+- [Setup](docs/SETUP.md) for macOS, Linux and Windows (WSL2).
+- [Upgrading a game](docs/sync-guide.md), and notes on each newer feature.
+
+## What it can do
+
+- **Battles** with terrain that hides and protects, line of sight, craters, Fog of War, armor by
+  facing, turrets, squads and flying units. Runs are deterministic: the same seed and commands give
+  the same battle.
+- **Building and economy:** resources, buildings, production queues, capture points and a tech tree.
+- **Water, ships, bridges and tunnels.**
+- **Your own rules and commands**, run inside the simulation, so replays and saves include them.
+- **Graphics:** physically based shading, shadows, bloom, time of day, weather, lights of your own,
+  painted ground, animated glTF models (compressed ones too), particles, wrecks and text in the
+  world, with quality presets and a scale setting for slower machines.
+- **Playing it:** mouse and keyboard, controllers and touch, spatial sound, saved games, and
+  lockstep multiplayer.
+- **Testing without a screen:** headless runs, balance sweeps over many seeds, replay checks and
+  images drawn on the CPU.
+
+## What is missing or experimental
+
+- No general physics engine. Units move and shoot by the rules of the simulation; thrown bodies and
+  rubble are for looks.
+- The browser runs the simulation on one core.
+- The space and galaxy layers (`engine/space`, `engine/galaxy`) are newer and much less used than
+  ground battles.
+- The multiplayer relay has no accounts or passwords: anyone who can reach it and knows a room
+  can join it.
+- Painted ground does not change movement, and your own lights cast no shadows.
+- Text in the world has no kerning or line breaking.
+- The map editor is not finished.
+
+## Working on the engine
+
+```sh
+./scripts/setup.sh          # checks Blood and wasm-ld
+./scripts/dag.sh            # checks the layer order and that the engine stays generic
 blood check && blood lint && blood test
-./bloodfront sim examples/skirmish_demo --ticks 1200 --metrics json
 ./bloodfront verify examples/skirmish_demo
-./bloodfront capture examples/skirmish_demo --tick 120 --cam overview --out /tmp/bf-aov --json
-./bloodfront catalog
 ./scripts/build-wasm.sh examples/skirmish_demo
 (cd hosts/web && bun install && bun run dev)
 ```
 
-### Render scale
+[CONTRIBUTING.md](CONTRIBUTING.md) says what to run before a pull request,
+[ARCHITECTURE.md](ARCHITECTURE.md) how the parts fit and what each folder holds, and
+[PLAN.md](PLAN.md) where it is going. Agents start at [AGENTS.md](AGENTS.md) and
+[skills/bloodfront/SKILL.md](skills/bloodfront/SKILL.md). Report a security problem as
+[SECURITY.md](SECURITY.md) says.
 
-The F3 panel's `SCALE` row sets the resolution of the 3D scene, not of the HUD. `AUTO`, the default, starts at 100% and steps between 50% and 100% to keep the GPU under about 10 ms a frame; `100%`, `75%` and `50%` are fixed. Below 100% units also change to their simpler LOD1 models sooner, at the same size in pixels. On the `HIGH` preset, outlines are smoothed with 4x MSAA at 100%; `AUTO` switches that off before it lowers the resolution. The choice is saved. `?scale=auto|100|75|50` overrides it for one page load. Benchmark reports record the mode and the scale in use when the run ended; compare runs made at a fixed scale.
+## License
 
-`scripts/webgpu-smoke.ts` renders the web host headlessly on Dawn and checks culling, presets and scaling; its header explains how to run it.
-
-Create a standalone external game repo:
-
-```sh
-./bloodfront new ../my-rts-game   # a playable game that installs the engine as a package
-./bloodfront validate-asset ../my-rts-game/assets/unit.glb --max-tris 12000 --json
-```
-
-## Layout
-
-| Path | Package | What it holds |
-|---|---|---|
-| `engine/core` | `bfcore` | Vectors, `Mat4`, `Quat`, boxes, seeded RNG, FNV-1a hashing, generational entity handles |
-| `engine/sim` | `bfsim` | SoA `World` (turrets, stances, XP, suppression), caller-supplied `Registry`, `RtsState` (resources, buildings, capture points, tech tree), `CommandLog` |
-| `engine/orbital` | `bforbital` | `OrbitalTheater`: off-map assets, support slots, dominance, return fire |
-| `engine/ground` | `bfground` | Terrain, craters, LOS/defilade, shared flow fields, `SpatialGrid`, `VisionMap` (Fog of War), steering, ballistics, armor, `SkirmishAi`, binary `save_snapshot`/`load_snapshot`, `Battle` |
-| `engine/space` | `bfspace` | 2.5D/3D fleet combat, 4-arc directional shields, destructible hardpoints, finite hangars, `SpaceCommandLog`, `OrbitalTheater` sync |
-| `engine/galaxy` | `bfgalaxy` | Strategic 4X map graph, economy/build catalog, fleets, `DiplomacyMatrix`, `EmpireResearch`, upkeep, `GalaxyAi`, `StrategicCommandLog` |
-| `engine/render` | `bfrender` | `VisualRegistry`, `16x16` `ChunkGrid`, `RenderState`, VFX emitters, LOS/order overlays, PBR + shadow + HDR bloom WGSL |
-| `engine/ui` | `bfui` | Ray pick, box select, control groups, drag-facing command builders, JSON `HudSnapshot` |
-| `engine/audio` | `bfaudio` | 11 procedural stereo SFX clips (`pkg/audio` + `audio.sfx`) and spatial `AudioMixer` |
-| `engine/qa` | `bfqa` | Invariants, telemetry, replay verification, `--set` param overrides, golden PNG diff, `EngineCatalog` |
-| `hosts/native` | `bfnative` | Deterministic diagnostic CPU 3D AOV rasterizer (`albedo`/`id`/`depth`/`los`), pixel pick, entity inspect |
-| `hosts/web` | `bfweb` (`abi/`) | WebGPU PBR + Shadow + Bloom runtime, glTF 2.0 PBR loader, visual particles, Audio v2 mix buses, lockstep client, authenticated WS bridge |
-| `tools/` | `bfcli` | `bloodfront` JSON CLI, `bloodfront new` scaffolder, hardened `engine-mcp` stdio server, `tools/net/lockstep-relay.ts`, optional AI commander sidecar |
-| `examples/` | `defilade_fixture`, `crossing_fixture`, `skirmish_demo` | Minimal engine verification & showcase scenarios |
-
-## Status
-
-**Phases 0–8 Complete** — General-purpose 3D RTS & 4X Bloodfront engine: pure deterministic ground/RTS core (economy, buildings, capture points, tech trees, Fog of War, spatial grid, independent turrets, built-in skirmish AI, binary save/load), Godot-class WebGPU PBR/shadows/skybox/bloom/glTF 2.0 graphics & Audio v2 runtime, 4X grand-strategy layer (diplomacy, empire tech, upkeep, strategic AI), space/orbital theater, deterministic lockstep multiplayer relay, and hardened agent-native CLI/AOV/MCP tooling. See [PLAN.md](PLAN.md).
-
-## Licence
-
-Bloodfront is free to use under the [MIT licence](LICENSE), in games you sell too. To report a problem or send a change, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Bloodfront is free to use under the [MIT license](LICENSE), in games you sell too.
