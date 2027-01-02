@@ -2449,6 +2449,18 @@ describe('multi-material GLB', () => {
     expect(matchSubmeshes({ ...asset, submeshes: undefined }, [0, 1])).toBeNull();
   });
 
+  test('takes glTF\'s factor of 1 for a metallic or roughness value a file leaves out', () => {
+    const textured = { metallicRoughnessTexture: { index: 0 } };
+    const materials = [{}, { pbrMetallicRoughness: textured }, { pbrMetallicRoughness: { roughnessFactor: 0.4 } }];
+    const asset = parseGlbPbrAsset(buildMaterialGlb([0, 1, 2], materials, [IMAGE]));
+    const factors = (a: typeof asset) => a.submeshes!.map((s) => [s.material.metallicFactor, s.material.roughnessFactor]);
+    expect(factors(asset)).toEqual([[1, 1], [1, 1], [1, 0.4]]);
+    expect(factors(roundTrip(asset))).toEqual(factors(asset));
+    // A primitive that names no material has glTF's default one
+    const bare = parseGlbPbrAsset(buildMaterialGlb([0, undefined], [{ pbrMetallicRoughness: { metallicFactor: 0 } }]));
+    expect(factors(bare)).toEqual([[0, 1], [1, 1]]);
+  });
+
   test('bakes direct 0..1 glTF roughness and metallic factors into texels', () => {
     const [red, glowing] = parse().submeshes!.map((s) => bakeMaterialTexels(s.material));
     expect(red).toEqual({ albedo: [255, 0, 0, 255], mr: [255, 128, 0, 255], emissive: null });
