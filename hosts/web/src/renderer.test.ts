@@ -5,6 +5,7 @@ import type { PbrMeshAsset } from './gltf_pbr';
 import { buildBoulderMesh } from './meshes';
 import { type StaticPropInstance, WebGpuRenderer, withoutMeshedStructures } from './renderer';
 import { UnitInterpolator } from './unit_interp';
+import { RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 
 const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const eye = new Float32Array([0, 20, 20]);
@@ -26,9 +27,9 @@ beforeEach(async () => {
 afterEach(() => restore());
 
 function units(count: number, x = 0): Float32Array {
-  const data = new Float32Array(count * 20);
+  const data = new Float32Array(count * RENDER_UNIT_STRIDE_FLOATS);
   for (let i = 0; i < count; i++) {
-    data.set([x + i, 0, 0, 0, 2, 2, 3, 1, 1, 0, 0, 0, 1, 1, 1, (i + 1) << 8, 0, 0, 0, 0], i * 20);
+    data.set([x + i, 0, 0, 0, 2, 2, 3, 1, 1, 0, 0, 0, 1, 1, 1, (i + 1) << 8, 0, 0, 0, 0], i * RENDER_UNIT_STRIDE_FLOATS);
   }
   return data;
 }

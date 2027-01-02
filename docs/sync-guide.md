@@ -7,20 +7,20 @@ Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). D
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 10
+import { SHADER_ABI_VERSION } from './sdk'; // currently 11
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 10` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 11` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 10`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 11`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
-  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
+  - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
 - `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles, spawns those set off on the GPU and lays the ribbons. Both belong to `hosts/web/src/particle_gpu.ts` alone.
@@ -59,6 +59,10 @@ Never shoehorn buildings or landmarks into live unit slots:
   - A skeleton with a turret bone keeps walking while it fires, and the engine recoils its barrels. Standing, it plays its fire clip, which brings its own recoil; without a fire clip the engine recoils there too. Other skeletons stop walking to play the fire clip, as before.
   - Barrels recoil a fifth of their length. A custom property `recoil` on any of the barrel objects or bones sets the distance instead, in the model's own units, for all barrels of that model. It used to be 45% of the whole unit's length, which still holds for meshes built in code with part id 3.
   - Far LODs of a skeleton model are rigid. They now keep its proportions, which needs nothing from you, and aim if they are marked in either of these two ways.
+- **Leaning** (new in 11): hulls lie on the slope under them, rock when they set off, stop or turn, and flyers bank. This is only drawn: the simulation and its hashes do not change.
+  - Infantry stands upright. `ArchetypeStyle.lean` sets how much of it a unit shows: `.Some(0.0)` for a building-like unit that has to stay level, about `.Some(0.3)` for a walking machine.
+  - A unit record of `write_unit_instances` is now 22 floats, with the up vector's X and Z at 20 and 21. Sync the Blood files, rebuild the WASM and sync the web files together, and use `RENDER_UNIT_STRIDE_FLOATS` rather than 20.
+  - A static prop takes a quaternion, `turn: [x, y, z, w]`, applied after its `yaw`. `leanToTurn(x, z)` makes one from a lean.
 - **Normal maps** are read as glTF defines them (+X right, +Y up). Before version 7 the red channel came out mirrored, so remove any flip you added at load.
 - **Glossy glTF materials** stay calm at a distance: their textures have mip levels, and `unit_fs` widens the highlight where the surface or its normal map bends inside one pixel. Author roughness for close up and use the same maps for every LOD. Normal maps have to hold unit-length normals, as a short normal is read as a rougher surface. Leave a few pixels of padding around UV islands, or their neighbours' colours bleed in from far away.
 - **Outlines** are smoothed with 4x MSAA on presets whose `msaa` is true, which is only `high` here, and with FXAA otherwise. It is on at full render scale only, and comes on a moment after start, once its pipelines are compiled. A game with its own `main.ts` should call `renderer.setRenderScale(controller.update(...), controller.getMsaa())`, so that `AUTO` switches MSAA off before it lowers the resolution. Left out, the second argument is true at a scale of 1. `postfx.wgsl`, `renderer.ts` and `quality.ts` have to be synced together.

@@ -3,7 +3,7 @@
 // Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
-// how textured units are coloured and lit, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
+// how textured units are coloured, lit and lean, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -43,7 +43,7 @@ Object.assign(globalThis, { window: { devicePixelRatio: 1, addEventListener() {}
 const { WebGpuRenderer } = await import(join(web, 'src/renderer.ts'));
 const { TacticalCamera } = await import(join(web, 'src/camera.ts'));
 const { VisualParticleSystem } = await import(join(web, 'src/particles.ts'));
-const { WasmSim } = await import(join(web, 'src/wasm.ts'));
+const { WasmSim, RENDER_UNIT_STRIDE_FLOATS } = await import(join(web, 'src/wasm.ts'));
 const { parseGlbPbrAsset } = await import(join(web, 'src/gltf_pbr.ts'));
 const { generateRiggedPresetGlb } = await import(join(web, 'src/rigging.ts'));
 const { RENDER_SCALE_MODES, DynamicScaleController } = await import(join(web, 'src/quality.ts'));
@@ -98,7 +98,7 @@ function renderFrames(count: number): void {
     camera.update(dt, aspect);
     renderer.syncDirtyTerrainChunks(sim);
     renderer.uploadObstacles(sim.readObstacles());
-    const units = crowd ? { data: crowd, count: crowd.length / 20 } : sim.readRenderUnits();
+    const units = crowd ? { data: crowd, count: crowd.length / RENDER_UNIT_STRIDE_FLOATS } : sim.readRenderUnits();
     renderer.uploadUnitsAndOverlays(units.data, units.count, new Float32Array(0), 0);
     const vfx = sim.readVfx();
     // One of every kind, so that each branch of `vfx_fs` runs even in a quiet battle
@@ -335,14 +335,14 @@ async function registerMultiMaterialUnit(meshCode: number): Promise<void> {
 /** `count` units of every mesh on a grid reaching well past the edges of the view. */
 function makeCrowd(count: number, spacing: number, meshCodes: readonly number[]): Float32Array {
   const side = Math.ceil(Math.sqrt(count));
-  const data = new Float32Array(count * 20);
+  const data = new Float32Array(count * RENDER_UNIT_STRIDE_FLOATS);
   for (let i = 0; i < count; i++) {
     const x = stats.centerX + ((i % side) - side / 2) * spacing;
     const z = stats.centerZ + (Math.floor(i / side) - side / 2) * spacing;
     data.set([
       x, stats.centerY, z, i * 0.7, 1.2, 1.4, 1.8, (i % 11) / 10, (i % 3) / 2, 0.6, 1 - (i % 5) / 4, meshCodes[i % meshCodes.length]!,
       0.9, 0.7, 0.2, (i % 256) & ~3, i * 0.3, (i % 7) / 6, i % 4, (i % 9) / 8,
-    ], i * 20);
+    ], i * RENDER_UNIT_STRIDE_FLOATS);
   }
   data[15] = 1; // one selection ring
   return data;
@@ -373,7 +373,7 @@ function referenceCull(data: Float32Array): { buckets: Map<number, number>; visi
   const buckets = new Map<number, number>();
   let visible = 0;
   let unsure = 0;
-  for (let at = 0; at < data.length; at += 20) {
+  for (let at = 0; at < data.length; at += RENDER_UNIT_STRIDE_FLOATS) {
     const [ux, uy, uz, , sx, sy, sz] = data.subarray(at, at + 7) as unknown as number[];
     const radius = Math.max(sx!, sy!, sz!) * 1.45 + 2.5;
     const margin = Math.min(...planes.map((p) => p[0]! * ux! + p[1]! * (uy! + sy! * 0.5) + p[2]! * uz! + p[3]! + radius));
@@ -397,7 +397,7 @@ async function checkCulling(label: string, data: Float32Array): Promise<void> {
   // A burst of frames fills the readback ring, which then skips the last ones: draw one more on its own
   await new Promise((done) => setTimeout(done, 20));
   renderFrames(1);
-  const total = data.length / 20;
+  const total = data.length / RENDER_UNIT_STRIDE_FLOATS;
   const expected = referenceCull(data);
   const args = await readU32(inner.indirectArgsBuffer, inner.unitPlan.drawCount * 20);
   const [visible, culled] = await readU32(inner.cullStatsBuffer, 8);
@@ -852,11 +852,11 @@ await check('every particle look');
   // Models with a skeleton: the same shape at every distance, and a turret that aims by itself
   // -------------------------------------------------------------------------------------------------
   renderer.setRenderScale(1, false);
-  interface Pose { yaw?: number; turret?: number; recoil?: number; flags?: number; lod?: 0 | 2; size?: readonly [number, number, number] }
-  interface Outline { left: number; right: number; top: number; bottom: number; barrelX: number; barrelY: number }
+  interface Pose { yaw?: number; turret?: number; recoil?: number; flags?: number; lod?: 0 | 2; size?: readonly [number, number, number]; lean?: readonly [number, number]; mesh?: number }
+  interface Outline { left: number; right: number; top: number; bottom: number; barrelX: number; barrelY: number; topX: number }
   /** The box around what a unit of mesh 32 changes in the picture and the middle of its yellow barrel, in pixels. */
-  const outlineOf = async ({ yaw = 0, turret = 0, recoil = 0, flags = 0, lod = 0, size = [8, 8, 8] }: Pose): Promise<Outline> => {
-    const units = new Float32Array([...at, yaw, ...size, 1, ...RED, 32, 0.9, 0.7, 0.2, flags, turret, recoil, 0, 0]);
+  const outlineOf = async ({ yaw = 0, turret = 0, recoil = 0, flags = 0, lod = 0, size = [8, 8, 8], lean = [0, 0], mesh = 32 }: Pose): Promise<Outline> => {
+    const units = new Float32Array([...at, yaw, ...size, 1, ...RED, mesh, 0.9, 0.7, 0.2, flags, turret, recoil, 0, 0, ...lean]);
     renderer.getLodDistances = () => (lod === 0 ? { lod0Dist: 1000, lod1Dist: 2000 } : { lod0Dist: 1, lod1Dist: 2 });
     const shots = [];
     for (const count of [0, 1]) {
@@ -866,12 +866,13 @@ await check('every particle look');
       shots.push(await readPixels());
     }
     const [{ width, height, rgb: empty }, { rgb }] = shots as [Awaited<ReturnType<typeof readPixels>>, Awaited<ReturnType<typeof readPixels>>];
-    const box = { left: width, right: 0, top: height, bottom: 0, barrelX: 0, barrelY: 0 };
+    const box = { left: width, right: 0, top: height, bottom: 0, barrelX: 0, barrelY: 0, topX: 0 };
     let barrel = 0;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         const i = (y * width + x) * 3;
         if ([0, 1, 2].every((c) => Math.abs(rgb[i + c]! - empty[i + c]!) < 24)) continue;
+        if (box.top > y) box.topX = x; // the left end of its highest row
         box.left = Math.min(box.left, x); box.right = Math.max(box.right, x); box.top = Math.min(box.top, y); box.bottom = Math.max(box.bottom, y);
         if (rgb[i]! < 130 || rgb[i + 1]! < 110 || rgb[i + 2]! > rgb[i + 1]! - 40) continue;
         box.barrelX += x; box.barrelY += y; barrel++;
@@ -891,6 +892,30 @@ await check('every particle look');
     const [near, far] = [await outlineOf({ size: narrow }), await outlineOf({ size: narrow, lod: 2 })];
     const [wide, high] = [(far.right - far.left) / (near.right - near.left), (far.bottom - far.top) / (near.bottom - near.top)];
     assert(Math.abs(wide - 1) < 0.15 && Math.abs(high - 1) < 0.15, `a skinned unit with ${label} keeps its shape far away (${say(near)} near, ${say(far)} far)`);
+  }
+
+  // Leaning to the right of the picture: the top goes where the projection of a tipped pole puts it
+  const project = (x: number, y: number, z: number): [number, number] => {
+    const m = camera.viewProj;
+    const clip = [0, 1, 3].map((r) => m[r]! * x + m[4 + r]! * y + m[8 + r]! * z + m[12 + r]!);
+    return [(clip[0]! / clip[2]! * 0.5 + 0.5) * size.width, (0.5 - clip[1]! / clip[2]! * 0.5) * size.height];
+  };
+  const [ex, ez] = [camera.eye[0]! - at[0], camera.eye[2]! - at[2]].map((v, _, all) => v / Math.hypot(...all)) as [number, number];
+  renderer.registerUnitMesh(33, { vertices: new Float32Array([[-0.02, 0], [0.02, 0], [0.02, 1], [-0.02, 1]].flatMap(([x, y]) => [x!, y!, 0, 0, 0, 1, 0, 0, 1])), indices: new Uint32Array([0, 1, 2, 0, 2, 3]) });
+  const thinMech = (): ReturnType<typeof glb> => {
+    const thin = glb('mech');
+    thin.animations = [];
+    for (const list of [thin.vertices, thin.rawBindVertices!]) {
+      for (let v = 0; v < list.length; v += 9) { list[v]! *= 0.03; list[v + 2]! *= 0.03; }
+    }
+    return thin;
+  };
+  await renderer.registerPbrAsset(32, thinMech(), { lod2: thinMech() });
+  for (const [label, pose] of [['a rigid unit', { mesh: 33, yaw: Math.atan2(ex, ez) }], ['a skinned unit', { mesh: 32 }], ['its far model', { mesh: 32, lod: 2 }]] as const) {
+    const [straight, leaning] = [await outlineOf(pose), await outlineOf({ ...pose, lean: [0.4 * ez, -0.4 * ex] })];
+    const wantX = project(at[0] + 3.2 * ez, at[1] + 8 * Math.sqrt(0.84), at[2] - 3.2 * ex)[0] - project(at[0], at[1] + 8, at[2])[0];
+    const movedX = leaning.topX - straight.topX;
+    assert(Math.abs(movedX - wantX) < wantX * 0.25 && leaning.top > straight.top, `${label} leans with the slope (its top moves ${movedX} pixels, a pole's ${wantX.toFixed(0)})`);
   }
 
   // The walk clip lifts the hull, so the picture tells which clip plays; the others hold still

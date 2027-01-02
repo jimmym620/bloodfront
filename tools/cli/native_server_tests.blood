@@ -28,7 +28,7 @@ priv fn read_frame(mut r: std.bytes.Reader) -> (u64, u64, u32) fails { BadReques
     let hash = get_u64(mut r)?
     let units = get_u32(mut r)?
     need(r.skip(16))?
-    if skip_list(mut r, 4)? != units.to_u64() * 20 { fail BadRequest { reason: "unit floats" } }
+    if skip_list(mut r, 4)? != units.to_u64() * bfweb.RENDER_UNIT_STRIDE { fail BadRequest { reason: "unit floats" } }
     for _ in 0..3 { let _ = skip_list(mut r, 4)? }
     if get_u32(mut r)? != 0 || get_u8(mut r)? != 0 || get_u8(mut r)? != 0 { fail BadRequest { reason: "unasked terrain" } }
     for _ in 0..3 { let _ = skip_list(mut r, 1)? }

@@ -11,7 +11,7 @@ struct UnitPacked {
 
 struct UnitPrevPose {
   posYaw: vec4<f32>,
-  turretPad: vec4<f32>,
+  turretLean: vec4<f32>,
 }
 
 struct CullParams {

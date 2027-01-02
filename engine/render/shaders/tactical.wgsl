@@ -88,7 +88,8 @@ struct UnitPacked {
   // xyz: scale, w: turret yaw (a world azimuth)
   scaleTurret: vec4<f32>,
   // x: primary rgb + hp, y: accent rgb + recoil (unorm8x4 each)
-  // z: meshKind (low 16 bits) | flags << 16 | vet << 24, w: suppression (unorm16, upper half unused)
+  // z: meshKind (low 16 bits) | flags << 16 | vet << 24
+  // w: suppression (unorm, low 8 bits) | lean x << 8 | lean z << 20 (snorm of 12 bits each)
   bits: vec4<u32>,
 }
 
@@ -96,8 +97,8 @@ struct UnitPacked {
 struct UnitPrevPose {
   // xyz: previous world position, w: previous hull yaw
   posYaw: vec4<f32>,
-  // x: previous turret yaw, yzw: unused
-  turretPad: vec4<f32>,
+  // x: previous turret yaw, yz: previous lean, w: unused
+  turretLean: vec4<f32>,
 }
 
 @group(3) @binding(0) var<storage, read> units: array<UnitPacked>;
@@ -126,6 +127,8 @@ struct UnitState {
   flags: u32,
   vetLevel: f32,
   suppression: f32,
+  // World x and z of the hull's up vector
+  lean: vec2<f32>,
 }
 
 fn load_unit(index: u32) -> UnitState {
@@ -137,13 +140,16 @@ fn load_unit(index: u32) -> UnitState {
   out.yaw = u.posYaw.w;
   out.scale = u.scaleTurret.xyz;
   out.turretYaw = u.scaleTurret.w;
+  // Shifted up and back down as signed numbers, which spreads the sign
+  out.lean = vec2<f32>(vec2<i32>(vec2<u32>(u.bits.w << 12u, u.bits.w)) >> vec2<u32>(20u)) / 2047.0;
   // Sub-tick interpolation alpha lives in frame.fogColor.w (1.0 = exact latest tick).
   let alpha = frame.fogColor.w;
   if (alpha < 0.999) {
     let prev = prevUnits[index];
     out.pos = mix(prev.posYaw.xyz, out.pos, alpha);
     out.yaw = lerp_angle(prev.posYaw.w, out.yaw, alpha);
-    out.turretYaw = lerp_angle(prev.turretPad.x, out.turretYaw, alpha);
+    out.turretYaw = lerp_angle(prev.turretLean.x, out.turretYaw, alpha);
+    out.lean = mix(prev.turretLean.yz, out.lean, alpha);
   }
   out.primary = primaryHp.rgb;
   out.hpFrac = primaryHp.a;
@@ -151,7 +157,7 @@ fn load_unit(index: u32) -> UnitState {
   out.recoil = accentRecoil.a;
   out.flags = (u.bits.z >> 16u) & 0xffu;
   out.vetLevel = f32(u.bits.z >> 24u);
-  out.suppression = unpack2x16unorm(u.bits.w).x;
+  out.suppression = unpack4x8unorm(u.bits.w).x;
   return out;
 }
 
@@ -577,6 +583,20 @@ fn obstacle_world_pos(localPos: vec3<f32>, center: vec3<f32>, size: vec3<f32>, y
   return center + rotate_yaw((localPos - vec3<f32>(0.0, 0.5, 0.0)) * size, yaw);
 }
 
+// Tips `v` over by the shortest turn that takes straight up to the up vector whose x and z are `lean`.
+fn tip_over(v: vec3<f32>, lean: vec2<f32>) -> vec3<f32> {
+  let up = sqrt(max(1.0 - dot(lean, lean), 0.0));
+  let axis = vec3<f32>(lean.y, 0.0, -lean.x);
+  let side = cross(axis, v);
+  return v + side + cross(axis, side) / (1.0 + up);
+}
+
+// Turns `v` by the unit quaternion `q`.
+fn turn_by(v: vec3<f32>, q: vec4<f32>) -> vec3<f32> {
+  let side = 2.0 * cross(q.xyz, v);
+  return v + side * q.w + cross(q.xyz, side);
+}
+
 fn rotate_yaw(v: vec3<f32>, yaw: f32) -> vec3<f32> {
   let c = cos(yaw);
   let s = sin(yaw);
@@ -613,8 +633,9 @@ fn shadow_static_prop_vs(
   @location(0) localPos: vec3<f32>,
   @location(4) instPosYaw: vec4<f32>,
   @location(5) instScaleHp: vec4<f32>,
+  @location(8) instTurn: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
-  let worldPos = instPosYaw.xyz + rotate_yaw(localPos * instScaleHp.xyz, instPosYaw.w);
+  let worldPos = instPosYaw.xyz + turn_by(rotate_yaw(localPos * instScaleHp.xyz, instPosYaw.w), instTurn);
   return frame.lightViewProj * vec4<f32>(worldPos, 1.0);
 }
 
@@ -640,10 +661,7 @@ fn shadow_unit_vs(
     vec3<f32>(0.0),
   );
   let scaled = anim[0] * scale;
-  let c = cos(yaw);
-  let s = sin(yaw);
-  let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
-  return frame.lightViewProj * vec4<f32>(pos + rotPos, 1.0);
+  return frame.lightViewProj * vec4<f32>(pos + tip_over(rotate_yaw(scaled, yaw), unit.lean), 1.0);
 }
 
 @vertex
@@ -661,10 +679,7 @@ fn shadow_skinned_unit_vs(
   let skinned = animate_skinned_unit_local(localPos, vec3<f32>(0.0, 1.0, 0.0), partId, joints, weights, unit);
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = skinned[0] * uScale;
-  let c = cos(yaw);
-  let s = sin(yaw);
-  let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
-  return frame.lightViewProj * vec4<f32>(pos + rotPos, 1.0);
+  return frame.lightViewProj * vec4<f32>(pos + tip_over(rotate_yaw(scaled, yaw), unit.lean), 1.0);
 }
 
 // ============================================================================
@@ -956,19 +971,12 @@ fn unit_vs(input: UnitVsIn) -> UnitVsOut {
   let animNormal = anim[1];
 
   let scaled = animPos * scale;
-  let c = cos(yaw);
-  let s = sin(yaw);
-  let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
 
   let invScale = vec3<f32>(1.0 / max(scale.x, 0.01), 1.0 / max(scale.y, 0.01), 1.0 / max(scale.z, 0.01));
   let scaledNormal = normalize(animNormal * invScale);
-  let worldNormal = normalize(vec3<f32>(
-    scaledNormal.x * c + scaledNormal.z * s,
-    scaledNormal.y,
-    -scaledNormal.x * s + scaledNormal.z * c,
-  ));
+  let worldNormal = normalize(tip_over(rotate_yaw(scaledNormal, yaw), unit.lean));
 
-  let worldPos = pos + rotPos;
+  let worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
 
   var out: UnitVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
@@ -1009,18 +1017,11 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
 
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = animPos * uScale;
-  let c = cos(yaw);
-  let s = sin(yaw);
-  let rotPos = vec3<f32>(scaled.x * c + scaled.z * s, scaled.y, -scaled.x * s + scaled.z * c);
 
   let scaledNormal = normalize(animNormal);
-  let worldNormal = normalize(vec3<f32>(
-    scaledNormal.x * c + scaledNormal.z * s,
-    scaledNormal.y,
-    -scaledNormal.x * s + scaledNormal.z * c,
-  ));
+  let worldNormal = normalize(tip_over(rotate_yaw(scaledNormal, yaw), unit.lean));
 
-  let worldPos = pos + rotPos;
+  let worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
 
   var out: UnitVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
@@ -1041,20 +1042,22 @@ struct StaticPropVsIn {
   @location(1) localNormal: vec3<f32>,
   @location(2) uv: vec2<f32>,
   @location(3) partId: f32,
-  // Per-instance 64-byte static prop / 3D structure transform & palette:
+  // Per-instance 80-byte static prop / 3D structure transform & palette:
   @location(4) instPosYaw: vec4<f32>,
   @location(5) instScaleHp: vec4<f32>,
   @location(6) instPrimaryFlags: vec4<f32>,
   @location(7) instAccentEmissive: vec4<f32>,
+  // Unit quaternion, turning the prop about its origin after its yaw
+  @location(8) instTurn: vec4<f32>,
 }
 
 @vertex
 fn static_prop_vs(input: StaticPropVsIn) -> UnitVsOut {
   let scale = input.instScaleHp.xyz;
   let yaw = input.instPosYaw.w;
-  let worldPos = input.instPosYaw.xyz + rotate_yaw(input.localPos * scale, yaw);
+  let worldPos = input.instPosYaw.xyz + turn_by(rotate_yaw(input.localPos * scale, yaw), input.instTurn);
   let invScale = vec3<f32>(1.0 / max(scale.x, 0.01), 1.0 / max(scale.y, 0.01), 1.0 / max(scale.z, 0.01));
-  let worldNormal = rotate_yaw(normalize(input.localNormal * invScale), yaw);
+  let worldNormal = turn_by(rotate_yaw(normalize(input.localNormal * invScale), yaw), input.instTurn);
 
   var out: UnitVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);

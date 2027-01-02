@@ -12,6 +12,8 @@ const COL_YAW = 3;
 const COL_MESH = 11;
 const COL_FLAGS = 15;
 const COL_TURRET_YAW = 16;
+export const COL_LEAN_X = 20;
+export const COL_LEAN_Z = 21;
 
 /** Ticks further apart than this are a fast-forward, which units do not glide through. */
 const MAX_GLIDE_TICKS = 6;
@@ -31,6 +33,8 @@ export interface UnitBank {
   z: Float32Array;
   yaw: Float32Array;
   turret: Float32Array;
+  leanX: Float32Array;
+  leanZ: Float32Array;
   mesh: Uint16Array;
 }
 
@@ -49,6 +53,8 @@ function createBank(): UnitBank {
     z: new Float32Array(SLOT_TAGS),
     yaw: new Float32Array(SLOT_TAGS),
     turret: new Float32Array(SLOT_TAGS),
+    leanX: new Float32Array(SLOT_TAGS),
+    leanZ: new Float32Array(SLOT_TAGS),
     mesh: new Uint16Array(SLOT_TAGS),
   };
 }
@@ -66,7 +72,7 @@ export function lerpAngle(prev: number, curr: number, alpha: number): number {
 }
 
 /**
- * Writes the start-of-glide pose `[px, py, pz, pyaw, pturret, 0, 0, 0]` for GPU-side interpolation
+ * Writes the start-of-glide pose `[px, py, pz, pyaw, pturret, pleanX, pleanZ, 0]` for GPU-side interpolation
  * into `out[at..at+8]`. Falls back to the current pose for new, mesh-changed, or teleported units.
  */
 export function resolvePrevPose(
@@ -78,6 +84,8 @@ export function resolvePrevPose(
   currZ: number,
   currYaw: number,
   currTurret: number,
+  currLeanX: number,
+  currLeanZ: number,
   out: Float32Array,
   at: number,
 ): void {
@@ -92,8 +100,8 @@ export function resolvePrevPose(
       out[at + 2] = pz;
       out[at + 3] = view.prev.yaw[slotTag]!;
       out[at + 4] = view.prev.turret[slotTag]!;
-      out[at + 5] = 0;
-      out[at + 6] = 0;
+      out[at + 5] = view.prev.leanX[slotTag]!;
+      out[at + 6] = view.prev.leanZ[slotTag]!;
       out[at + 7] = 0;
       return;
     }
@@ -103,8 +111,8 @@ export function resolvePrevPose(
   out[at + 2] = currZ;
   out[at + 3] = currYaw;
   out[at + 4] = currTurret;
-  out[at + 5] = 0;
-  out[at + 6] = 0;
+  out[at + 5] = currLeanX;
+  out[at + 6] = currLeanZ;
   out[at + 7] = 0;
 }
 
@@ -218,7 +226,7 @@ export class UnitInterpolator {
     return this.view;
   }
 
-  /** Pose `[x, y, z, yaw, ...]` of the 20-float unit at `units[at]` as drawn with `view`. Reused. */
+  /** Pose `[x, y, z, yaw, ...]` of the unit at `units[at]` as drawn with `view`. Reused. */
   public sampleUnit(units: Float32Array, at: number, view: UnitInterpView | null): Float32Array {
     const pose = this.sample;
     for (let i = 0; i <= COL_YAW; i++) pose[i] = units[at + i]!;
@@ -269,13 +277,16 @@ export class UnitInterpolator {
       curr.z[tag] = pz + dz * alpha;
       curr.yaw[tag] = lerpAngle(prev.yaw[tag]!, curr.yaw[tag]!, alpha);
       curr.turret[tag] = lerpAngle(prev.turret[tag]!, curr.turret[tag]!, alpha);
+      curr.leanX[tag] = prev.leanX[tag]! + (curr.leanX[tag]! - prev.leanX[tag]!) * alpha;
+      curr.leanZ[tag] = prev.leanZ[tag]! + (curr.leanZ[tag]! - prev.leanZ[tag]!) * alpha;
     }
   }
 
   private store(units: Float32Array, count: number, stride: number): void {
-    const { stamp, x, y, z, yaw, turret, mesh } = this.curr;
+    const { stamp, x, y, z, yaw, turret, leanX, leanZ, mesh } = this.curr;
     const epoch = this.epoch;
     const turretColumn = stride > COL_TURRET_YAW ? COL_TURRET_YAW : COL_YAW;
+    const leans = stride > COL_LEAN_Z;
     for (let i = 0, s = 0; i < count; i++, s += stride) {
       const tag = unitSlotTag(units[s + COL_FLAGS]!);
       if (tag === 0) continue;
@@ -285,6 +296,8 @@ export class UnitInterpolator {
       z[tag] = units[s + 2]!;
       yaw[tag] = units[s + COL_YAW]!;
       turret[tag] = units[s + turretColumn]!;
+      leanX[tag] = leans ? units[s + COL_LEAN_X]! : 0;
+      leanZ[tag] = leans ? units[s + COL_LEAN_Z]! : 0;
       mesh[tag] = Math.round(units[s + COL_MESH]!);
     }
   }

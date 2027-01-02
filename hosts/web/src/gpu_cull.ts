@@ -1,7 +1,7 @@
 // CPU side of GPU-driven unit drawing: packs units for the GPU and lays out the indirect draws that
 // `engine/render/shaders/cull_compute.wgsl` fills in. No DOM or GPU access.
 
-import { type UnitInterpView, interpolatePose, resolvePrevPose, unitSlotTag } from './unit_interp';
+import { COL_LEAN_X, COL_LEAN_Z, type UnitInterpView, interpolatePose, resolvePrevPose, unitSlotTag } from './unit_interp';
 
 /** Meshes are registered under codes `0..MAX_MESH_SLOTS - 1`. */
 export const MAX_MESH_SLOTS = 64;
@@ -14,7 +14,7 @@ export const PACKED_PREV_WORDS = 8;
 export const PACKED_PREV_BYTES = PACKED_PREV_WORDS * 4;
 /** CullParams.flags bit 0: skip view 2 (far shadow cascade) on frames where Pass 1B is throttled. */
 export const CULL_FLAG_SKIP_FAR = 1;
-/** Floats of a unit the caller passes in, and of the older layout without the animation columns. */
+/** Floats of a unit up to its animation columns. Older layouts stop before them, or right after. */
 const UNIT_FLOATS = 20;
 /** Word and shift of the unit flags inside a packed unit. */
 export const PACKED_FLAGS_WORD = 10;
@@ -46,6 +46,15 @@ function unorm8x4(x: number, y: number, z: number, w: number): number {
   return unorm8(x) | (unorm8(y) << 8) | (unorm8(z) << 16) | (unorm8(w) << 24);
 }
 
+function snorm12(value: number): number {
+  return Math.round(Math.min(1, Math.max(-1, value)) * 2047) & 0xfff;
+}
+
+/** `UnitPacked.bits.w` in WGSL. */
+function suppressionAndLean(suppression: number, leanX: number, leanZ: number): number {
+  return unorm8(suppression) | (snorm12(leanX) << 8) | (snorm12(leanZ) << 20);
+}
+
 /** Reused storage for packed units. It only reallocates when a battle outgrows it. */
 export class UnitPacker {
   public f32 = new Float32Array(0);
@@ -69,7 +78,8 @@ export class UnitPacker {
 
   /**
    * Packs `count` units of `stride` floats, `[x, y, z, yaw, sx, sy, sz, hp, r, g, b, mesh, ar, ag, ab,
-   * flags, turretYaw, recoil, vet, suppression]` each; a stride of 16 lacks the last four. Codes for
+   * flags, turretYaw, recoil, vet, suppression, leanX, leanZ]` each; a stride of 20 lacks the last two
+   * and one of 16 the last six. Codes for
    * which `hasMesh` is 0 draw as mesh 0. With `interp`, units are placed between their last two ticks.
    */
   public pack(
@@ -82,6 +92,7 @@ export class UnitPacker {
     this.ensureCapacity(count);
     const { f32, u32, prevF32, meshCounts, ringUnitIndices } = this;
     const hasAnim = stride >= UNIT_FLOATS;
+    const hasLean = stride > COL_LEAN_Z;
     meshCounts.fill(0);
     ringUnitIndices.length = 0;
     for (let i = 0; i < count; i++) {
@@ -111,8 +122,8 @@ export class UnitPacker {
       prevF32[p + 2] = f32[d + 2]!;
       prevF32[p + 3] = f32[d + 3]!;
       prevF32[p + 4] = f32[d + 7]!;
-      prevF32[p + 5] = 0;
-      prevF32[p + 6] = 0;
+      prevF32[p + 5] = hasLean ? src[s + COL_LEAN_X]! : 0;
+      prevF32[p + 6] = hasLean ? src[s + COL_LEAN_Z]! : 0;
       prevF32[p + 7] = 0;
       u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
       u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
@@ -120,7 +131,7 @@ export class UnitPacker {
       if ((flags & 3) !== 0) ringUnitIndices.push(i);
       const vet = hasAnim ? Math.min(255, Math.max(0, Math.round(src[s + 18]!))) : 0;
       u32[d + PACKED_FLAGS_WORD] = code | (flags << PACKED_FLAGS_SHIFT) | (vet << 24);
-      u32[d + 11] = hasAnim ? Math.round(Math.min(1, Math.max(0, src[s + 19]!)) * 65535) : 0;
+      u32[d + 11] = suppressionAndLean(hasAnim ? src[s + 19]! : 0, hasLean ? src[s + COL_LEAN_X]! : 0, hasLean ? src[s + COL_LEAN_Z]! : 0);
     }
   }
 
@@ -139,6 +150,7 @@ export class UnitPacker {
     this.ensureCapacity(count);
     const { f32, u32, prevF32, meshCounts, ringUnitIndices } = this;
     const hasAnim = stride >= UNIT_FLOATS;
+    const hasLean = stride > COL_LEAN_Z;
     meshCounts.fill(0);
     ringUnitIndices.length = 0;
     for (let i = 0; i < count; i++) {
@@ -163,8 +175,11 @@ export class UnitPacker {
       f32[d + 6] = src[s + 6]!;
       f32[d + 7] = turretYaw;
 
+      const leanX = hasLean ? src[s + COL_LEAN_X]! : 0;
+      const leanZ = hasLean ? src[s + COL_LEAN_Z]! : 0;
+
       const rawFlags = src[s + 15]!;
-      resolvePrevPose(interp, unitSlotTag(rawFlags), rawCode, x, y, z, yaw, turretYaw, prevF32, p);
+      resolvePrevPose(interp, unitSlotTag(rawFlags), rawCode, x, y, z, yaw, turretYaw, leanX, leanZ, prevF32, p);
 
       u32[d + 8] = unorm8x4(src[s + 8]!, src[s + 9]!, src[s + 10]!, src[s + 7]!);
       u32[d + 9] = unorm8x4(src[s + 12]!, src[s + 13]!, src[s + 14]!, hasAnim ? src[s + 17]! : 0);
@@ -172,7 +187,7 @@ export class UnitPacker {
       if ((flags & 3) !== 0) ringUnitIndices.push(i);
       const vet = hasAnim ? Math.min(255, Math.max(0, Math.round(src[s + 18]!))) : 0;
       u32[d + PACKED_FLAGS_WORD] = code | (flags << PACKED_FLAGS_SHIFT) | (vet << 24);
-      u32[d + 11] = hasAnim ? Math.round(Math.min(1, Math.max(0, src[s + 19]!)) * 65535) : 0;
+      u32[d + 11] = suppressionAndLean(hasAnim ? src[s + 19]! : 0, leanX, leanZ);
     }
   }
 }
