@@ -116,6 +116,16 @@ describe('collapsing buildings', () => {
     expect(buried.length).toBeLessThan(3);
   });
 
+  test('clearing after the buildings of a new battle were noted keeps them, and pieces glow as the building did', () => {
+    const c = new CollapseManager({ breakStructure: (b) => ({ ...breaker.breakStructure(b), emissiveBoost: 1.5 }) });
+    c.noteStructures(box);
+    c.clear();
+    c.noteStructures(new Float32Array(0));
+    const out = c.step(1 / 60, explosion(10, -6), 1, flat);
+    expect(out.length).toBe(24);
+    expect(out.every((p) => p.emissiveBoost === 1.5)).toBe(true);
+  });
+
   test('many at once keep to the limit', () => {
     const c = new CollapseManager(breaker);
     const town = Float32Array.from({ length: 60 * 8 }, (_, k) => (k % 8 === 0 ? k * 3 : box[k % 8]!));

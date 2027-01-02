@@ -512,6 +512,9 @@ export function structuresToStaticProps(
   return out;
 }
 
+/** Most structures whose look is remembered. */
+const MAX_STRUCTURE_LOOKS = 2048;
+
 /** Terrain cells along one side of a scorch mark at most. Keep in sync with `DECAL_MAX_SIDE` in tactical.wgsl. */
 const DECAL_MAX_SIDE = 32;
 
@@ -1122,6 +1125,8 @@ export class WebGpuRenderer {
   private staticPropBatches: StaticPropBatch[] = [];
   private landmarkProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
+  /** How each structure was drawn last, as a destroyed one may have left the props before its pieces are made. */
+  private readonly structureLooks = new Map<string, StaticPropInstance>();
   private structureMeshMap: Readonly<Record<number, StructureMeshBinding>> = {};
 
   // Fading corpses & burning vehicle wrecks (drawn via static_prop_vs using each unit's static LOD)
@@ -2981,6 +2986,7 @@ export class WebGpuRenderer {
   /** Binds `StructureDefId` indices to registered static prop mesh IDs for 3D RTS buildings. */
   public setStructureMeshMap(map: Readonly<Record<number, StructureMeshBinding>>): void {
     this.structureMeshMap = { ...map };
+    this.noteStructureLooks();
     this.uploadObstacleInstances();
   }
 
@@ -3003,10 +3009,28 @@ export class WebGpuRenderer {
     this.uploadCombinedStaticProps();
   }
 
+  private noteStructureLooks(): void {
+    const meshes = new Set(Object.values(this.structureMeshMap).map((b) => b.meshId));
+    for (const props of [this.landmarkProps, this.structureProps]) {
+      for (const p of props) {
+        if (!meshes.has(p.meshId)) continue;
+        const key = `${p.meshId},${p.x},${p.z}`;
+        // To the end, so that the first are the longest gone
+        this.structureLooks.delete(key);
+        this.structureLooks.set(key, p);
+      }
+    }
+    for (const key of this.structureLooks.keys()) {
+      if (this.structureLooks.size <= MAX_STRUCTURE_LOOKS) break;
+      this.structureLooks.delete(key);
+    }
+  }
+
   private uploadCombinedStaticProps(): void {
     const combined = this.structureProps.length > 0
       ? [...this.landmarkProps, ...this.structureProps]
       : this.landmarkProps;
+    this.noteStructureLooks();
     const packed = packStaticPropInstances(combined);
     this.staticPropBatches = packed.batches;
     if (packed.data.length === 0) return;
@@ -3096,15 +3120,16 @@ export class WebGpuRenderer {
       };
     }
     const scale = binding.scale ?? [1, 1, 1];
-    // As it stands, or as it would if the HUD has not told of it yet
-    const shown = this.structureProps.find((p) => p.meshId === binding.meshId && Math.hypot(p.x - x, p.z - z) < 1);
+    // As it was drawn last, or as it would be if nobody has told how yet
+    const shown = [...this.structureLooks.values()].reverse().find((p) => p.meshId === binding.meshId && Math.hypot(p.x - x, p.z - z) < 1);
     const palette = DEFAULT_STRUCTURE_FACTION_COLORS[0]!;
     return {
       source: binding.meshId,
       pieces: this.broken(binding.meshId, entry.geometry, scale, entry.mesh.submeshes).pieces,
-      x, y: shown?.y ?? cy - size[1] / 2 + (binding.yOffset ?? 0), z, yaw: binding.yaw ?? 0,
-      scale: shown ? [shown.sx!, shown.sy!, shown.sz!] : scale,
+      x, y: shown?.y ?? cy - size[1] / 2 + (binding.yOffset ?? 0), z, yaw: shown?.yaw ?? binding.yaw ?? 0,
+      scale: shown ? [shown.sx ?? 1, shown.sy ?? 1, shown.sz ?? 1] : scale,
       primary: shown?.primary ?? palette.primary, accent: shown?.accent ?? palette.accent,
+      emissiveBoost: shown?.emissiveBoost,
     };
   }
 

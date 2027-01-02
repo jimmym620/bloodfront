@@ -243,18 +243,24 @@ test "ground artillery with large craters draws as vivid tracer while only off-m
     let out: Vec<f32> = Vec.filled(rs.vfx_count(b) * VFX_FLOATS, 0.0)
     assert rs.write_vfx(b, mut out) == 2
     // Row 0: heavy artillery -> VFX_TRACER with vivid blue (r stays low, not floored to 0.55!).
-    assert out[11] == VFX_TRACER && out[6] < 0.2 && out[8] > 0.95
+    assert out[11].round() == VFX_TRACER && out[6] < 0.2 && out[8] > 0.95
     // Row 1: off-map orbital strike -> VFX_SKY_BEAM.
     assert out[VFX_FLOATS + 11] == VFX_SKY_BEAM
 }
 
-/// The one shot of `b` as drawn, from its tail to its tip.
-priv fn drawn_shot(b: bfground.Battle, muzzle: Option<bfcore.Vec3>, age: u16) -> [f32; 6] {
+/// A shot of `shooter` at 90 m/s along +X, `age` ticks after it left `eye`, as drawn: its tail, its tip
+/// and its kind.
+priv fn drawn_shot_at(mut b: bfground.Battle, muzzle: Option<bfcore.Vec3>, age: u16, eye: bfcore.Vec3, shooter: bfcore.EntityId) -> [f32; 7] {
+    b.shots.clear()
+    b.shots.push(bfground.Shot {
+        pos: eye.add(v3(age.to_f32() * b.world.dt * 90.0, 0.0, 0.0)), vel: v3(90.0, 0.0, 0.0), faction: 0, damage: 10.0
+        penetration: 10.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age, shooter
+    })
     let vis = VisualRegistry.default_for(b.registry)
     vis.archetypes[0] = ArchetypeStyle { muzzle, ..vis.archetypes[0] }
     let out: Vec<f32> = Vec.filled(VFX_FLOATS, 0.0)
     assert RenderState.new(b, move vis).write_vfx(b, mut out) == 1
-    [out[0], out[1], out[2], out[3], out[4], out[5]]
+    [out[0], out[1], out[2], out[3], out[4], out[5], out[11]]
 }
 
 test "shots and flashes are drawn from the barrel, and slip over to their true path" {
@@ -265,16 +271,18 @@ test "shots and flashes are drawn from the barrel, and slip over to their true p
     let eye = v3(at.x, at.y + 2.2, at.z)
     let shooter = b.world.id_at(0)
     for age in [0u16, 2u16, 30u16] {
-        b.shots.clear()
-        let flown = age.to_f32() * b.world.dt * 90.0
-        b.shots.push(bfground.Shot {
-            pos: eye.add(v3(flown, 0.0, 0.0)), vel: v3(90.0, 0.0, 0.0), faction: 0, damage: 10.0, penetration: 10.0
-            blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age, shooter
-        })
-        let plain = drawn_shot(b, .None, age)
-        let barrel = drawn_shot(b, .Some(v3(0.0, 1.5, 3.0)), age)
+        let plain = drawn_shot_at(mut b, .None, age, eye, shooter)
+        let barrel = drawn_shot_at(mut b, .Some(v3(0.0, 1.5, 3.0)), age, eye, shooter)
         // Its tail never reaches back behind where it started
-        assert plain[0] >= eye.x - 0.001 && barrel[0] >= eye.x - 0.001
+        let reach = if age == 0 { 0.0 } else { 90.0 * b.world.dt }
+        assert (plain[6] * VFX_TRAVEL_UNIT - reach).abs() < 0.01
+        // Nor when a host slides it back to where it was a tick ago
+        assert plain[0] - plain[6] * VFX_TRAVEL_UNIT >= eye.x - 0.21 && barrel[0] - barrel[6] * VFX_TRAVEL_UNIT >= eye.x - 0.21
+        if age == 2 {
+            // A tick ago it was where it is drawn at that age
+            let before = drawn_shot_at(mut b, .Some(v3(0.0, 1.5, 3.0)), 1, eye, shooter)
+            assert (barrel[3] - barrel[6] * VFX_TRAVEL_UNIT - before[3]).abs() < 0.05
+        }
         if age == 0 {
             assert (barrel[3] - (eye.x + 3.0)).abs() < 0.01 && (barrel[4] - (at.y + 1.5)).abs() < 0.01 && (barrel[5] - at.z).abs() < 0.01
         } else if age == 30 {

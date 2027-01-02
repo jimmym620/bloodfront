@@ -8,6 +8,7 @@
 import {
   DEFAULT_PARTICLE_EFFECTS,
   VFX_TRACER,
+  VFX_TRAVEL_UNIT,
   VFX_MUZZLE,
   VFX_EXPLOSION,
   VFX_SHOCK_RING,
@@ -26,6 +27,7 @@ import { VFX_STRIDE_FLOATS } from './wasm';
 
 export {
   VFX_TRACER,
+  VFX_TRAVEL_UNIT,
   VFX_MUZZLE,
   VFX_EXPLOSION,
   VFX_SHOCK_RING,
@@ -973,20 +975,22 @@ export class VisualParticleSystem {
       for (let i = 0; i < simFloats; i++) {
         out[i] = simVfx[i]!;
       }
-      // Sub-tick 144 Hz glide for tracers & drop-pod trails: slide from previous-tick position up to curr.
+      // Sub-tick 144 Hz glide for shots & drop pods: slide from previous-tick position up to curr.
       if (needAdvect) {
         const backFrac = 1.0 - Math.max(0, tracerInterpAlpha);
         for (let i = 0; i < simCount; i++) {
           const off = i * VFX_STRIDE_FLOATS;
           const kind = Math.round(out[off + 11] ?? 0);
           if (kind !== VFX_TRACER && kind !== VFX_DROP_TRAIL) continue;
+          const travel = (out[off + 11]! - kind) * VFX_TRAVEL_UNIT;
+          out[off + 11] = kind;
+          if (travel <= 0) continue;
           const dx = out[off + 3]! - out[off]!;
           const dy = out[off + 4]! - out[off + 1]!;
           const dz = out[off + 5]! - out[off + 2]!;
           const len = Math.hypot(dx, dy, dz);
           if (len > 0.05) {
-            const dist = (kind === VFX_DROP_TRAIL ? 3.8 : 7.8) * backFrac;
-            const scale = dist / len;
+            const scale = (travel * backFrac) / len;
             const sx = dx * scale;
             const sy = dy * scale;
             const sz = dz * scale;

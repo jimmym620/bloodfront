@@ -270,6 +270,17 @@ describe('collapsed buildings', () => {
     expect(many - drawn()).toBeGreaterThanOrEqual(boxed.pieces.length + meshed.pieces.length);
   });
 
+  test('a building the game draws as its own prop breaks as it looked last, also once the prop is gone', () => {
+    renderer.registerStaticPropMesh(9, buildBoulderMesh());
+    const prop = { meshId: 9, x: 4, y: 1, z: 0.2, yaw: 0.7, sx: 5, sy: 4, sz: 5, primary: [1, 0, 0], accent: [0, 1, 0], emissiveBoost: 2 } as const;
+    renderer.setStaticProps([{ ...prop, primary: [1, 0, 0], accent: [0, 1, 0] }]);
+    renderer.setStructureMeshMap({ 1: { meshId: 9, scale: [6, 6, 6] } });
+    renderer.setStaticProps([]);
+    const { yaw, scale, primary, accent, emissiveBoost, y } = renderer.breakStructure(box)!;
+    expect([yaw, y, emissiveBoost]).toEqual([0.7, 1, 2]);
+    expect([scale, primary, accent]).toEqual([[5, 4, 5], [1, 0, 0], [0, 1, 0]]);
+  });
+
   test('another mesh under the same id is broken anew, and nothing outlives the renderer', () => {
     renderer.registerStaticPropMesh(9, buildBoulderMesh());
     renderer.setStructureMeshMap({ 1: { meshId: 9 } });

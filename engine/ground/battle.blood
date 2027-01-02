@@ -1698,12 +1698,14 @@ priv fn Battle.slide_units(mut b: Battle) {
     }
 }
 
-/// Damages structure `si`. Structures have no armor arcs, so all of it counts.
-priv fn Battle.hit_structure(mut b: Battle, si: u64, damage: f32) {
-    if b.rts.damage_structure(si, damage) {
-        let faction = b.rts.structures[si].faction
-        b.emit(.Killed { at: b.terrain.on_ground(b.rts.structures[si].pos), faction, vehicle: true })
-    }
+/// Damages structure `si`, all of it counting, as structures have no armor arcs. Returns true when this
+/// hit destroys it. Game rules should call this rather than `RtsState.damage_structure`, which tells
+/// nobody: without the event there is no explosion, and its building does not fall down.
+pub fn Battle.damage_structure(mut b: Battle, si: u64, damage: f32) -> bool {
+    if !b.rts.damage_structure(si, damage) { return false }
+    let faction = b.rts.structures[si].faction
+    b.emit(.Killed { at: b.terrain.on_ground(b.rts.structures[si].pos), faction, vehicle: true })
+    true
 }
 
 /// Distance from `p` to the nearest point of structure `si`'s solid volume.
@@ -1761,7 +1763,7 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
                 .Top => b.stats.hits_top += 1,
             }
         },
-        .Building { index } => b.hit_structure(index, shot.damage),
+        .Building { index } => { let _ = b.damage_structure(index, shot.damage) },
     }
     if struck is .Unit { slot } { b.shove(slot, travel, shot.knockback) }
     b.emit(.Impact {
@@ -1791,7 +1793,7 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
                 && b.registry.hostile(shot.faction, b.rts.structures[si].faction)
             {
                 let fade = 1.0 - b.structure_distance(si, at) / shot.blast_radius
-                if fade > 0.0 { b.hit_structure(si, shot.damage * fade) }
+                if fade > 0.0 { let _ = b.damage_structure(si, shot.damage * fade) }
             }
         }
     }
