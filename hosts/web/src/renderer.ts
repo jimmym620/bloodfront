@@ -82,6 +82,8 @@ import {
   writeThemeUniforms,
 } from './theme';
 import type { UnitInterpView } from './unit_interp';
+import type { BrokenStructure, DebrisInstance } from './collapse';
+import { breakMesh, type MeshPiece } from './fracture';
 import { orderForVertexReuse, type IndexRange } from './vertex_order';
 
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
@@ -247,8 +249,15 @@ interface PropBatch {
 /** One registered mesh for static world props or 3D structures. */
 interface StaticPropMeshEntry {
   mesh: GpuLodMesh;
+  /** What it was uploaded from, to break it up when a building collapses. */
+  geometry: UnitMeshGeometry;
   bindGroup: GPUBindGroup;
   textures: GPUTexture[];
+}
+
+/** A mesh in pieces, which share its buffers. */
+interface BrokenGpuMesh extends GpuLodMesh {
+  pieces: MeshPiece[];
 }
 
 /** One instanced 3D static prop, landmark, or base structure placed in the world (no unit slots). */
@@ -407,6 +416,16 @@ export function withoutMeshedStructures(data: Float32Array, hasMesh: (def: numbe
 }
 
 const NO_TURN = [0, 0, 0, 1] as const;
+
+const FORTIFICATION = buildFortificationMesh();
+const PIECES_PER_BUILDING = 28;
+/** The mesh with every vertex in part 0: the parts of obstacle meshes mean other things than those of props. */
+function inOnePart({ vertices, indices }: UnitMeshGeometry): UnitMeshGeometry {
+  return { vertices: vertices.map((v, k) => (k % UNIT_VERTEX_FLOATS === 8 ? 0 : v)), indices };
+}
+
+/** Broken concrete, for buildings drawn with an obstacle mesh. */
+const RUBBLE_COLOR = [0.45, 0.435, 0.4] as const;
 
 /** Groups static world props by `meshId` and packs them into 80-byte GPU instances. */
 export function packStaticPropInstances(
@@ -1051,6 +1070,9 @@ export class WebGpuRenderer {
   private readonly fortificationMesh: GpuLodMesh;
   private readonly obstacleMeshes = new Map<number, GpuLodMesh>();
   private readonly staticPropMeshes = new Map<number, StaticPropMeshEntry>();
+  private readonly obstacleGeometry = new Map<number, UnitMeshGeometry>();
+  /** By static prop id, and by -1 - variant for obstacle meshes. */
+  private readonly brokenMeshes = new Map<number, BrokenGpuMesh>();
   /** The latest registration asked for each static prop id; an older one still loading gives way. */
   private readonly staticPropRequests = new Map<number, number>();
   private destroyed = false;
@@ -1104,6 +1126,8 @@ export class WebGpuRenderer {
 
   // Fading corpses & burning vehicle wrecks (drawn via static_prop_vs using each unit's static LOD)
   private wreckInstanceBuffer: GPUBuffer | null = null;
+  private debrisInstanceBuffer: GPUBuffer | null = null;
+  private debrisBatches: StaticPropBatch[] = [];
   private wreckBatches: StaticPropBatch[] = [];
 
   // Data-driven biome & atmosphere theme
@@ -1325,7 +1349,7 @@ export class WebGpuRenderer {
       this.registerUnitLodSet(code, buildUnitLodSet(code));
     }
 
-    this.fortificationMesh = this.uploadLodMesh('Obstacle Fortification', buildFortificationMesh());
+    this.fortificationMesh = this.uploadLodMesh('Obstacle Fortification', FORTIFICATION);
     this.propBatches = {
       boulder: { mesh: this.uploadLodMesh('Prop Boulder', buildBoulderMesh()), instanceBuffer: null, count: 0 },
       foliage: { mesh: this.uploadLodMesh('Prop Foliage', buildFoliageTuftMesh()), instanceBuffer: null, count: 0 },
@@ -2845,6 +2869,8 @@ export class WebGpuRenderer {
       prev.indexBuffer.destroy();
     }
     this.obstacleMeshes.set(key, this.uploadLodMesh(`Obstacle Variant ${key}`, geometry));
+    this.obstacleGeometry.set(key, geometry);
+    this.forgetBroken(-1 - key);
   }
 
   /** Registers a procedural mesh for first-class 3D static world props & base structures. */
@@ -2863,7 +2889,7 @@ export class WebGpuRenderer {
           this.defaultEmissiveTexture,
         )
       : this.defaultUnitMatBindGroup;
-    this.installStaticProp(meshId, { mesh, bindGroup, textures: customTex ? [customTex] : [] });
+    this.installStaticProp(meshId, { mesh, geometry, bindGroup, textures: customTex ? [customTex] : [] });
   }
 
   /**
@@ -2890,6 +2916,7 @@ export class WebGpuRenderer {
   private installStaticProp(meshId: number, entry: StaticPropMeshEntry): void {
     const prev = this.staticPropMeshes.get(meshId);
     this.staticPropMeshes.set(meshId, entry);
+    this.forgetBroken(meshId);
     if (prev) this.destroyStaticProp(prev, entry.textures);
     this.uploadObstacleInstances();
   }
@@ -2917,6 +2944,7 @@ export class WebGpuRenderer {
         }
         return {
           mesh,
+          geometry: baseGeom,
           bindGroup: materials[0]?.bindGroup ?? this.defaultUnitMatBindGroup,
           textures: Array.from(new Set(materials.flatMap((m) => m.textures))),
         };
@@ -2931,7 +2959,7 @@ export class WebGpuRenderer {
             emissiveTex ?? this.defaultEmissiveTexture,
           )
         : this.defaultUnitMatBindGroup;
-      return { mesh, bindGroup, textures: owned };
+      return { mesh, geometry: baseGeom, bindGroup, textures: owned };
     } catch (err) {
       mesh.vertexBuffer.destroy();
       mesh.indexBuffer.destroy();
@@ -3035,6 +3063,99 @@ export class WebGpuRenderer {
       } else {
         if (!isShadow) pass.setBindGroup(1, bindGroup);
         pass.drawIndexed(mesh.indexCount, batch.count);
+        calls++;
+      }
+    }
+    return calls;
+  }
+
+  private forgetBroken(source: number): void {
+    const broken = this.brokenMeshes.get(source);
+    broken?.vertexBuffer.destroy();
+    broken?.indexBuffer.destroy();
+    this.brokenMeshes.delete(source);
+  }
+
+  /**
+   * How the structure with this box (one of `uploadObstacles`) is drawn now, and the pieces its mesh
+   * breaks into. `CollapseManager` asks for it. Null if it has no mesh yet.
+   */
+  public breakStructure(box: ArrayLike<number>): BrokenStructure | null {
+    const [x, cy, z] = [box[0]!, box[1]!, box[2]!];
+    const size: [number, number, number] = [box[3]!, box[4]!, box[5]!];
+    const variant = Math.round(box[7]!);
+    const binding = variant < 0 ? this.structureMeshMap[-1 - variant] : undefined;
+    const entry = binding && this.staticPropMeshes.get(binding.meshId);
+    if (!binding || !entry) {
+      const key = Math.max(0, variant);
+      const broken = this.broken(-1 - key, inOnePart(this.obstacleGeometry.get(key) ?? FORTIFICATION), size);
+      return {
+        source: -1 - key, pieces: broken.pieces, x, y: cy - size[1] / 2, z, yaw: box[6]!, scale: size,
+        primary: [...RUBBLE_COLOR], accent: [...RUBBLE_COLOR],
+      };
+    }
+    const scale = binding.scale ?? [1, 1, 1];
+    // As it stands, or as it would if the HUD has not told of it yet
+    const shown = this.structureProps.find((p) => p.meshId === binding.meshId && Math.hypot(p.x - x, p.z - z) < 1);
+    const palette = DEFAULT_STRUCTURE_FACTION_COLORS[0]!;
+    return {
+      source: binding.meshId,
+      pieces: this.broken(binding.meshId, entry.geometry, scale, entry.mesh.submeshes).pieces,
+      x, y: shown?.y ?? cy - size[1] / 2 + (binding.yOffset ?? 0), z, yaw: binding.yaw ?? 0,
+      scale: shown ? [shown.sx!, shown.sy!, shown.sz!] : scale,
+      primary: shown?.primary ?? palette.primary, accent: shown?.accent ?? palette.accent,
+    };
+  }
+
+  private broken(source: number, geometry: UnitMeshGeometry, scale: readonly [number, number, number], ranges?: readonly IndexRange[]): BrokenGpuMesh {
+    const known = this.brokenMeshes.get(source);
+    if (known) return known;
+    const { pieces, geometry: cut } = breakMesh(geometry, scale, PIECES_PER_BUILDING, ranges);
+    const broken: BrokenGpuMesh = {
+      vertexBuffer: this.createVertexBuffer(`Broken Mesh ${source} VB`, cut.vertices),
+      indexBuffer: this.createIndexBuffer32(`Broken Mesh ${source} IB`, cut.indices),
+      indexCount: cut.indices.length,
+      pieces,
+    };
+    this.brokenMeshes.set(source, broken);
+    return broken;
+  }
+
+  /** Uploads the pieces of collapsed buildings to draw, as `CollapseManager.step` returns them. */
+  public setDebris(pieces: readonly DebrisInstance[]): void {
+    this.debrisBatches = [];
+    if (pieces.length === 0) return;
+    const packed = packStaticPropInstances(pieces.map((p) => ({ ...p, meshId: p.meshId * PIECES_PER_BUILDING + p.piece })));
+    this.debrisBatches = packed.batches;
+    const bytes = packed.data.byteLength;
+    if (!this.debrisInstanceBuffer || this.debrisInstanceBuffer.size < bytes) {
+      this.debrisInstanceBuffer?.destroy();
+      this.debrisInstanceBuffer = this.device.createBuffer({
+        label: 'Debris Instance Buffer',
+        size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 64),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.debrisInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
+  }
+
+  private drawDebris(pass: GPURenderPassEncoder, isShadow: boolean): number {
+    if (!this.debrisInstanceBuffer || this.debrisBatches.length === 0) return 0;
+    pass.setPipeline(isShadow ? this.shadowStaticPropPipeline : this.scenePipelines.staticProp);
+    if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
+    let calls = 0;
+    for (const batch of this.debrisBatches) {
+      const source = Math.floor(batch.meshId / PIECES_PER_BUILDING);
+      const mesh = this.brokenMeshes.get(source);
+      const piece = mesh?.pieces[batch.meshId - source * PIECES_PER_BUILDING];
+      if (!mesh || !piece) continue;
+      const entry = this.staticPropMeshes.get(source);
+      pass.setVertexBuffer(0, mesh.vertexBuffer);
+      pass.setVertexBuffer(1, this.debrisInstanceBuffer, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
+      pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
+      for (const draw of piece.draws) {
+        if (!isShadow) pass.setBindGroup(1, entry?.mesh.submeshes?.[draw.range]?.bindGroup ?? entry?.bindGroup ?? this.defaultUnitMatBindGroup);
+        pass.drawIndexed(draw.indexCount, batch.count, draw.firstIndex);
         calls++;
       }
     }
@@ -3938,6 +4059,7 @@ export class WebGpuRenderer {
     calls += this.drawObstacles(shadowPass, true);
     calls += this.drawStaticProps(shadowPass, true);
     calls += this.drawWrecks(shadowPass, true);
+    calls += this.drawDebris(shadowPass, true);
     calls += this.drawProps(shadowPass, 'boulder', this.shadowPropPipeline);
     return calls + this.drawUnits(shadowPass, cascade);
   }
@@ -4258,6 +4380,7 @@ export class WebGpuRenderer {
     drawCalls += this.drawObstacles(scenePass, false);
     drawCalls += this.drawStaticProps(scenePass, false);
     drawCalls += this.drawWrecks(scenePass, false);
+    drawCalls += this.drawDebris(scenePass, false);
 
     scenePass.setBindGroup(0, this.frameBindGroup);
     drawCalls += this.drawProps(scenePass, 'boulder', this.scenePipelines.boulder);
@@ -4455,6 +4578,8 @@ export class WebGpuRenderer {
     }
     this.staticPropInstanceBuffer?.destroy();
     this.wreckInstanceBuffer?.destroy();
+    this.debrisInstanceBuffer?.destroy();
+    for (const source of [...this.brokenMeshes.keys()]) this.forgetBroken(source);
     this.propBatches.boulder.instanceBuffer?.destroy();
     this.propBatches.foliage.instanceBuffer?.destroy();
     this.vfxQuadBuffer.destroy();

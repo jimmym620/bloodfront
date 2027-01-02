@@ -247,3 +247,33 @@ test "ground artillery with large craters draws as vivid tracer while only off-m
     // Row 1: off-map orbital strike -> VFX_SKY_BEAM.
     assert out[VFX_FLOATS + 11] == VFX_SKY_BEAM
 }
+
+test "a destroyed structure leaves the list as an explosion goes off in the middle of its box" {
+    // What `CollapseManager` in the web host tells a fallen building from one hidden by fog with.
+    let b = test_battle()
+    let def = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "depot", max_health: 50.0, build_ticks: 1, radius: 3.0, supply_grant: 0, costs: [], recipes: [], prereq_tech: .None
+    })
+    let _ = b.rts.place_structure(1, def, v2(6.0, -4.0), true)
+    let rs = RenderState.new(b, VisualRegistry.new())
+    let boxes: Vec<f32> = Vec.filled(OBSTACLE_FLOATS, 0.0)
+    assert write_structures(b, 0, mut boxes) == 1
+    b.shots.push(bfground.Shot {
+        pos: v3(6.0, 9.0, -4.0), vel: v3(0.0, -60.0, 0.0), faction: 0, damage: 500.0, penetration: 10.0
+        blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age: 0
+    })
+    for _ in 0..30 {
+        b.step()
+        let events = b.take_events()
+        rs.advance(mut b, events, 1.0 / 30.0)
+        if structure_count(b, 0) == 0 { break }
+    }
+    assert structure_count(b, 0) == 0
+    let vfx: Vec<f32> = Vec.filled(64 * VFX_FLOATS, 0.0)
+    let found = false
+    for k in 0..rs.write_vfx(b, mut vfx) {
+        let at = k * VFX_FLOATS
+        if vfx[at + 11] == VFX_EXPLOSION && (vfx[at] - boxes[0]).abs() < 0.1 && (vfx[at + 2] - boxes[2]).abs() < 0.1 { found = true }
+    }
+    assert found
+}

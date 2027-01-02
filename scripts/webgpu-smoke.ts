@@ -215,6 +215,23 @@ function assert(ok: boolean, label: string): void {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`);
 }
 
+{
+  const { CollapseManager } = await import(join(web, 'src/collapse.ts'));
+  const collapses = new CollapseManager(renderer);
+  const [x, y, z] = [stats.centerX, stats.centerY, stats.centerZ];
+  const box = new Float32Array([x, y + 3, z, 12, 6, 12, 0.4, -1]);
+  const blast = new Float32Array([x, y, z, x, y, z, 1, 0.6, 0.3, 1, 1.4, 2]);
+  collapses.noteStructures(box);
+  collapses.noteStructures(new Float32Array(0));
+  for (let i = 0; i < 40; i++) {
+    renderer.setDebris(collapses.step(1 / 30, blast, 1, () => y, particles));
+    renderFrames(1);
+  }
+  await check('a building collapsing');
+  assert(collapses.count > 8, 'a destroyed building breaks into pieces');
+  renderer.setDebris([]);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Scorch marks and shockwave rings on uneven ground
 // ---------------------------------------------------------------------------------------------------

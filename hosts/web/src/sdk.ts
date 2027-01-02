@@ -70,6 +70,8 @@ export {
 export { ParticleEditor, effectFromJson, effectToJson, type ParticleEditorHooks } from './particle_editor';
 export { PARTICLE_TEXTURE_SIZE } from './particle_gpu';
 
+export { CollapseManager, MAX_RUBBLE, type BrokenStructure, type DebrisInstance, type StructureBreaker } from './collapse';
+export { breakMesh, type BrokenMesh, type MeshPiece } from './fracture';
 export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';
 export { footOf, looseBody, stepBody, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';
