@@ -656,22 +656,30 @@ fn Terrain.hash_decks(t: Terrain, seed: u64) -> u64 {
 fn Battle.level_now(b: Battle, level: u32) -> u32 { if b.terrain.deck(level).is_some() { level } else { 0 } }
 
 /// Where the unit in slot `i` stands: on its bridge, in its tunnel, or as `unit_footing` has it.
-pub fn Battle.footing(b: Battle, i: u64) -> bfcore.Vec3 {
+@inline(always) pub fn Battle.footing(b: Battle, i: u64) -> bfcore.Vec3 {
     let at = b.world.ground_position(i)
     if b.world.level[i] != 0 {
         if b.terrain.deck(b.world.level[i]) is .Some(d) { return bfcore.Vec3 { x: at.x, y: d.height_at(at), z: at.y } }
     }
+    // Most units, each tick: without a copy of the whole archetype
+    let kind = b.registry.archetypes[b.world.archetype[i].to_u64()].locomotion
+    if kind == bfsim.Locomotion.Vehicle || kind == bfsim.Locomotion.Foot { return b.terrain.on_ground(b.terrain.clamp(at)) }
     unit_footing(b.terrain, b.registry.archetype(b.world.archetype[i]), at)
 }
 
 /// Where unit `i` can get to on its way from where it is to `to`. Units in the air go anywhere.
-fn Battle.reach(b: Battle, i: u64, to: bfcore.Vec2) -> Footstep {
+@inline(always) fn Battle.reach(b: Battle, i: u64, to: bfcore.Vec2) -> Footstep {
     let from = b.world.ground_position(i)
+    if b.terrain.decks.len() == 0 {
+        let open = b.terrain.costs(b.class_at(i))
+        let stays = open[b.terrain.index_at(to)] == 0 && open[b.terrain.index_at(from)] != 0
+        return Footstep { at: if stays { from } else { to }, level: 0 }
+    }
     b.terrain.footstep(b.world.level[i], b.class_at(i), b.registry.archetype(b.world.archetype[i]).radius, from, to)
 }
 
 /// Puts unit `i`, which does not fly, at `at`, where `reach` said it can go, and on the level that leads to.
-fn Battle.put(mut b: Battle, i: u64, at: bfcore.Vec2) {
+@inline(always) fn Battle.put(mut b: Battle, i: u64, at: bfcore.Vec2) {
     if b.terrain.decks.len() > 0 { b.world.level[i] = b.reach(i, at).level }
     b.world.pos_x[i] = at.x
     b.world.pos_z[i] = at.y

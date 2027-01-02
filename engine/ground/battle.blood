@@ -1185,7 +1185,7 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64, target: Option<bfcore.Vec3>) {
 
 /// Coarse 4-cell flow-field goal bucket so all members of a formation share one Dijkstra
 /// field while marching across the map, switching to exact local steering within `direct_range`.
-priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2, class: u32) -> bfcore.Vec2 {
+@inline(always) priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2, class: u32) -> bfcore.Vec2 {
     let c = b.terrain.cell_at(goal)
     let bx = std.num.min((c.0 / 4) * 4 + 2, b.terrain.width - 1)
     let bz = std.num.min((c.1 / 4) * 4 + 2, b.terrain.depth - 1)
@@ -1200,10 +1200,11 @@ priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2, class: u32) -> bfc
 }
 
 /// Names the flow field for movement class `class` leading to `cell`, or to one of `Terrain.deck_goal`.
+@overflow(wrap)
 @inline(always) fn Battle.flow_key(b: Battle, cell: u64, class: u32) -> u64 { class.to_u64() * b.terrain.goal_count() + cell }
 
 /// Index into `flows` of the field named `key`, however old, if there is one.
-priv fn Battle.cached_flow(b: Battle, key: u64) -> Option<u64> {
+@inline(always) priv fn Battle.cached_flow(b: Battle, key: u64) -> Option<u64> {
     if key >= b.flow_at.len() { return .None }
     let k = b.flow_at[key]
     if k >= b.flows.len() || b.flow_key(b.flows[k].goal, b.flows[k].class) != key { .None } else { .Some(k) }
@@ -1218,7 +1219,7 @@ fn Battle.drop_flows(mut b: Battle) {
 /// Index into `flows` of the usable field named `key`, if there is one.
 /// With `flow_refresh_budget > 0`, slightly stale fields remain usable while `refresh_stale_flows`
 /// updates a bounded number each tick; `FlowField.next_cell` checks current step walkability live.
-priv fn Battle.find_flow(b: Battle, key: u64) -> Option<u64> {
+@inline(always) priv fn Battle.find_flow(b: Battle, key: u64) -> Option<u64> {
     let k = b.cached_flow(key)?
     if b.config.flow_refresh_budget == 0 && b.flows[k].nav_version != b.terrain.nav_version { return .None }
     .Some(k)
