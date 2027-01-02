@@ -6,10 +6,26 @@
  * Explicit ABI version for the `tactical.wgsl` + `postfx.wgsl` shader/renderer contract.
  * Bump whenever uniform layouts or bind groups change so downstream games can assert sync parity.
  */
-export const SHADER_ABI_VERSION = 15;
+export const SHADER_ABI_VERSION = 16;
 
 export type Rgb3 = readonly [number, number, number];
 export type BiomeThemeName = 'temperate' | 'arid' | 'arctic' | 'ash';
+
+export interface Mist {
+  /** How thick it is at its level, per metre of sight: 0.001 is a light haze, 0.004 hides most at 500 m. */
+  readonly density: number;
+  /** Metres above its level over which it thins to about a third. */
+  readonly height: number;
+  /** World height where it is thickest, such as the water's. 0 if left out. */
+  readonly level?: number;
+}
+
+export interface Horizon {
+  /** Height in metres of the furthest mountains, which stand 2.7 km away. */
+  readonly mountains: number;
+  /** World height of the land between the map and them. 0 if left out. */
+  readonly level?: number;
+}
 
 export interface BiomeTheme {
   readonly name: string;
@@ -65,6 +81,12 @@ export interface BiomeTheme {
   /** Optional explicit fog distance overrides (when undefined, derived from field size). */
   readonly fogStart?: number;
   readonly fogEnd?: number;
+  /** Share of a fair sky that drifting clouds cover, 0 to 1. Their shadows cross the ground. None if left out; bad weather closes the sky only for a theme that has clouds. */
+  readonly clouds?: number;
+  /** Mist that lies low and thins with height, so that what is far stands apart from what is near. None if left out. */
+  readonly mist?: Mist;
+  /** Hills and mountains beyond the edge of the map. Nothing but sky if left out. */
+  readonly horizon?: Horizon;
   /** Multiplies the light of the night sky, for `setTimeOfDay`. 1 if left out; a theme with a bright sky needs less. */
   readonly nightLight?: number;
 }
@@ -211,7 +233,7 @@ function writeVec4(out: Float32Array, at: number, rgb: Rgb3, w = 1.0): void {
   out[at + 3] = w;
 }
 
-/** Packs a `BiomeTheme` into the 16 trailing `vec4<f32>` slots of `FrameUniforms`. */
+/** Packs a `BiomeTheme` into the 16 trailing `vec4<f32>` slots of `FrameUniforms`. The renderer adds the clouds. */
 export function writeThemeUniforms(
   theme: BiomeTheme,
   out: Float32Array,
@@ -223,9 +245,9 @@ export function writeThemeUniforms(
   writeVec4(out, offset, theme.fogColor, 1.0);
   writeVec4(out, offset + 4, theme.sunRadiance, 1.0);
   writeVec4(out, offset + 8, theme.sunWarmth, 1.0);
-  writeVec4(out, offset + 12, theme.skyZenith, 1.0);
-  writeVec4(out, offset + 16, theme.skyHorizon, 1.0);
-  writeVec4(out, offset + 20, theme.groundBounce, 1.0);
+  writeVec4(out, offset + 12, theme.skyZenith, theme.mist?.density ?? 0);
+  writeVec4(out, offset + 16, theme.skyHorizon, 1 / Math.max(theme.mist?.height ?? 1, 0.1));
+  writeVec4(out, offset + 20, theme.groundBounce, theme.mist?.level ?? 0);
   writeVec4(out, offset + 24, theme.terrainLoam, deep[0]);
   writeVec4(out, offset + 28, theme.terrainGrass, deep[1]);
   writeVec4(out, offset + 32, theme.terrainRockDark, deep[2]);
@@ -235,5 +257,5 @@ export function writeThemeUniforms(
   writeVec4(out, offset + 48, theme.boulderDark, theme.boulderLichenStrength);
   writeVec4(out, offset + 52, theme.boulderLight, 1.0);
   writeVec4(out, offset + 56, theme.foliagePrimary, 1.0);
-  writeVec4(out, offset + 60, theme.foliageSecondary, 1.0);
+  writeVec4(out, offset + 60, theme.foliageSecondary, theme.horizon?.mountains ?? 0);
 }

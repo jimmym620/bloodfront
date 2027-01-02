@@ -174,10 +174,6 @@ body.bare #dock {
 }
 
 #title.opening {
-  position: fixed;
-  top: 30%;
-  left: 50%;
-  transform: translate(-50%, -50%);
   width: min(460px, calc(100vw - 32px));
   padding: 20px 24px 22px;
   background: var(--paper-strong);

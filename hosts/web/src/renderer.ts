@@ -84,6 +84,7 @@ import {
   VFX_STRIDE_FLOATS,
   type WasmSim,
 } from './wasm';
+import { CLOUD_MAP_SIZE, bakeCloudMap, cloudCover, driftClouds, halveCloudMap } from './clouds';
 import {
   BIOME_THEMES,
   type BiomeTheme,
@@ -110,7 +111,7 @@ import {
   packLight,
 } from './lights';
 import { type Atmosphere, fixedAtmosphere, skyAt, smoothstep } from './sky';
-import { type Weather, WeatherState, foggedRange, weatherSky } from './weather';
+import { type Weather, WeatherState, foggedRange, overcastOf, weatherSky } from './weather';
 
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
 export { BIOME_THEMES, SHADER_ABI_VERSION, type BiomeTheme, type BiomeThemeName } from './theme';
@@ -998,6 +999,9 @@ export class WebGpuRenderer {
   private readonly frameBgl: GPUBindGroupLayout;
   private readonly decalBgl: GPUBindGroupLayout;
   private frameBindGroup: GPUBindGroup;
+  private readonly cloudTexture: GPUTexture;
+  private readonly cloudSampler: GPUSampler;
+  private readonly cloudDrift: [number, number] = [0, 0];
 
   private readonly auxBindGroupLayout: GPUBindGroupLayout;
   private readonly unitMatBindGroupLayout: GPUBindGroupLayout;
@@ -1413,6 +1417,10 @@ export class WebGpuRenderer {
     this.losBindGroup = this.createAuxBindGroup(this.losTexture);
 
     this.fowTexture = this.createR8Texture('Fog of War Texture', 2, 2, 255);
+    this.cloudTexture = this.createCloudTexture();
+    this.cloudSampler = this.device.createSampler({
+      addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
+    });
     this.frameBindGroup = this.createFrameBindGroup();
 
     // Built-in 3-tier LOD procedural kitbash meshes (codes 0..5)
@@ -1637,6 +1645,23 @@ export class WebGpuRenderer {
     return tex;
   }
 
+  private createCloudTexture(): GPUTexture {
+    const levels = Math.log2(CLOUD_MAP_SIZE) - 2;
+    const texture = this.device.createTexture({
+      label: 'Cloud Map',
+      size: { width: CLOUD_MAP_SIZE, height: CLOUD_MAP_SIZE },
+      format: 'r8unorm',
+      mipLevelCount: levels,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    let map = bakeCloudMap();
+    for (let level = 0, size = CLOUD_MAP_SIZE; level < levels; level++, size >>= 1) {
+      if (level > 0) map = halveCloudMap(map, size * 2);
+      this.device.queue.writeTexture({ texture, mipLevel: level }, map, { bytesPerRow: size, rowsPerImage: size }, { width: size, height: size });
+    }
+    return texture;
+  }
+
   private createFrameBindGroup(): GPUBindGroup {
     return this.device.createBindGroup({
       label: 'Frame + Shadow + FOW BG',
@@ -1649,6 +1674,8 @@ export class WebGpuRenderer {
         { binding: 4, resource: this.fowTexture.createView() },
         { binding: 5, resource: { buffer: this.lightBuffer } },
         { binding: 6, resource: { buffer: this.lightCellBuffer } },
+        { binding: 7, resource: this.cloudTexture.createView() },
+        { binding: 8, resource: this.cloudSampler },
       ],
     });
   }
@@ -2096,6 +2123,8 @@ export class WebGpuRenderer {
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 5, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
         { binding: 6, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 7, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       ],
     });
 
@@ -4628,6 +4657,12 @@ export class WebGpuRenderer {
     writeThemeUniforms(theme, u, THEME_UNIFORM_OFFSET);
     // Pack GPU sub-tick unit interpolation alpha into fogColor.w (zero extra uniform floats)
     u[THEME_UNIFORM_OFFSET + 3] = this.unitInterpAlpha;
+    const clouds = cloudCover(theme.clouds ?? 0, overcastOf(weather));
+    u[THEME_UNIFORM_OFFSET + 7] = clouds.cover;
+    u[THEME_UNIFORM_OFFSET + 11] = clouds.shade;
+    u[THEME_UNIFORM_OFFSET + 55] = this.cloudDrift[0];
+    u[THEME_UNIFORM_OFFSET + 59] = this.cloudDrift[1];
+    u[95] = theme.horizon?.level ?? 0;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
 
@@ -4727,11 +4762,6 @@ export class WebGpuRenderer {
       },
     });
 
-    scenePass.setPipeline(this.scenePipelines.skybox);
-    scenePass.setBindGroup(0, this.frameBindGroup);
-    scenePass.draw(3);
-    drawCalls++;
-
     if (this.terrainChunks.length > 0) {
       scenePass.setPipeline(paintBindGroup ? this.scenePipelines.terrainPainted : this.scenePipelines.terrain);
       scenePass.setBindGroup(0, this.frameBindGroup);
@@ -4777,6 +4807,13 @@ export class WebGpuRenderer {
       drawCalls++;
     }
     drawCalls += this.drawUnits(scenePass, 'camera');
+
+    // After all that is solid, so that it costs only the pixels where the sky shows
+    scenePass.setPipeline(this.scenePipelines.skybox);
+    scenePass.setBindGroup(0, this.frameBindGroup);
+    scenePass.draw(3);
+    drawCalls++;
+
     drawCalls += this.drawWater(scenePass);
 
     if (precipitation.rain + precipitation.snow > 0) {
@@ -4977,6 +5014,7 @@ export class WebGpuRenderer {
     const dt = this.lastRenderSec === null ? 0 : Math.max(0, timeSec - this.lastRenderSec);
     this.lastRenderSec = timeSec;
     this.weatherState.advance(dt);
+    driftClouds(this.cloudDrift, this.weatherState.current.wind, dt);
     const wind = this.weatherState.takeWind();
     if (wind) this.particleGpu.setWind(wind[0], wind[1]);
     const sky = this.timeOfDay === null ? fixedAtmosphere(this.theme) : skyAt(this.theme, this.timeOfDay);

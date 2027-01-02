@@ -11,7 +11,7 @@ export const BRIDGE_SECONDS = 110;
 
 type Key = readonly [seconds: number, value: number];
 
-const HOURS: readonly Key[] = [[0, 7.4], [30, 8.8], [80, 13.5], [104, 16.3], [126, 17.1], [150, 18.1], [176, 19.6], [240, 23.5]];
+const HOURS: readonly Key[] = [[0, 6.8], [8, 7.05], [16, 7.7], [32, 9], [74, 11], [90, 14.5], [104, 16.3], [126, 17.1], [150, 18.1], [176, 19.6], [240, 23.5]];
 const RAIN: readonly Key[] = [[120, 0], [132, 0.28], [164, 0.25], [178, 0]];
 const WETNESS: readonly Key[] = [[122, 0], [140, 0.5], [166, 0.45], [190, 0.12], [240, 0.06]];
 const FOG: readonly Key[] = [[0, 0.1], [26, 0.05], [118, 0.05], [134, 0.32], [170, 0.22], [200, 0.1]];
@@ -42,21 +42,22 @@ const view = (x: number, z: number, yaw: number, pitch: number, distance: number
 
 // North is up the river, with Azure on the left and Ember on the right. The assaults follow `tide` in `rules.blood`.
 const SHOTS: readonly Shot[] = [
-  { at: 0, from: view(0, 30, 0.34, 0.4, 250), to: view(0, 0, 0.1, 0.44, 185) },
+  // Into the sunrise
+  { at: 0, from: view(14, -26, -0.8, 0.16, 146), to: view(0, 0, -0.22, 0.3, 185) },
   { at: 16, from: view(-22, -112, 0.95, 0.44, 125), to: view(6, -117, 0.55, 0.4, 104) },
   { at: 32, from: view(24, 112, -0.9, 0.44, 128), to: view(-4, 117, -0.45, 0.4, 106) },
-  { at: 47, from: view(0, 0, 0.6, 0.4, 112), to: view(0, 0, 0.2, 0.36, 92) },
-  { at: 60, from: view(-92, -24, -1.35, 0.36, 128), to: view(-44, -10, -1.05, 0.36, 112) },
+  { at: 47, from: view(0, 0, 0.62, 0.27, 104), to: view(0, 0, 0.2, 0.22, 84) },
+  { at: 60, from: view(-92, -24, -1.35, 0.36, 128), to: view(-44, -10, -1.05, 0.26, 112) },
   { at: 74, from: view(0, 10, 0.2, 0.72, 235), to: view(0, 0, -0.2, 0.6, 205) },
   { at: 86, from: view(-34, -118, -0.35, 0.34, 120), to: view(-12, -118, 0.1, 0.36, 110) },
-  { at: 100, from: view(-10, 2, 0.55, 0.36, 118), to: view(0, 0, 0.34, 0.3, 92) },
+  { at: 100, from: view(-10, 2, 0.55, 0.28, 118), to: view(0, 0, 0.34, 0.22, 92) },
   { at: 118, from: view(0, 0, 0.35, 0.5, 125), to: view(0, 0, -0.1, 0.52, 175) },
   { at: 134, from: view(-20, 112, 0.8, 0.42, 122), to: view(10, 117, 0.45, 0.4, 106) },
   { at: 149, from: view(92, 20, 1.3, 0.36, 128), to: view(50, 6, 1.0, 0.38, 116) },
   { at: 165, from: view(-20, -112, 0.75, 0.44, 124), to: view(8, -117, 0.4, 0.4, 104) },
   { at: 180, from: view(20, 112, -0.8, 0.42, 124), to: view(-8, 117, -0.4, 0.4, 104) },
   { at: 197, from: view(0, 0, -0.3, 0.46, 130), to: view(0, 10, -0.1, 0.5, 165) },
-  { at: 214, from: view(0, 10, -0.1, 0.5, 165), to: view(0, 30, 0.3, 0.38, 250) },
+  { at: 214, from: view(0, 10, -0.1, 0.5, 165), to: view(0, 30, 0.3, 0.24, 240) },
 ];
 
 function valueAt(keys: readonly Key[], t: number): number {
