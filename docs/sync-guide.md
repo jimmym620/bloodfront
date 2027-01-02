@@ -56,11 +56,12 @@ import { SHADER_ABI_VERSION } from './sdk'; // currently 18
 ### Current Bind-Group Contract (`SHADER_ABI_VERSION = 18`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights; the `w` of `cameraPos` is the theme's `unitRim`, new in 17), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15, and the `w` of eight others and of `lightGrid` clouds, mist and the land beyond the map, new in 16).
-  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16), the `lampShadows` uniform and `lampShadowMap` (`texture_depth_2d_array`, a layer per casting light; bindings 9 and 10, new in 18) (shadow passes bind `@group(0) @binding(0)` uniform-only).
+  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16), the `lampShadows` uniform and `lampShadowMap` (`texture_depth_2d_array`, a layer per casting light; bindings 9 and 10, new in 18), `envMap` (binding 11, a cube; `textureNumLevels` of 1 means there is none, new in 18) (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9, `occlusion` in 17) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 13) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`, with the lean in its last word since 11), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation; its last word is the unit's place in its stride since 13), binding 2 = `unitGround` (the terrain heights, new in 13).
+  - `@group(3)` on terrain, painted terrain and water (new in 18): the `reflections` uniform, `reflectionSampler`, `reflectionColor` and `reflectionDepth` (bindings 3..6, made by `Reflections` in `reflections.ts`). `@group(1)` and `@group(2)` of the water and unpainted terrain pipelines that they do not use are empty.
   - Skinned unit vertices are 18 floats: the last (`@location(11)`) is how much the vertex follows the ground, new in 13.
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
@@ -117,6 +118,7 @@ Never shoehorn buildings or landmarks into live unit slots:
 - **Textures repeat** (changed in ABI 17) where a model's uv goes outside 0 to 1, as glTF says for a file that names no wrapping. They used to smear their last pixels. A model whose uv stays inside looks the same.
 - **Glossy glTF materials** stay calm at a distance: their textures have mip levels, and `unit_fs` widens the highlight where the surface or its normal map bends inside one pixel. Author roughness for close up and use the same maps for every LOD. Normal maps have to hold unit-length normals, as a short normal is read as a rougher surface. Leave a few pixels of padding around UV islands, or their neighbours' colours bleed in from far away.
 - **Outlines** are smoothed with 4x MSAA on presets whose `msaa` is true, which are `high` and `ultra`, and with FXAA otherwise. It is on at full render scale only, and comes on a moment after start, once its pipelines are compiled. A game with its own `main.ts` should call `renderer.setRenderScale(controller.update(...), controller.getMsaa())`, so that `AUTO` switches MSAA off before it lowers the resolution. Left out, the second argument is true at a scale of 1. `postfx.wgsl`, `renderer.ts` and `quality.ts` have to be synced together.
+- **Reflections** (ABI 18): water mirrors the banks, trees, bridges, units and fires above it. The preset's `reflections` field sets it: 0 off (`low`), 1 water with a coarse search (`medium`), 2 water with a fine one (`high`), 3 also the puddles of wet ground in rain, more softly (`ultra`). 0 costs nothing, and neither does a view with nothing that reflects. Puddles cost several times what water does, as they cover much of the screen. It works from the last frame's picture, kept at half the scene's size or less, so only what was on screen can be reflected: what is outside the view, behind something nearer or hidden from above (the underside of a deck) shows as sky, as do smoke and fire seen against the sky, and rays coming back toward the camera fade out, so a steep view shows little. The first frame after a start, a resize, a preset change or a camera cut reflects the sky alone. A game with its own shader copy syncs `tactical.wgsl`, `renderer.ts`, `quality.ts` and `reflections.ts` together.
 - **RTS structures:** `renderer.setStructureMeshMap({ [defId]: { meshId, scale: [6, 4, 6] } })` + `renderer.syncStructuresFromHud(hud.rts.structures, sampleHeight)` — scales automatically with `build_remaining` and darkens with `health / max_health`.
 - Structures whose def has a mapped, registered mesh are no longer also drawn as a fortification box. `bf_write_obstacles` marks structure boxes with `-1 - defId` in slot `7`; rebuild your WASM to get the marker.
 - **Per-obstacle meshes & rotation:** Pack yaw into float slot `6` and variant ID into slot `7` of the 8-float obstacle buffer, and call `renderer.registerObstacleMesh(variant, geom)`.
@@ -456,6 +458,8 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 | `ssaoEnabled` | no | yes | yes | yes | Ambient occlusion: creases and the ground under things get less light from the sky |
 | `aoSlices` | 1 | 1 | 2 | 3 | How carefully that is worked out |
 | `lightShadows` | 0 | 2 | 6 | 8 | Lights with `castShadow` that cast at once |
+| `environmentMap` | no | no | yes | yes | Surfaces reflect a picture of the sky, clouds included; see below |
+| `reflections` | 0 | 1 | 2 | 3 | Water mirrors what stands by it; 3 also puddles |
 | `contactShadows` | no | no | yes | yes | Short sun shadows of what is too small for the shadow maps |
 | `shaftSteps` | 0 | 0 | 10 | 24 | Shafts of sunlight in `mist`; 0 for none |
 | `bloomEnabled` | no | yes | yes | yes | Bright light spills over what is around it |
@@ -466,6 +470,23 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 The **Auto** render scale goes by the screen: it lowers the resolution when frames come late because of the GPU, or are about to, and raises it again when they do not. It does not go by GPU time alone, because a graphics card with time to spare slows itself down and then looks just as busy. A page that runs its own loop with `DynamicScaleController` has to call `frame(now)` once for every frame now, beside `update`; `createGame` does it for you.
 
 A game that lists the presets in its own menu should read `GRAPHICS_QUALITIES` and `GRAPHICS_QUALITY_LABELS`, since `ultra` is new.
+
+### What surfaces reflect
+
+On `high` and `ultra` (`environmentMap` in the quality profile), metal, wet ground, glass and water reflect a picture of the sky: a 128-texel cube map with the theme's sky colours, sun glow, clouds and ground bounce, blurred for each roughness, plus the light it throws on matte surfaces. The sun disc is not in it, as direct light covers the sun. `low` and `medium` keep the two-colour sky of `eval_sky_ibl`.
+
+It is drawn again when the sun, the sky's colours or the clouds have changed enough, one face of one blur level a frame, so reflections follow a sudden change of time or theme after 41 frames. Lightning is added in the shader.
+
+To light surfaces with your own picture instead, give an equirectangular one, a Radiance `.hdr` or any image the browser reads, as a URL or its bytes:
+
+```ts
+await game.renderer.setEnvironmentPicture('/hangar.hdr', { intensity: 0.8, rotation: Math.PI / 2 });
+await game.renderer.setEnvironmentPicture(null); // the sky again
+```
+
+- The middle of the picture faces -z, with +x to its right; `rotation` (radians) turns it. It is shrunk to 512 x 256.
+- It changes only what surfaces reflect and the light they get from around: the sky you see stays the theme's, and the picture does not follow the time of day (set `intensity` again for that).
+- On `low` and `medium` it is kept but not shown. `.hdr` files must be in the usual `-Y +X` order.
 
 ## 14. Bridges and tunnels
 
