@@ -41,23 +41,25 @@ interface Shot {
 const view = (x: number, z: number, yaw: number, pitch: number, distance: number): View => ({ x, z, yaw, pitch, distance });
 
 // North is up the river, with Azure on the left and Ember on the right. The assaults follow `tide` in `rules.blood`.
+// The aircraft cruise 32 and 46 m up and come from the same flights every show, so each shot is set to keep its
+// eye clear of them: check a changed one over its whole length.
 const SHOTS: readonly Shot[] = [
-  // Into the sunrise
-  { at: 0, from: view(14, -26, -0.8, 0.16, 146), to: view(0, 0, -0.22, 0.3, 185) },
-  { at: 16, from: view(-22, -112, 0.95, 0.44, 125), to: view(6, -117, 0.55, 0.4, 104) },
-  { at: 32, from: view(24, 112, -0.9, 0.44, 128), to: view(-4, 117, -0.45, 0.4, 106) },
-  { at: 47, from: view(0, 0, 0.62, 0.27, 104), to: view(0, 0, 0.2, 0.22, 84) },
-  { at: 60, from: view(-92, -24, -1.35, 0.36, 128), to: view(-44, -10, -1.05, 0.26, 112) },
+  // Into the sunrise. A pitch under the camera's lowest stays at the lowest, so the view holds low before it rises.
+  { at: 0, from: view(14, -26, -1.0, 0.1, 156), to: view(0, 0, -0.62, 0.39, 190) },
+  { at: 16, from: view(-22, -112, 0.95, 0.65, 165), to: view(6, -117, 0.6, 0.64, 139) },
+  { at: 32, from: view(24, 112, -0.55, 0.41, 143), to: view(-4, 117, -0.2, 0.16, 106) },
+  { at: 47, from: view(0, 0, 0.62, 0.27, 94), to: view(0, 0, 0.1, 0.22, 59) },
+  { at: 60, from: view(-92, -24, -1.5, 0.36, 128), to: view(-44, -10, -1.05, 0.26, 92) },
   { at: 74, from: view(0, 10, 0.2, 0.72, 235), to: view(0, 0, -0.2, 0.6, 205) },
-  { at: 86, from: view(-34, -118, -0.35, 0.34, 120), to: view(-12, -118, 0.1, 0.36, 110) },
-  { at: 100, from: view(-10, 2, 0.55, 0.28, 118), to: view(0, 0, 0.34, 0.22, 92) },
-  { at: 118, from: view(0, 0, 0.35, 0.5, 125), to: view(0, 0, -0.1, 0.52, 175) },
-  { at: 134, from: view(-20, 112, 0.8, 0.42, 122), to: view(10, 117, 0.45, 0.4, 106) },
-  { at: 149, from: view(92, 20, 1.3, 0.36, 128), to: view(50, 6, 1.0, 0.38, 116) },
-  { at: 165, from: view(-20, -112, 0.75, 0.44, 124), to: view(8, -117, 0.4, 0.4, 104) },
-  { at: 180, from: view(20, 112, -0.8, 0.42, 124), to: view(-8, 117, -0.4, 0.4, 104) },
-  { at: 197, from: view(0, 0, -0.3, 0.46, 130), to: view(0, 10, -0.1, 0.5, 165) },
-  { at: 214, from: view(0, 10, -0.1, 0.5, 165), to: view(0, 30, 0.3, 0.24, 240) },
+  { at: 86, from: view(-34, -118, -0.1, 0.58, 160), to: view(-12, -118, 0.25, 0.57, 150) },
+  { at: 100, from: view(-10, 2, 0.55, 0.28, 80), to: view(0, 0, 0.34, 0.23, 56) },
+  { at: 118, from: view(0, 0, 0.35, 0.62, 165), to: view(0, 0, -0.1, 0.52, 175) },
+  { at: 134, from: view(-20, 112, 0.55, 0.42, 132), to: view(10, 117, 0.45, 0.4, 106) },
+  { at: 149, from: view(92, 20, 1.65, 0.18, 138), to: view(50, 6, 1.35, 0.2, 141) },
+  { at: 165, from: view(-20, -112, 0.9, 0.68, 164), to: view(8, -117, 0.75, 0.64, 144) },
+  { at: 180, from: view(20, 112, -0.7, 0.42, 154), to: view(-8, 117, -0.05, 0.4, 129) },
+  { at: 197, from: view(0, 0, -0.25, 0.52, 170), to: view(0, 10, -0.1, 0.57, 173) },
+  { at: 214, from: view(0, 10, -0.1, 0.57, 173), to: view(0, 30, 0.3, 0.24, 240) },
 ];
 
 function valueAt(keys: readonly Key[], t: number): number {
