@@ -299,6 +299,7 @@ game.ground.load(bytes);                                           // throws for
 - Without `setLayers` there are `DEFAULT_GROUND_LAYERS`: grass, dirt, sand, rock, road, snow, mud and concrete, drawn by the engine. Await `setLayers` before painting with new names. Paint follows its layer by name.
 - Pictures go through the engine's texture loader and are kept as 8-bit arrays of at most 1024 texels a side. Normal maps are glTF's (green up); roughness is read from green.
 - Paint is a byte per layer on a grid of 1 m texels, or coarser beyond 4096 texels a side: 8 MB of CPU and GPU memory for a 1 km x 1 km map. A new map of another size or place drops it, so load a map first and its paint after.
+- On steep ground (changed) the pictures are also drawn from the side, so that they do not stretch into streaks: they blend in from a slope of 37 degrees and take over at 53. A picture stands upright there, its top up. Flat ground looks and costs as before; steep painted ground takes one or two more reads of each layer's pictures. The weights themselves are still painted from above.
 - The LOW preset draws two layers a pixel in colour only (`groundPaintDetail`); the others draw three with normals, roughness and a second tiling that hides the repeat.
 - Movement is not affected. A game that wants mud to slow units sets `Terrain.set_cost` in its own Blood code, normally in the scenario's setup, so that replays and lockstep peers agree. `game.ground.sample` at each cell's centre tells it what is painted there.
 
