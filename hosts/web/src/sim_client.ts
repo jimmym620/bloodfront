@@ -966,27 +966,28 @@ class NativeSim {
       return Array.from({ length: r.u32() }, () => r.u64());
     },
 
-    orderMove: (x, z, attack, yaw) => this.count('orderMove', (w) => w.f32(x, z).u8(attack).facing(yaw)),
+    orderMove: (x, z, attack, yaw, level = 0) =>
+      this.count('orderMove', (w) => w.f32(x, z).u8(attack).facing(yaw).u32(level)),
     orderFocus: (target) => this.count('orderFocus', (w) => w.u64(target)),
     orderFacing: (yaw) => this.count('orderFacing', (w) => w.f32(yaw)),
     orderStop: () => this.count('orderStop'),
-    orderContext: async (origin, dir, x, z, attack) => {
+    orderContext: async (origin, dir, x, z, attack, level) => {
       const target = await this.api.hoverUnit(origin, dir);
       const focused = target !== 0n ? await this.api.orderFocus(target) : 0;
-      return focused !== 0 ? focused : this.api.orderMove(x, z, attack);
+      return focused !== 0 ? focused : this.api.orderMove(x, z, attack, undefined, level);
     },
     // As in the WebAssembly ABI, a spectator's orders are not limited to units of one faction.
-    orderMoveUnits: (ids, x, z, attack, yaw) =>
-      this.api.orderMoveUnitsFor(SPECTATOR_FACTION, ids, x, z, attack, yaw),
+    orderMoveUnits: (ids, x, z, attack, yaw, level) =>
+      this.api.orderMoveUnitsFor(SPECTATOR_FACTION, ids, x, z, attack, yaw, level),
     orderStopUnits: (ids) => this.api.orderStopUnitsFor(SPECTATOR_FACTION, ids),
     setStanceUnits: (ids, stance) => this.api.setStanceUnitsFor(SPECTATOR_FACTION, ids, stance),
     orderFocusUnits: (ids, target) => this.api.orderFocusUnitsFor(SPECTATOR_FACTION, ids, target),
     orderFacingUnits: (ids, yaw) => this.api.orderFacingUnitsFor(SPECTATOR_FACTION, ids, yaw),
     setStance: (stance) => this.count('setStance', (w) => w.u32(stance)),
-    orderMoveUnitsFor: async (faction, ids, x, z, attack, yaw) =>
+    orderMoveUnitsFor: async (faction, ids, x, z, attack, yaw, level = 0) =>
       ids.length === 0
         ? 0
-        : this.count('orderMoveUnitsFor', (w) => w.u32(faction).ids(ids).f32(x, z).u8(attack).facing(yaw)),
+        : this.count('orderMoveUnitsFor', (w) => w.u32(faction).ids(ids).f32(x, z).u8(attack).facing(yaw).u32(level)),
     orderFocusUnitsFor: async (faction, ids, target) =>
       ids.length === 0 ? 0 : this.count('orderFocusUnitsFor', (w) => w.u32(faction).ids(ids).u64(target)),
     orderFacingUnitsFor: async (faction, ids, yaw) =>

@@ -394,19 +394,19 @@ export const SIM_API = {
   selectUnits: (h: SimHost, ids: bigint[], additive: boolean) => h.sim.selectUnits(ids, additive),
 
   // Orders
-  orderMove: (h: SimHost, x: number, z: number, attack: boolean, yaw?: number) =>
-    h.sim.orderMove(x, z, attack, yaw),
+  orderMove: (h: SimHost, x: number, z: number, attack: boolean, yaw?: number, level?: number) =>
+    h.sim.orderMove(x, z, attack, yaw, level),
   orderFocus: (h: SimHost, target: bigint) => h.sim.orderFocus(target),
   orderFacing: (h: SimHost, yaw: number) => h.sim.orderFacing(yaw),
   orderStop: (h: SimHost) => h.sim.orderStop(),
-  /** Right-click: focus the enemy under the ray, or else move to `(x, z)`. */
-  orderContext: (h: SimHost, origin: Vec3, dir: Vec3, x: number, z: number, attack: boolean) => {
+  /** Right-click: focus the enemy under the ray, or else move to `(x, z)` on `level`. */
+  orderContext: (h: SimHost, origin: Vec3, dir: Vec3, x: number, z: number, attack: boolean, level?: number) => {
     const target = h.sim.hoverUnit(origin, dir);
     const focused = target !== 0n ? h.sim.orderFocus(target) : 0;
-    return focused !== 0 ? focused : h.sim.orderMove(x, z, attack);
+    return focused !== 0 ? focused : h.sim.orderMove(x, z, attack, undefined, level);
   },
-  orderMoveUnits: (h: SimHost, ids: bigint[], x: number, z: number, attack: boolean, yaw?: number) =>
-    h.sim.orderMoveUnits(ids, x, z, attack, yaw),
+  orderMoveUnits: (h: SimHost, ids: bigint[], x: number, z: number, attack: boolean, yaw?: number, level?: number) =>
+    h.sim.orderMoveUnits(ids, x, z, attack, yaw, level),
   orderFocusUnits: (h: SimHost, ids: bigint[], target: bigint) => h.sim.orderFocusUnits(ids, target),
   orderFacingUnits: (h: SimHost, ids: bigint[], yaw: number) => h.sim.orderFacingUnits(ids, yaw),
   orderStopUnits: (h: SimHost, ids: bigint[]) => h.sim.orderStopUnits(ids),
@@ -424,7 +424,8 @@ export const SIM_API = {
     z: number,
     attack: boolean,
     yaw?: number,
-  ) => h.sim.orderMoveUnitsFor(faction, ids, x, z, attack, yaw),
+    level?: number,
+  ) => h.sim.orderMoveUnitsFor(faction, ids, x, z, attack, yaw, level),
   orderStopUnitsFor: (h: SimHost, faction: number, ids: bigint[]) => h.sim.orderStopUnitsFor(faction, ids),
   setStanceUnitsFor: (h: SimHost, faction: number, ids: bigint[], stance: number) =>
     h.sim.setStanceUnitsFor(faction, ids, stance),

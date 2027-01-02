@@ -10,6 +10,7 @@ import {
   buildArtilleryCarrierMesh,
   buildEmplacementMesh,
   buildScoutVehicleMesh,
+  buildShipMesh,
   buildSquadTrooperMesh,
   buildTrackedArmorMesh,
   type UnitMeshGeometry,
@@ -144,11 +145,12 @@ function withCacheBust(uri: string, version: number): string {
 
 function buildFallbackMeshGeometry(keyOrUri: string, fallbackKind?: number): UnitMeshGeometry {
   if (fallbackKind !== undefined) {
-    const idx = ((Math.round(fallbackKind) % 5) + 5) % 5;
+    const idx = ((Math.round(fallbackKind) % 6) + 6) % 6;
     if (idx === 1) return buildSquadTrooperMesh();
     if (idx === 2) return buildArtilleryCarrierMesh();
     if (idx === 3) return buildEmplacementMesh();
     if (idx === 4) return buildScoutVehicleMesh();
+    if (idx === 5) return buildShipMesh();
     return buildTrackedArmorMesh();
   }
   const lower = keyOrUri.toLowerCase();

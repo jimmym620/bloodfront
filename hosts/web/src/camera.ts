@@ -227,6 +227,7 @@ export class TacticalCamera {
   private minBoundZ = -80;
   private maxBoundZ = 80;
   private heightSampler: ((x: number, z: number) => number) | null = null;
+  private overhead: ((origin: [number, number, number], dir: [number, number, number]) => [number, number, number] | null) | null = null;
   private inputMap: InputActionMap | null = null;
 
   private readonly keys = new Set<string>();
@@ -482,6 +483,11 @@ export class TacticalCamera {
     return this.dragMode !== 'none';
   }
 
+  /** What else `raycastGround` may land on above the ground, such as bridges: returns where the ray meets it. */
+  public setOverhead(fn: NonNullable<typeof this.overhead>): void {
+    this.overhead = fn;
+  }
+
   public setHeightSampler(fn: (x: number, z: number) => number): void {
     this.heightSampler = fn;
   }
@@ -584,6 +590,17 @@ export class TacticalCamera {
 
   /** Intersects a world ray against the 3D terrain heightfield (with y = 0 fallback). */
   public raycastGround(
+    origin: [number, number, number],
+    dir: [number, number, number],
+  ): [number, number, number] | null {
+    const ground = this.raycastHeights(origin, dir);
+    const over = this.overhead?.(origin, dir) ?? null;
+    if (!ground || !over) return over ?? ground;
+    const far = (p: [number, number, number]): number => Math.hypot(p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]);
+    return far(over) <= far(ground) + 0.05 ? over : ground;
+  }
+
+  private raycastHeights(
     origin: [number, number, number],
     dir: [number, number, number],
   ): [number, number, number] | null {

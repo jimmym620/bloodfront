@@ -49,6 +49,7 @@ const { WasmSim, RENDER_UNIT_STRIDE_FLOATS } = await import(join(web, 'src/wasm.
 const { parseGlbPbrAsset } = await import(join(web, 'src/gltf_pbr.ts'));
 const { generateRiggedPresetGlb } = await import(join(web, 'src/rigging.ts'));
 const { decodeLayers } = await import(join(web, 'src/layers.ts'));
+const { bridgeLevelAt, buildDeckScene, markTunnelUnits, pickBridge } = await import(join(web, 'src/decks.ts'));
 const { RENDER_SCALE_MODES, DynamicScaleController } = await import(join(web, 'src/quality.ts'));
 
 const size = { width: 1280, height: 720 };
@@ -1109,13 +1110,24 @@ assert(errors.length === 0, `no late validation errors${errors.length ? `: ${err
   renderer.setSimulatedWater(layers.water);
   const field = renderer.initTerrainChunks(map, map.readHeights());
   renderer.uploadObstacles(map.readObstacles());
+  const heights = map.readHeights();
+  const heightAt = (x: number, z: number): number => {
+    const at = (v: number, origin: number, count: number): number => Math.min(Math.max(Math.round((v - origin) / map.cellSize), 0), count - 1);
+    return heights[at(z, map.originZ, map.gridDepth) * map.gridWidth + at(x, map.originX, map.gridWidth)]!;
+  };
+  assert(layers.decks.length === 4, `three bridge decks and a tunnel reach the host (${layers.decks.length})`);
+  renderer.setDecks(buildDeckScene(layers.decks, heightAt));
   camera.configureBounds(field.centerX, field.centerY, field.centerZ, field.spanX, field.spanZ);
+  camera.setHeightSampler((x: number, z: number) => Math.max(heightAt(x, z), layers.water!));
+  camera.setOverhead((origin: [number, number, number], dir: [number, number, number]) => pickBridge(layers.decks, origin, dir));
   const look = async (label: string, x: number, y: number, z: number, distance: number, yaw: number, pitch: number): Promise<void> => {
     Object.assign((camera as unknown as { desired: object }).desired, { yaw, pitch });
     camera.focusWorld(x, y, z, distance);
     for (let i = 0; i < 90; i++) camera.update(1 / 30, renderer.resize().aspect);
     for (let i = 0; i < 4; i++) {
       const units = map.readRenderUnits();
+      renderer.shapes.clear();
+      markTunnelUnits(renderer.shapes, layers.decks, units.data, units.count, RENDER_UNIT_STRIDE_FLOATS, camera);
       renderer.uploadUnitsAndOverlays(units.data, units.count, new Float32Array(0), 0);
       renderer.uploadVfx(new Float32Array(0), 0);
       renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
@@ -1126,6 +1138,29 @@ assert(errors.length === 0, `no late validation errors${errors.length ? `: ${err
   await look('crossing the river', 0, 0, 0, 110, 0.7, 0.75);
   await look('boats afloat', 0, -1, 45, 30, 0.9, 0.4);
   await look('the ford', -6, 0, -52, 40, 0.3, 0.5);
+
+  // Bridges and tunnels: a click on the bridge means the bridge, one beside it the water below
+  const over = camera.raycastGround([0, 60, 0], [0, -1, 0]);
+  const beside = camera.raycastGround([0, 60, 6], [0, -1, 0]);
+  assert(bridgeLevelAt(layers.decks, over) === 2 && bridgeLevelAt(layers.decks, beside) === 0, 'a ray lands on the bridge, and on the water beside it');
+  const tank = map.spawnUnit(0, 0, -40, 0, Math.PI / 2);
+  map.orderMoveUnits([tank], over[0], over[2], false, undefined, 2);
+  const boat = map.spawnUnit(3, 0, 2, 14, Math.PI);
+  map.stepFast(200);
+  // One of the other side's tanks waits in the tunnel: only its own player sees that
+  map.setPlayerFaction(1);
+  await look('a marked unit in the tunnel', 40, 6, 44, 60, -0.9, 0.7);
+  assert(renderer.shapes.triangles.count === 6, 'a unit in the tunnel is marked for its own player');
+  map.setPlayerFaction(0);
+  await look('no unit in the tunnel', 40, 6, 44, 60, -0.9, 0.7);
+  assert(renderer.shapes.triangles.count === 0, 'and not for the other');
+  map.stepFast(220);
+  map.orderMoveUnits([boat], 2, 1, false);
+  map.stepFast(160);
+  await look('a boat under a tank on the bridge', 0, 2, 0, 38, 0.9, 0.35);
+  await look('the whole bridge', 0, 2, 0, 75, 0.5, 0.5);
+  await look('where the ramp meets the ground', -35, 1, 0, 22, -0.9, 0.35);
+  await look('a tunnel portal', 30, 2, 44, 26, -1.1, 0.35);
 }
 
 renderer.destroy();

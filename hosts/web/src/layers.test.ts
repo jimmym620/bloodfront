@@ -20,6 +20,14 @@ describe('map layers', () => {
     expect(decodeLayers(new Float32Array([0, 0])).water).toBeNull();
   });
 
+  test('decks come as they lie in the simulation', () => {
+    const { decks } = decodeLayers(new Float32Array([0, 0, 2, -5, 1, 0, 5, 2, 0, 7, 0.5, 0, 9, 1, 1, 0, 0, 0, 9, 0, 0, 6, 0.5, 4, 0, 0, 3]));
+    expect(decks).toEqual([
+      { from: [-5, 1, 0], to: [5, 2, 0], width: 7, thickness: 0.5, headroom: 0, mesh: 9, standing: true, open: [true, false] },
+      { from: [0, 0, 0], to: [9, 0, 0], width: 6, thickness: 0.5, headroom: 4, mesh: 0, standing: false, open: [true, true] },
+    ]);
+  });
+
   test('a build that predates them has none', () => {
     expect(wasm({}).readLayers()).toBeNull();
   });

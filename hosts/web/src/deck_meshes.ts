@@ -15,6 +15,11 @@ export interface BridgeGeometryOptions {
 }
 
 export interface TunnelPortalGeometryOptions {
+  /** How far the walls reach below y = 0. */
+  footing?: number;
+  /** Length of the solid casing behind the barrel, and how much higher than the barrel it is. */
+  cover?: number;
+  coverRise?: number;
   width: number;
   height: number;
   depth: number;
@@ -329,13 +334,36 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
 }
 
 /**
+ * A flat three-cornered slab that closes the gap between two bridges meeting at an angle. `corners` are
+ * `[x, z]`; the top lies just under y = 0, so that it does not flicker where a third bridge overlaps it.
+ */
+export function createDeckJointGeometry(corners: readonly (readonly [number, number])[], thickness: number): UnitMeshGeometry {
+  const v: number[] = [];
+  const idx: number[] = [];
+  const [a, b, c] = corners as [readonly [number, number], readonly [number, number], readonly [number, number]];
+  const clockwise = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0;
+  const around = clockwise ? [a, c, b] : [a, b, c];
+  const at = (y: number): Vec3[] => around.map(([x, z]) => [x, y, z] as const);
+  const top = at(-0.01);
+  const bottom = at(-thickness);
+  pushFace(v, idx, top, PART_MAIN);
+  pushFace(v, idx, [...bottom].reverse(), PART_DARK);
+  for (let i = 0; i < 3; i++) {
+    const j = (i + 1) % 3;
+    pushFace(v, idx, [bottom[i]!, bottom[j]!, top[j]!, top[i]!], PART_MAIN);
+  }
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
+/**
  * Generates a reinforced-concrete tunnel portal with front face at z = 0 (+Z outward),
  * splayed wing walls flaring forward, a heavy lintel with cornice cap, and a closed dark
  * interior barrel `depth` metres deep along -Z. The clear opening is exactly `width` by
- * `height` (x in [-width/2, width/2], y in [0, height]) with nothing jutting into it.
+ * `height` (x in [-width/2, width/2], y in [0, height]) with nothing jutting into it. Behind the barrel a
+ * solid casing goes on for `cover` metres, `coverRise` higher, and the walls reach `footing` below y = 0.
  */
 export function createTunnelPortalGeometry(opts: TunnelPortalGeometryOptions): UnitMeshGeometry {
-  const { width, height, depth } = opts;
+  const { width, height, depth, footing = 0, cover = 0, coverRise = 0 } = opts;
   const v: number[] = [];
   const idx: number[] = [];
 
@@ -439,6 +467,14 @@ export function createTunnelPortalGeometry(opts: TunnelPortalGeometryOptions): U
   // Bottom underside of outer casing (back-to-back with inner floor at y = 0, opposite normals so solid from below)
   pushFace(v, idx, [[-barrelX, 0, zOuterBack], [barrelX, 0, zOuterBack], [barrelX, 0, zHeadBack], [-barrelX, 0, zHeadBack]], PART_MAIN);
   pushFace(v, idx, [[-halfW, 0, zHeadBack], [halfW, 0, zHeadBack], [halfW, 0, zFront], [-halfW, 0, zFront]], PART_MAIN);
+
+  // 5. The casing over the stretch that the earth does not cover yet
+  if (cover > 0) pushBox(v, idx, -barrelX, 0, zOuterBack - cover, barrelX, barrelY + coverRise, zOuterBack, PART_MAIN);
+
+  // The walls go down into the ground; the dark lining keeps its floor
+  for (let o = 0; o < v.length; o += UNIT_VERTEX_FLOATS) {
+    if (v[o + 1] === 0 && v[o + 8] === PART_MAIN) v[o + 1] = -footing;
+  }
 
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }

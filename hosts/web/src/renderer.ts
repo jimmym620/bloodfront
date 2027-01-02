@@ -65,6 +65,7 @@ import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PART
 import { cullCode, postfxCode, shaderCode } from './shaders';
 import { GroundPaintGpu, groundPaintLayout } from './ground_paint_gpu';
 import type { GroundPaint } from './ground_paint';
+import type { DeckScene } from './decks';
 import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
@@ -1130,6 +1131,9 @@ export class WebGpuRenderer {
   private staticPropBatches: StaticPropBatch[] = [];
   private landmarkProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
+  private deckProps: StaticPropInstance[] = [];
+  /** Boxes of `DeckScene.cleared`. */
+  private deckGround: Float32Array = new Float32Array(0);
   /** How each structure was drawn last, as a destroyed one may have left the props before its pieces are made. */
   private readonly structureLooks = new Map<string, StaticPropInstance>();
   private structureMeshMap: Readonly<Record<number, StructureMeshBinding>> = {};
@@ -1365,8 +1369,8 @@ export class WebGpuRenderer {
     this.fowTexture = this.createR8Texture('Fog of War Texture', 2, 2, 255);
     this.frameBindGroup = this.createFrameBindGroup();
 
-    // Built-in 3-tier LOD procedural kitbash meshes (codes 0..4)
-    for (let code = 0; code <= 4; code++) {
+    // Built-in 3-tier LOD procedural kitbash meshes (codes 0..5)
+    for (let code = 0; code <= 5; code++) {
       this.registerUnitLodSet(code, buildUnitLodSet(code));
     }
 
@@ -3045,6 +3049,30 @@ export class WebGpuRenderer {
     }
   }
 
+  /** Draws the bridges and tunnels of `buildDeckScene`, in place of those before. */
+  public setDecks({ meshes, props, cleared }: Pick<DeckScene, 'meshes' | 'props' | 'cleared'>): void {
+    for (const { id, geometry } of meshes) this.registerStaticPropMesh(id, geometry);
+    this.deckProps = props;
+    this.deckGround = cleared;
+    this.refreshPropObstacles();
+    this.uploadCombinedStaticProps();
+  }
+
+  /** Scattered props keep clear of the structures and of the decks. */
+  private refreshPropObstacles(): void {
+    if (this.propField) this.propField.obstacles = this.propObstacles();
+    this.propsDirty = true;
+    this.propsRefreshImmediate = true;
+  }
+
+  private propObstacles(): Float32Array {
+    if (this.deckGround.length === 0) return this.obstacleBoxes;
+    const both = new Float32Array(this.obstacleBoxes.length + this.deckGround.length);
+    both.set(this.obstacleBoxes);
+    both.set(this.deckGround, this.obstacleBoxes.length);
+    return both;
+  }
+
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
   public setStaticProps(props: readonly StaticPropInstance[]): void {
     this.landmarkProps = props.slice();
@@ -3095,9 +3123,7 @@ export class WebGpuRenderer {
   }
 
   private uploadCombinedStaticProps(): void {
-    const combined = this.structureProps.length > 0
-      ? [...this.landmarkProps, ...this.structureProps]
-      : this.landmarkProps;
+    const combined = [...this.landmarkProps, ...this.structureProps, ...this.deckProps];
     this.noteStructureLooks();
     const packed = packStaticPropInstances(combined);
     this.staticPropBatches = packed.batches;
@@ -3577,7 +3603,7 @@ export class WebGpuRenderer {
       originX: this.originX,
       originZ: this.originZ,
       waterLevel: this.propWaterLevel(),
-      obstacles: this.obstacleBoxes,
+      obstacles: this.propObstacles(),
     };
     this.syncParticleTerrain();
     this.scatteredProps = scatterEnvironmentProps(this.propField);
@@ -3681,9 +3707,7 @@ export class WebGpuRenderer {
   public uploadObstacles(data: Float32Array): void {
     const count = Math.floor(data.length / OBSTACLE_STRIDE_FLOATS);
     this.obstacleBoxes = data.slice(0, count * OBSTACLE_STRIDE_FLOATS);
-    if (this.propField) this.propField.obstacles = this.obstacleBoxes;
-    this.propsDirty = true;
-    this.propsRefreshImmediate = true;
+    this.refreshPropObstacles();
     this.uploadObstacleInstances();
   }
 

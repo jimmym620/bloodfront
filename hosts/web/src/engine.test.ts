@@ -2011,11 +2011,13 @@ describe('11. Native simulation: binary protocol & client mode', () => {
     commands.length = 0;
     await client.orderContext([0, 0, 0], [0, -1, 0], 1, 2, true);
     expect(commands).toEqual([102, NATIVE_CMD.orderMove]);
-    expect([...sent.at(-1)!]).toEqual([3, 5, 0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 1, 0, 0, 0, 0, 0]);
+    expect([...sent.at(-1)!]).toEqual([3, 5, 0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     await client.orderMoveUnits([9n], 0, 0, false, 1);
     expect([...sent.at(-1)!]).toEqual([
-      3, 14, 255, 255, 255, 255, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x80, 0x3f,
+      3, 14, 255, 255, 255, 255, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x80, 0x3f, 0, 0, 0, 0,
     ]);
+    await client.orderMove(0, 0, false, undefined, 2);
+    expect([...sent.at(-1)!].slice(-4)).toEqual([2, 0, 0, 0]);
     const before = sent.length;
     expect(await client.orderStopUnits([])).toBe(0);
     expect(sent.length).toBe(before);

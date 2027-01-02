@@ -33,6 +33,7 @@ export class Solids {
   private readonly cells = new Map<number, Solid[]>();
   private readonly bodies = new Map<LooseBody, Solid>();
   private buildings = new Map<string, Solid>();
+  private slabs: Solid[] = [];
   private search = 0;
 
   /** Forgets the bodies: call it along with `clear` of whatever tracks them here. */
@@ -64,6 +65,17 @@ export class Solids {
       this.wakeOn(solid);
     }
     this.buildings = now;
+  }
+
+  /** Takes the roadways of the bridges that stand, whenever they change. */
+  public setSlabs(slabs: readonly Pick<LooseBody, 'x' | 'y' | 'z' | 'hx' | 'hy' | 'hz' | 'turn'>[]): void {
+    const gone = this.slabs;
+    for (const solid of gone) this.leave(solid);
+    this.slabs = slabs.map(({ turn, ...box }) => ({
+      ...box, axes: axesOf(turn, new Float64Array(9)), radius: Math.hypot(box.hx, box.hy, box.hz), body: null, seen: 0,
+    }));
+    for (const solid of this.slabs) this.enter(solid);
+    for (const solid of gone) this.wakeOn(solid);
   }
 
   /** Call it after `stepBody` for a body others may land on: it is in the way while it lies still. */
