@@ -489,6 +489,8 @@ class WebGpuRenderer {
    * breaks into. `CollapseManager` asks for it. Null if it has no mesh yet.
    */
   breakStructure(box: ArrayLike<number>): BrokenStructure | null;
+  /** The same for a prop drawn on its own, such as a bridge. Null if its mesh is not registered. */
+  breakProp(prop: StaticPropInstance): BrokenStructure | null;
   /** Uploads the pieces of collapsed buildings to draw, as `CollapseManager.step` returns them. */
   setDebris(pieces: readonly DebrisInstance[]): void;
   /**

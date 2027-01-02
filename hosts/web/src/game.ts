@@ -561,6 +561,7 @@ export async function createGame(options: GameOptions) {
     const scene = buildDeckScene(decks, sampleHeight);
     renderer.setDecks(scene);
     solids.setSlabs(scene.slabs);
+    collapses.noteBridges(scene.spans);
     if (ready) call('onMapChanged');
   };
 
@@ -1309,7 +1310,7 @@ export async function createGame(options: GameOptions) {
       wrecks.throwBy(particles.blasts);
       renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles, sampleHeight, solids));
       collapses.throwBy(particles.blasts);
-      renderer.setDebris(collapses.step(paused ? 0 : dt, vfx, vfxCount, sampleHeight, particles, solids));
+      renderer.setDebris(collapses.step(paused ? 0 : dt, vfx, vfxCount, sampleHeight, particles, solids, sim.layers.water));
     }
     if (!interpEnabled || paused || exactView) {
       // Show the exact tick, and start afresh later so the wait does not count as a slow tick.

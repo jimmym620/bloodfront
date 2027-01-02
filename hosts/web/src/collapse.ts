@@ -1,7 +1,7 @@
-// Buildings that fall down in pieces when they are destroyed. Only drawn: the simulation takes a
-// destroyed structure off the field at once.
+// Buildings and bridges that fall down in pieces when they are destroyed. Only drawn: the simulation takes
+// a destroyed structure off the field, and closes a destroyed bridge, at once.
 
-import { footOf, heightOf, looseBody, stepBody, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
+import { footOf, heightOf, looseBody, stepBody, thenTurn, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 import type { MeshPiece } from './fracture';
 import type { ParticleEffect } from './particle_effects';
 import { VFX_EXPLOSION, type VisualParticleSystem } from './particles';
@@ -19,6 +19,8 @@ export interface BrokenStructure {
   y: number;
   z: number;
   yaw: number;
+  /** A tilt after the yaw, as in `StaticPropInstance`. */
+  turn?: readonly [number, number, number, number];
   scale: readonly [number, number, number];
   primary: [number, number, number];
   accent: [number, number, number];
@@ -31,9 +33,22 @@ export interface DebrisInstance extends StaticPropInstance {
   piece: number;
 }
 
+/** A bridge as it stands: its deck, and the prop that draws it. */
+export interface BridgeSpan {
+  level: number;
+  /** The middle of each end of the roadway. */
+  from: readonly [number, number, number];
+  to: readonly [number, number, number];
+  width: number;
+  thickness: number;
+  prop: StaticPropInstance;
+}
+
 /** What `CollapseManager` asks of the renderer. */
 export interface StructureBreaker {
   breakStructure(box: ArrayLike<number>): BrokenStructure | null;
+  /** The pieces of a prop's mesh, for bridges. */
+  breakProp?(prop: StaticPropInstance): BrokenStructure | null;
 }
 
 /** Most pieces lying about; the oldest make way. */
@@ -58,6 +73,22 @@ const COLLAPSE_DUST: ParticleEffect = [
   },
 ];
 
+/** What a piece of a bridge throws up as it hits the water. */
+const SPLASH: ParticleEffect = [
+  {
+    look: 'spark', count: 14, maxCount: 30, shape: 'ring', spread: 0.6, height: [0, 0.2], outward: [0.8, 3.5], rise: [2.5, 7],
+    size: [0.3, 0.08], life: [0.5, 1.1], color: [0.82, 0.9, 0.95], shade: 0.1, gravity: 11, drag: 0.6,
+  },
+  {
+    look: 'smoke', count: 4, maxCount: 10, spread: 0.8, height: [0.1, 0.6], outward: [0.3, 1.6], rise: [0.8, 2.4],
+    size: [0.7, 2.2], life: [0.9, 1.8], color: [0.86, 0.9, 0.93], shade: 0.1, gravity: 1.5, drag: 1.6,
+    opacityCurve: [[0, 0], [0.12, 0.6], [1, 0]],
+  },
+];
+/** Share of its speed and spin a piece keeps as it breaks the surface, and how the water then slows it. */
+const WATER_ENTRY = 0.35;
+const WATER_DRAG_PER_SEC = 2.2;
+
 /** A structure's box, as the renderer got it. */
 type Box = Float32Array;
 
@@ -69,16 +100,31 @@ interface Rubble {
   wait: number;
   age: number;
   life: number;
+  /** The bridge it is a piece of. */
+  level?: number;
+  /** A stump left standing in the ground: it does not move. */
+  stuck?: boolean;
+  /** Has been under water. */
+  wet?: boolean;
+}
+
+/** Something gone from the field, waiting for the explosion that says it was destroyed. */
+interface Vanished {
+  destroyed(vfx: Float32Array, vfxCount: number): boolean;
+  fall(ground: GroundHeight, water: number | null, solids: Solids, particles?: VisualParticleSystem): void;
+  age: number;
+  level?: number;
 }
 
 /**
- * Watches the structure boxes the renderer draws. One that vanishes as an explosion goes off in its
- * middle has been destroyed, and falls down in pieces; one that vanishes without is only hidden by the
- * Fog of War.
+ * Watches the structure boxes the renderer draws, and the bridges. One that vanishes as an explosion goes
+ * off in its middle (for a bridge, anywhere along it) has been destroyed, and falls down in pieces; one
+ * that vanishes without is only hidden by the Fog of War, or was taken off the map.
  */
 export class CollapseManager {
   private standing = new Map<string, Box>();
-  private readonly vanished: Array<{ box: Box; look: BrokenStructure | null; age: number }> = [];
+  private bridges = new Map<number, BridgeSpan>();
+  private readonly vanished: Vanished[] = [];
   private readonly rubble: Rubble[] = [];
   private readonly out: DebrisInstance[] = [];
   private seed = 0x1b873593;
@@ -119,32 +165,62 @@ export class CollapseManager {
       if (!this.standing.has(key)) this.breaker.breakStructure(box);
     }
     for (const [key, box] of this.standing) {
-      if (!now.has(key)) this.vanished.push({ box, look: this.breaker.breakStructure(box), age: 0 });
+      if (now.has(key)) continue;
+      const look = this.breaker.breakStructure(box);
+      this.vanished.push({
+        destroyed: (vfx, count) => explodedAt(vfx, count, () => [box[0]!, box[2]!]),
+        fall: (ground, _water, solids, particles) => this.collapse(box, look, ground, solids, particles),
+        age: 0,
+      });
     }
     this.standing = now;
+  }
+
+  /**
+   * Takes the bridges that stand, as `DeckScene.spans` has them, after `renderer.setDecks` and whenever
+   * they change. The wreckage of one that stands again is cleared away.
+   */
+  public noteBridges(spans: readonly BridgeSpan[]): void {
+    const now = new Map(spans.map((span) => [span.level, span]));
+    for (const [level, span] of this.bridges) {
+      if (now.has(level)) continue;
+      const look = this.breaker.breakProp?.(span.prop);
+      if (!look) continue;
+      this.vanished.push({
+        destroyed: (vfx, count) => explodedAt(vfx, count, (x, z) => nearestOn(span, x, z)),
+        fall: (ground, water, solids, particles) => this.breakBridge(span, look, ground, water, solids, particles),
+        age: 0, level,
+      });
+    }
+    for (const level of now.keys()) {
+      if (this.bridges.has(level)) continue;
+      for (const r of this.rubble) if (r.level === level) r.life = 0;
+      for (let i = this.vanished.length - 1; i >= 0; i--) if (this.vanished[i]!.level === level) this.vanished.splice(i, 1);
+    }
+    this.bridges = now;
   }
 
   /** Throws the pieces near a blast, such as `particles.blasts`. */
   public throwBy(blasts: readonly Blast[]): void {
     for (const blast of blasts) {
-      for (const r of this.rubble) if (r.wait <= 0) throwBody(r.body, blast, this.random);
+      for (const r of this.rubble) if (r.wait <= 0 && !r.stuck) throwBody(r.body, blast, this.random);
     }
   }
 
   /**
    * Starts the collapses the simulation's effects tell of, moves the pieces on by `dtSec`, and returns
    * what to pass to `renderer.setDebris`. Pieces land on each other, and with `solids` on whatever else
-   * is in them too.
+   * is in them too. With the height of the `water`, what falls into it splashes and sinks slowly.
    */
   public step(
     dtSec: number, vfx: Float32Array, vfxCount: number, ground: GroundHeight, particles?: VisualParticleSystem,
-    solids: Solids = this.ownSolids,
+    solids: Solids = this.ownSolids, water: number | null = null,
   ): readonly DebrisInstance[] {
     const dt = Math.max(0, Math.min(dtSec, 0.25));
     for (let i = this.vanished.length - 1; i >= 0; i--) {
       const was = this.vanished[i]!;
-      const fell = explodedAt(was.box, vfx, vfxCount);
-      if (fell) this.collapse(was.box, was.look, ground, solids, particles);
+      const fell = was.destroyed(vfx, vfxCount);
+      if (fell) was.fall(ground, water, solids, particles);
       was.age += dt;
       if (fell || was.age > MATCH_WITHIN) this.vanished.splice(i, 1);
     }
@@ -159,9 +235,10 @@ export class CollapseManager {
       }
       this.rubble[kept++] = r;
       if (r.wait > 0) r.wait -= dt;
-      else if (dt > 0) {
+      else if (dt > 0 && !r.stuck) {
         stepBody(r.body, dt, ground, solids);
         solids.track(r.body);
+        if (water !== null && r.body.y < water) sinking(r, dt, water, particles);
       }
       this.out.push(this.instanceOf(r));
     }
@@ -176,12 +253,7 @@ export class CollapseManager {
     const base = ground(x, z);
     particles?.emit(COLLAPSE_DUST, x, base, z, { scale: Math.min(3, Math.max(0.5, across / 6)) });
     if (!look) return;
-    const turn = [0, Math.sin(look.yaw / 2), 0, Math.cos(look.yaw / 2)] as const;
-    const [cos, sin] = [Math.cos(look.yaw), Math.sin(look.yaw)];
-    look.pieces.forEach((piece, k) => {
-      const [lx, ly, lz] = [0, 1, 2].map((a) => piece.centre[a]! * look.scale[a]!) as [number, number, number];
-      const size = [0, 1, 2].map((a) => piece.size[a]! * look.scale[a]!) as [number, number, number];
-      const body = looseBody(look.x + lx * cos + lz * sin, look.y + ly, look.z - lx * sin + lz * cos, ...size, turn);
+    for (const { piece, body } of piecesOf(look)) {
       const high = Math.min(1, Math.max(0, (body.y - base) / Math.max(height, 0.1)));
       // What was at the bottom is crushed the most
       body.firm = 0.6 + 0.3 * high;
@@ -192,13 +264,60 @@ export class CollapseManager {
       body.vz = dz * 2 * out + (this.random() - 0.5) * 0.8;
       body.wx = (dz + (this.random() - 0.5) * 0.8) * (0.5 + high * 1.6);
       body.wz = (-dx + (this.random() - 0.5) * 0.8) * (0.5 + high * 1.6);
-      if (this.rubble.length >= MAX_RUBBLE) solids.remove(this.rubble.shift()!.body);
-      this.rubble.push({
-        from: look, piece: k, body,
-        wait: (high * 0.3 + Math.hypot(dx, dz) * 0.3) * (0.5 + this.random()),
-        age: 0, life: LIFE[0] + this.random() * (LIFE[1] - LIFE[0]),
-      });
-    });
+      this.add(look, piece, body, (high * 0.3 + Math.hypot(dx, dz) * 0.3) * (0.5 + this.random()), solids);
+    }
+  }
+
+  /** The span breaks in the middle first, its halves tipping into the gap, and stumps of piers stay. */
+  private breakBridge(
+    span: BridgeSpan, look: BrokenStructure, ground: GroundHeight, water: number | null, solids: Solids,
+    particles?: VisualParticleSystem,
+  ): void {
+    const { from, to, width, thickness, level } = span;
+    const [dx, dz] = [to[0] - from[0], to[2] - from[2]];
+    const length = Math.hypot(dx, dz);
+    const [wx, wz] = [dx / length, dz / length];
+    /** Share of the way from `from` to `to`, and the height of the roadway there. */
+    const alongOf = (x: number, z: number): number => Math.min(1, Math.max(0, ((x - from[0]) * wx + (z - from[2]) * wz) / length));
+    const roadAt = (part: number): number => from[1] + (to[1] - from[1]) * part;
+
+    const puffs = Math.max(2, Math.round(length / 12));
+    for (let k = 0; k < puffs; k++) {
+      const part = (k + 0.5) / puffs;
+      const [x, z] = [from[0] + dx * part, from[2] + dz * part];
+      const bed = ground(x, z);
+      // Over water the dust is where it breaks; on land it rolls out from where it comes down
+      const y = water !== null && bed < water ? roadAt(part) : bed;
+      particles?.emit(COLLAPSE_DUST, x, y, z, { scale: Math.min(2, Math.max(0.5, width / 7)) });
+    }
+
+    for (const { piece, body } of piecesOf(look)) {
+      const part = alongOf(body.x, body.z);
+      const under = ground(body.x, body.z);
+      const [low, top] = [body.y - body.hy, body.y + body.hy];
+      // Footings buried out of sight
+      if (top < under) continue;
+      body.firm = 0.7;
+      const stuck = low <= under && top < roadAt(part) - thickness - 0.3;
+      // 0 in the middle of the span, 1 at its ends
+      const out = Math.abs(part - 0.5) * 2;
+      const tip = (part < 0.5 ? 1 : -1) * (0.5 + this.random()) * (1 - out * 0.5);
+      body.wx = wz * tip + (this.random() - 0.5) * 0.4;
+      body.wz = -wx * tip + (this.random() - 0.5) * 0.4;
+      body.vx = (this.random() - 0.5) * 1.2;
+      body.vz = (this.random() - 0.5) * 1.2;
+      const r = this.add(look, piece, body, out * 0.7 + this.random() * 0.25, solids);
+      r.level = level;
+      r.stuck = stuck;
+      r.wet = water !== null && body.y < water;
+    }
+  }
+
+  private add(from: BrokenStructure, piece: number, body: LooseBody, wait: number, solids: Solids): Rubble {
+    if (this.rubble.length >= MAX_RUBBLE) solids.remove(this.rubble.shift()!.body);
+    const r: Rubble = { from, piece, body, wait, age: 0, life: LIFE[0] + this.random() * (LIFE[1] - LIFE[0]) };
+    this.rubble.push(r);
+    return r;
   }
 
   private instanceOf({ from, piece, body, age, life }: Rubble): DebrisInstance {
@@ -227,13 +346,51 @@ export class CollapseManager {
   }
 }
 
-/** Whether an explosion is going off in the middle of this building. */
-function explodedAt(box: Box, vfx: Float32Array, vfxCount: number): boolean {
+/** Whether an explosion is going off where `where` says, given where it is. */
+function explodedAt(vfx: Float32Array, vfxCount: number, where: (x: number, z: number) => [number, number]): boolean {
   for (let i = 0; i < vfxCount; i++) {
     const o = i * VFX_STRIDE_FLOATS;
-    if (Math.round(vfx[o + 11]!) === VFX_EXPLOSION && Math.abs(vfx[o]! - box[0]!) < SAME_PLACE && Math.abs(vfx[o + 2]! - box[2]!) < SAME_PLACE) return true;
+    if (Math.round(vfx[o + 11]!) !== VFX_EXPLOSION) continue;
+    const [x, z] = where(vfx[o]!, vfx[o + 2]!);
+    if (Math.abs(vfx[o]! - x) < SAME_PLACE && Math.abs(vfx[o + 2]! - z) < SAME_PLACE) return true;
   }
   return false;
+}
+
+/** The point along the middle of a bridge nearest to `(x, z)`. */
+function nearestOn({ from, to }: BridgeSpan, x: number, z: number): [number, number] {
+  const [dx, dz] = [to[0] - from[0], to[2] - from[2]];
+  const part = Math.min(1, Math.max(0, ((x - from[0]) * dx + (z - from[2]) * dz) / (dx * dx + dz * dz)));
+  return [from[0] + dx * part, from[2] + dz * part];
+}
+
+/** Each piece of `look` as a loose body, where it was as part of the whole. */
+function piecesOf(look: BrokenStructure): Array<{ piece: number; body: LooseBody }> {
+  const yawed = [0, Math.sin(look.yaw / 2), 0, Math.cos(look.yaw / 2)] as const;
+  const turn = look.turn ? thenTurn(yawed, look.turn) : yawed;
+  return look.pieces.map((shape, piece) => {
+    const local = [0, 1, 2].map((a) => shape.centre[a]! * look.scale[a]!) as [number, number, number];
+    const size = [0, 1, 2].map((a) => shape.size[a]! * look.scale[a]!) as [number, number, number];
+    const [x, y, z] = turned(local, turn);
+    return { piece, body: looseBody(look.x + x, look.y + y, look.z + z, ...size, turn) };
+  });
+}
+
+/** A piece under water: it splashes as it breaks the surface, and the water slows it from then on. */
+function sinking(r: Rubble, dt: number, water: number, particles?: VisualParticleSystem): void {
+  const b = r.body;
+  let keep = Math.exp(-WATER_DRAG_PER_SEC * dt);
+  if (!r.wet) {
+    r.wet = true;
+    keep = WATER_ENTRY;
+    particles?.emit(SPLASH, b.x, water, b.z, { scale: Math.min(2, Math.max(0.5, Math.max(b.hx, b.hz))) });
+  }
+  b.vx *= keep;
+  b.vy *= keep;
+  b.vz *= keep;
+  b.wx *= keep;
+  b.wy *= keep;
+  b.wz *= keep;
 }
 
 /** `v` turned by the unit quaternion `q`. */

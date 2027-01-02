@@ -3300,6 +3300,20 @@ export class WebGpuRenderer {
     return broken;
   }
 
+  /** The same for a prop drawn on its own, such as a bridge. Null if its mesh is not registered. */
+  public breakProp(prop: StaticPropInstance): BrokenStructure | null {
+    const entry = this.staticPropMeshes.get(prop.meshId);
+    if (!entry) return null;
+    const scale: [number, number, number] = [prop.sx ?? 1, prop.sy ?? 1, prop.sz ?? 1];
+    const primary = prop.primary ?? [1, 1, 1];
+    return {
+      source: prop.meshId,
+      pieces: this.broken(prop.meshId, entry.geometry, scale, entry.mesh.submeshes).pieces,
+      x: prop.x, y: prop.y, z: prop.z, yaw: prop.yaw ?? 0, turn: prop.turn, scale,
+      primary, accent: prop.accent ?? primary, emissiveBoost: prop.emissiveBoost,
+    };
+  }
+
   /** Uploads the pieces of collapsed buildings to draw, as `CollapseManager.step` returns them. */
   public setDebris(pieces: readonly DebrisInstance[]): void {
     this.debrisBatches = [];

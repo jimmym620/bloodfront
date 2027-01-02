@@ -1,9 +1,10 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
-import { CollapseManager, MAX_RUBBLE, type BrokenStructure, type DebrisInstance } from './collapse';
+import { CollapseManager, MAX_RUBBLE, type BridgeSpan, type BrokenStructure, type DebrisInstance } from './collapse';
+import { createBridgeGeometry } from './deck_meshes';
 import { breakMesh } from './fracture';
 import { buildFortificationMesh, UNIT_VERTEX_FLOATS, type UnitMeshGeometry } from './meshes';
-import { VFX_EXPLOSION } from './particles';
+import { VFX_EXPLOSION, type VisualParticleSystem } from './particles';
 import { Solids } from './solids';
 import { VFX_STRIDE_FLOATS } from './wasm';
 
@@ -136,5 +137,75 @@ describe('collapsing buildings', () => {
     expect(c.count).toBe(MAX_RUBBLE);
     c.clear();
     expect(c.step(1 / 60, new Float32Array(0), 0, flat).length).toBe(0);
+  });
+});
+
+describe('falling bridges', () => {
+  // 40 m over a river 6 m deep, its roadway 5 m above the water
+  const geometry = createBridgeGeometry({
+    length: 40, width: 8, thickness: 0.6, startHeight: 0, endHeight: 0, clearance: 12,
+    piers: { rows: 3, first: 0.55, spacing: 19.45, columns: 2, reach: 3.1, width: 0.9, depth: 0.6 },
+  });
+  const broken = breakMesh(geometry, [1, 1, 1], 28);
+  const span: BridgeSpan = {
+    level: 2, from: [-20, 5, 0], to: [20, 5, 0], width: 8, thickness: 0.6,
+    prop: { meshId: 100, x: 0, y: 5, z: 0, yaw: Math.PI / 2 },
+  };
+  const breaker = {
+    breakStructure: (): null => null,
+    breakProp: (prop: BridgeSpan['prop']): BrokenStructure => ({
+      source: prop.meshId, pieces: broken.pieces, x: prop.x, y: prop.y, z: prop.z, yaw: prop.yaw ?? 0,
+      scale: [1, 1, 1], primary: [1, 1, 1], accent: [1, 1, 1],
+    }),
+  };
+  const burst = (x: number, y: number, z: number): Float32Array => {
+    const out = new Float32Array(VFX_STRIDE_FLOATS);
+    out.set([x, y, z, x, y + 2, z, 1, 1, 1, 1, 4, VFX_EXPLOSION]);
+    return out;
+  };
+  const riverbed = () => -6;
+  const NONE = new Float32Array(0);
+
+  /** Brings the bridge down, or only takes it off the map. */
+  const fallen = (vfx: Float32Array, particles?: VisualParticleSystem): CollapseManager => {
+    const c = new CollapseManager(breaker);
+    c.noteBridges([span]);
+    c.noteBridges([]);
+    c.step(1e-4, vfx, vfx.length / VFX_STRIDE_FLOATS, riverbed, particles, undefined, 0);
+    return c;
+  };
+  const at = (c: CollapseManager): DebrisInstance[] => c.step(0, NONE, 0, riverbed).map((p) => ({ ...p }));
+
+  test('one taken off the map, or shelled beside, leaves nothing', () => {
+    expect(fallen(NONE).count).toBe(0);
+    expect(fallen(burst(0, 5, 6)).count).toBe(0);
+  });
+
+  test('one destroyed breaks where it was, drops into the water with a splash, and stumps stay', () => {
+    const splashes: number[] = [];
+    const particles = { emit: (_: unknown, _x: number, y: number) => splashes.push(y) } as unknown as VisualParticleSystem;
+    const c = fallen(burst(15, 5, 0), particles);
+    const first = at(c);
+    expect(first.length).toBeGreaterThan(15);
+    // Every piece still lies as part of the whole.
+    for (const p of first) expect(Math.hypot(p.x, p.y - 5, p.z)).toBeLessThan(0.05);
+    const dust = splashes.length;
+    for (let k = 0; k < 240; k++) c.step(1 / 60, NONE, 0, riverbed, particles, undefined, 0);
+    const down = at(c);
+    const dropped = down.filter((p, k) => p.y < first[k]!.y - 3).length;
+    expect(dropped).toBeGreaterThan(first.length / 2);
+    // Stumps of the piers stand where they did.
+    expect(down.filter((p, k) => p.x === first[k]!.x && p.y === first[k]!.y).length).toBeGreaterThan(0);
+    expect(splashes.slice(dust).filter((y) => y === 0).length).toBeGreaterThan(5);
+    for (let k = 0; k < 2400; k++) c.step(1 / 60, NONE, 0, riverbed, particles, undefined, 0);
+    expect(c.count).toBe(0);
+  });
+
+  test('its wreckage is cleared away when it stands again', () => {
+    const c = fallen(burst(0, 5, 0));
+    expect(c.count).toBeGreaterThan(0);
+    c.noteBridges([span]);
+    c.step(1 / 60, NONE, 0, riverbed);
+    expect(c.count).toBe(0);
   });
 });

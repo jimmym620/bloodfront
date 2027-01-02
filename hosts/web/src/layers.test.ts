@@ -21,10 +21,20 @@ describe('map layers', () => {
   });
 
   test('decks come as they lie in the simulation', () => {
-    const { decks } = decodeLayers(new Float32Array([0, 0, 2, -5, 1, 0, 5, 2, 0, 7, 0.5, 0, 9, 1, 1, 0, 0, 0, 9, 0, 0, 6, 0.5, 4, 0, 0, 3]));
+    const { decks } = decodeLayers(new Float32Array([
+      0, 0, 2,
+      -5, 1, 0, 5, 2, 0, 7, 0.5, 0, 9, 1, 1, 2, 0.5, 9, 2, 2.5, 0.75, 0.5,
+      0, 0, 0, 9, 0, 0, 6, 0.5, 4, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    ]));
     expect(decks).toEqual([
-      { from: [-5, 1, 0], to: [5, 2, 0], width: 7, thickness: 0.5, headroom: 0, mesh: 9, standing: true, open: [true, false] },
-      { from: [0, 0, 0], to: [9, 0, 0], width: 6, thickness: 0.5, headroom: 4, mesh: 0, standing: false, open: [true, true] },
+      {
+        from: [-5, 1, 0], to: [5, 2, 0], width: 7, thickness: 0.5, headroom: 0, mesh: 9, standing: true, open: [true, false],
+        piers: { rows: 2, first: 0.5, spacing: 9, columns: 2, reach: 2.5, width: 0.75, depth: 0.5 },
+      },
+      {
+        from: [0, 0, 0], to: [9, 0, 0], width: 6, thickness: 0.5, headroom: 4, mesh: 0, standing: false, open: [true, true],
+        piers: { rows: 0, first: 0, spacing: 0, columns: 0, reach: 0, width: 0, depth: 0 },
+      },
     ]);
   });
 

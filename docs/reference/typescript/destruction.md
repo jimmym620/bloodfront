@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`Blast`](#blast) · [`BrokenMesh`](#brokenmesh) · [`BrokenStructure`](#brokenstructure) · [`CollapseManager`](#collapsemanager) · [`DebrisInstance`](#debrisinstance) · [`GroundHeight`](#groundheight) · [`LooseBody`](#loosebody) · [`MAX_RUBBLE`](#max_rubble) · [`MAX_WRECKS`](#max_wrecks) · [`MeshPiece`](#meshpiece) · [`Solid`](#solid) · [`Solids`](#solids) · [`StructureBreaker`](#structurebreaker) · [`WreckManager`](#wreckmanager) · [`breakMesh`](#breakmesh) · [`footOf`](#footof) · [`leanToTurn`](#leantoturn) · [`looseBody`](#loosebody) · [`stepBody`](#stepbody) · [`throwBody`](#throwbody)
+[`Blast`](#blast) · [`BridgeSpan`](#bridgespan) · [`BrokenMesh`](#brokenmesh) · [`BrokenStructure`](#brokenstructure) · [`CollapseManager`](#collapsemanager) · [`DebrisInstance`](#debrisinstance) · [`GroundHeight`](#groundheight) · [`LooseBody`](#loosebody) · [`MAX_RUBBLE`](#max_rubble) · [`MAX_WRECKS`](#max_wrecks) · [`MeshPiece`](#meshpiece) · [`Solid`](#solid) · [`Solids`](#solids) · [`StructureBreaker`](#structurebreaker) · [`WreckManager`](#wreckmanager) · [`breakMesh`](#breakmesh) · [`footOf`](#footof) · [`leanToTurn`](#leantoturn) · [`looseBody`](#loosebody) · [`stepBody`](#stepbody) · [`throwBody`](#throwbody)
 
 ## Blast
 
@@ -18,6 +18,22 @@ interface Blast {
 ```
 
 A burst that throws what is near: where, and how far it reaches, in metres.
+
+## BridgeSpan
+
+```ts
+interface BridgeSpan {
+  level: number;
+  /** The middle of each end of the roadway. */
+  from: readonly [number, number, number];
+  to: readonly [number, number, number];
+  width: number;
+  thickness: number;
+  prop: StaticPropInstance;
+}
+```
+
+A bridge as it stands: its deck, and the prop that draws it.
 
 ## BrokenMesh
 
@@ -40,6 +56,8 @@ interface BrokenStructure {
   y: number;
   z: number;
   yaw: number;
+  /** A tilt after the yaw, as in `StaticPropInstance`. */
+  turn?: readonly [number, number, number, number];
   scale: readonly [number, number, number];
   primary: [number, number, number];
   accent: [number, number, number];
@@ -64,23 +82,28 @@ class CollapseManager {
    * mesh of a new kind of building is broken up here, which takes about 2 ms per 1,000 triangles, once.
    */
   noteStructures(boxes: Float32Array): void;
+  /**
+   * Takes the bridges that stand, as `DeckScene.spans` has them, after `renderer.setDecks` and whenever
+   * they change. The wreckage of one that stands again is cleared away.
+   */
+  noteBridges(spans: readonly BridgeSpan[]): void;
   /** Throws the pieces near a blast, such as `particles.blasts`. */
   throwBy(blasts: readonly Blast[]): void;
   /**
    * Starts the collapses the simulation's effects tell of, moves the pieces on by `dtSec`, and returns
    * what to pass to `renderer.setDebris`. Pieces land on each other, and with `solids` on whatever else
-   * is in them too.
+   * is in them too. With the height of the `water`, what falls into it splashes and sinks slowly.
    */
   step(
     dtSec: number, vfx: Float32Array, vfxCount: number, ground: GroundHeight, particles?: VisualParticleSystem,
-    solids: Solids = this.ownSolids,
+    solids: Solids = this.ownSolids, water: number | null = null,
   ): readonly DebrisInstance[];
 }
 ```
 
-Watches the structure boxes the renderer draws. One that vanishes as an explosion goes off in its
-middle has been destroyed, and falls down in pieces; one that vanishes without is only hidden by the
-Fog of War.
+Watches the structure boxes the renderer draws, and the bridges. One that vanishes as an explosion goes
+off in its middle (for a bridge, anywhere along it) has been destroyed, and falls down in pieces; one
+that vanishes without is only hidden by the Fog of War, or was taken off the map.
 
 ## DebrisInstance
 
@@ -208,6 +231,8 @@ The buildings and resting bodies of a battlefield, by where they are. Share one 
 ```ts
 interface StructureBreaker {
   breakStructure(box: ArrayLike<number>): BrokenStructure | null;
+  /** The pieces of a prop's mesh, for bridges. */
+  breakProp?(prop: StaticPropInstance): BrokenStructure | null;
 }
 ```
 

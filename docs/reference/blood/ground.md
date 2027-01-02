@@ -704,6 +704,14 @@ pub fn bfground.Deck.length(d: Deck) -> f32
 
 Length on the map.
 
+#### Deck.piers
+
+```blood
+pub fn bfground.Deck.piers(d: Deck) -> Piers
+```
+
+The piers of `d`: a pair of rows at its ends, and from 25 m on more between them, 15 to 30 m apart.
+
 #### Deck.place
 
 ```blood
@@ -1089,6 +1097,35 @@ struct Pass {
 
 What one decision pass has worked out so far; the tree's leaves share it.
 
+### Piers
+
+```blood
+pub struct Piers {
+    /// Rows along the bridge, 0 for a tunnel. The first stands `first` metres from `from`, and each next
+    /// one `spacing` further.
+    pub rows: u32
+    pub first: f32
+    pub spacing: f32
+    /// Columns in a row, the outer two `reach` metres to either side of the middle.
+    pub columns: u32
+    pub reach: f32
+    /// A column's size across the bridge, and along it.
+    pub width: f32
+    pub depth: f32
+}
+```
+
+Where the piers of a bridge stand: rows of columns across it, which ships, swimmers and whoever else
+goes under it go around, and which the host draws in the same places.
+
+#### Piers.across
+
+```blood
+fn bfground.Piers.across(p: Piers, k: u32) -> f32
+```
+
+How far to the side of the middle column `k` of a row stands.
+
 ### Pushed
 
 ```blood
@@ -1459,7 +1496,7 @@ fn bfground.Terrain.deck_closes(t: Terrain, cell: u64, feet: f32, height: f32) -
 ```
 
 Whether the ground in `cell`, where a unit stands at `feet`, is closed to one `height` tall by a deck:
-too low a bridge over it, the roadway itself, or a tunnel too near under it.
+too low a bridge over it, the roadway itself, one of its piers, or a tunnel too near under it.
 
 #### Terrain.deck_goal
 
@@ -1710,6 +1747,16 @@ pub fn bfground.Terrain.on_surface(t: Terrain, p: bfcore.Vec2) -> bfcore.Vec3
 ```
 
 The point under `p` on the ground, or on the water where the ground lies under it.
+
+#### Terrain.pier_closes
+
+```blood
+fn bfground.Terrain.pier_closes(t: Terrain, d: Deck, cell: u64, feet: f32) -> bool
+```
+
+Whether a column of `d` fills `cell` for whoever would stand there at `feet`: the cell nearest its
+middle, and on a fine grid every cell inside it. A cell is often far wider than a column, so the middle
+of the way between two rows stays open however coarse the grid is.
 
 #### Terrain.plain_hit
 

@@ -1718,6 +1718,36 @@ assert(errors.length === 0, `no late validation errors${errors.length ? `: ${err
   renderer.setWeather({ snow: 0, snowCover: 0, rain: 1, wetness: 1 });
   await look('the bridge in rain', -8, 2, 0, 48, 0.9, 0.5);
   renderer.setWeather({ rain: 0, wetness: 0 });
+
+  // The span and the west ramp come down: off the decks, with an explosion on each, as the simulation
+  // tells of it
+  const { CollapseManager } = await import(join(web, 'src/collapse.ts'));
+  const collapses = new CollapseManager(renderer);
+  collapses.noteBridges(buildDeckScene(layers.decks, heightAt).spans);
+  particles.clear();
+  await look('before the bridge falls', -10, 2, 0, 48, 0.5, 0.4);
+  const without = buildDeckScene(layers.decks.map((d, k) => (k < 2 ? { ...d, standing: false } : d)), heightAt);
+  renderer.setDecks(without);
+  collapses.noteBridges(without.spans);
+  const blast = new Float32Array(layers.decks.slice(0, 2).flatMap(({ from, to }) => {
+    const [x, y, z] = [0, 1, 2].map((a) => (from[a]! + to[a]!) / 2) as [number, number, number];
+    return [x, y, z, x, y + 2, z, 1, 0.6, 0.3, 1, 4, 2];
+  }));
+  let seconds = 0;
+  for (const [label, until] of [['the bridge breaking', 0.5], ['the bridge coming down', 1.4], ['the wreckage of the bridge', 6]] as const) {
+    for (; seconds < until; seconds += 1 / 30) {
+      const vfx = seconds === 0 ? blast : new Float32Array(0);
+      renderer.setDebris(collapses.step(1 / 30, vfx, vfx.length / 12, heightAt, particles, undefined, layers.water));
+      particles.reactToSimVfx(vfx, vfx.length / 12, 1 / 30, heightAt);
+      const merged = particles.mergeWithSimVfx(vfx, vfx.length / 12, 1);
+      renderer.uploadVfx(merged.data, merged.count);
+      renderer.uploadParticles(particles.takeGpuFrame());
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time += 1 / 30);
+    }
+    await check(label);
+  }
+  assert(collapses.count > 10, `a fallen bridge leaves wreckage (${collapses.count} pieces)`);
+  renderer.setDebris([]);
 }
 
 renderer.destroy();

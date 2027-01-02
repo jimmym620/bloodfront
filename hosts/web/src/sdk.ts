@@ -16,7 +16,7 @@ export {
   type Rgb3,
 } from './theme';
 
-export { NO_LAYERS, decodeLayers, type MapDeck, type MapLayers } from './layers';
+export { NO_LAYERS, decodeLayers, type MapDeck, type MapLayers, type MapPiers } from './layers';
 export { bridgeLevelAt, inTunnel, pickBridge } from './decks';
 
 export {
@@ -73,7 +73,7 @@ export {
 export { ParticleEditor, effectFromJson, effectToJson, type ParticleEditorHooks } from './particle_editor';
 export { PARTICLE_TEXTURE_SIZE } from './particle_gpu';
 
-export { CollapseManager, MAX_RUBBLE, type BrokenStructure, type DebrisInstance, type StructureBreaker } from './collapse';
+export { CollapseManager, MAX_RUBBLE, type BridgeSpan, type BrokenStructure, type DebrisInstance, type StructureBreaker } from './collapse';
 export { breakMesh, type BrokenMesh, type MeshPiece } from './fracture';
 export { Solids, type Solid } from './solids';
 export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';

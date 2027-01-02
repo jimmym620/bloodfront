@@ -8,8 +8,9 @@ namespace bfrender
 pub const LAYER_HEAD_FLOATS: u64 = 3
 
 /// Floats per deck, in the order of their levels: `from` (3), `to` (3), width, thickness, headroom (0 for
-/// a bridge), the host's mesh, 1 if it stands, and which ends open on the ground (1 `from`, 2 `to`).
-pub const DECK_FLOATS: u64 = 12
+/// a bridge), the host's mesh, 1 if it stands, which ends open on the ground (1 `from`, 2 `to`), and its
+/// `bfground.Piers`: rows, first, spacing, columns, reach, width, depth.
+pub const DECK_FLOATS: u64 = 19
 
 /// Floats `write_layers` needs for `terrain`.
 pub fn layer_floats(terrain: bfground.Terrain) -> u64 { LAYER_HEAD_FLOATS + terrain.decks.len() * DECK_FLOATS }
@@ -33,6 +34,14 @@ pub fn write_layers(terrain: bfground.Terrain, mut out: [f32]) -> u64 {
         out[at + 9] = d.mesh.to_f32()
         out[at + 10] = if d.standing() { 1.0 } else { 0.0 }
         out[at + 11] = (if d.open_from { 1.0f32 } else { 0.0 }) + (if d.open_to { 2.0f32 } else { 0.0 })
+        let piers = d.piers()
+        out[at + 12] = piers.rows.to_f32()
+        out[at + 13] = piers.first
+        out[at + 14] = piers.spacing
+        out[at + 15] = piers.columns.to_f32()
+        out[at + 16] = piers.reach
+        out[at + 17] = piers.width
+        out[at + 18] = piers.depth
     }
     needed
 }

@@ -9,7 +9,8 @@ import { ShapeList } from './shapes';
 import { Solids } from './solids';
 
 const deck = (from: MapDeck['from'], to: MapDeck['to'], more: Partial<MapDeck> = {}): MapDeck => ({
-  from, to, width: 6, thickness: 0.6, headroom: 0, mesh: 0, standing: true, open: [true, true], ...more,
+  from, to, width: 6, thickness: 0.6, headroom: 0, mesh: 0, standing: true, open: [true, true],
+  piers: { rows: 2, first: 0.5, spacing: Math.hypot(to[0] - from[0], to[2] - from[2]) - 1, columns: 2, reach: 2, width: 0.65, depth: 0.55 }, ...more,
 });
 /** A ramp up to 5 m, and a level span on from it. */
 const RAMP = deck([-20, 0, 0], [0, 5, 0], { open: [true, false] });
@@ -164,4 +165,14 @@ test('the built-in ship floats at its waterline and fills the size of its unit',
   const { min, max } = bounds(buildUnitLodSet(5).lod0);
   expect(min[1]).toBeLessThan(0);
   expect([max[0]! - min[0]!, max[2]! - min[2]!].map((v) => Math.round(v * 100) / 100)).toEqual([1, 1]);
+});
+
+describe('what a falling bridge needs', () => {
+  test('each bridge that stands comes with its prop, and keeps its mesh id as others fall', () => {
+    const before = buildDeckScene([RAMP, SPAN], () => 0);
+    expect(before.spans.map((s) => s.level)).toEqual([1, 2]);
+    for (const s of before.spans) expect(before.meshes.some((m) => m.id === s.prop.meshId)).toBe(true);
+    const after = buildDeckScene([{ ...RAMP, standing: false }, SPAN], () => 0);
+    expect(after.spans.map((s) => s.prop.meshId)).toEqual([before.spans[1]!.prop.meshId]);
+  });
 });

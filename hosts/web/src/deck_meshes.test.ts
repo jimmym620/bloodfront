@@ -5,6 +5,7 @@ import {
   createShipGeometry,
   createTunnelPortalGeometry,
 } from './deck_meshes';
+import type { MapPiers } from './layers';
 import { UNIT_VERTEX_FLOATS, type UnitMeshGeometry } from './meshes';
 import { PART_BARREL, PART_TURRET } from './parts';
 
@@ -155,13 +156,18 @@ function assertNoCoplanarOverlaps(mesh: UnitMeshGeometry): void {
   }
 }
 
+/** Piers as the simulation would lay them out: `rows` of them, their ends `first` metres in. */
+const piersOf = (length: number, rows: number, columns = 2, reach = 2, first = 0.6): MapPiers => (
+  { rows, first, spacing: (length - 2 * first) / (rows - 1), columns, reach: columns === 1 ? 0 : reach, width: 0.8, depth: 0.6 }
+);
+
 describe('createBridgeGeometry', () => {
   test('meets budget and validity at smallest and largest sizes', () => {
     const cases = [
-      { length: 8, width: 4, thickness: 0.6, startHeight: 3, endHeight: 3, clearance: 4 },
-      { length: 24, width: 8, thickness: 1.0, startHeight: 2, endHeight: 5, clearance: 6 },
-      { length: 60, width: 12, thickness: 1.2, startHeight: 4, endHeight: 10, clearance: 8 },
-      { length: 200, width: 20, thickness: 1.8, startHeight: 6, endHeight: 14, clearance: 12 },
+      { length: 8, width: 4, thickness: 0.6, startHeight: 3, endHeight: 3, clearance: 4, piers: piersOf(8, 2, 1) },
+      { length: 24, width: 8, thickness: 1.0, startHeight: 2, endHeight: 5, clearance: 6, piers: piersOf(24, 2) },
+      { length: 60, width: 12, thickness: 1.2, startHeight: 4, endHeight: 10, clearance: 8, piers: piersOf(60, 4, 3, 4.75) },
+      { length: 200, width: 20, thickness: 1.8, startHeight: 6, endHeight: 14, clearance: 12, piers: piersOf(200, 11, 3, 8.75) },
     ];
     for (const opts of cases) {
       const mesh = createBridgeGeometry(opts);
@@ -179,7 +185,7 @@ describe('createBridgeGeometry', () => {
   });
 
   test('roadway slopes evenly from startHeight to endHeight', () => {
-    const opts = { length: 40, width: 10, thickness: 1.0, startHeight: 2, endHeight: 10, clearance: 5 };
+    const opts = { length: 40, width: 10, thickness: 1.0, startHeight: 2, endHeight: 10, clearance: 5, piers: piersOf(40, 3) };
     const mesh = createBridgeGeometry(opts);
     let foundRoad = false;
     for (let t = 0; t < mesh.indices.length; t += 3) {
@@ -203,38 +209,30 @@ describe('createBridgeGeometry', () => {
     expect(foundRoad).toBe(true);
   });
 
-  test('has no middle pier on spans shorter than 25 m, and spaces piers 15-25 m on longer spans', () => {
-    // Short bridge (< 25 m): no geometry below the girders in the middle third of the span
-    const shortOpts = { length: 20, width: 8, thickness: 1.0, startHeight: 5, endHeight: 5, clearance: 8 };
-    const shortMesh = createBridgeGeometry(shortOpts);
-    const girderCutY = shortOpts.startHeight - shortOpts.thickness - 2.0;
-    for (let o = 0; o < shortMesh.vertices.length; o += UNIT_VERTEX_FLOATS) {
-      const y = shortMesh.vertices[o + 1]!;
-      const z = shortMesh.vertices[o + 2]!;
-      if (y < girderCutY) {
-        expect(Math.abs(z)).toBeGreaterThan(shortOpts.length * 0.3);
+  test('stands its columns exactly where the piers of the simulation are', () => {
+    for (const [length, piers] of [
+      [20, piersOf(20, 2, 2, 3)], [41, piersOf(41, 3, 1, 0, 1.1)], [100, piersOf(100, 6, 3, 4.75, 0.75)],
+    ] as const) {
+      const opts = { length, width: 12, thickness: 1.2, startHeight: 8, endHeight: 8, clearance: 10, piers };
+      const { vertices } = createBridgeGeometry(opts);
+      const bottomY = opts.startHeight - opts.thickness - opts.clearance;
+      /** Middle of the box around each footing, from the corners at the very bottom. */
+      const feet = new Map<string, [number, number, number, number]>();
+      for (let o = 0; o < vertices.length; o += UNIT_VERTEX_FLOATS) {
+        if (vertices[o + 1]! > bottomY + 0.01) continue;
+        const [x, z] = [vertices[o]!, vertices[o + 2]!];
+        const row = Math.round((z + length / 2 - piers.first) / piers.spacing);
+        const column = piers.columns === 1 ? 0 : Math.round(((x / piers.reach + 1) * (piers.columns - 1)) / 2);
+        const box = feet.get(`${row} ${column}`) ?? [x, x, z, z];
+        feet.set(`${row} ${column}`, [Math.min(box[0], x), Math.max(box[1], x), Math.min(box[2], z), Math.max(box[3], z)]);
       }
-    }
-
-    // Long bridge (100 m): collect unique pier Z centres near the bottom of the piers
-    const longOpts = { length: 100, width: 12, thickness: 1.2, startHeight: 8, endHeight: 8, clearance: 10 };
-    const longMesh = createBridgeGeometry(longOpts);
-    const bottomY = longOpts.startHeight - longOpts.thickness - longOpts.clearance;
-    const pierZs: number[] = [];
-    for (let o = 0; o < longMesh.vertices.length; o += UNIT_VERTEX_FLOATS) {
-      if (longMesh.vertices[o + 1]! <= bottomY + 0.1) {
-        const z = longMesh.vertices[o + 2]!;
-        if (!pierZs.some((pz) => Math.abs(pz - z) < 2.0)) {
-          pierZs.push(z);
-        }
+      expect(feet.size).toBe(piers.rows * piers.columns);
+      for (const [key, [x0, x1, z0, z1]] of feet) {
+        const [row, column] = key.split(' ').map(Number) as [number, number];
+        const across = piers.columns === 1 ? 0 : ((column * 2) / (piers.columns - 1) - 1) * piers.reach;
+        expect((x0 + x1) / 2).toBeCloseTo(across, 3);
+        expect((z0 + z1) / 2).toBeCloseTo(-length / 2 + piers.first + row * piers.spacing, 3);
       }
-    }
-    pierZs.sort((a, b) => a - b);
-    expect(pierZs.length).toBeGreaterThanOrEqual(5);
-    for (let i = 1; i < pierZs.length; i++) {
-      const spacing = pierZs[i]! - pierZs[i - 1]!;
-      expect(spacing).toBeGreaterThanOrEqual(15);
-      expect(spacing).toBeLessThanOrEqual(25);
     }
   });
 });
