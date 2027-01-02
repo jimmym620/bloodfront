@@ -4,7 +4,7 @@ namespace showcase
 
 pub fn visuals() -> bfrender.VisualRegistry {
     let vr = bfrender.VisualRegistry.new()
-    vr.shot_scale = 0.42
+    vr.shot_scale = 0.2
     vr.ricochet = .None
     vr.status_glow = false
     let one = v3(1.0, 1.0, 1.0)
@@ -28,8 +28,8 @@ pub fn visuals() -> bfrender.VisualRegistry {
         accent: bfrender.Rgb.new(0.62, 0.82, 1.0)
     })
     vr.set_faction(EMBER, bfrender.FactionStyle {
-        primary: bfrender.Rgb.new(0.78, 0.36, 0.10)
-        secondary: bfrender.Rgb.new(0.90, 0.50, 0.18)
+        primary: bfrender.Rgb.new(1.0, 0.43, 0.05)
+        secondary: bfrender.Rgb.new(1.0, 0.56, 0.14)
         accent: bfrender.Rgb.new(1.0, 0.76, 0.40)
     })
     vr

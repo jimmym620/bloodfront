@@ -1209,12 +1209,15 @@ fn water_scatter(depth: f32) -> vec3<f32> {
 }
 
 // Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
-fn water_foam(xz: vec2<f32>, t: f32, depth: f32) -> f32 {
+// `rise` is how much the depth changes from one pixel to the next: on a steep bank far away the bands
+// are narrower than a pixel and would be a jagged white line, so they fade out.
+fn water_foam(xz: vec2<f32>, t: f32, depth: f32, rise: f32) -> f32 {
   let shore = 1.0 - smoothstep(0.02, 0.38, depth);
   let lace = value_noise(xz * 2.3 + vec2<f32>(t * 0.35, -t * 0.28)) * 0.6
     + value_noise(xz * 6.1 - vec2<f32>(t * 0.5, t * 0.3)) * 0.4;
   let roll = 0.5 + 0.5 * sin(depth * 30.0 + t * 1.9 + lace * 3.0);
-  return smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, depth);
+  return smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, depth)
+    * (1.0 - smoothstep(0.03, 0.11, rise));
 }
 
 @fragment
@@ -1276,6 +1279,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let waterLevel = frame.extraParams.x;
   let waterEnabled = frame.extraParams.y == 1.0;
   let waterDepth = waterLevel - input.worldPos.y;
+  let depthStep = fwidth(input.worldPos.y);
   var ao = craterAo;
   var submerge = 0.0;
   if (waterEnabled && waterDepth > 0.0) {
@@ -1291,7 +1295,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
     metallic = mix(metallic, 0.0, submerge);
     ao = mix(ao, 1.0, submerge);
 
-    let foam = water_foam(input.worldPos.xz, t, waterDepth);
+    let foam = water_foam(input.worldPos.xz, t, waterDepth, depthStep);
     albedo = mix(albedo, vec3<f32>(0.78, 0.84, 0.86), foam);
     roughness = mix(roughness, 0.85, foam);
     submerge *= 1.0 - foam;
@@ -1383,7 +1387,7 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
   let dist = length(viewVec);
   let viewDir = viewVec / max(dist, 1e-4);
   let t = frame.fxParams.y;
-  let foam = water_foam(input.worldPos.xz, t, depth);
+  let foam = water_foam(input.worldPos.xz, t, depth, fwidth(input.bed));
   let n = water_ripple(input.worldPos.xz, t, dist);
   let albedo = mix(water_scatter(depth), vec3<f32>(0.78, 0.84, 0.86), foam);
   let roughness = mix(0.09, 0.85, foam);

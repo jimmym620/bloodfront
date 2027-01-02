@@ -1,5 +1,5 @@
 import type { Game } from '../../../../hosts/web/src/sdk';
-import { FIELDS, FORDS, HAMLET, HALF, ROAD, TRACKS, VILLAGE, WOODS, distanceToPath, noise, riverX, smooth } from './layout';
+import { FIELDS, FORDS, FORD_HALF_WIDTH, HAMLET, HALF, ROAD, TRACKS, VILLAGE, WOODS, distanceToPath, noise, riverX, smooth } from './layout';
 
 const picture = (name: string) => ({
   name,
@@ -58,7 +58,7 @@ export async function paintGround(game: Game): Promise<void> {
       mix(3, smooth(0.5, 0.95, slope + ragged * 0.25));
       const bank = Math.abs(x - riverX(z));
       mix(4, smooth(24, 15, bank + ragged * 7) * smooth(2.4, 0.4, h));
-      for (const ford of FORDS) mix(4, 0.85 * smooth(13, 5, Math.abs(z - ford) + ragged * 5) * smooth(40, 24, bank));
+      for (const ford of FORDS) mix(4, 0.85 * smooth(FORD_HALF_WIDTH + 2, FORD_HALF_WIDTH - 8, Math.abs(z - ford) + ragged * 9) * smooth(40, 24, bank));
       for (const track of TRACKS) mix(6, 0.8 * smooth(4.2, 1.6, distanceToPath(track, x, z) + ragged * 3));
       for (const place of [VILLAGE, HAMLET]) {
         mix(1, 0.55 * smooth(place.radius + 8, place.radius - 12, Math.hypot(x - place.x, z - place.z) + ragged * 10));

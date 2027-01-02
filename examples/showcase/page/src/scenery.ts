@@ -1,5 +1,5 @@
 import { type Game, type LightHandle, type StaticPropInstance, loadGlbPbrAsset, skyAt } from '../../../../hosts/web/src/sdk';
-import { BRIDGE_END, FIELDS, FORDS, HALF, HAMLET, ROAD, TRACKS, VILLAGE, WOODS, distanceToPath, noise, random, riverX } from './layout';
+import { BRIDGE_END, FIELDS, FORDS, FORD_HALF_WIDTH, HALF, HAMLET, ROAD, TRACKS, VILLAGE, WOODS, distanceToPath, noise, random, riverX } from './layout';
 
 /** Files in `public/assets/props`, in mesh id order. */
 const MODELS = [
@@ -51,7 +51,7 @@ function scatterTrees(game: Game, add: (model: Model, x: number, z: number, yaw:
       // Nothing takes root on a cliff.
       if (Math.hypot(game.sampleHeight(x + 2, z) - game.sampleHeight(x - 2, z), game.sampleHeight(x, z + 2) - game.sampleHeight(x, z - 2)) > 4.4) continue;
       if (bank < 21 || distanceToPath(ROAD, x, z) < 9 || TRACKS.some((t) => distanceToPath(t, x, z) < 7)) continue;
-      if (FORDS.some((ford) => Math.abs(z - ford) < 16 && bank < 46) || (Math.abs(z) < 30 && Math.abs(x) < BRIDGE_END + 16)) continue;
+      if (FORDS.some((ford) => Math.abs(z - ford) < FORD_HALF_WIDTH + 2 && bank < 46) || (Math.abs(z) < 30 && Math.abs(x) < BRIDGE_END + 16)) continue;
       if ([VILLAGE, HAMLET].some((p) => Math.hypot(x - p.x, z - p.z) < p.radius + 4)) continue;
       if (FIELDS.some((f) => Math.abs(x - f.x) < f.w / 2 + 3 && Math.abs(z - f.z) < f.d / 2 + 3)) continue;
 

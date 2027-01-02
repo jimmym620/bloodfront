@@ -23,7 +23,7 @@ test "the showcase's data is valid and the fords can be waded" {
     assert b.alive(AZURE.index) == b.alive(EMBER.index) && b.alive(AZURE.index) <= SMALL
     for ford in [FORD_NORTH_Z, FORD_SOUTH_Z] {
         let depth = b.terrain.water_depth(v2(river_x(ford), ford))
-        assert depth > 0.0 && depth < bfsim.WADE_DEPTH
+        assert depth > 0.0 && depth < WADING
     }
     assert b.terrain.water_depth(v2(river_x(60.0), 60.0)) > 3.0
     // The bridge is on both banks, and the road is clear of buildings.

@@ -3,6 +3,7 @@
 
 import { BIOME_THEMES, type BiomeTheme, GameStartError, createGame } from '../../../../hosts/web/src/sdk';
 import { paintGround } from './ground';
+import { drawRotors } from './rotors';
 import { buildScenery } from './scenery';
 import { Show, TICKS_PER_SECOND } from './show';
 import { need, openCurtain, showError, wireUi } from './ui';
@@ -38,6 +39,7 @@ try {
     cameraShake: false,
     camera: { minPitch: 0.16, minDistance: 14, maxDistance: 420, far: 1400, pickDistance: 1000 },
     hooks: {
+      onDraw: (draw) => drawRotors(game, draw),
       onError: (title, message) =>
         showError(`${title}: ${message}`, /webgpu|gpu|adapter|device/i.test(`${title} ${message}`) ? WEBGPU_HINT : undefined),
     },

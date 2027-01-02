@@ -20,7 +20,7 @@ and starts again. `H` hides the controls, and `?at=110` in the address starts at
 | Path | What it holds |
 | --- | --- |
 | `scenario.blood` | The valley, the units and weapons, the starting armies |
-| `rules.blood` | Reinforcements, who goes where, the bridge: the game's side of `GameRules` |
+| `rules.blood` | Who stands where, the assaults, reinforcements, the gunships' circuits, the bridge: the game's side of `GameRules` |
 | `visuals.blood` | Models and colours |
 | `page/src/show.ts` | Hours, weather and camera over the four minutes |
 | `page/src/ground.ts` | Paints the ground from the shape of the land |
@@ -32,11 +32,13 @@ and starts again. `H` hides the controls, and `?at=110` in the address starts at
 ## Models and textures
 
 The models were made for this example by the scripts in `art/` and share the repository's licence. To make
-them again with Blender 5.2 (each script says what it takes):
+them again with Blender 5.2 (each script says what it takes;
+the soldier and the rocketeer are imported with `--budget infantry`):
 
 ```sh
 blender -b --factory-startup -P examples/showcase/art/units_vehicles.py -- --out-dir /tmp/raw
-./bloodfront import-glb /tmp/raw/tank.glb --name tank --out-dir examples/showcase/page/public/assets/units --compress
+./bloodfront import-glb /tmp/raw/tank.glb --name tank --out-dir examples/showcase/page/public/assets/units \
+  --budget vehicle --lod1-tris 900 --lod2-tris 240 --compress
 ```
 
 The ground textures are from [Poly Haven](https://polyhaven.com), under

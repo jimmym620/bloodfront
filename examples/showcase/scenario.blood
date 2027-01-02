@@ -24,10 +24,10 @@ pub const RIVER_REACH: f32 = 17.0
 pub const BANK_WIDTH: f32 = 8.0
 
 /// The two fords: `z` of their middle, half their width, and the height of their bed.
-pub const FORD_NORTH_Z: f32 = -125.0
-pub const FORD_SOUTH_Z: f32 = 135.0
-pub const FORD_HALF_WIDTH: f32 = 14.0
-pub const FORD_BED: f32 = -0.95
+pub const FORD_NORTH_Z: f32 = -117.0
+pub const FORD_SOUTH_Z: f32 = 117.0
+pub const FORD_HALF_WIDTH: f32 = 42.0
+pub const FORD_BED: f32 = -1.45
 
 /// The bridge crosses the river at `z = 0` (the river runs through `x = 0` there): a ramp from
 /// `x = -RAMP_END` up to `-SPAN_END`, the span at `SPAN_Y`, and a ramp down to `RAMP_END`.
@@ -69,7 +69,7 @@ pub const RIM_RISE: f32 = 24.0
 pub const WOOD_RADIUS: f32 = 45.0
 pub const GROVE_RADIUS: f32 = 12.0
 /// `z` of the groves: one on each bank at each, `GROVE_OFFSET` from the middle of the river.
-pub const GROVES_Z: [f32; 4] = [-190.0, -75.0, 62.0, 190.0]
+pub const GROVES_Z: [f32; 4] = [-196.0, -78.0, 78.0, 196.0]
 pub const GROVE_OFFSET: f32 = 28.0
 
 /// The ploughed fields, `FIELD_HALF_X * 2` by `FIELD_HALF_Z * 2`.
@@ -85,6 +85,8 @@ pub const ROAD_HALF_WIDTH: f32 = 4.0
 pub const COST_ROAD: u8 = 1
 pub const COST_OPEN: u8 = 2
 pub const COST_ROUGH: u8 = 3
+/// Deepest water that soldiers and vehicles cross.
+pub const WADING: f32 = 1.0
 /// Percent of damage that soldiers shrug off.
 pub const COVER_WOODS: u8 = 40
 pub const COVER_FIELD: u8 = 15
@@ -133,7 +135,7 @@ pub const KINDS: u64 = 6
 
 /// Units a side holds, and how many of each archetype make up that many.
 pub const ARMY: u64 = 1500
-pub const MIX: [u64; 6] = [1150, 236, 46, 40, 20, 8]
+pub const MIX: [u64; 6] = [1150, 230, 48, 40, 20, 12]
 
 pub fn v2(x: f32, y: f32) -> bfcore.Vec2 { bfcore.Vec2 { x, y } }
 priv fn v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
@@ -288,7 +290,7 @@ pub fn registry() -> bfsim.Registry {
     let light = r.add_armor("light plate", bfsim.ArmorDef { front: 25.0, side: 18.0, rear: 12.0, top: 10.0 })
 
     let rifle = r.add_weapon("rifle", bfsim.WeaponDef {
-        trajectory: .Direct, range: 48.0, min_range: 0.0, muzzle_speed: 140.0, cooldown_ticks: 55
+        trajectory: .Direct, range: 52.0, min_range: 0.0, muzzle_speed: 140.0, cooldown_ticks: 55
         damage: 5.0, penetration: 5.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
         dispersion: 0.04, orbit_damage: 0.0
     })
@@ -298,7 +300,7 @@ pub fn registry() -> bfsim.Registry {
         dispersion: 0.015, orbit_damage: 0.0, knockback: 4.0
     })
     let cannon = r.add_weapon("tank cannon", bfsim.WeaponDef {
-        trajectory: .Direct, range: 65.0, min_range: 0.0, muzzle_speed: 180.0, cooldown_ticks: 130
+        trajectory: .Direct, range: 85.0, min_range: 0.0, muzzle_speed: 180.0, cooldown_ticks: 130
         damage: 80.0, penetration: 95.0, blast_radius: 3.0, crater_radius: 1.8, crater_depth: 0.2
         dispersion: 0.018, orbit_damage: 0.0, knockback: 8.0
     })
@@ -309,7 +311,7 @@ pub fn registry() -> bfsim.Registry {
     })
     // A lobbed shell takes a while: muzzle speed a little above sqrt(9.81 * range).
     let gun = r.add_weapon("howitzer", bfsim.WeaponDef {
-        trajectory: .Arcing, range: 170.0, min_range: 35.0, muzzle_speed: 45.0, cooldown_ticks: 300
+        trajectory: .Arcing, range: 230.0, min_range: 35.0, muzzle_speed: 50.0, cooldown_ticks: 300
         damage: 45.0, penetration: 35.0, blast_radius: 7.0, crater_radius: 3.5, crater_depth: 0.4
         dispersion: 0.04, orbit_damage: 0.0, knockback: 8.0
     })
@@ -322,32 +324,32 @@ pub fn registry() -> bfsim.Registry {
     let _ = r.add_archetype("Soldier", bfsim.ArchetypeDef {
         locomotion: .Foot, max_health: 120.0, speed: 4.8, reverse_speed: 0.0, turn_rate: 8.0, radius: 0.6
         hull_height: 1.3, eye_height: 2.2, size: v3(1.0, 2.6, 1.0), sight_range: 65.0
-        armor: kit, weapon: .Some(rifle), acceleration: 10.0, mass: 1.0
+        armor: kit, weapon: .Some(rifle), acceleration: 10.0, mass: 1.0, wade_depth: WADING
     })
     let _ = r.add_archetype("Rocketeer", bfsim.ArchetypeDef {
         locomotion: .Foot, max_health: 105.0, speed: 4.0, reverse_speed: 0.0, turn_rate: 7.0, radius: 0.6
         hull_height: 1.3, eye_height: 2.3, size: v3(1.0, 2.6, 1.0), sight_range: 65.0
-        armor: kit, weapon: .Some(launcher), acceleration: 8.0, mass: 1.2
+        armor: kit, weapon: .Some(launcher), acceleration: 8.0, mass: 1.2, wade_depth: WADING
     })
     let _ = r.add_archetype("Tank", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 750.0, speed: 8.0, reverse_speed: 3.5, turn_rate: 1.4, radius: 2.4
-        hull_height: 1.5, eye_height: 2.6, size: v3(4.0, 3.0, 9.0), sight_range: 80.0
-        armor: heavy, weapon: .Some(cannon), acceleration: 3.0, mass: 60.0, slope_slowdown: 1.0
+        hull_height: 1.5, eye_height: 2.6, size: v3(4.0, 3.0, 9.0), sight_range: 95.0
+        armor: heavy, weapon: .Some(cannon), acceleration: 3.0, mass: 60.0, wade_depth: WADING, slope_slowdown: 1.0
     })
     let _ = r.add_archetype("Carrier", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 380.0, speed: 10.0, reverse_speed: 4.5, turn_rate: 1.9, radius: 2.0
         hull_height: 1.4, eye_height: 2.8, size: v3(3.4, 3.0, 7.5), sight_range: 70.0
-        armor: light, weapon: .Some(autocannon), acceleration: 5.0, mass: 30.0, slope_slowdown: 1.0
+        armor: light, weapon: .Some(autocannon), acceleration: 5.0, mass: 30.0, wade_depth: WADING, slope_slowdown: 1.0
     })
     let _ = r.add_archetype("Howitzer", bfsim.ArchetypeDef {
         locomotion: .Vehicle, max_health: 280.0, speed: 7.0, reverse_speed: 3.0, turn_rate: 1.1, radius: 2.4
         hull_height: 1.5, eye_height: 3.2, size: v3(3.6, 3.4, 9.0), sight_range: 60.0
-        armor: light, weapon: .Some(gun), acceleration: 2.0, mass: 50.0, slope_slowdown: 1.0
+        armor: light, weapon: .Some(gun), acceleration: 2.0, mass: 50.0, wade_depth: WADING, slope_slowdown: 1.0
     })
     let _ = r.add_archetype("Gunship", bfsim.ArchetypeDef {
-        locomotion: .Air, max_health: 600.0, speed: 18.0, reverse_speed: 0.0, turn_rate: 1.6, radius: 3.0
+        locomotion: .Air, max_health: 600.0, speed: 21.0, reverse_speed: 0.0, turn_rate: 1.6, radius: 6.0
         hull_height: 1.5, eye_height: 2.0, size: v3(9.0, 3.5, 11.0), sight_range: 80.0
-        armor: light, weapon: .Some(pods), acceleration: 6.0, mass: 30.0, cruise_altitude: 22.0
+        armor: light, weapon: .Some(pods), acceleration: 6.0, mass: 30.0, cruise_altitude: 32.0
     })
 
     let _ = r.add_faction("Azure", bfsim.FactionDef { alliance: 0 })
@@ -358,7 +360,9 @@ pub fn registry() -> bfsim.Registry {
 /// A battle where each side holds `army` units, split as `MIX`. The show's is `ARMY`; tests use less.
 pub fn build_sized(seed: u64, army: u64) -> bfground.Battle {
     let config = bfground.Config.default()
-    // Enough cached routes for every place an army is sent to.
+    // Every unit has a post of its own. Straight there where nothing is in the way keeps the ranks in
+    // order, and saves working out a route to each.
+    config.direct_range = 120.0
     config.flow_cache = 192
     // One route is brought up to date a tick: shells that fall in the river keep changing them.
     config.flow_refresh_budget = 1
