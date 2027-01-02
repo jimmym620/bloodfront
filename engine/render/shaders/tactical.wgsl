@@ -29,7 +29,7 @@ struct FrameUniforms {
   // x: wetness, y: snow cover, z: daylight (1 by day, which keeps the terrain lines as they are),
   // w: how much of the rain and snow shows from where the camera is
   weather: vec4<f32>,
-  // xyz: middle of the box rain and snow fall in, w: metres a pixel covers at one metre from the camera
+  // xyz: middle of the box rain and snow fall in, w: metres a pixel covers at one metre from the camera, set in any weather
   precipitation: vec4<f32>,
   // xy: wind over the ground (x, z) in m/s, zw: metres it has carried rain and snow
   wind: vec4<f32>,
@@ -249,6 +249,14 @@ fn cloud_uv(xz: vec2<f32>) -> vec2<f32> {
   return (xz - vec2<f32>(frame.boulderLight.w, frame.foliagePrimary.w)) / CLOUD_TILE;
 }
 
+/// What `cloud_sunlight` last found, for the ground to dim the sky's light by without reading twice.
+var<private> cloudLit: f32 = 1.0;
+
+/// 1 by day, 0 once the sun is down.
+fn daylight_share() -> f32 {
+  return clamp((frame.weather.z - 0.25) / 0.75, 0.0, 1.0);
+}
+
 /// Share of the sun that clouds leave for a place.
 fn cloud_sunlight(pos: vec3<f32>) -> f32 {
   let cover = frame.sunRadiance.w;
@@ -258,9 +266,21 @@ fn cloud_sunlight(pos: vec3<f32>) -> f32 {
   // A low sun would throw the clouds' shadows from far outside the valley, stretched out of shape
   let sun = normalize(frame.sunDir.xyz);
   let over = pos.xz + sun.xz * ((CLOUD_HEIGHT - pos.y) / max(sun.y, 0.3));
-  // A blurred level of the picture: the edge of a cloud's shadow is soft
-  let thick = textureSampleLevel(cloudMap, cloudSampler, cloud_uv(over), 2.0).r;
-  return 1.0 - frame.sunWarmth.w * smoothstep(1.0 - cover - 0.06, 1.0 - cover + 0.12, thick);
+  // The picture is laid finer than in the sky, so that one view of the ground holds several shadows and
+  // their edges pass across it. A whole number of times, or they would jump where the drift wraps. The
+  // blurred level keeps the edges soft.
+  let thick = textureSampleLevel(cloudMap, cloudSampler, cloud_uv(over) * 4.0, 2.0).r;
+  // By moonlight the same shadows would be black holes
+  let shade = frame.sunWarmth.w * mix(0.45, 1.0, daylight_share());
+  cloudLit = 1.0 - shade * smoothstep(1.0 - cover - 0.04, 1.0 - cover + 0.08, thick);
+  return cloudLit;
+}
+
+/// 0 by day, dawn and dusk, 1 once the sun is gone and its glow has left the sky. The moon is as bright as
+/// a low sun, so the light from above cannot tell.
+fn night_share() -> f32 {
+  let glow = dot(frame.skyHorizon.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+  return (1.0 - smoothstep(0.25, 0.45, frame.weather.z)) * (1.0 - smoothstep(0.055, 0.095, glow));
 }
 
 /// Share of what is at `pos`, `dist` metres away, that mist hides. It is thickest at its level and thins
@@ -1146,6 +1166,13 @@ fn range_height(at: vec2<f32>, seed: f32) -> f32 {
   return value_noise(at * 2.3 + seed) * 0.6 + value_noise(at * 6.1 + seed) * 0.27 + value_noise(at * 17.0 + seed) * 0.13;
 }
 
+/// Noise for the land beyond the map, 0 to 1: the clouds' picture laid over `period` metres of ground,
+/// read at the level where `px` metres are one pixel. One read, and it does not glitter far away.
+fn land_noise(at: vec2<f32>, period: f32, px: f32) -> f32 {
+  let level = max(log2(px * 256.0 / period), 0.0);
+  return textureSampleLevel(cloudMap, cloudSampler, at / period, level).r;
+}
+
 /// Lays the land beyond the map over the sky: rolling ground, foothills, then two ranges of mountains.
 fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
   let flat = max(length(dir.xz), 1e-4);
@@ -1154,6 +1181,7 @@ fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
   let eye = frame.cameraPos.y - frame.lightGrid.w;
   let sun = normalize(frame.sunDir.xyz);
   let ambient = frame.skyHorizon.rgb * 0.62 + frame.skyZenith.rgb * 0.85 + frame.groundBounce.rgb;
+  let night = night_share();
   var ranges = RANGES;
   var talls = RANGE_TALL;
   var color = sky;
@@ -1168,7 +1196,11 @@ fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     let at = (here_xz + toward * reach) / range;
     let tall = frame.foliageSecondary.w * talls[k];
     let seed = 4.7 + f32(k) * 13.3;
-    let height = (0.12 + 0.88 * range_height(at, seed)) * tall;
+    let px = reach * frame.precipitation.w;
+    // Crags break the rolling outline into peaks and notches, and trees stand along it
+    let crag = 1.0 - abs(land_noise(at * range + seed * 97.0, range * 1.1, px) * 2.0 - 1.0);
+    let teeth = land_noise(at * range - seed * 53.0, max(range * 0.16, 100.0), px) - 0.5;
+    let height = (0.12 + 0.88 * range_height(at, seed)) * tall + (crag - 0.5) * tall * 0.08 + teeth * min(tall * 0.05, 8.0);
     let here = eye + dir.y / flat * reach;
     // The outline is a pixel or two wide
     let cover = smoothstep(0.0, reach * 0.0024, height - here);
@@ -1177,22 +1209,27 @@ fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
       let side = vec2<f32>(-at.y, at.x);
       let down = here / max(tall, 1.0);
       // Going outward in the noise is going uphill, so that nothing runs slantwise
-      let spur = at * ((range + max(here, 0.0) * 2.2) / 75.0);
-      let bumps = value_noise(spur) + 0.5 * value_noise(spur * 2.7);
-      let bumps_beside = value_noise(spur + side * 0.3) + 0.5 * value_noise((spur + side * 0.3) * 2.7);
+      let spur = at * (range + max(here, 0.0) * 2.2) + seed * 31.0;
+      let bumps = land_noise(spur, 560.0, px);
+      let fine = land_noise(spur, 170.0, px);
+      let grain = land_noise(spur, 44.0, px);
       let beside = range_height(at + side * 0.02, seed);
-      let fall = clamp((height / max(tall, 1.0) - 0.12 - beside * 0.88) * 9.0 + (bumps - bumps_beside) * 0.55, -1.0, 1.0);
+      let fall = clamp((range_height(at, seed) - beside) * 8.0 + (bumps - land_noise(spur + side * 24.0, 560.0, px)) * 3.0
+        + (fine - land_noise(spur + side * 7.0, 170.0, px)) * 1.2, -1.0, 1.0);
       let lit = clamp(0.42 + 0.58 * fall * sign(dot(side, sun.xz) + 1e-4), 0.0, 1.0);
-      // Woods in the folds, rock toward the top
-      let wood = smoothstep(0.7, 0.9, bumps) * (1.0 - smoothstep(0.3, 0.7, down)) * 0.7;
-      let grown = mix(frame.terrainGrass.rgb, frame.foliagePrimary.rgb * 0.6, wood);
-      let ground = mix(grown, frame.terrainRockLight.rgb, smoothstep(0.35, 0.8, down));
+      // Woods in the folds, rock in broken patches and more of it toward the top
+      let wood = smoothstep(0.42, 0.6, land_noise(spur.yx, 830.0, px) * 0.75 + fine * 0.25) * (1.0 - smoothstep(0.45, 0.85, down));
+      let rock = smoothstep(0.62, 0.8, down * 0.45 + bumps * 0.45 + fine * 0.25) * (1.0 - wood * 0.6);
+      let grown = mix(frame.terrainGrass.rgb * (0.75 + 0.5 * fine), frame.foliagePrimary.rgb * (0.35 + 0.45 * grain), wood * 0.9);
+      let stone = mix(frame.terrainRockDark.rgb, frame.terrainRockLight.rgb, fine) * (0.8 + 0.4 * grain);
+      let ground = mix(grown, stone, rock);
       let place = vec3<f32>(0.0, max(here, 0.0) + frame.lightGrid.w, 0.0);
       let shaded = ground * (ambient + frame.sunRadiance.rgb * (lit * (0.2 + 0.4 * max(sun.y, 0.0))));
       // Far air is blue by day whatever the fog is
       let haze = mix(frame.fogColor.rgb, frame.skyHorizon.rgb, 0.5);
       let hidden = 1.0 - (1.0 - smoothstep(-300.0, 4200.0, range)) * (1.0 - mist_share(place, reach));
-      color = mix(color, mix(shaded, haze, hidden), cover);
+      // At night they sink into the sky
+      color = mix(color, mix(shaded * (1.0 - 0.65 * night), mix(haze, frame.skyHorizon.rgb * 0.75, night), mix(hidden, 1.0, 0.6 * night)), cover);
     }
   }
   let down = eye / max(-dir.y, 1e-5);
@@ -1204,11 +1241,20 @@ fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     // The ground rolls: what falls toward the sun is brighter
     let toward_sun = normalize(sun.xz + vec2<f32>(1e-4, 0.0));
     let roll = broad - value_noise((place.xz + toward_sun * 22.0) * 0.011);
-    let wood = smoothstep(0.62, 0.72, value_noise(place.xz * 0.019 + 7.0) * 0.75 + value_noise(place.xz * 0.11) * 0.25);
-    let ground = mix(mix(frame.terrainLoam.rgb, frame.terrainGrass.rgb, patches), frame.foliagePrimary.rgb * 0.5, wood * 0.8);
+    // Seen at a slant a pixel covers more of it
+    let px = down * frame.precipitation.w / max(-dir.y * 4.0, 0.35);
+    let fine = land_noise(place.xz, 190.0, px);
+    let grain = land_noise(place.xz, 46.0, px);
+    let wood = smoothstep(0.58, 0.68, land_noise(place.xz.yx, 700.0, px) * 0.75 + fine * 0.25);
+    let grass = mix(frame.terrainLoam.rgb, frame.terrainGrass.rgb, patches) * (0.85 + 0.3 * grain);
+    let grown = mix(grass, frame.foliagePrimary.rgb * (0.2 + 0.6 * grain), wood * 0.85);
+    let rock = smoothstep(0.72, 0.84, land_noise(place.xz + 311.0, 420.0, px) * 0.7 + fine * 0.3);
+    let ground = mix(grown, mix(frame.terrainRockDark.rgb, frame.terrainRockLight.rgb, fine) * (0.7 + 0.6 * grain), rock * (1.0 - wood));
     let sunny = clamp(max(sun.y, 0.0) * 0.34 + roll * 0.9, 0.02, 0.6) * cloud_sunlight(place);
     let lit = ground * (ambient + frame.sunRadiance.rgb * sunny);
-    color = mix(color, through_air(lit, place, down, 0.55), 1.0 - smoothstep(RANGES[0] * 0.86, RANGES[0], out_there));
+    let dusky = night * smoothstep(240.0, 520.0, out_there);
+    let seen = mix(through_air(lit, place, down, 0.55), frame.skyHorizon.rgb * 0.55, dusky * 0.8);
+    color = mix(color, seen, 1.0 - smoothstep(RANGES[0] * 0.86, RANGES[0], out_there));
   }
   return color;
 }
@@ -1237,9 +1283,12 @@ fn clouds_over(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
   let rim = pow(sunDot, 12.0) * (1.0 - body) * 1.4;
   // Without a sun there is little to light them: at night they are darker than the sky
   let night = 1.0 - smoothstep(0.15, 0.9, dot(frame.sunRadiance.rgb, vec3<f32>(0.33)));
-  let color = (frame.skyHorizon.rgb * 0.85 + frame.skyZenith.rgb * 0.6) * (1.0 - 0.45 * night) + frame.sunRadiance.rgb * (0.03 + 0.2 * lit + 0.25 * rim)
+  let sunlit = (frame.skyHorizon.rgb * 0.85 + frame.skyZenith.rgb * 0.6) * (1.0 - 0.45 * night) + frame.sunRadiance.rgb * (0.03 + 0.2 * lit + 0.25 * rim)
     + frame.sunWarmth.rgb * 0.12;
-  return mix(sky, color, body * seen * 0.94);
+  // In a night sky they are dark shapes against it, with a little moon on the edges near the moon
+  let dark = night_share();
+  let shape = (frame.skyHorizon.rgb * 0.55 + frame.skyZenith.rgb * 0.45) * 0.75 + frame.sunRadiance.rgb * 0.02 * rim;
+  return mix(sky, mix(sunlit, shape, dark), body * seen * mix(0.94, 0.8, dark));
 }
 
 @fragment
@@ -1585,15 +1634,15 @@ fn water_scatter(depth: f32) -> vec3<f32> {
 }
 
 // Foam laps at the shoreline: bands that roll in toward it, broken up by drifting noise
-// `rise` is how much the depth changes from one pixel to the next: on a steep bank far away the bands
-// are narrower than a pixel and would be a jagged white line, so they fade out.
+// `rise` is how much the depth changes from one pixel to the next: on a steep bank the bands are only a
+// few pixels wide and would be a hard, jagged white line, so they fade out.
 fn water_foam(xz: vec2<f32>, t: f32, depth: f32, rise: f32) -> f32 {
   let shore = 1.0 - smoothstep(0.02, 0.38, depth);
   let lace = value_noise(xz * 2.3 + vec2<f32>(t * 0.35, -t * 0.28)) * 0.6
     + value_noise(xz * 6.1 - vec2<f32>(t * 0.5, t * 0.3)) * 0.4;
   let roll = 0.5 + 0.5 * sin(depth * 30.0 + t * 1.9 + lace * 3.0);
-  return smoothstep(0.52, 0.66, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.04, depth)
-    * (1.0 - smoothstep(0.03, 0.11, rise));
+  return smoothstep(0.46, 0.76, shore * (0.55 + 0.3 * roll) + (lace - 0.5) * 0.7) * smoothstep(0.0, 0.1, depth)
+    * (1.0 - smoothstep(0.012, 0.065, rise)) * 0.8;
 }
 
 @fragment
@@ -1682,6 +1731,8 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
 
   let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy);
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
+  // Under a cloud the sky gives less light too, or the sun's share alone hardly shows on the ground
+  color *= 1.0 - 0.3 * (1.0 - cloudLit) * daylight_share();
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir, baseN);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
@@ -1951,7 +2002,9 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
 
   // What is under it shows through where it is shallow
   let murk = 1.0 - exp(-depth * 1.15);
-  return vec4<f32>(color, smoothstep(0.0, 0.1, depth) * max(mix(0.25, 1.0, murk), foam));
+  // The water thins out over a few pixels at least, however steep the bank
+  let shallows = smoothstep(0.0, max(0.18, 3.0 * fwidth(input.bed)), depth);
+  return vec4<f32>(color, shallows * max(mix(0.25, 1.0, murk), foam));
 }
 
 // ============================================================================

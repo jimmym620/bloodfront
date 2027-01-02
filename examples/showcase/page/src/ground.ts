@@ -64,7 +64,8 @@ export async function paintGround(game: Game): Promise<void> {
         mix(1, 0.55 * smooth(place.radius + 8, place.radius - 12, Math.hypot(x - place.x, z - place.z) + ragged * 10));
       }
       const road = distanceToPath(ROAD, x, z);
-      mix(6, smooth(6.2, 3.6, road + ragged * 2.6));
+      // The road dwindles before the map ends, which would otherwise cut it off square.
+      mix(6, smooth(6.2, 3.6, road + ragged * 2.6) * smooth(HALF - 6, HALF - 48, Math.max(Math.abs(x), Math.abs(z)) + ragged * 16));
       mix(7, smooth(5.2, 4, road + ragged) * smooth(VILLAGE.radius + 4, VILLAGE.radius - 6, Math.hypot(x - VILLAGE.x, z - VILLAGE.z)));
       mix(7, smooth(11, 9, Math.hypot(x - VILLAGE.x, z - VILLAGE.z) + ragged * 2));
 
