@@ -2,13 +2,16 @@
 /**
  * Bloodfront glTF 2.0 / GLB Static Asset Ingestion Validator.
  * Checks binary container validity, triangle budget, vertex/normal attributes,
- * finite coordinates, physical scale bounds, Y-up grounding sanity, and the team colour marking.
+ * finite coordinates, physical scale bounds, Y-up grounding sanity, and the team colour marking, and reports
+ * the download size and estimated graphics memory. Compressed files are read through the engine's loader.
  *
  * Usage: bun scripts/validate-asset.ts <file.glb> [--max-tris N] [--json]
  */
 
 import { readFileSync } from 'node:fs';
+import { loadGlbPbrAsset, type PbrMeshAsset } from '../hosts/web/src/gltf_pbr';
 import { UNIT_VERTEX_FLOATS, parseGlbStaticMesh } from '../hosts/web/src/meshes';
+import { type GraphicsMemory, describeMemory, estimateGraphicsMemory, formatBytes } from '../tools/glb-memory';
 
 const GLB_MAGIC = 0x46546c67;
 const CHUNK_JSON = 0x4e4f534a;
@@ -21,6 +24,9 @@ interface ValidationReport {
   triangles: number;
   max_tris: number;
   has_normals: boolean;
+  download_bytes: number;
+  /** Estimates; absent if the file does not load. */
+  graphics_memory?: GraphicsMemory;
   bounds: { min: [number, number, number]; max: [number, number, number]; size: [number, number, number] };
   warnings: string[];
   errors: string[];
@@ -49,7 +55,14 @@ function teamColorWarnings(doc: Record<string, unknown>): string[] {
   });
 }
 
-function validateGlb(filePath: string, maxTris: number): ValidationReport {
+/** The box around a loaded asset, in the file's own units. */
+function assetBounds(asset: PbrMeshAsset): { min: number[]; max: number[] } {
+  const [ox, oy, oz] = asset.normOffset!;
+  const [sx, sy, sz] = asset.normScale!;
+  return { min: [ox - sx / 2, oy, oz - sz / 2], max: [ox + sx / 2, oy + sy, oz + sz / 2] };
+}
+
+async function validateGlb(filePath: string, maxTris: number): Promise<ValidationReport> {
   const warnings: string[] = [];
   const errors: string[] = [];
   const raw = readFileSync(filePath);
@@ -57,6 +70,8 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
   const dv = new DataView(ab);
 
   let hasNormals = false;
+  // Only the engine's loader reads compressed and quantized geometry
+  let compressed = false;
   let minX = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
@@ -89,6 +104,8 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
       errors.push('Missing JSON or BIN chunk');
     } else {
       warnings.push(...teamColorWarnings(jsonDoc));
+      const used = (jsonDoc.extensionsUsed as string[] | undefined) ?? [];
+      compressed = used.some((e) => ['KHR_mesh_quantization', 'EXT_meshopt_compression', 'KHR_draco_mesh_compression'].includes(e));
       const meshes = (jsonDoc.meshes as Array<{ primitives?: Array<{ attributes?: Record<string, number> }> }>) ?? [];
       const accessors = (jsonDoc.accessors as Array<{ bufferView?: number; byteOffset?: number; count: number }>) ?? [];
       const bufferViews = (jsonDoc.bufferViews as Array<{ byteOffset?: number; byteStride?: number }>) ?? [];
@@ -96,7 +113,7 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
         for (const p of m.primitives ?? []) {
           if (p.attributes?.NORMAL !== undefined) hasNormals = true;
           const posIdx = p.attributes?.POSITION;
-          if (posIdx !== undefined) {
+          if (posIdx !== undefined && !compressed) {
             const acc = accessors[posIdx];
             const bv = acc?.bufferView !== undefined ? bufferViews[acc.bufferView] : undefined;
             if (acc && bv) {
@@ -126,9 +143,22 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
 
   let vertices = 0;
   let triangles = 0;
+  let memory: GraphicsMemory | undefined;
   if (errors.length === 0) {
     try {
-      const geom = parseGlbStaticMesh(ab);
+      let asset: PbrMeshAsset | null = null;
+      try {
+        asset = await loadGlbPbrAsset(ab);
+        memory = estimateGraphicsMemory(asset);
+      } catch (err) {
+        if (compressed) throw err;
+      }
+      if (compressed) {
+        const box = assetBounds(asset!);
+        [minX, minY, minZ] = box.min as [number, number, number];
+        [maxX, maxY, maxZ] = box.max as [number, number, number];
+      }
+      const geom = compressed ? asset! : parseGlbStaticMesh(ab);
       vertices = Math.floor(geom.vertices.length / UNIT_VERTEX_FLOATS);
       triangles = Math.floor(geom.indices.length / 3);
       if (triangles > maxTris) {
@@ -159,6 +189,8 @@ function validateGlb(filePath: string, maxTris: number): ValidationReport {
     triangles,
     max_tris: maxTris,
     has_normals: hasNormals,
+    download_bytes: raw.byteLength,
+    graphics_memory: memory,
     bounds: {
       min: [safe(minX), safe(minY), safe(minZ)],
       max: [safe(maxX), safe(maxY), safe(maxZ)],
@@ -190,13 +222,15 @@ if (!file) {
   process.exit(2);
 }
 
-const report = validateGlb(file, maxTris);
+const report = await validateGlb(file, maxTris);
 if (asJson) {
   console.log(JSON.stringify(report));
 } else {
   console.log(
     `${report.path}: ${report.ok ? 'OK' : 'FAILED'} (${report.vertices} verts, ${report.triangles}/${report.max_tris} tris, size ${report.bounds.size.join('x')})`,
   );
+  const gpu = report.graphics_memory;
+  console.log(`  download ${formatBytes(report.download_bytes)}${gpu ? `, graphics memory about ${describeMemory(gpu)}` : ''}`);
   for (const w of report.warnings) console.log(`  WARN: ${w}`);
   for (const e of report.errors) console.error(`  ERROR: ${e}`);
 }

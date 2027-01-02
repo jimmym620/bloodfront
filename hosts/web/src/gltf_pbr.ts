@@ -3,7 +3,10 @@
 // PBR metallic-roughness + normal + emissive textures & factors,
 // skeletal skins (inverseBindMatrices), node hierarchy transforms,
 // and keyframe TRS animation clip evaluation (with quaternion slerp).
+// Reads `KHR_mesh_quantization`, `EXT_meshopt_compression` and `KHR_texture_basisu` (KTX2) files.
 
+import { inflateMeshopt, loadMeshoptDecoder, MESHOPT } from './gltf_compression';
+import { KTX2_MIME, isKtx2, transcodeInWorker } from './ktx2';
 import { markAimedBones, partIdForName, setRecoilTravel } from './parts';
 
 export interface PbrMaterialData {
@@ -47,6 +50,8 @@ export interface GltfAnimationClip {
   name: string;
   duration: number;
   tracks: GltfAnimationTrack[];
+  /** From `extras.stride`: how far one cycle takes the body, in the model's own units. */
+  stride?: number;
 }
 
 export interface NodeTrsTransform {
@@ -120,12 +125,15 @@ export interface PbrMeshAsset {
   turretNode?: number;
   /** How far its barrels recoil, in the model's own units. Absent without barrels. */
   recoilTravel?: number;
+  /** From `extras.groundFeet`: fits the legs to the ground, or never does. */
+  groundFeet?: boolean;
 }
 
 interface GltfAccessor {
   bufferView?: number;
   byteOffset?: number;
   componentType: number;
+  normalized?: boolean;
   count: number;
   type: string;
 }
@@ -135,6 +143,12 @@ interface GltfBufferView {
   byteOffset?: number;
   byteLength: number;
   byteStride?: number;
+  extensions?: Parameters<typeof inflateMeshopt>[0][number]['extensions'];
+}
+
+interface GltfTextureRef {
+  index: number;
+  extensions?: { KHR_texture_transform?: { offset?: [number, number]; scale?: [number, number]; rotation?: number } };
 }
 
 interface GltfMaterial {
@@ -142,11 +156,11 @@ interface GltfMaterial {
     baseColorFactor?: [number, number, number, number];
     metallicFactor?: number;
     roughnessFactor?: number;
-    baseColorTexture?: { index: number };
-    metallicRoughnessTexture?: { index: number };
+    baseColorTexture?: GltfTextureRef;
+    metallicRoughnessTexture?: GltfTextureRef;
   };
-  normalTexture?: { index: number };
-  emissiveTexture?: { index: number };
+  normalTexture?: GltfTextureRef;
+  emissiveTexture?: GltfTextureRef;
   emissiveFactor?: [number, number, number];
   extras?: { teamColor?: unknown };
 }
@@ -160,8 +174,11 @@ interface GltfNode {
   rotation?: [number, number, number, number];
   scale?: [number, number, number];
   matrix?: number[];
-  /** `recoil` on any barrel: how far the barrels recoil, in the model's own units. */
-  extras?: { recoil?: number };
+  /**
+   * `recoil` on any barrel: how far the barrels recoil, in the model's own units. `groundFeet` on any
+   * node: whether the legs are fitted to the ground, instead of only on two-legged walkers.
+   */
+  extras?: { recoil?: number; groundFeet?: boolean | number };
 }
 
 interface GltfSkinDef {
@@ -171,10 +188,12 @@ interface GltfSkinDef {
 }
 
 interface GltfDoc {
+  extensionsUsed?: string[];
+  extensionsRequired?: string[];
   accessors?: GltfAccessor[];
   bufferViews?: GltfBufferView[];
   materials?: GltfMaterial[];
-  textures?: Array<{ source?: number }>;
+  textures?: Array<{ source?: number; extensions?: { KHR_texture_basisu?: { source?: number } } }>;
   images?: Array<{ bufferView?: number; mimeType?: string }>;
   nodes?: GltfNode[];
   skins?: GltfSkinDef[];
@@ -197,6 +216,8 @@ interface GltfDoc {
   }>;
   animations?: Array<{
     name?: string;
+    /** `stride`: how far the body travels in one cycle of the clip, in the model's own units. */
+    extras?: { stride?: number };
     samplers: Array<{ input: number; output: number }>;
     channels: Array<{ sampler: number; target: { node?: number; path: string } }>;
   }>;
@@ -277,27 +298,49 @@ function mulMat4(a: Float32Array, b: Float32Array): Float32Array {
   return out;
 }
 
+/** How to read one component of each type, and what a normalized one is divided by. */
+const COMPONENTS: Record<number, { bytes: number; max: number; read: (bin: DataView, off: number) => number }> = {
+  5120: { bytes: 1, max: 127, read: (bin, off) => bin.getInt8(off) },
+  5121: { bytes: 1, max: 255, read: (bin, off) => bin.getUint8(off) },
+  5122: { bytes: 2, max: 32767, read: (bin, off) => bin.getInt16(off, true) },
+  5123: { bytes: 2, max: 65535, read: (bin, off) => bin.getUint16(off, true) },
+  5125: { bytes: 4, max: 4294967295, read: (bin, off) => bin.getUint32(off, true) },
+  5126: { bytes: 4, max: 1, read: (bin, off) => bin.getFloat32(off, true) },
+};
+
+export function invertAffine(m: Float32Array): Float32Array {
+  const [a, b, c, , d, e, f, , g, h, i, , x, y, z] = m as unknown as number[];
+  const A = e! * i! - f! * h!, B = f! * g! - d! * i!, C = d! * h! - e! * g!;
+  const det = a! * A + b! * B + c! * C;
+  if (!Number.isFinite(1 / det)) throw new Error('A node or bone has zero scale in its rest pose');
+  const r = [
+    A / det, (c! * h! - b! * i!) / det, (b! * f! - c! * e!) / det,
+    B / det, (a! * i! - c! * g!) / det, (c! * d! - a! * f!) / det,
+    C / det, (b! * g! - a! * h!) / det, (a! * e! - b! * d!) / det,
+  ];
+  const t = (k: number) => -(r[k]! * x! + r[k + 3]! * y! + r[k + 6]! * z!);
+  return new Float32Array([r[0]!, r[1]!, r[2]!, 0, r[3]!, r[4]!, r[5]!, 0, r[6]!, r[7]!, r[8]!, 0, t(0), t(1), t(2), 1]);
+}
+
 function readFloats(doc: GltfDoc, bin: DataView, accessorIndex: number, comps: number): Float32Array {
   const acc = doc.accessors?.[accessorIndex];
   if (!acc || acc.bufferView === undefined) throw new Error(`Missing accessor ${accessorIndex}`);
   const bv = doc.bufferViews?.[acc.bufferView];
   if (!bv) throw new Error(`Missing bufferView ${acc.bufferView}`);
   const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
-  const compBytes = acc.componentType === 5126 ? 4 : acc.componentType === 5123 ? 2 : 1;
-  const stride = bv.byteStride ?? comps * compBytes;
+  const component = COMPONENTS[acc.componentType];
+  if (!component) throw new Error(`Unsupported accessor componentType ${acc.componentType}`);
+  const { bytes, max, read } = component;
+  const stride = bv.byteStride ?? comps * bytes;
+  // Without quantization the only integers are unsigned fractions, with or without the flag
+  const quantized = doc.extensionsUsed?.includes('KHR_mesh_quantization') ?? false;
+  const normalized = acc.normalized ?? (!quantized && (acc.componentType === 5121 || acc.componentType === 5123));
   const out = new Float32Array(acc.count * comps);
   for (let i = 0; i < acc.count; i++) {
     const off = base + i * stride;
     for (let k = 0; k < comps; k++) {
-      if (acc.componentType === 5126) {
-        out[i * comps + k] = bin.getFloat32(off + k * 4, true);
-      } else if (acc.componentType === 5123) {
-        out[i * comps + k] = bin.getUint16(off + k * 2, true) / 65535;
-      } else if (acc.componentType === 5121) {
-        out[i * comps + k] = bin.getUint8(off + k) / 255;
-      } else {
-        out[i * comps + k] = 0;
-      }
+      const value = read(bin, off + k * bytes);
+      out[i * comps + k] = normalized ? Math.max(value / max, -1) : value;
     }
   }
   return out;
@@ -346,15 +389,31 @@ function extractTextureBytes(
   texIndex: number | undefined,
 ): { bytes: Uint8Array; mimeType: string } | null {
   if (texIndex === undefined) return null;
-  const imgIdx = doc.textures?.[texIndex]?.source;
+  const texture = doc.textures?.[texIndex];
+  const imgIdx = texture?.extensions?.KHR_texture_basisu?.source ?? texture?.source;
   const imgDef = imgIdx !== undefined ? doc.images?.[imgIdx] : undefined;
   if (imgDef?.bufferView === undefined) return null;
   const bv = doc.bufferViews?.[imgDef.bufferView];
   if (!bv) return null;
   return {
     bytes: new Uint8Array(buffer, binOffset + (bv.byteOffset ?? 0), bv.byteLength).slice(),
-    mimeType: imgDef.mimeType ?? 'image/png',
+    mimeType: imgDef.mimeType ?? (texture?.extensions?.KHR_texture_basisu ? KTX2_MIME : 'image/png'),
   };
+}
+
+/**
+ * Quantized files (`gltfpack`'s among them) store uv as small integers and scale them back with
+ * `KHR_texture_transform` on the textures. There is one uv set here, so it is scaled once, by the first
+ * texture's transform; a material's textures share it in such files.
+ */
+function uvUnpackOf(def: GltfMaterial | undefined): ((u: number, v: number) => [number, number]) | null {
+  const pbr = def?.pbrMetallicRoughness;
+  const ref = pbr?.baseColorTexture ?? def?.normalTexture ?? pbr?.metallicRoughnessTexture ?? def?.emissiveTexture;
+  const transform = ref?.extensions?.KHR_texture_transform;
+  if (!transform) return null;
+  const { offset = [0, 0], scale = [1, 1], rotation = 0 } = transform;
+  const cos = Math.cos(rotation), sin = Math.sin(rotation);
+  return (u, v) => [offset[0] + cos * scale[0] * u + sin * scale[1] * v, offset[1] - sin * scale[0] * u + cos * scale[1] * v];
 }
 
 /** Extracts material factors and embedded albedo, normal, metallic-roughness and emissive textures. */
@@ -396,12 +455,8 @@ function readMaterial(
   return material;
 }
 
-/**
- * Parses a full glTF 2.0 `.glb` binary asset including node hierarchy transforms,
- * UV coordinates, PBR material properties & textures (albedo, normal, metallic-roughness, emissive),
- * skeletal skinning (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`), and keyframe TRS animations.
- */
-export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
+/** The JSON and binary chunks of a GLB. */
+function readGlbChunks(buffer: ArrayBuffer): { doc: GltfDoc | null; binView: DataView | null; binOffset: number } {
   const dv = new DataView(buffer);
   if (dv.byteLength < 20 || dv.getUint32(0, true) !== GLB_MAGIC) {
     throw new Error('Invalid GLB 2.0 header');
@@ -422,8 +477,35 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     }
     off += 8 + len;
   }
+  return { doc, binView, binOffset };
+}
+
+/** `parseGlbPbrAsset` for any file: first loads the decoder that a compressed one needs. */
+export async function loadGlbPbrAsset(buffer: ArrayBuffer): Promise<PbrMeshAsset> {
+  if (readGlbChunks(buffer).doc?.extensionsUsed?.includes(MESHOPT)) await loadMeshoptDecoder();
+  return parseGlbPbrAsset(buffer);
+}
+
+/**
+ * Parses a full glTF 2.0 `.glb` binary asset including node hierarchy transforms,
+ * UV coordinates, PBR material properties & textures (albedo, normal, metallic-roughness, emissive),
+ * skeletal skinning (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`), and keyframe TRS animations.
+ */
+export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
+  let { doc, binView, binOffset } = readGlbChunks(buffer);
   if (!doc || !binView || !doc.meshes?.length) {
     throw new Error('GLB contains no mesh primitives');
+  }
+  const meshes = doc.meshes;
+  if (doc.extensionsRequired?.includes('KHR_draco_mesh_compression')) {
+    throw new Error(`KHR_draco_mesh_compression is not supported; compress with ${MESHOPT} instead (bloodfront import-glb --compress)`);
+  }
+  if (doc.extensionsUsed?.includes(MESHOPT)) {
+    const inflated = inflateMeshopt(doc.bufferViews ?? [], new Uint8Array(buffer, binOffset, binView.byteLength));
+    doc = { ...doc, bufferViews: inflated.views };
+    buffer = inflated.bin.buffer;
+    binOffset = 0;
+    binView = new DataView(buffer);
   }
 
   // Resolve world matrices & build parent->child hierarchy for every node.
@@ -506,7 +588,7 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     }
   }
   if (meshInstances.length === 0) {
-    for (let i = 0; i < doc.meshes.length; i++) {
+    for (let i = 0; i < meshes.length; i++) {
       meshInstances.push({ meshIdx: i, nodeIdx: 0, world: mat4Identity() });
     }
   }
@@ -520,13 +602,25 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
   const rawWeights: number[] = [];
   let hasSkinning = false;
 
+  const inverseBindsOf = (skin: GltfSkinDef): Float32Array => {
+    if (skin.inverseBindMatrices !== undefined) return readFloats(doc!, binView!, skin.inverseBindMatrices, 16);
+    const identities = new Float32Array(skin.joints.length * 16);
+    for (let j = 0; j < skin.joints.length; j++) identities.set(mat4Identity(), j * 16);
+    return identities;
+  };
+  // Quantized files fold the scale that unpacks skinned positions into the inverse bind matrices. This is
+  // the way from the stored positions to the rest pose, taken out again so that they read like any others.
+  const unpackOf = (skin: GltfSkinDef): Float32Array =>
+    mulMat4(nodeWorlds[skin.joints[0]!]!, inverseBindsOf(skin).subarray(0, 16));
+  let unpacked = false;
+
   let minX = Number.POSITIVE_INFINITY, maxX = Number.NEGATIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY, maxY = Number.NEGATIVE_INFINITY;
   let minZ = Number.POSITIVE_INFINITY, maxZ = Number.NEGATIVE_INFINITY;
   let hasUvs = false;
 
   for (const inst of meshInstances) {
-    const mesh = doc.meshes[inst.meshIdx];
+    const mesh = meshes[inst.meshIdx];
     const m = inst.world;
     // Primitives that share their vertex data (one per material, say) also share the parsed vertices.
     const parsedVertices = new Map<string, number>();
@@ -544,17 +638,34 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
 
       const partId = partIdForName(nodes[inst.nodeIdx]?.name, mesh?.name, Boolean(joints && weights));
       const vCount = pos.length / 3;
+      const skinIndex = nodes[inst.nodeIdx]?.skin;
+      const unpack = joints && skinIndex !== undefined && doc.accessors![prim.attributes.POSITION]!.componentType !== 5126
+        ? unpackOf(doc.skins![skinIndex]!)
+        : null;
+      if (unpack) unpacked = true;
+      const toWorld = unpack ? mat4Identity() : m;
+      const unpackUv = doc.extensionsUsed?.includes('KHR_mesh_quantization') ? uvUnpackOf(doc.materials?.[prim.material ?? -1]) : null;
       const { POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0 } = prim.attributes;
-      const vertexKey = [POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0].join();
+      const vertexKey = [POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0, unpackUv && prim.material].join();
       const sharedBase = parsedVertices.get(vertexKey);
       const baseVertex = sharedBase ?? rawVerts.length / 9;
       parsedVertices.set(vertexKey, baseVertex);
 
       for (let i = 0; sharedBase === undefined && i < vCount; i++) {
-        const lx = pos[i * 3]!, ly = pos[i * 3 + 1]!, lz = pos[i * 3 + 2]!;
-        const px = m[0]! * lx + m[4]! * ly + m[8]! * lz + m[12]!;
-        const py = m[1]! * lx + m[5]! * ly + m[9]! * lz + m[13]!;
-        const pz = m[2]! * lx + m[6]! * ly + m[10]! * lz + m[14]!;
+        let lx = pos[i * 3]!, ly = pos[i * 3 + 1]!, lz = pos[i * 3 + 2]!;
+        let lnx = norm ? norm[i * 3]! : 0;
+        let lny = norm ? norm[i * 3 + 1]! : 1;
+        let lnz = norm ? norm[i * 3 + 2]! : 0;
+        if (unpack) {
+          const u = unpack;
+          [lx, ly, lz] = [u[0]! * lx + u[4]! * ly + u[8]! * lz + u[12]!, u[1]! * lx + u[5]! * ly + u[9]! * lz + u[13]!, u[2]! * lx + u[6]! * ly + u[10]! * lz + u[14]!];
+          const n = [u[0]! * lnx + u[4]! * lny + u[8]! * lnz, u[1]! * lnx + u[5]! * lny + u[9]! * lnz, u[2]! * lnx + u[6]! * lny + u[10]! * lnz];
+          const len = Math.hypot(n[0]!, n[1]!, n[2]!) || 1;
+          [lnx, lny, lnz] = [n[0]! / len, n[1]! / len, n[2]! / len];
+        }
+        const px = toWorld[0]! * lx + toWorld[4]! * ly + toWorld[8]! * lz + toWorld[12]!;
+        const py = toWorld[1]! * lx + toWorld[5]! * ly + toWorld[9]! * lz + toWorld[13]!;
+        const pz = toWorld[2]! * lx + toWorld[6]! * ly + toWorld[10]! * lz + toWorld[14]!;
         if (px < minX) minX = px;
         if (px > maxX) maxX = px;
         if (py < minY) minY = py;
@@ -562,17 +673,15 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
         if (pz < minZ) minZ = pz;
         if (pz > maxZ) maxZ = pz;
 
-        const lnx = norm ? norm[i * 3]! : 0;
-        const lny = norm ? norm[i * 3 + 1]! : 1;
-        const lnz = norm ? norm[i * 3 + 2]! : 0;
-        let nx = m[0]! * lnx + m[4]! * lny + m[8]! * lnz;
-        let ny = m[1]! * lnx + m[5]! * lny + m[9]! * lnz;
-        let nz = m[2]! * lnx + m[6]! * lny + m[10]! * lnz;
+        let nx = toWorld[0]! * lnx + toWorld[4]! * lny + toWorld[8]! * lnz;
+        let ny = toWorld[1]! * lnx + toWorld[5]! * lny + toWorld[9]! * lnz;
+        let nz = toWorld[2]! * lnx + toWorld[6]! * lny + toWorld[10]! * lnz;
         const nl = Math.hypot(nx, ny, nz) || 1;
         nx /= nl; ny /= nl; nz /= nl;
 
-        const u = uv ? uv[i * 2]! : 0;
-        const v = uv ? uv[i * 2 + 1]! : 0;
+        let u = uv ? uv[i * 2]! : 0;
+        let v = uv ? uv[i * 2 + 1]! : 0;
+        if (unpackUv) [u, v] = unpackUv(u, v);
         rawVerts.push(px, py, pz, nx, ny, nz, u, v, partId);
         rawBindVerts.push(lx, ly, lz, lnx, lny, lnz, u, v, partId);
         rawVertexNodes.push(inst.nodeIdx);
@@ -647,17 +756,14 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
 
   // Parse skeletal skins (joints + inverseBindMatrices).
   const skins: GltfSkinData[] = [];
+  // Only the first skin is drawn, so its matrices are the ones to take the unpacking back out of
+  const repack = unpacked ? invertAffine(unpackOf(doc.skins![0]!)) : null;
   for (const skin of doc.skins ?? []) {
-    let inverseBindMatrices: Float32Array;
-    if (skin.inverseBindMatrices !== undefined) {
-      inverseBindMatrices = readFloats(doc, binView, skin.inverseBindMatrices, 16);
-    } else {
-      inverseBindMatrices = new Float32Array(skin.joints.length * 16);
+    const inverseBindMatrices = inverseBindsOf(skin);
+    if (repack) {
       for (let j = 0; j < skin.joints.length; j++) {
-        inverseBindMatrices[j * 16] = 1;
-        inverseBindMatrices[j * 16 + 5] = 1;
-        inverseBindMatrices[j * 16 + 10] = 1;
-        inverseBindMatrices[j * 16 + 15] = 1;
+        const ibm = inverseBindMatrices.slice(j * 16, j * 16 + 16);
+        mulMat4Into(inverseBindMatrices, j * 16, ibm, 0, repack, 0);
       }
     }
     skins.push({
@@ -682,7 +788,13 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
       if (times.length > 0) duration = Math.max(duration, times[times.length - 1]!);
       tracks.push({ nodeIndex: ch.target.node, path: ch.target.path, times, values });
     }
-    animations.push({ name: anim.name ?? `clip_${animations.length}`, duration, tracks });
+    const stride = anim.extras?.stride;
+    animations.push({
+      name: anim.name ?? `clip_${animations.length}`,
+      duration,
+      tracks,
+      ...(typeof stride === 'number' && stride > 0 ? { stride } : {}),
+    });
   }
 
   const asset: PbrMeshAsset = {
@@ -703,6 +815,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     normOffset: [cx, minY, cz],
     normScale: [sx, sy, sz],
   };
+  const groundFeet = nodes.find((n) => n.extras?.groundFeet !== undefined)?.extras?.groundFeet;
+  // Blender writes a ticked box as `true` and a whole number as 1 or 0
+  if (groundFeet !== undefined) asset.groundFeet = Boolean(groundFeet);
   markAimedBones(asset, nodes.map((n) => n.name));
   setRecoilTravel(asset, nodes.find((n) => typeof n.extras?.recoil === 'number')?.extras?.recoil);
   return asset;
@@ -1263,10 +1378,11 @@ function mipPipeline(device: GPUDevice, format: GPUTextureFormat): GPURenderPipe
  * Fills every mip level below the first by averaging the one above. Normals are left as short as the
  * average makes them: `unit_fs` reads from their length how rough the surface looks from far away.
  */
-function fillMipLevels(device: GPUDevice, texture: GPUTexture): void {
+export function fillMipLevels(device: GPUDevice, texture: GPUTexture, layer = 0): void {
   const pipeline = mipPipeline(device, texture.format);
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  const level = (baseMipLevel: number): GPUTextureView => texture.createView({ baseMipLevel, mipLevelCount: 1 });
+  const level = (baseMipLevel: number): GPUTextureView =>
+    texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel, mipLevelCount: 1 });
   const encoder = device.createCommandEncoder({ label: 'glTF mip chain' });
   for (let i = 1; i < texture.mipLevelCount; i++) {
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: level(i), loadOp: 'clear', storeOp: 'store' }] });
@@ -1281,6 +1397,41 @@ function fillMipLevels(device: GPUDevice, texture: GPUTexture): void {
   device.queue.submit([encoder.finish()]);
 }
 
+/**
+ * A KTX2 file brings its own mip levels, as the GPU cannot draw into a compressed texture to make them.
+ * Transcoded to whatever `device` can sample, RGBA8 if nothing better.
+ */
+async function createKtx2GpuTexture(device: GPUDevice, bytes: Uint8Array, format: GPUTextureFormat): Promise<GPUTexture> {
+  const { format: linear, width, height, levels } = await transcodeInWorker(bytes, device.features);
+  // EAC and BC5 hold two channels of plain data and have no sRGB form
+  const srgb = format.endsWith('-srgb') && linear !== 'bc5-rg-unorm' && linear !== 'eac-rg11unorm';
+  const gpuFormat: GPUTextureFormat = srgb ? `${linear}-srgb` as GPUTextureFormat : linear;
+  const isPlain = linear === 'rgba8unorm';
+  // A file without mip levels can still have them made where the format allows it
+  const fill = isPlain && levels.length === 1 && Math.max(width, height) > 1;
+  const tex = device.createTexture({
+    label: `KTX2 PBR Texture (${gpuFormat})`,
+    size: { width, height },
+    format: gpuFormat,
+    mipLevelCount: fill ? Math.floor(Math.log2(Math.max(width, height))) + 1 : levels.length,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | (fill ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
+  });
+  const block = isPlain ? 1 : 4;
+  const blockBytes = isPlain ? 4 : 16;
+  levels.forEach((data, mipLevel) => {
+    const across = Math.ceil(Math.max(width >> mipLevel, 1) / block);
+    const down = Math.ceil(Math.max(height >> mipLevel, 1) / block);
+    device.queue.writeTexture(
+      { texture: tex, mipLevel },
+      data,
+      { bytesPerRow: across * blockBytes, rowsPerImage: down },
+      { width: across * block, height: down * block },
+    );
+  });
+  if (fill) fillMipLevels(device, tex);
+  return tex;
+}
+
 /** Decodes embedded GLB image bytes into a GPU texture with all its mip levels, ready for PBR sampling. */
 export async function createGltfGpuTexture(
   device: GPUDevice,
@@ -1288,6 +1439,7 @@ export async function createGltfGpuTexture(
   mimeType = 'image/png',
   format: GPUTextureFormat = 'rgba8unorm-srgb',
 ): Promise<GPUTexture> {
+  if (isKtx2(bytes)) return createKtx2GpuTexture(device, bytes, format);
   const blob = new Blob([bytes as unknown as BlobPart], { type: mimeType });
   // glTF maps are plain data: a colour profile or alpha channel must not change their values
   const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
@@ -1304,4 +1456,70 @@ export async function createGltfGpuTexture(
   bitmap.close();
   if (mipLevelCount > 1) fillMipLevels(device, tex);
   return tex;
+}
+
+/** Most joints a skinned vertex can name: a pose bank in `tactical.wgsl` holds this many. */
+export const MAX_SKIN_JOINTS = 64;
+
+/**
+ * Computes `J[j] = Norm * worlds[skin.joints[j]] * inverseBindMatrices[j]` for GPU skinning,
+ * writing from float `outBase` on.
+ * Returns the number of populated joints (`<= MAX_SKIN_JOINTS`).
+ */
+export function computeGpuJointMatrices(
+  asset: PbrMeshAsset,
+  worlds: Float32Array,
+  outJointMats: Float32Array,
+  outBase = 0,
+): number {
+  const skin = asset.skins[0];
+  if (!skin || skin.joints.length === 0) return 0;
+
+  const nodeCount = Math.max(asset.nodeCount, 1);
+  const jointCount = Math.min(skin.joints.length, MAX_SKIN_JOINTS);
+  const ibms = skin.inverseBindMatrices;
+  const useNorm = Boolean(asset.rawBindVertices && asset.normOffset && asset.normScale);
+  // Uniform aspect-preserving normalization so rigged humanoids/mechs/ships keep exact 3D proportions
+  const uniformSpan = useNorm
+    ? Math.max(asset.normScale![0], asset.normScale![1], asset.normScale![2], 1e-4)
+    : 1;
+  const invSpan = useNorm ? 1 / uniformSpan : 1;
+  const tx = useNorm ? -asset.normOffset![0] * invSpan : 0;
+  const ty = useNorm ? -asset.normOffset![1] * invSpan : 0;
+  const tz = useNorm ? -asset.normOffset![2] * invSpan : 0;
+
+  for (let j = 0; j < jointCount; j++) {
+    const nodeIdx = skin.joints[j]!;
+    const clampedNode = nodeIdx >= 0 && nodeIdx < nodeCount ? nodeIdx : 0;
+    const aOff = clampedNode * 16;
+    const bOff = j * 16;
+    const oOff = outBase + j * 16;
+
+    const a0 = worlds[aOff]!, a1 = worlds[aOff + 1]!, a2 = worlds[aOff + 2]!, a3 = worlds[aOff + 3]!;
+    const a4 = worlds[aOff + 4]!, a5 = worlds[aOff + 5]!, a6 = worlds[aOff + 6]!, a7 = worlds[aOff + 7]!;
+    const a8 = worlds[aOff + 8]!, a9 = worlds[aOff + 9]!, a10 = worlds[aOff + 10]!, a11 = worlds[aOff + 11]!;
+    const a12 = worlds[aOff + 12]!, a13 = worlds[aOff + 13]!, a14 = worlds[aOff + 14]!, a15 = worlds[aOff + 15]!;
+
+    for (let c = 0; c < 4; c++) {
+      const bc = bOff + c * 4;
+      const b0 = ibms[bc]!, b1 = ibms[bc + 1]!, b2 = ibms[bc + 2]!, b3 = ibms[bc + 3]!;
+      const m0 = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+      const m1 = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+      const m2 = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+      const m3 = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+      const oc = oOff + c * 4;
+      if (useNorm) {
+        outJointMats[oc] = m0 * invSpan + tx * m3;
+        outJointMats[oc + 1] = m1 * invSpan + ty * m3;
+        outJointMats[oc + 2] = m2 * invSpan + tz * m3;
+        outJointMats[oc + 3] = m3;
+      } else {
+        outJointMats[oc] = m0;
+        outJointMats[oc + 1] = m1;
+        outJointMats[oc + 2] = m2;
+        outJointMats[oc + 3] = m3;
+      }
+    }
+  }
+  return jointCount;
 }

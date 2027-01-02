@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { AssetManifest } from '../hosts/web/src/assets';
+import { MESHOPT, loadMeshoptDecoder } from '../hosts/web/src/gltf_compression';
 import { CANONICAL_CLIPS, type CanonicalClip, matchCanonicalClips } from '../hosts/web/src/clips';
 import {
   type GltfAnimationClip,
@@ -15,6 +16,7 @@ import {
   type PbrMeshAsset,
   computeNodeWorldMatrices,
   evaluateSkinnedVertices,
+  invertAffine,
   parseGlbPbrAsset,
 } from '../hosts/web/src/gltf_pbr';
 import {
@@ -24,6 +26,8 @@ import {
   exportRiggedGlb,
   inspectGlbRig,
 } from '../hosts/web/src/rigging';
+import { compressGlb, loadCompressor } from './compress-glb';
+import { formatBytes } from './glb-memory';
 
 const HELP = `Usage:
   bloodfront import-glb <input.glb> --name <unit_key> --out-dir <dir>
@@ -34,6 +38,7 @@ const HELP = `Usage:
     [--lod2-tris <N>]                      (default: 160)
     [--preset humanoid|mech|tank|turret|ship]  (auto-rig if the input has no skeleton or clips)
     [--strict]                             (exit 1, writing nothing, if LOD0 is over budget)
+    [--compress]                           (meshopt geometry and KTX2 textures; needs \`bun install\` in tools/)
     [--json]                               (structured report on stdout)`;
 
 const BUDGETS = { infantry: 3500, vehicle: 10000, hero: 35000 } as const;
@@ -101,20 +106,6 @@ function mulMat4(a: Float32Array, b: Float32Array): Float32Array {
     }
   }
   return out;
-}
-
-function invertAffine(m: Float32Array): Float32Array {
-  const [a, b, c, , d, e, f, , g, h, i, , x, y, z] = m as unknown as number[];
-  const A = e! * i! - f! * h!, B = f! * g! - d! * i!, C = d! * h! - e! * g!;
-  const det = a! * A + b! * B + c! * C;
-  if (!Number.isFinite(1 / det)) throw new Error('A node or bone has zero scale in its rest pose');
-  const r = [
-    A / det, (c! * h! - b! * i!) / det, (b! * f! - c! * e!) / det,
-    B / det, (a! * i! - c! * g!) / det, (c! * d! - a! * f!) / det,
-    C / det, (b! * g! - a! * h!) / det, (a! * e! - b! * d!) / det,
-  ];
-  const t = (k: number) => -(r[k]! * x! + r[k + 3]! * y! + r[k + 6]! * z!);
-  return new Float32Array([r[0]!, r[1]!, r[2]!, 0, r[3]!, r[4]!, r[5]!, 0, r[6]!, r[7]!, r[8]!, 0, t(0), t(1), t(2), 1]);
 }
 
 function transformVertex(verts: Float32Array, off: number, m: Float32Array): void {
@@ -553,7 +544,7 @@ interface GlbJson {
   animations?: Array<{ samplers?: Array<{ interpolation?: string }> }>;
 }
 
-const UNREADABLE_GEOMETRY = ['KHR_draco_mesh_compression', 'EXT_meshopt_compression', 'KHR_mesh_quantization'];
+const READ_EXTENSIONS = [MESHOPT, 'KHR_mesh_quantization', 'KHR_texture_basisu', 'KHR_texture_transform'];
 
 /** Finds what `parseGlbPbrAsset` would silently get wrong, and which mesh nodes have no skin. */
 function inspectInput(buffer: ArrayBuffer): { rigidNodes: Set<number>; warnings: string[] } {
@@ -561,10 +552,8 @@ function inspectInput(buffer: ArrayBuffer): { rigidNodes: Set<number>; warnings:
   const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, length))) as GlbJson;
   const warnings: string[] = [];
 
-  const required = doc.extensionsRequired ?? [];
-  const unreadable = required.filter((e) => UNREADABLE_GEOMETRY.includes(e));
-  if (unreadable.length > 0) throw new Error(`Export the GLB without mesh compression (${unreadable.join(', ')})`);
-  if (required.length > 0) warnings.push(`Ignoring required glTF extensions: ${required.join(', ')}`);
+  const ignored = (doc.extensionsRequired ?? []).filter((e) => !READ_EXTENSIONS.includes(e));
+  if (ignored.length > 0) warnings.push(`Ignoring required glTF extensions: ${ignored.join(', ')}`);
 
   const materials = new Set((doc.meshes ?? []).flatMap((m) => (m.primitives ?? []).map((p) => p.material)));
   if (materials.size > 1) {
@@ -625,6 +614,8 @@ export interface ImportOptions {
   lod2Tris?: number;
   preset?: RigPreset;
   strict?: boolean;
+  /** For `importAsset`: compress the three files. */
+  compress?: boolean;
 }
 
 export interface ImportReport {
@@ -637,6 +628,8 @@ export interface ImportReport {
   clipsMapped: Partial<Record<CanonicalClip, string>>;
   warnings: string[];
   manifestPath: string;
+  /** Bytes of LOD0, LOD1 and LOD2 before and after `--compress`. */
+  sizes?: Array<{ plain: number; compressed: number }>;
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -715,14 +708,34 @@ export function importGlb(options: ImportOptions): ImportReport {
 
 class UsageError extends Error {}
 
+/** `importGlb` for any input, with `--compress` if asked: both need loading what the synchronous one cannot. */
+export async function importAsset(options: ImportOptions): Promise<ImportReport> {
+  // Before any work, so that a missing encoder writes nothing
+  if (options.compress) await loadCompressor();
+  if (readFileSync(options.input).includes(MESHOPT)) await loadMeshoptDecoder();
+  const report = importGlb(options);
+  if (!options.compress) return report;
+  const warnings = new Set(report.warnings);
+  for (const file of [report.lod0, report.lod1, report.lod2]) {
+    const plain = readFileSync(file);
+    const packed = await compressGlb(plain);
+    writeFileSync(file, packed.bytes);
+    for (const w of packed.warnings) warnings.add(w);
+    report.sizes = [...(report.sizes ?? []), { plain: plain.byteLength, compressed: packed.bytes.byteLength }];
+  }
+  return { ...report, warnings: [...warnings] };
+}
+
 function parseArgs(args: string[]): ImportOptions {
   const values = new Map<string, string>();
   let input: string | undefined;
   let strict = false;
+  let compress = false;
   const valued = ['--name', '--out-dir', '--manifest', '--budget', '--max-tris', '--lod1-tris', '--lod2-tris', '--preset'];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--strict') strict = true;
+    else if (a === '--compress') compress = true;
     else if (a === '--json') continue;
     else if (valued.includes(a)) {
       const value = args[++i];
@@ -762,16 +775,17 @@ function parseArgs(args: string[]): ImportOptions {
     lod2Tris: count('--lod2-tris'),
     preset: choice('--preset', RIG_PRESETS),
     strict,
+    compress,
   };
 }
 
-function main(args: string[]): number {
+async function main(args: string[]): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     console.log(HELP);
     return 0;
   }
   try {
-    const report = importGlb(parseArgs(args));
+    const report = await importAsset(parseArgs(args));
     if (args.includes('--json')) {
       console.log(JSON.stringify(report, null, 2));
       return 0;
@@ -783,6 +797,7 @@ function main(args: string[]): number {
     console.log(`  clips:     ${clips.join(', ') || 'none'}`);
     console.log(`  files:     ${report.lod0}\n             ${report.lod1}\n             ${report.lod2}`);
     console.log(`  manifest:  ${report.manifestPath}`);
+    if (report.sizes) console.log(`  sizes:     ${report.sizes.map((s) => `${formatBytes(s.plain)} -> ${formatBytes(s.compressed)}`).join(', ')}`);
     for (const w of report.warnings) console.log(`  WARN: ${w}`);
     return 0;
   } catch (err) {
@@ -793,4 +808,4 @@ function main(args: string[]): number {
   }
 }
 
-if (import.meta.main) process.exit(main(process.argv.slice(2)));
+if (import.meta.main) process.exit(await main(process.argv.slice(2)));

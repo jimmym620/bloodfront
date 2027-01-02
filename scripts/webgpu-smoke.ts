@@ -5,9 +5,11 @@
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
 // how textured units are coloured, lit and lean, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
 // Also lights, the time of day and the weather.
+// Draws a compressed model (meshopt, KTX2) beside its original, and uploads KTX2 textures in every format.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
+//   (cd tools && bun install)   # the mesh and texture encoders
 //   mkdir -p /tmp/dawn && (cd /tmp/dawn && bun add webgpu)
 //   BF_DAWN=/tmp/dawn/node_modules/webgpu bun scripts/webgpu-smoke.ts [captureDir]
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -40,6 +42,22 @@ const { create, globals } = await import(resolve(dawnPath, 'index.js'));
 Object.assign(globalThis, globals);
 Object.defineProperty(globalThis, 'navigator', { value: { gpu: create([]) }, configurable: true });
 Object.assign(globalThis, { window: { devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} } });
+
+// Text is drawn on a 2D canvas, which Bun has none of. `bun add @napi-rs/canvas` next to `webgpu` gives
+// real letters; without it every character is a box, which proves the same passes.
+const napi = await import(resolve(dawnPath, '../@napi-rs/canvas/index.js')).catch(() => null);
+const boxContext = {
+  measureText: (text: string) => ({ width: 30 * text.length, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 28 * text.length, actualBoundingBoxAscent: 34, actualBoundingBoxDescent: 0 }),
+  fillText() {},
+  getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(255) }),
+};
+Object.assign(globalThis, {
+  OffscreenCanvas: class {
+    constructor(width: number, height: number) {
+      return napi ? napi.createCanvas(width, height) : ({ width, height, getContext: () => boxContext } as never);
+    }
+  },
+});
 
 const { WebGpuRenderer } = await import(join(web, 'src/renderer.ts'));
 const { TacticalCamera } = await import(join(web, 'src/camera.ts'));
@@ -243,6 +261,26 @@ function assert(ok: boolean, label: string): void {
   await check('a building collapsing');
   assert(collapses.count > 8, 'a destroyed building breaks into pieces');
   renderer.setDebris([]);
+}
+
+{
+  // Painted ground: the default layers in every slot, drawn with and without the detail of the higher presets
+  const before = await (async () => { renderFramesQuietly(2); await device.queue.onSubmittedWorkDone(); return (await readPixels()).rgb; })();
+  const ground = renderer.groundPaint;
+  ground.fill('grass');
+  ground.layers.forEach((layer: { name: string }, i: number) => ground.paint({ x: stats.centerX - 28 + i * 8, z: stats.centerZ, radius: 9, layer: layer.name }));
+  for (const quality of ['low', 'high'] as const) {
+    renderer.setGraphicsQuality(quality);
+    renderFrames(3);
+    await check(`painted ground, ${quality}`);
+  }
+  renderFramesQuietly(2);
+  await device.queue.onSubmittedWorkDone();
+  const painted = (await readPixels()).rgb;
+  assert(painted.reduce((n, v, i) => n + Number(Math.abs(v - before[i]!) > 8), 0) > painted.length * 0.1, 'paint shows on the terrain');
+  ground.fill(null);
+  renderFrames(2);
+  await check('paint taken off again');
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1002,6 +1040,252 @@ await check('every particle look');
 }
 
 // ---------------------------------------------------------------------------------------------------
+// Feet on slopes: the boots of a walker standing across a hillside reach their ground
+// ---------------------------------------------------------------------------------------------------
+{
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setGraphicsQuality('high');
+  renderer.setRenderScale(1, true);
+  renderer.setWaterEnabled(false, 0);
+  renderer.setEnvironmentPropsEnabled(false);
+  renderer.uploadObstacles(new Float32Array(0));
+  const [X, Z] = [stats.centerX + 30, stats.centerZ - 24];
+  sim.sculptTerrain(X, Z, 16, 4, 0);
+  renderer.syncDirtyTerrainChunks(sim);
+  const heights = sim.readHeights();
+  // Height of the drawn ground, on the terrain's own two triangles a cell
+  const ground = (x: number, z: number): number => {
+    const [gx, gz] = [(x - sim.originX) / sim.cellSize, (z - sim.originZ) / sim.cellSize];
+    const [ix, iz] = [Math.floor(gx), Math.floor(gz)];
+    const [fx, fz] = [gx - ix, gz - iz];
+    const at = (dx: number, dz: number): number => heights[(iz + dz) * sim.gridWidth + ix + dx]!;
+    return fx + fz <= 1
+      ? at(0, 0) + (at(1, 0) - at(0, 0)) * fx + (at(0, 1) - at(0, 0)) * fz
+      : at(1, 1) + (at(0, 1) - at(1, 1)) * (1 - fx) + (at(1, 0) - at(1, 1)) * (1 - fz);
+  };
+  const [px, pz] = [X + 8, Z];
+  const slope = [(ground(px + 1, pz) - ground(px - 1, pz)) / 2, (ground(px, pz + 1) - ground(px, pz - 1)) / 2] as const;
+  const UNIT = 8;
+  const MOVING = 32;
+  const walker = () => parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('humanoid')).buffer);
+  const unfitted = walker();
+  unfitted.groundFeet = false;
+  await renderer.registerPbrAsset(34, walker());
+  await renderer.registerPbrAsset(35, unfitted);
+  renderer.getLodDistances = () => ({ lod0Dist: 1000, lod1Dist: 2000 });
+
+  // The camera's yaw as a heading on the ground, which the camera measures from where it likes
+  const desired = (camera as unknown as { desired: { yaw: number; pitch: number } }).desired;
+  const heading = (yaw: number): number => {
+    desired.yaw = yaw;
+    for (let i = 0; i < 90; i++) camera.update(1 / 30, renderer.resize().aspect);
+    return Math.atan2(camera.eye[0]! - px, camera.eye[2]! - pz);
+  };
+  camera.focusWorld(px, ground(px, pz) + 2, pz, 18);
+  desired.pitch = 0.24;
+  const zero = heading(0);
+  const turns = Math.sin(heading(1) - zero) > 0 ? 1 : -1;
+  const lookFrom = (direction: number): void => {
+    heading((direction - zero) * turns);
+  };
+
+  const project = (x: number, y: number, z: number): [number, number] => {
+    const m = camera.viewProj;
+    const clip = [0, 1, 3].map((r) => m[r]! * x + m[4 + r]! * y + m[8 + r]! * z + m[12 + r]!);
+    return [(clip[0]! / clip[2]! * 0.5 + 0.5) * size.width, (0.5 - clip[1]! / clip[2]! * 0.5) * size.height];
+  };
+  const draw = async (mesh: number, yaw: number, flags: number, count: number): Promise<Uint8Array> => {
+    const unit = new Float32Array([px, ground(px, pz), pz, yaw, UNIT, UNIT, UNIT, 1, 0.75, 0.2, 0.15, mesh, 0.9, 0.7, 0.2, flags, yaw, 0, 0, 0, 0, 0]);
+    renderer.uploadUnitsAndOverlays(unit, count, new Float32Array(0), 0);
+    renderer.uploadVfx(new Float32Array(0), 0);
+    for (let i = 0; i < 2; i++) renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+
+  // Standing across the slope: the unit's right is uphill, and the camera looks at its front
+  const across = Math.atan2(-slope[1], slope[0]);
+  lookFrom(across);
+  const boots = (() => {
+    const asset = walker();
+    const spans = asset.normScale!;
+    const longest = Math.max(...spans);
+    return [-1, 1].map((side) => {
+      const sole = [];
+      for (let v = 0; v < asset.vertices.length; v += 9) {
+        if (asset.vertices[v + 1]! * spans[1] < 0.01 && Math.sign(asset.vertices[v]!) === side) sole.push(v);
+      }
+      // The middle of the front edge of the sole, in metres
+      const front = Math.max(...sole.map((v) => asset.vertices[v + 2]!));
+      const x = sole.reduce((sum, v) => sum + asset.vertices[v]!, 0) / sole.length;
+      return [x * spans[0] / longest * UNIT, front * spans[2] / longest * UNIT] as const;
+    });
+  })();
+  /** Pixels between each boot's lowest and the ground under it, positive where the boot floats. */
+  const gaps = async (mesh: number, label: string): Promise<number[]> => {
+    const empty = await draw(mesh, across, 0, 0);
+    const shot = await draw(mesh, across, 0, 1);
+    await check(label);
+    return boots.map(([x, z]) => {
+      const wx = px + x * Math.cos(across) + z * Math.sin(across);
+      const wz = pz - x * Math.sin(across) + z * Math.cos(across);
+      const [sx, sy] = project(wx, ground(wx, wz), wz);
+      let lowest = 0;
+      for (let y = Math.max(0, Math.round(sy) - 120); y < Math.min(size.height, sy + 40); y++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const i = (y * size.width + Math.round(sx) + dx) * 3;
+          // The unit's own red, not its shadow
+          if (shot[i]! - shot[i + 1]! > 12 && Math.abs(shot[i]! - empty[i]!) + Math.abs(shot[i + 1]! - empty[i + 1]!) > 24) lowest = y;
+        }
+      }
+      return sy - lowest;
+    });
+  };
+  const without = await gaps(35, 'a walker across a slope without foot fitting');
+  const fitted = await gaps(34, 'a walker across a slope with its feet fitted');
+  const text = (list: number[]): string => list.map((g) => g.toFixed(0)).join(' and ');
+  // The idle clip holds both boots a little off the ground alike, so the two are held against each other
+  const apart = (list: number[]): number => Math.abs(list[0]! - list[1]!);
+  assert(apart(without) > 15 && apart(fitted) < 6 && Math.max(...fitted.map(Math.abs)) < 12,
+    `feet reach a slope of ${Math.hypot(...slope).toFixed(2)}: boots ${text(fitted)} px from the ground, ${text(without)} px without fitting`);
+
+  // Walking up and down the slope, seen from the side
+  const uphill = Math.atan2(slope[0], slope[1]);
+  lookFrom(uphill + Math.PI / 2);
+  for (const [mesh, name] of [[35, 'without'], [34, 'with']] as const) {
+    await draw(mesh, uphill, MOVING | (1 << 8), 1);
+    await check(`a walker climbing seen from the side ${name} foot fitting`);
+  }
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  renderer.setEnvironmentPropsEnabled(true);
+  camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Text in the world: the colours asked for on any preset and render scale, hidden behind the ground,
+// popups that end, and labels that follow units
+// ---------------------------------------------------------------------------------------------------
+{
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setGraphicsQuality('high');
+  renderer.setRenderScale(1, true);
+  renderer.setEnvironmentPropsEnabled(false);
+  const heights = sim.readHeights();
+  const ground = (x: number, z: number): number =>
+    heights[Math.round((z - sim.originZ) / sim.cellSize) * sim.gridWidth + Math.round((x - sim.originX) / sim.cellSize)]!;
+  // The flattest dry place, so that nothing but what a check puts there is in front of anything
+  let [X, Z, flattest] = [stats.centerX, stats.centerZ, Infinity];
+  for (let x = stats.centerX - 50; x <= stats.centerX + 50; x += 10) {
+    for (let z = stats.centerZ - 50; z <= stats.centerZ + 50; z += 10) {
+      const near = [-30, -15, 0, 15, 30].flatMap((dx) => [-30, -15, 0, 15, 30, 45].map((dz) => ground(x + dx, z + dz)));
+      const rough = Math.max(...near) - Math.min(...near);
+      if (rough < flattest) [X, Z, flattest] = [x, z, rough];
+    }
+  }
+  const y = ground(X, Z);
+  const look = (distance: number, pitch = 0.4): void => {
+    camera.focusWorld(X, y + 2, Z, distance);
+    (camera as unknown as { desired: { pitch: number } }).desired.pitch = pitch;
+    for (let i = 0; i < 90; i++) camera.update(1 / 30, renderer.resize().aspect);
+  };
+  const frame = async (): Promise<Uint8Array> => {
+    renderFramesQuietly(1);
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+  /** Pixels of exactly this colour, as bytes. */
+  const count = (rgb: Uint8Array, [r, g, b]: readonly number[]): number => {
+    let n = 0;
+    for (let i = 0; i < rgb.length; i += 3) {
+      if (Math.abs(rgb[i]! - r!) <= 2 && Math.abs(rgb[i + 1]! - g!) <= 2 && Math.abs(rgb[i + 2]! - b!) <= 2) n++;
+    }
+    return n;
+  };
+  const TEAL = [0, 255, 128] as const;
+  const teal = [0, 1, 128 / 255] as const;
+  const { text } = renderer;
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  look(30);
+
+  const title = text.label('Hill 204', { at: [X, y + 2, Z], size: 48, color: teal, occluded: 'show' });
+  const seen: number[] = [];
+  for (const [quality, scale] of [['high', 1], ['high', 0.5], ['low', 1]] as const) {
+    renderer.setGraphicsQuality(quality);
+    renderer.setRenderScale(scale, true);
+    seen.push(count(await frame(), TEAL));
+    await check(`text on ${quality} at render scale ${scale}`);
+  }
+  assert(seen[0]! > 100 && seen.every((n) => n === seen[0]), `text keeps its colour and edges on every preset and render scale: ${seen.join(', ')} pixels`);
+  renderer.setGraphicsQuality('high');
+  renderer.setRenderScale(1, true);
+
+  title.set('Hill 204', { at: [X, y + 12, Z], occluded: 'hide' });
+  const open = count(await frame(), TEAL);
+  title.set('Hill 204', { at: [X, y - 6, Z], occluded: 'show' });
+  const shown = count(await frame(), TEAL);
+  title.set('Hill 204', { occluded: 'hide' });
+  const hidden = count(await frame(), TEAL);
+  assert(open > 100 && shown > 100 && hidden === 0,
+    `terrain hides a label that asks for it: ${hidden} pixels under the ground, ${shown} through it, ${open} above it`);
+  title.remove();
+
+  text.popup('128', { at: [X, y + 2, Z], size: 48, color: teal, seconds: 1 });
+  const begun = count(await frame(), TEAL);
+  time += 2;
+  const over = count(await frame(), TEAL);
+  assert(begun > 50 && over === 0 && text.count === 0, `a popup is drawn and ends: ${begun} then ${over} pixels`);
+
+  // A unit's label follows it. Slot 0's tag is 1.
+  const at = (x: number): Float32Array => new Float32Array([x, ground(x, Z), Z, 0, 2, 2, 2, 1, 0.2, 0.2, 0.2, 0, 0.3, 0.3, 0.3, 1 << 8, 0, 0, 0, 0, 0, 0]);
+  const name = text.label('Unit', { unit: 0n, size: 40, color: teal });
+  const middle = async (x: number): Promise<number> => {
+    renderer.uploadUnitsAndOverlays(at(x), 1, new Float32Array(0), 0);
+    const rgb = await frame();
+    let [sum, n] = [0, 0];
+    for (let i = 0; i < rgb.length; i += 3) {
+      if (rgb[i]! <= 2 && rgb[i + 1]! >= 253 && Math.abs(rgb[i + 2]! - 128) <= 2) {
+        sum += (i / 3) % size.width;
+        n++;
+      }
+    }
+    return n > 0 ? sum / n : Number.NaN;
+  };
+  const [left, right] = [await middle(X - 4), await middle(X + 4)];
+  assert(Math.abs(right - left) > 100, `a label follows its unit: ${left.toFixed(0)} then ${right.toFixed(0)} pixels across`);
+  name.remove();
+
+  // For the eye: names over walkers, damage numbers and places, near and far
+  const names = ['Élodie Ünal', 'Δέλτα 2', 'Отряд «Ясень»', '第三小隊', 'فريق ألفا', 'gjpqy WAVE 0123'];
+  const squad = new Float32Array(names.length * RENDER_UNIT_STRIDE_FLOATS);
+  names.forEach((word, i) => {
+    const [x, z] = [X - 10 + i * 4, Z + (i % 2) * 5 - 2];
+    squad.set([x, ground(x, z), z, 0, 4, 4, 4, 1, 0.75, 0.2, 0.15, 34, 0.9, 0.7, 0.2, (i + 1) << 8, 0, 0, 0, 0, 0, 0], i * RENDER_UNIT_STRIDE_FLOATS);
+    text.label(word, { unit: BigInt(i), size: 16 });
+  });
+  text.label('RIDGE LINE', { at: [X, y + 10, Z - 12], size: 2.5, sizeIn: 'metres', color: [1, 0.92, 0.6], occluded: 'show' });
+  for (const [distance, label] of [[24, 'names and damage numbers near'], [90, 'names and damage numbers far']] as const) {
+    look(distance, 0.9);
+    for (let i = 0; i < 6; i++) {
+      const crit = i % 3 === 0;
+      text.popup(crit ? '-480!' : '-37', {
+        at: [X - 10 + i * 4, ground(X - 10 + i * 4, Z) + 4, Z + 1], seconds: 2, rise: 1.5,
+        size: crit ? 30 : 20, color: crit ? [1, 0.75, 0.1] : [1, 0.35, 0.3], scale: [0.5, 1.4, 1, 1],
+      });
+    }
+    renderer.uploadUnitsAndOverlays(squad, names.length, new Float32Array(0), 0);
+    renderFramesQuietly(1);
+    time += 0.7;
+    await frame();
+    await check(label);
+    time += 3;
+  }
+  text.clear();
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  renderer.setEnvironmentPropsEnabled(true);
+  camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Lights, time of day and weather
 // ---------------------------------------------------------------------------------------------------
 {
@@ -1167,6 +1451,108 @@ assert(withFeature.join() === '0,0,0,0,5,6,7,0', `firstInstance 4 with its featu
 // Without the feature the draw is skipped, which is why the renderer binds bucket slices by offset
 const withoutFeature = await probeFirstInstance([]);
 assert(withoutFeature.every((v) => v === 0), `firstInstance 4 without its feature: nothing is drawn (${withoutFeature})`);
+
+// ---------------------------------------------------------------------------------------------------
+// Compressed models
+// ---------------------------------------------------------------------------------------------------
+{
+  const { fixture, pixels, bumps, bumpsTwoChannel, markTwoChannel, roughness, SIDE, albedo } = await import('../tools/compress-fixtures.ts');
+  const { compressGlb, encodeKtx2 } = await import('../tools/compress-glb.ts');
+  const { loadGlbPbrAsset, createGltfGpuTexture } = await import(join(web, 'src/gltf_pbr.ts'));
+
+  const plain: Uint8Array = await fixture('tank', false);
+  const load = (bytes: Uint8Array) => loadGlbPbrAsset(Uint8Array.from(bytes).buffer);
+  /** `asset` with other images on all its materials. */
+  const withImages = (asset: { material: object; submeshes: { material: object }[] }, images: object) => ({
+    ...asset,
+    material: { ...asset.material, ...images },
+    submeshes: asset.submeshes.map((s) => ({ ...s, material: { ...s.material, ...images } })),
+  });
+  // The stand-in image decoder above takes raw pixels, so the original's PNGs are given as those
+  const original = withImages(await load(plain), { albedoImageBytes: pixels(albedo), normalImageBytes: pixels(bumps), metallicRoughnessImageBytes: pixels(roughness) });
+  const compressed = await load((await compressGlb(plain)).bytes);
+
+  renderer.setEnvironmentPropsEnabled(false);
+  particles.clear();
+  // Above every hill, so that nothing of it is hidden
+  const above = stats.maxHeight + 2;
+  camera.focusWorld(stats.centerX, above, stats.centerZ, 8);
+  const unit = makeCrowd(1, 1, [40]);
+  unit.set([stats.centerX, above, stats.centerZ], 0);
+  unit[15] = 0;
+  const draw = async (asset: unknown, label: string): Promise<Uint8Array> => {
+    await renderer.registerPbrAsset(40, asset);
+    renderer.uploadVfx(new Float32Array(0), 0);
+    renderer.uploadUnitsAndOverlays(unit, 1, new Float32Array(0), 0);
+    // A few frames at one instant, for the camera and the shadows to settle
+    for (let i = 0; i < 40; i++) {
+      camera.update(1 / 30, renderer.resize().aspect);
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    }
+    await check(label);
+    return (await readPixels()).rgb;
+  };
+  /** Mean difference over the pixels that `model` changed from the empty view, and how many those are. */
+  const apart = (a: Uint8Array, b: Uint8Array, empty: Uint8Array): { mean: number; pixels: number } => {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < a.length; i += 3) {
+      if (a[i] === empty[i] && a[i + 1] === empty[i + 1] && a[i + 2] === empty[i + 2]) continue;
+      sum += Math.abs(a[i]! - b[i]!) + Math.abs(a[i + 1]! - b[i + 1]!) + Math.abs(a[i + 2]! - b[i + 2]!);
+      count++;
+    }
+    return { mean: sum / (count * 3), pixels: count };
+  };
+
+  renderer.uploadUnitsAndOverlays(unit, 0, new Float32Array(0), 0);
+  for (let i = 0; i < 40; i++) {
+    camera.update(1 / 30, renderer.resize().aspect);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+  }
+  await device.queue.onSubmittedWorkDone();
+  const empty = (await readPixels()).rgb;
+  const before = await draw(original, 'uncompressed model');
+  const after = await draw(compressed, 'compressed model');
+  const same = apart(before, after, empty);
+  assert(same.pixels > 2000 && same.mean < 4, `a compressed model looks like its original: ${same.mean.toFixed(2)} of 255 over ${same.pixels} pixels`);
+  // How much the normal map counts, so that the limits here mean something
+  const flat = await draw(withImages(original, { normalImageBytes: undefined }), 'without its normal map');
+  const missing = apart(before, flat, empty);
+  const normals = markTwoChannel(await encodeKtx2(pixels(bumpsTwoChannel), SIDE, SIDE, { color: false, normal: true }));
+  const twoChannel = await draw(withImages(original, { normalImageBytes: normals }), 'two-channel normal map');
+  const rebuilt = apart(before, twoChannel, empty);
+  assert(rebuilt.mean < missing.mean / 3, `a two-channel normal map reads like the three-channel one: ${rebuilt.mean.toFixed(2)} of 255, against ${missing.mean.toFixed(2)} without it`);
+
+  // Painted ground takes compressed pictures too
+  const { DEFAULT_GROUND_LAYERS } = await import(join(web, 'src/ground_paint.ts'));
+  const ground = renderer.groundPaint;
+  const paintWith = async (picture: Uint8Array, normal: Uint8Array): Promise<Uint8Array> => {
+    await ground.setLayers([{ name: 'picture', albedo: picture, normal }]);
+    ground.fill('picture');
+    return draw(original, 'ground painted with a picture');
+  };
+  const paintedPlain = await paintWith(pixels(albedo), pixels(bumps));
+  const paintedCompressed = await paintWith(await encodeKtx2(pixels(albedo), SIDE, SIDE, { color: true }), normals);
+  const painted = apart(paintedPlain, paintedCompressed, before);
+  assert(painted.pixels > 2000 && painted.mean < 4, `compressed ground pictures look like their originals: ${painted.mean.toFixed(2)} of 255 over ${painted.pixels} pixels`);
+  ground.fill(null);
+  await ground.setLayers(DEFAULT_GROUND_LAYERS);
+  renderer.setEnvironmentPropsEnabled(true);
+
+  // Every format the transcoder can be asked for, on a device that has only that one
+  const wide = await encodeKtx2(new Uint8Array(pixels(albedo).subarray(0, SIDE * 64 * 4)), SIDE, 64, { color: true });
+  const adapter = (await navigator.gpu.requestAdapter())!;
+  for (const feature of ['texture-compression-bc', 'texture-compression-astc', 'texture-compression-etc2', null] as const) {
+    if (feature && !adapter.features.has(feature)) continue;
+    const other = await (await navigator.gpu.requestAdapter())!.requestDevice({ requiredFeatures: feature ? [feature] : [] });
+    other.pushErrorScope('validation');
+    const textures = [await createGltfGpuTexture(other, wide, 'image/ktx2', 'rgba8unorm-srgb'), await createGltfGpuTexture(other, normals, 'image/ktx2', 'rgba8unorm')];
+    await other.queue.onSubmittedWorkDone();
+    const error = await other.popErrorScope();
+    assert(!error, `KTX2 upload with ${feature ?? 'no compression'}: ${textures.map((t) => t.format).join(', ')}${error ? ` ${error.message}` : ''}`);
+    other.destroy();
+  }
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Cost per frame, high preset

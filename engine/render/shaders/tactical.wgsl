@@ -97,6 +97,14 @@ struct SkinPalette {
   // Per bank, xyz: where the turret bone is in that pose. w: 0 when the skeleton has none, 1 when it has,
   // 2 when it has one and the model has no fire clip
   turrets: array<vec4<f32>, 16>,
+  // x, y: how far one walk and one run cycle take the body in the model's own units, z: how far the feet
+  // are from the axis it turns about, w: 1 when it walks by distance, 0 when by the clock or not at all
+  gait: vec4<f32>,
+  // x: furthest a foot moves to reach its ground, in the model's own units; 0 turns fitting off
+  ground: vec4<f32>,
+  // `writeStridePoses`: STRIDE_POSES evenly spaced poses of the walk cycle, then as many of the run
+  strideJoints: array<mat4x4<f32>, 2048>,
+  strideTurrets: array<vec4<f32>, 32>,
 }
 @group(2) @binding(0) var<storage, read> skin: SkinPalette;
 
@@ -116,12 +124,15 @@ struct UnitPacked {
 struct UnitPrevPose {
   // xyz: previous world position, w: previous hull yaw
   posYaw: vec4<f32>,
-  // x: previous turret yaw, yz: previous lean, w: unused
+  // x: previous turret yaw, yz: previous lean, w: where the unit is in its stride now, 0..1 of a cycle,
+  // plus its walk to run blend in whole eighths (`StrideOdometer` in `hosts/web/src/gait.ts`)
   turretLean: vec4<f32>,
 }
 
 @group(3) @binding(0) var<storage, read> units: array<UnitPacked>;
 @group(3) @binding(1) var<storage, read> prevUnits: array<UnitPrevPose>;
+// Height of the terrain at each corner of its cells, for the legs of skinned units
+@group(3) @binding(2) var unitGround: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const TWO_PI: f32 = 6.28318531;
@@ -584,30 +595,51 @@ fn anim_bank(flags: u32, hpFrac: f32, recoil: f32, turretMode: f32) -> u32 {
   return clipSlot * 4u + phase;
 }
 
+const STRIDE_POSES: u32 = 16u;
+// Banks from here on are stride poses, numbered after the 16 that play by the clock
+const STRIDE_BANK: u32 = 16u;
+
+fn joint_matrix(bank: u32, joint: u32) -> mat4x4<f32> {
+  if (bank < STRIDE_BANK) {
+    return skin.joints[bank * 64u + joint];
+  }
+  return skin.strideJoints[(bank - STRIDE_BANK) * 64u + joint];
+}
+
+fn bank_skin_matrix(bank: u32, j: vec4<u32>, w: vec4<f32>) -> mat4x4<f32> {
+  return joint_matrix(bank, j.x) * w.x + joint_matrix(bank, j.y) * w.y +
+    joint_matrix(bank, j.z) * w.z + joint_matrix(bank, j.w) * w.w;
+}
+
 // 4-bone linear-blend GPU skeletal skinning in local mesh space
 fn skin_vertex_local(
   localPos: vec3<f32>,
   localNormal: vec3<f32>,
-  joints: vec4<f32>,
-  weights: vec4<f32>,
-  bankOffset: u32,
+  skinMat: mat4x4<f32>,
 ) -> mat2x3<f32> {
-  // Joints past the palette stay inside their own bank instead of reading the next pose
-  let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u));
-  let w = weights / (weights.x + weights.y + weights.z + weights.w);
-
-  let skinMat =
-    skin.joints[bankOffset + j.x] * w.x +
-    skin.joints[bankOffset + j.y] * w.y +
-    skin.joints[bankOffset + j.z] * w.z +
-    skin.joints[bankOffset + j.w] * w.w;
-
   let skinnedPos = (skinMat * vec4<f32>(localPos, 1.0)).xyz;
   let skinMat3 = mat3x3<f32>(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
   let rawNorm = skinMat3 * localNormal;
   let nLen = length(rawNorm);
   let skinnedNormal = select(localNormal, rawNorm / nLen, nLen > 1e-5);
   return mat2x3<f32>(skinnedPos, skinnedNormal);
+}
+
+// Where a walking unit is between its stride poses: by how far it has come, so its feet do not slide.
+// The packed word says where it is at the latest tick, so what it has yet to cover of that tick's way is
+// taken off. Returns xy: the two poses of the walk, z: the share of the second, w: the share of the run.
+fn stride_pose(index: u32, unit: UnitState) -> vec4<f32> {
+  let prev = prevUnits[index];
+  let word = prev.turretLean.w;
+  let run = floor(word) / 8.0;
+  let scale = max(unit.scale.x, max(unit.scale.y, unit.scale.z));
+  let stride = max(mix(skin.gait.x, skin.gait.y, run) * scale, 1e-3);
+  let now = units[index].posYaw;
+  let turn = lerp_angle(prev.posYaw.w, now.w, 1.0) - prev.posYaw.w;
+  let left = (length(now.xz - prev.posYaw.xz) + abs(turn) * skin.gait.z * scale) * (1.0 - frame.fogColor.w);
+  let at = fract(word - floor(word) - left / stride) * f32(STRIDE_POSES);
+  let first = u32(at) % STRIDE_POSES;
+  return vec4<f32>(f32(first), f32((first + 1u) % STRIDE_POSES), fract(at), run);
 }
 
 // A vertex of a model with a skeleton: posed by its clip, then aimed. Its far LODs are rigid, which their
@@ -619,6 +651,7 @@ fn animate_skinned_unit_local(
   joints: vec4<f32>,
   weights: vec4<f32>,
   unit: UnitState,
+  unitIndex: u32,
 ) -> mat2x3<f32> {
   let turretMode = skin.turrets[0].w;
   if (weights.x + weights.y + weights.z + weights.w < 1e-5) {
@@ -626,14 +659,73 @@ fn animate_skinned_unit_local(
       localPos, localNormal, partId, unit.yaw, unit.turretYaw, unit.recoil, unit.pos, unit.flags, skin.turrets[0].xyz,
     );
   }
+  // Joints past the palette stay inside their own bank instead of reading the next pose
+  let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u));
+  let w = weights / (weights.x + weights.y + weights.z + weights.w);
   let bank = anim_bank(unit.flags, unit.hpFrac, unit.recoil, turretMode);
-  let posed = skin_vertex_local(localPos, localNormal, joints, weights, bank * 64u);
+  var skinMat: mat4x4<f32>;
+  var pivot = skin.turrets[bank].xyz;
+  if (bank / 4u == 1u && skin.gait.w > 0.5) {
+    let stride = stride_pose(unitIndex, unit);
+    let first = u32(stride.x);
+    let second = u32(stride.y);
+    skinMat = bank_skin_matrix(STRIDE_BANK + first, j, w) * (1.0 - stride.z) +
+      bank_skin_matrix(STRIDE_BANK + second, j, w) * stride.z;
+    pivot = skin.strideTurrets[first].xyz;
+    if (stride.w > 0.0) {
+      let run = bank_skin_matrix(STRIDE_BANK + STRIDE_POSES + first, j, w) * (1.0 - stride.z) +
+        bank_skin_matrix(STRIDE_BANK + STRIDE_POSES + second, j, w) * stride.z;
+      skinMat = skinMat * (1.0 - stride.w) + run * stride.w;
+      pivot = mix(pivot, skin.strideTurrets[STRIDE_POSES + first].xyz, stride.w);
+    }
+  } else {
+    skinMat = bank_skin_matrix(bank, j, w);
+  }
+  let posed = skin_vertex_local(localPos, localNormal, skinMat);
   if (turretMode < 0.5) {
     return posed;
   }
   // The fire clip has a recoil of its own
   let recoil = select(unit.recoil, 0.0, bank / 4u == 2u);
-  return aim_part_local(posed[0], posed[1], partId, unit.turretYaw - unit.yaw, recoil, skin.turrets[bank].xyz);
+  return aim_part_local(posed[0], posed[1], partId, unit.turretYaw - unit.yaw, recoil, pivot);
+}
+
+// Legs are only fitted near the camera, where a foot off the ground shows
+const GROUND_FIT_FADE: f32 = 70.0;
+const GROUND_FIT_END: f32 = 95.0;
+
+// Height of the drawn terrain at a world x and z, on the same two triangles a cell that it is split into
+fn ground_height(xz: vec2<f32>) -> f32 {
+  let last = vec2<i32>(textureDimensions(unitGround)) - 1;
+  let at = clamp((xz - frame.fieldBounds.xy) / frame.terrainParams.y, vec2<f32>(0.0), vec2<f32>(last));
+  let cell = min(vec2<i32>(at), last - 1);
+  let f = at - vec2<f32>(cell);
+  let h10 = textureLoad(unitGround, cell + vec2<i32>(1, 0), 0).x;
+  let h01 = textureLoad(unitGround, cell + vec2<i32>(0, 1), 0).x;
+  if (f.x + f.y <= 1.0) {
+    let h00 = textureLoad(unitGround, cell, 0).x;
+    return h00 + (h10 - h00) * f.x + (h01 - h00) * f.y;
+  }
+  let h11 = textureLoad(unitGround, cell + vec2<i32>(1, 1), 0).x;
+  return h11 + (h01 - h11) * (1.0 - f.x) + (h10 - h11) * (1.0 - f.y);
+}
+
+// How far to move a leg vertex up or down so that its foot stands on the ground under it. `height` is how
+// high the pose has it over the unit's base, so a lifted foot stays lifted, and the base is wherever the
+// hull's lean has put it, which is therefore not counted twice. A unit well off the ground under its
+// middle, such as a flyer or one on a deck, is left alone.
+fn ground_offset(unit: UnitState, worldPos: vec3<f32>, height: f32, follow: f32) -> f32 {
+  let reach = skin.ground.x * max(unit.scale.x, max(unit.scale.y, unit.scale.z));
+  if (follow <= 0.0 || reach <= 0.0 || textureDimensions(unitGround).x < 2u) {
+    return 0.0;
+  }
+  let near = 1.0 - smoothstep(GROUND_FIT_FADE, GROUND_FIT_END, distance(unit.pos, frame.cameraPos.xyz));
+  if (near <= 0.0) {
+    return 0.0;
+  }
+  let standing = 1.0 - smoothstep(reach, 2.0 * reach, abs(unit.pos.y - ground_height(unit.pos.xz)));
+  let delta = ground_height(worldPos.xz) - (worldPos.y - height);
+  return clamp(delta, -reach, reach) * follow * near * standing;
 }
 
 // ============================================================================
@@ -733,15 +825,18 @@ fn shadow_skinned_unit_vs(
   @location(4) unitIndex: u32,
   @location(9) joints: vec4<f32>,
   @location(10) weights: vec4<f32>,
+  @location(11) follow: f32,
 ) -> @builtin(position) vec4<f32> {
   let unit = load_unit(unitIndex);
   let pos = unit.pos;
   let yaw = unit.yaw;
   let scale = unit.scale;
-  let skinned = animate_skinned_unit_local(localPos, vec3<f32>(0.0, 1.0, 0.0), partId, joints, weights, unit);
+  let skinned = animate_skinned_unit_local(localPos, vec3<f32>(0.0, 1.0, 0.0), partId, joints, weights, unit, unitIndex);
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = skinned[0] * uScale;
-  return frame.lightViewProj * vec4<f32>(pos + tip_over(rotate_yaw(scaled, yaw), unit.lean), 1.0);
+  var worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
+  worldPos.y += ground_offset(unit, worldPos, scaled.y, follow);
+  return frame.lightViewProj * vec4<f32>(worldPos, 1.0);
 }
 
 // ============================================================================
@@ -787,7 +882,7 @@ fn skybox_fs(input: SkyOut) -> @location(0) vec4<f32> {
 }
 
 // ============================================================================
-// 2. Chunked Terrain Pipeline (4-Layer Splat + Water Basins + Shadows + Point Lights + FOW + LOS)
+// 2. Chunked Terrain Pipeline (4-Layer Splat + Painted Layers + Water Basins + Shadows + Point Lights + FOW + LOS)
 // ============================================================================
 
 struct TerrainVsIn {
@@ -822,8 +917,158 @@ fn line_factor(coord: f32, widthPx: f32) -> f32 {
   return 1.0 - smoothstep(0.0, widthPx, dist);
 }
 
+// ---- Painted ground (hosts/web/src/ground_paint.ts). Only `terrain_painted_fs` binds any of it. ----
+
+struct PaintLayer {
+  // rgb: tint, w: tiles per metre
+  tint: vec4<f32>,
+  // x: roughness without detail, y: how much of the natural bumps stay, z: patches per metre, w: their contrast
+  look: vec4<f32>,
+}
+
+struct PaintUniforms {
+  // xy: world corner of the paint grid, zw: 1 / its size in metres
+  field: vec4<f32>,
+  // x: 1 = three layers a pixel with normal, roughness and a second tiling; 0 = two layers, colour only
+  settings: vec4<f32>,
+  layers: array<PaintLayer, 8>,
+}
+
+@group(2) @binding(0) var paintSampler: sampler;
+// Weights of layers 0-3 and 4-7 in two slices; what they leave of 1 is natural ground
+@group(2) @binding(1) var paintWeights: texture_2d_array<f32>;
+@group(2) @binding(2) var paintAlbedo: texture_2d_array<f32>;
+// r, g: normal, b: roughness
+@group(2) @binding(3) var paintSurface: texture_2d_array<f32>;
+@group(2) @binding(4) var<uniform> paintInfo: PaintUniforms;
+
+struct GroundPaint {
+  // Premultiplied by `coverage`, the share of the pixel that is paint
+  color: vec3<f32>,
+  coverage: f32,
+  // What to add to the normal's x and z
+  normal: vec2<f32>,
+  roughness: f32,
+  // Share of the natural ground's small bumps that stays
+  bumps: f32,
+}
+
+fn no_ground_paint() -> GroundPaint {
+  return GroundPaint(vec3<f32>(0.0), 0.0, vec2<f32>(0.0), 0.0, 1.0);
+}
+
+// How high one ground stands here, for blending borders; `seed` gives each layer its own.
+fn layer_height(xz: vec2<f32>, seed: vec2<f32>, detailed: bool) -> f32 {
+  var height = 0.6 + 0.8 * value_noise(xz * 2.1 + seed);
+  if (detailed) { height += 0.4 * value_noise(xz * 7.3 + seed) - 0.2; }
+  return height;
+}
+
+fn pow8(x: f32) -> f32 {
+  let squared = x * x;
+  let fourth = squared * squared;
+  return fourth * fourth;
+}
+
+// `dx` and `dy` are the screen derivatives of `xz`, taken where every pixel of a quad runs the same code
+fn sample_ground_paint(xz: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> GroundPaint {
+  var out = no_ground_paint();
+  let detailed = paintInfo.settings.x > 0.5;
+  // Borders wander by up to 0.25 m, so that they do not follow the texel grid
+  let wander = vec2<f32>(value_noise(xz * 1.3), value_noise(xz * 1.3 + vec2<f32>(17.3, 5.9))) - vec2<f32>(0.5);
+  let uv = (xz + wander * 0.45 - paintInfo.field.xy) * paintInfo.field.zw;
+  let low = textureSampleLevel(paintWeights, texSampler, uv, 0, 0.0);
+  let high = textureSampleLevel(paintWeights, texSampler, uv, 1, 0.0);
+  let total = dot(low + high, vec4<f32>(1.0));
+  if (total < 0.004) {
+    return out;
+  }
+
+  // The strongest layers, best first
+  var weight = vec3<f32>(0.0);
+  var layer = vec3<i32>(0);
+  for (var i = 0; i < 8; i++) {
+    var w = low[i & 3];
+    if (i >= 4) { w = high[i & 3]; }
+    if (w > weight.x) {
+      weight = vec3<f32>(w, weight.x, weight.y);
+      layer = vec3<i32>(i, layer.x, layer.y);
+    } else if (w > weight.y) {
+      weight = vec3<f32>(weight.x, w, weight.y);
+      layer = vec3<i32>(layer.x, i, layer.y);
+    } else if (w > weight.z) {
+      weight.z = w;
+      layer.z = i;
+    }
+  }
+  if (!detailed) { weight.z = 0.0; }
+
+  // Noise stands in for height: where two grounds meet one pokes through the other instead of fading
+  // into it. A high power keeps the band where they mix narrow. Most pixels hold one ground alone and
+  // need no height at all.
+  var natural = max(1.0 - total, 0.0);
+  var share = vec3<f32>(1.0, 0.0, 0.0);
+  if (natural > 0.002 || weight.y > 0.002) {
+    if (natural > 0.002) { natural = pow8(natural * layer_height(xz, vec2<f32>(91.7, 13.1), detailed)); }
+    share = vec3<f32>(0.0);
+    for (var k = 0; k < 3; k++) {
+      if (weight[k] > 0.002) { share[k] = pow8(weight[k] * layer_height(xz, f32(layer[k]) * vec2<f32>(19.7, 7.3), detailed)); }
+    }
+    let sum = natural + share.x + share.y + share.z;
+    share = share / sum;
+    natural = natural / sum;
+  } else {
+    natural = 0.0;
+  }
+
+  // Metres a pixel covers
+  let footprint = max(length(dx), length(dy));
+  var normal = vec2<f32>(0.0);
+  var roughness = 0.0;
+  var bumps = natural;
+  var color = vec3<f32>(0.0);
+  for (var k = 0; k < 3; k++) {
+    let b = share[k];
+    if (b < 0.004) { continue; }
+    let i = layer[k];
+    let info = paintInfo.layers[i];
+    let tile = info.tint.w;
+    var texel = textureSampleGrad(paintAlbedo, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
+    var look = vec3<f32>(0.5, 0.5, info.look.x);
+    if (detailed) {
+      // A second copy, turned and a little larger, takes over in patches so that the tiling does not show
+      let turn = mat2x2<f32>(0.5403, 0.8415, -0.8415, 0.5403) * 0.81;
+      let patches = smoothstep(0.4, 0.6, value_noise(xz * tile * 0.9 + vec2<f32>(f32(i) * 3.1, 0.7)));
+      let other = textureSampleGrad(paintAlbedo, paintSampler, turn * (xz * tile) + vec2<f32>(0.37, 0.11), i, turn * (dx * tile), turn * (dy * tile)).rgb;
+      texel = mix(texel, other, patches);
+      // The turned copy's normals would need turning back, so the first one's fade out under it
+      let surface = textureSampleGrad(paintSurface, paintSampler, xz * tile, i, dx * tile, dy * tile).rgb;
+      look = vec3<f32>(mix(surface.rg, vec2<f32>(0.5), patches), surface.b);
+    }
+    // Patches in world space, which never repeat; they go where they would be too small to draw
+    let spot = xz * info.look.z + vec2<f32>(f32(i) * 13.7, f32(i) * 5.3);
+    var patch_noise = value_noise(spot);
+    if (detailed) { patch_noise = patch_noise * 0.65 + value_noise(spot * 2.7) * 0.35; }
+    let shown = 1.0 - smoothstep(0.25, 0.9, footprint * info.look.z * 2.7);
+    color += texel * info.tint.rgb * b * (1.0 + (patch_noise - 0.5) * 1.6 * info.look.w * shown);
+    // Green is up in the picture, which is -z on the ground
+    normal += vec2<f32>(look.x * 2.0 - 1.0, 1.0 - look.y * 2.0) * b;
+    roughness += look.z * b;
+    bumps += info.look.y * b;
+  }
+
+  // Broad light and dark patches, as the natural ground has, which hide tiling from far away
+  let macro_shade = 1.0 + (value_noise(xz * 0.071) + value_noise(xz * 0.23 + vec2<f32>(7.9, 3.3)) - 1.0) * 0.16;
+  out.color = color * macro_shade;
+  out.coverage = 1.0 - natural;
+  out.normal = normal;
+  out.roughness = roughness / max(out.coverage, 1e-4);
+  out.bumps = bumps;
+  return out;
+}
+
 // Rich 4-layer splat driven by biome theme uniforms: (1) valley ground, (2) slope strata, (3) ridge stone, (4) crater scorch
-fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, detail: f32) -> vec4<f32> {
+fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, detail: f32, paint: GroundPaint) -> vec4<f32> {
   // Layer 1: Valley ground & fertile loam / desert floor / snow plains
   let cLoam = frame.terrainLoam.rgb;
   let cGrass = frame.terrainGrass.rgb;
@@ -852,6 +1097,8 @@ fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, 
   var col = mix(valleyCol, ridgeCol, ridgeMask);
   col = mix(col, strataCol, rockMask * 0.86);
   col *= 0.86 + detail * 0.28;
+  // Paint covers the natural ground; craters and scorch lie on top of both
+  col = col * (1.0 - paint.coverage) + paint.color;
   col = mix(col, craterCol, scorchMask * 0.90);
 
   let roughness = clamp(
@@ -864,6 +1111,18 @@ fn eval_terrain_splat(worldPos: vec3<f32>, hNorm: f32, slope: f32, scorch: f32, 
 
 @fragment
 fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
+  return shade_terrain(input, no_ground_paint());
+}
+
+// A pipeline of its own, so that a map without paint costs nothing for it
+@fragment
+fn terrain_painted_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
+  let dx = dpdx(input.worldPos.xz);
+  let dy = dpdy(input.worldPos.xz);
+  return shade_terrain(input, sample_ground_paint(input.worldPos.xz, dx, dy));
+}
+
+fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   let baseN = normalize(input.worldNormal);
   let viewVec = frame.cameraPos.xyz - input.worldPos;
   let dist = length(viewVec);
@@ -877,15 +1136,17 @@ fn terrain_fs(input: TerrainVsOut) -> @location(0) vec4<f32> {
   let dz = terrain_detail_fbm(input.worldPos.xz + vec2<f32>(0.0, eps)) - d0;
   let slope = 1.0 - clamp(baseN.y, 0.0, 1.0);
   let bumpAmp = (0.44 + slope * 0.98 + input.scorch * 0.88) * detailFade;
-  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp, 0.0, -dz * bumpAmp));
+  let paintFade = paint.normal * detailFade;
+  var n = normalize(baseN + vec3<f32>(-dx * bumpAmp * paint.bumps + paintFade.x, 0.0, -dz * bumpAmp * paint.bumps + paintFade.y));
 
   let minH = frame.terrainParams.z;
   let maxH = max(frame.terrainParams.w, minH + 0.01);
   let hSpan = maxH - minH;
   let hNorm = clamp((input.worldPos.y - minH) / hSpan, 0.0, 1.0);
 
-  let splat = eval_terrain_splat(input.worldPos, hNorm, slope, input.scorch, d0);
-  let ground = weathered(splat.rgb, splat.w, baseN.y, d0, 1.0, 1.0);
+  let splat = eval_terrain_splat(input.worldPos, hNorm, slope, input.scorch, d0, paint);
+  let dry = mix(splat.w, paint.roughness, paint.coverage * (1.0 - clamp(input.scorch, 0.0, 1.0)));
+  let ground = weathered(splat.rgb, dry, baseN.y, d0, 1.0, 1.0);
   var albedo = ground.rgb;
   var metallic = 0.04;
   var roughness = ground.w;
@@ -1074,6 +1335,8 @@ struct SkinnedUnitVsIn {
   // Per-vertex skeletal skinning attributes:
   @location(9) joints: vec4<f32>,
   @location(10) weights: vec4<f32>,
+  // How much the vertex follows the ground under it
+  @location(11) follow: f32,
 }
 
 @vertex
@@ -1083,7 +1346,9 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   let yaw = unit.yaw;
   let scale = unit.scale;
 
-  let skinned = animate_skinned_unit_local(input.localPos, input.localNormal, input.partId, input.joints, input.weights, unit);
+  let skinned = animate_skinned_unit_local(
+    input.localPos, input.localNormal, input.partId, input.joints, input.weights, unit, input.unitIndex,
+  );
   let animPos = skinned[0];
   let animNormal = skinned[1];
 
@@ -1093,7 +1358,8 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   let scaledNormal = normalize(animNormal);
   let worldNormal = normalize(tip_over(rotate_yaw(scaledNormal, yaw), unit.lean));
 
-  let worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
+  var worldPos = pos + tip_over(rotate_yaw(scaled, yaw), unit.lean);
+  worldPos.y += ground_offset(unit, worldPos, scaled.y, input.follow);
 
   var out: UnitVsOut;
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
@@ -1164,7 +1430,11 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Sample all 4 glTF PBR maps & screen-space derivatives unconditionally in uniform control flow
   let albedoSample = textureSample(auxTexture, texSampler, input.uv);
   let texSample = albedoSample.rgb;
-  let normalSample = textureSample(normalTexture, texSampler, input.uv).rgb;
+  let normalTexel = textureSample(normalTexture, texSampler, input.uv).rgb;
+  // A two-channel map (BC5, EAC RG11) reads blue as 0, which no glTF normal map holds: Z is rebuilt
+  let flatXy = normalTexel.xy * 2.0 - vec2<f32>(1.0);
+  let rebuiltZ = sqrt(max(1.0 - dot(flatXy, flatXy), 0.0)) * 0.5 + 0.5;
+  let normalSample = select(normalTexel, vec3<f32>(normalTexel.xy, rebuiltZ), normalTexel.z == 0.0);
   let mrSample = textureSample(mrTexture, texSampler, input.uv);
   let emissiveSample = textureSample(emissiveTexture, texSampler, input.uv).rgb;
 
