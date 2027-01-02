@@ -1481,9 +1481,13 @@ export async function createGame(options: GameOptions) {
     match,
     seed: options.seed ?? DEFAULT_SEED,
 
-    /** Adds hooks beside those of `createGame`; returns a function that removes them. */
-    on(hooks: GameHooks): () => void {
-      listeners.push(hooks);
+    /**
+     * Adds hooks beside those of `createGame`; returns a function that removes them. With `first` they
+     * run before the others, so that a menu or a tool can claim keys the game uses too.
+     */
+    on(hooks: GameHooks, { first = false }: { first?: boolean } = {}): () => void {
+      if (first) listeners.unshift(hooks);
+      else listeners.push(hooks);
       return () => {
         const at = listeners.indexOf(hooks);
         if (at >= 0) listeners.splice(at, 1);

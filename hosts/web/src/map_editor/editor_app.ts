@@ -221,11 +221,11 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
         tools.draw(shapes);
       },
       onPacket: () => session.notifyTick(),
-      // The engine's shortcuts would pause, reset or give orders. In Play they are the game's again,
-      // except for the two the editor's own play bar has.
-      onKeyDown: (e) => editing() || e.code === 'Space' || e.code === 'Period',
+      // The shortcuts of the engine and the game would pause, reset or load a save. In Play they are
+      // the game's again, except for those of the editor's own bar.
+      onKeyDown: (e) => editing() || e.metaKey || e.ctrlKey || e.code === 'Space' || e.code === 'Period',
       pointerBlocked: editing,
-    });
+    }, { first: true });
 
     mounted = () => {
       tools.end();
