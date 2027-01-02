@@ -44,7 +44,7 @@ const SLACK_SECONDS = 0.4;
 /** Knees and elbows are kept at least this far past straight, as a share of the limb. */
 const LEAST_BEND = 0.015;
 /** Most a hinge is corrected in one iteration, in metres. */
-const MOST_HINGE_PUSH = 0.03;
+const MOST_HINGE_PUSH = 0.1;
 /** A thigh goes back no further than this (the sine of 30 degrees). */
 const MOST_BACK = 0.5;
 /** A unit starting this far under the ground (in a tunnel) gets no ragdoll. */

@@ -18,15 +18,20 @@ shows what a unit sees, where everyone is going, and the battle's fingerprint, w
 computer that ran the same battle. Sound is off until you turn it on. `H` hides the controls, and `?at=110` in
 the address starts at that second.
 
+Tanks, carriers, howitzers and infantry fight for the bridge and two fords. Gunships and jets fly over them,
+flak guns fire at whatever flies, and one soldier in a hundred steers a small drone that dives on a target.
+Houses fall when shelled and leave rubble, wrecks crash into what stands below, and the fallen drop limp.
+
 ## What is where
 
 | Path | What it holds |
 | --- | --- |
 | `scenario.blood` | The valley, the units and weapons, the starting armies |
-| `rules.blood` | Who stands where, the assaults, reinforcements, where the gunships fly, the bridge: the game's side of `GameRules` |
+| `rules.blood` | Who stands where, the assaults, reinforcements, where the aircraft fly, the drones, the bridge: the game's side of `GameRules` |
 | `visuals.blood` | Models and colours |
 | `page/src/show.ts` | Hours, weather and camera over the four minutes |
 | `page/src/tools.ts` | The viewer's pointer, strikes, following a unit, the sight view and sound |
+| `page/src/aircraft.ts` | The gunships' rotor discs and the trails behind the jets |
 | `page/src/ground.ts` | Paints the ground from the shape of the land |
 | `page/src/scenery.ts` | Trees, buildings, walls and lamps |
 | `art/` | Blender scripts that make every model |
