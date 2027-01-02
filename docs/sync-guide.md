@@ -571,7 +571,7 @@ let down = b.damage_obstacle(index, 120.0)  // true when this hit brings it down
 
 - **`sdk.ts` re-exports the whole engine**, so it needs all of `hosts/web/src` (the `*.test.ts` files, `fake_*.ts` and `main.ts` aside), with `map_editor/`, `fonts/`, `vendor/` and the shaders. A copy of only some of it fails with `TS2307` (`Cannot find module './match_guard'`, `'./map_editor/map_document'` and so on).
 - **`sim_client.ts` alone** needs `sim_worker.ts`, `wasm.ts`, `net.ts`, `profiler.ts`, `layers.ts`, `match_guard.ts`, `ground_paint.ts`, `theme.ts`, `sky.ts`, `weather.ts`, `map_editor/map_file.ts` and `map_editor/map_document.ts`.
-- **Contact shadows:** `renderer.ts`, `contact.ts` and `tactical.wgsl` go together. The patch under a unit is now drawn with the terrain's own triangles, so that slopes no longer cut it into hard wedges.
+- **Contact shadows:** `renderer.ts` and `tactical.wgsl` go together (the patch under a unit is now an indexed draw), so that slopes no longer cut it into hard wedges.
 
 Taking the whole folder, or moving to the package (first section), saves keeping these lists.
 

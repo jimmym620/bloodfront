@@ -129,6 +129,7 @@ import {
   alignLodToBase,
   bakeMaterialTexels,
   decalVertexCount,
+  CONTACT_INDICES,
   evaluatePoseBanks,
   matchSubmeshes,
   packStaticPropInstances,
@@ -2192,6 +2193,13 @@ describe('11. Native simulation: binary protocol & client mode', () => {
     pixels.fill(0);
     stampUnitBlips(pixels, 20, 20, units, 2, at, 'primary', factions);
     expect(pixels[10 * 20 + 5]).toBe(0xffffffff);
+  });
+});
+
+describe('contact shadows', () => {
+  test('are four triangles that share the middle and go once round the corners', () => {
+    const triangles = Array.from({ length: CONTACT_INDICES.length / 3 }, (_, i) => [...CONTACT_INDICES.subarray(i * 3, i * 3 + 3)]);
+    expect(triangles).toEqual([[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]]);
   });
 });
 
