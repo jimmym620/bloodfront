@@ -407,3 +407,24 @@ let tube = t.add_deck(bfground.Deck.tunnel(v3(34.0, 0.6, 44.0), v3(58.0, 0.6, 44
 - **Your own `match` on `Event`** needs an arm for `.DeckChanged`.
 - Generate `abi_exports.blood` again (`bloodfront exports`): the three move orders take a last `level` parameter. An older WASM still works, and sends every order to the ground.
 - **Weather** treats a bridge's roadway like the ground: snow settles on it and rain wets it. Nothing settles on water or on the bed under it. Units with fitted feet stand on the roadway.
+
+## 15. Maps
+
+A map file (format at the top of `hosts/web/src/map_editor/map_file.ts`) holds a game's rules, its ground, water, bridges, tunnels, obstacles, units and structures, and what only the picture has: paint, ground layers, sky, weather, props and files of its own. The browser game loads, changes and saves them:
+
+```ts
+const game = await createGame({ canvas, mapAssets: [{ key: 'tree', name: 'Tree', kind: 'model', url: '/models/tree.glb' }], map: text });
+await game.loadMap(text);                 // a file's text or a `MapDocument`; rejects with a `MapError`
+await game.updateMap(before, after);      // only what differs; tick 0, units where the map says
+await game.setMapHeights({ x0, z0, x1, z1 }, values); // a brush stroke, the ends excluded
+const document = await game.saveMap('Crossing');     // the running battle as a map
+```
+
+- **What it replaces:** the whole battle (your scenario's rules included) with the map's data, at tick 0 and paused or running as it was. `Config`, tick length, seed and the orbital theater stay. A refused map changes nothing; the error names the place (`map.objects[3].archetype`).
+- **Not part of a map:** capture points, resource nodes, movement costs and cover your scenario places by code. A game that needs them adds them from its own sections of the file (kept and written back).
+- **Models:** a `prop` is drawn with the model its `model` key names, in `GameOptions.mapAssets` or the file's `assets`. A bridge or tunnel with `model` uses that mesh as described in section 14. A key nobody has is warned about and left out.
+- **Names:** archetypes and factions keep the looks your scenario gave them by name; new names get the default look.
+- **Lockstep:** `loadMap`, `updateMap` and `setMapHeights` are refused during a match. `GameOptions.map` loads before a match starts.
+- **Reset:** `game.reset()` starts your scenario again and takes the map's paint, layers, sky, weather and props off the picture.
+- **In Blood:** `bfground.load_map_json(text, running, rng, theater)` and `Battle.map_json(name)` are pure, for a native game or a server.
+- **Action for a game:** generate `abi_exports.blood` again (`bloodfront exports`) and rebuild; an older WASM gives a clear error from `loadMap` and everything else is unchanged. A game that drives `SimClient` itself gets a second argument to `sim.onWorld`, `rebuilt`: false means the grid stayed and the packet holds only the chunks that differ.
