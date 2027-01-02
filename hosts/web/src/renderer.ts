@@ -3377,6 +3377,12 @@ export class WebGpuRenderer {
   }
 
   /** Returns the registered `PbrMeshAsset` for a mesh code (used by Rig Studio inspector). */
+  /** Whether units of `meshCode` have a skeleton and no turret bone, so only all of them can turn. */
+  public turnsWholeBody(meshCode: number): boolean {
+    const asset = (this.meshes.get(meshCode) ?? this.meshes.get(0))?.pbrAsset;
+    return asset !== undefined && asset.turretNode === undefined && isGpuSkinnable(asset);
+  }
+
   public getMeshAsset(meshCode: number): PbrMeshAsset | null {
     return this.meshes.get(meshCode)?.pbrAsset ?? null;
   }

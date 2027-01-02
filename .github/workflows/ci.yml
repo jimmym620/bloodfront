@@ -97,6 +97,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          # tools/version.test.ts compares package.json with the release tags.
+          fetch-depth: 0
 
       - name: Check system Bun
         id: sys-bun
@@ -122,7 +125,7 @@ jobs:
           bun test tools/net/lockstep.test.ts
           bun test tools/rig-asset.test.ts
           bun test tools/import-glb.test.ts
-          bun test tools/exports.test.ts tools/upgrade.test.ts
+          bun test tools/exports.test.ts tools/upgrade.test.ts tools/version.test.ts
 
       - name: Test and build hosts/web
         working-directory: hosts/web

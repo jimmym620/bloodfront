@@ -36,6 +36,8 @@ What used to need an edit, and what replaces it:
 | Clicks, hover, hotkeys of your own | `onPointerDown`, `onPointerMove`, `onKeyDown` |
 | State your rules keep, shown on the page | `game.hud.gameWords` (your `Battle.game`) |
 | Orders your rules understand | `game.dispatch({ kind: 'Game', ... })`, section 7 |
+| Selecting units from your own code | `game.select(ids, { additive })` |
+| Your own WASM exports, added to `wasm.ts` and the worker | `game.sim.callExport` and `queryExport`, section 9 |
 | Spectating | `setFaction` |
 
 ## 1. Shader / Host ABI Version (`SHADER_ABI_VERSION`)
@@ -222,7 +224,39 @@ pub fn rules() -> bfground.GameRules { bfground.GameRules { on_command, on_tick 
 - **Touch:** drag to pan, pinch and twist to zoom and turn, two fingers side by side up or down to tilt. A tap on the ground orders the selection there, on a unit attacks it if hostile and selects it otherwise. A double tap selects the same kind, and a long press then drag draws a box. In a lockstep match a single tap on a unit is always an order, so select your own with a double tap or a box.
 - **Prompts:** `lastInputDevice` is `'mouse'`, `'gamepad'` or `'touch'`, `onInputDeviceChange(listener)` reports changes, and `formatKeyCode` / `padLabel` name a binding (`A`, `RT`, `LB`).
 
-## 9. Feet That Grip the Ground (Skinned Units)
+## 9. Your Game's Own Exports
+
+Your `.blood` package can export functions of its own and call them from the page, on the main thread or through the worker. Each takes the battle handle first, which the engine passes for you:
+
+```blood
+@export("bf_my_supplies_json")
+pub fn bf_my_supplies_json(handle: u64, faction: u32, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<bfweb.HostSession, u32>(handle) { s =>
+        let slot = faction.to_u64()
+        let supplies = if slot < s.battle.game.len() { s.battle.game[slot] } else { 0u64 }
+        let bytes = std.bytes.of_str("{\"supplies\":$supplies}")
+        if out.len() >= bytes.len() {
+            for i in 0..bytes.len() { out[i] = bytes[i] }
+        }
+        bytes.len().to_u32()
+    } ?? 0
+}
+```
+
+```ts
+const { supplies } = await game.sim.queryExportJson<{ supplies: number }>('bf_my_supplies_json', 0);
+const count = await game.sim.queryExport('bf_my_convoy_count');
+await game.sim.callExport('bf_my_reinforce', 2, 100n); // changes the battle
+```
+
+- The name must be admitted by `ffi.symbols` in your `package.blood` (`bf_*` as scaffolded). Pick names the engine does not use.
+- Pass `u64` parameters as a `bigint`. A `u32` result above 2^31 arrives negative; use `>>> 0`.
+- `callExport` may change the battle, so a lockstep match refuses it and it resolves to 0. Change a shared battle with your rules' orders instead (section 7).
+- `queryExport` and `queryExportJson` are for reading only and always work. Nothing checks that the export keeps to it.
+- A JSON export returns the length of the whole text in bytes and writes it only when `out` is long enough. Returning 0 gives `null`.
+- The desktop's native simulation has no WASM exports, so these calls reject there.
+
+## 11. Feet That Grip the Ground (Skinned Units)
 
 Nothing to switch on. For a skinned model with legs the host does two things, in `hosts/web/src/gait.ts`:
 
@@ -236,7 +270,7 @@ What follows for a game's models:
 - A host that drives `WebGpuRenderer` itself calls `renderer.setUnitTime(seconds)` with the battle time before `uploadUnitsAndOverlays`; without it units never blend to a run.
 - Idle, fire and die still play from the 16 shared pose banks. Units that walk share the 32 fixed poses but each is at its own place in them.
 
-## 10. Text in the World
+## 12. Text in the World
 
 `game.text` (`WorldText`, `hosts/web/src/world_text.ts`) draws names over units, damage numbers and labels on the map in one draw call over the finished picture, so colours are the ones asked for on every preset and render scale.
 

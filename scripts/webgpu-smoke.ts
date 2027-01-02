@@ -497,6 +497,35 @@ renderFrames(2);
 await check('a single unit after none');
 
 // ---------------------------------------------------------------------------------------------------
+// Infantry aiming away from where they stopped: the body turns, which no turret bone does for them
+// ---------------------------------------------------------------------------------------------------
+{
+  const { BodyAim } = await import(join(web, 'src/body_aim.ts'));
+  await renderer.registerPbrAsset(21, parseGlbPbrAsset(Uint8Array.from(generateRiggedPresetGlb('humanoid')).buffer));
+  assert(renderer.turnsWholeBody(21), 'a humanoid can turn all of itself');
+  // Three units in a row with their hulls one way (yaw 0) and their aim a quarter turn from it
+  const squad = new Float32Array(3 * RENDER_UNIT_STRIDE_FLOATS);
+  for (let i = 0; i < 3; i++) {
+    squad.set([
+      stats.centerX + (i - 1) * 8, stats.centerY + 3, stats.centerZ, 0, 6, 6, 6, 1, 0.3, 0.6, 1, 21,
+      0.9, 0.7, 0.2, (i + 1) << 8, Math.PI / 2, 0, 0, 0,
+    ], i * RENDER_UNIT_STRIDE_FLOATS);
+  }
+  camera.focusWorld(stats.centerX, stats.centerY + 6, stats.centerZ, 26);
+  crowd = squad;
+  renderFrames(40);
+  await check('infantry as they stopped');
+  const before = (await readPixels()).rgb;
+  crowd = squad.slice();
+  new BodyAim().apply(crowd, 3, RENDER_UNIT_STRIDE_FLOATS, 1, (mesh: number) => renderer.turnsWholeBody(mesh));
+  renderFrames(2);
+  await check('infantry facing their aim');
+  const after = (await readPixels()).rgb;
+  assert(after.some((v, i) => Math.abs(v - before[i]!) > 40), 'standing infantry turn towards their aim');
+  crowd = null;
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Particle order
 // ---------------------------------------------------------------------------------------------------
 const { PARTICLE_BATCH_STARTS, PARTICLE_TEXTURE_SIZE } = await import(join(web, 'src/particle_gpu.ts'));
