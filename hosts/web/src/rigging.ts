@@ -13,6 +13,7 @@ import {
   sampleAnimationClip,
   writeMat4FromTrs,
 } from './gltf_pbr';
+import { KTX2_MIME } from './ktx2';
 import { markAimedBones, setRecoilTravel } from './parts';
 
 export type RigPreset = 'humanoid' | 'mech' | 'tank' | 'turret' | 'ship';
@@ -1069,7 +1070,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
 
   // Materials & optional embedded PBR textures
   const images: Array<{ bufferView: number; mimeType: string }> = [];
-  const textures: Array<{ source: number }> = [];
+  const textures: Array<{ source?: number; extensions?: { KHR_texture_basisu: { source: number } } }> = [];
   const textureByBytes = new Map<Uint8Array, number>();
   const addTex = (bytes?: Uint8Array, mimeType = 'image/png'): { index: number } | undefined => {
     if (!bytes || bytes.byteLength === 0) return undefined;
@@ -1079,7 +1080,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     const imgIdx = images.length;
     images.push({ bufferView: bv, mimeType });
     const texIdx = textures.length;
-    textures.push({ source: imgIdx });
+    textures.push(mimeType === KTX2_MIME ? { extensions: { KHR_texture_basisu: { source: imgIdx } } } : { source: imgIdx });
     textureByBytes.set(bytes, texIdx);
     return { index: texIdx };
   };
@@ -1237,6 +1238,10 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
 
   if (images.length > 0) gltfDoc.images = images;
   if (textures.length > 0) gltfDoc.textures = textures;
+  if (images.some((i) => i.mimeType === KTX2_MIME)) {
+    gltfDoc.extensionsUsed = ['KHR_texture_basisu'];
+    gltfDoc.extensionsRequired = ['KHR_texture_basisu'];
+  }
   if (gltfSkins.length > 0) gltfDoc.skins = gltfSkins;
   if (gltfAnimations.length > 0) gltfDoc.animations = gltfAnimations;
 

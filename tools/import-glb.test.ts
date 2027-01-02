@@ -404,16 +404,16 @@ describe('real-world scene layouts', () => {
     expect(report.bones).toBe(1);
   });
 
-  test('warns about several materials and rejects compressed meshes', () => {
+  test('warns about several materials and rejects Draco meshes', () => {
     const glb = (extra: object) => buildGlb({ nodes: [{ mesh: 0 }, { mesh: 1 }], roots: [0, 1], extra });
     const primitive = (material: number) => ({ primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, material }] });
     const two = importGlb('materials', glb({ meshes: [primitive(0), primitive(1)], materials: [{}, {}] }));
     expect(two.report.warnings.join()).toContain('2 materials');
 
     const input = join(tmp, 'draco.glb');
-    writeFileSync(input, buildGlb({ nodes: [{ mesh: 0 }], roots: [0], extra: { extensionsRequired: ['KHR_mesh_quantization'] } }));
+    writeFileSync(input, buildGlb({ nodes: [{ mesh: 0 }], roots: [0], extra: { extensionsRequired: ['KHR_draco_mesh_compression'] } }));
     const run = runTool(input, '--name', 'draco', '--out-dir', join(tmp, 'draco'));
     expect(run.code).toBe(1);
-    expect(run.err).toContain('without mesh compression');
+    expect(run.err).toContain('KHR_draco_mesh_compression is not supported');
   });
 });

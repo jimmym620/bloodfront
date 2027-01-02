@@ -15,7 +15,7 @@ import { resolveTurretMode, resolveUnitClip } from './clips';
 import { MapEditorController } from './editor';
 import { type Game, type GameView, GameStartError, createGame } from './game';
 import { attachTacticalHud } from './game_hud';
-import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
+import { type PbrMeshAsset, loadGlbPbrAsset } from './gltf_pbr';
 import { BenchmarkModal } from './hud';
 import { ParticleEditor } from './particle_editor';
 import { topAt } from './props';
@@ -413,7 +413,7 @@ async function boot(): Promise<void> {
         glbBytes.byteOffset,
         glbBytes.byteOffset + glbBytes.byteLength,
       ) as ArrayBuffer;
-      const asset = parseGlbPbrAsset(buffer);
+      const asset = await loadGlbPbrAsset(buffer);
       lastDroppedGlbAsset = asset;
       await renderer.registerPbrAsset(rigMeshSlot, asset);
       renderer.setActiveClipForMesh(rigMeshSlot, activeRigClip, 1.0);
@@ -789,7 +789,7 @@ async function boot(): Promise<void> {
     }
     try {
       const buf = await file.arrayBuffer();
-      const asset = parseGlbPbrAsset(buf);
+      const asset = await loadGlbPbrAsset(buf);
       lastDroppedGlbAsset = asset;
       await renderer.registerPbrAsset(rigMeshSlot, asset);
       const texNote = asset.material.albedoImageBytes ? ' + PBR texture' : '';
