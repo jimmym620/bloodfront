@@ -356,3 +356,61 @@ describe('interpolated unit uploads', () => {
     expect(renderer.unitBufferUploads).toBe(2);
   });
 });
+
+describe('lights, time of day and weather', () => {
+  test('draw with more lights than there is room for, and with none', () => {
+    const handles = Array.from({ length: 2000 }, (_, i) => renderer.addLight({ position: [i % 40, 1, i / 40], color: [1, 1, 1], intensity: 2, radius: 12 }));
+    for (const quality of ['low', 'high'] as const) {
+      renderer.setGraphicsQuality(quality);
+      render();
+    }
+    for (const handle of handles) handle.remove();
+    render();
+  });
+
+  test('lamps that stand still are uploaded once, not every frame', () => {
+    const { queue } = renderer.getDevice();
+    const write = queue.writeBuffer.bind(queue) as (...args: unknown[]) => undefined;
+    let uploads = 0;
+    queue.writeBuffer = (buffer: GPUBuffer, ...rest: unknown[]) => {
+      if (buffer.label === 'Point Lights') uploads++;
+      return write(buffer, ...rest);
+    };
+    const lamp = renderer.addLight({ position: [0, 2, 0], color: [1, 1, 1], intensity: 2, radius: 8 });
+    for (let i = 0; i < 5; i++) {
+      renderer.uploadVfx(new Float32Array(0), 0);
+      render();
+    }
+    expect(uploads).toBe(1);
+    lamp.set({ intensity: 3 });
+    render();
+    expect(uploads).toBe(2);
+  });
+
+  test('a creeping sun does not redraw the far shadows every frame', () => {
+    const { queue } = renderer.getDevice();
+    const write = queue.writeBuffer.bind(queue) as (...args: unknown[]) => undefined;
+    let farRedraws = 0;
+    queue.writeBuffer = (buffer: GPUBuffer, ...rest: unknown[]) => {
+      if (buffer.label === 'Shadow Far Cascade Uniforms') farRedraws++;
+      return write(buffer, ...rest);
+    };
+    for (let i = 0; i < 120; i++) {
+      // A day of ten minutes, at 60 frames a second
+      renderer.setTimeOfDay(9 + i / 1500);
+      render();
+    }
+    // Two seconds at the 30 Hz of moving units, and a step of the sun or two
+    expect(farRedraws).toBeGreaterThan(30);
+    expect(farRedraws).toBeLessThan(66);
+  });
+
+  test('draw rain, snow and a flash', () => {
+    renderer.setTimeOfDay(0);
+    renderer.setWeather({ rain: 1, snow: 1, fog: 0.5, wind: [3, 1] }, 0.1);
+    renderer.flash(1);
+    for (let i = 0; i < 12; i++) render();
+    expect(renderer.getWeather()).toMatchObject({ rain: 1, snow: 1 });
+    renderer.setTimeOfDay(null);
+  });
+});
