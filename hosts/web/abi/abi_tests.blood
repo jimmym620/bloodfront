@@ -750,5 +750,23 @@ test "the HUD gets each faction's colour as its units are drawn" {
     assert write_hud_json(handle, mut text) > 0
     let own = bfrender.default_faction_palette(0).primary.hex()
     assert std.text.from_utf8_slice(text)?.contains("\"color\":\"$own\"")
+    assert std.text.from_utf8_slice(text)?.contains("\"paint\":[]")
+    assert destroy(handle) == 1
+}
+
+test "a HUD colour of its own comes with the paint the radar knows its units by" {
+    let handle = adopt(small(3))
+    let named = bfrender.Rgb.new(0.0, 0.25, 1.0)
+    let _ = std.hot.try_with_box_mut<HostSession, bool>(handle) { s =>
+        let id = bfsim.FactionId { index: 0 }
+        s.render.visuals.set_faction(id, bfrender.FactionStyle { hud: .Some(named), ..s.render.visuals.faction_style(0) })
+        true
+    }
+    let text: Vec<u8> = Vec.filled(hud_json_len(handle).to_u64(), 0u8)
+    assert write_hud_json(handle, mut text) > 0
+    let json = std.text.from_utf8_slice(text)?
+    assert json.contains("\"color\":\"#0080ff\"")
+    // Its units' primary and accent, six numbers
+    assert json.contains("\"paint\":[0.")
     assert destroy(handle) == 1
 }

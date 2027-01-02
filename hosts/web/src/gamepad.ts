@@ -54,9 +54,9 @@ const CURSOR_CSS = `
   width: 22px;
   height: 22px;
   margin: -11px 0 0 -11px;
-  border: 2px solid var(--accent-cyan, #4cc9f0);
+  border: 2px solid var(--text-primary);
   border-radius: 50%;
-  box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
+  outline: 1px solid var(--bg-void);
   pointer-events: none;
   z-index: 9;
 }
@@ -65,7 +65,8 @@ const CURSOR_CSS = `
   position: absolute;
   inset: 7px;
   border-radius: 50%;
-  background: var(--accent-cyan, #4cc9f0);
+  background: var(--text-primary);
+  outline: 1px solid var(--bg-void);
 }
 :where(.pad-cursor.hidden) {
   display: none;

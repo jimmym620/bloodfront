@@ -74,6 +74,24 @@ pub struct FactionStyle {
     pub primary: Rgb
     pub secondary: Rgb
     pub accent: Rgb
+    /// What the HUD, the radar and faction dots show this side in, where that is not the colour of its
+    /// hulls. Left out, `primary`, or `accent` where `primary` is white, grey or black and `accent` is not.
+    pub hud: Option<Rgb> = .None
+}
+
+// Under this share of its strongest channel between that and its weakest, as shown, a colour is a grey.
+const GREY_SATURATION: f32 = 0.15
+
+priv fn is_grey(c: Rgb) -> bool {
+    let high = std.f32.clamp(std.f32.max(c.r, std.f32.max(c.g, c.b)), 0.0, 1.0).sqrt()
+    let low = std.f32.clamp(std.f32.min(c.r, std.f32.min(c.g, c.b)), 0.0, 1.0).sqrt()
+    high - low <= GREY_SATURATION * high
+}
+
+/// The colour a faction is shown in by the HUD: see `FactionStyle.hud`.
+pub fn FactionStyle.hud_color(f: FactionStyle) -> Rgb {
+    if f.hud is .Some(c) { return c }
+    if is_grey(f.primary) && !is_grey(f.accent) { f.accent } else { f.primary }
 }
 
 /// What each unit type and faction looks like. Only for drawing; nothing here changes a battle.

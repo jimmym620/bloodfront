@@ -386,8 +386,6 @@ priv fn heal(mut b: bfground.Battle) {
         let was = height(p)
         let ford = (p.y - FORD_NORTH_Z).abs() <= FORD_HALF_WIDTH + 2.0 || (p.y - FORD_SOUTH_Z).abs() <= FORD_HALF_WIDTH + 2.0
         let deepest = was - (if ford && was < LAND { FORD_SCAR_DEPTH } else { SCAR_DEPTH })
-        // Dry ground stays dry, or craters beside the river would fill up.
-        if was > WATER { deepest = std.f32.max(deepest, std.f32.min(was, WATER + 0.15)) }
         if now < deepest { b.terrain.set_height(ix, iz, deepest) }
     }
 }

@@ -272,6 +272,11 @@ interface GameOptions {
    * allows. True by default; false leaves them to fall as one box, like other wrecks.
    */
   ragdolls?: boolean;
+  /**
+   * Shelling turns the ground to a layer of the ground paint for good, for looks only. Off by default;
+   * true paints `mud`.
+   */
+  groundScars?: boolean | GroundScarOptions;
   /** Shake the camera for nearby blasts; it gets used to a barrage. True by default. */
   cameraShake?: boolean;
   /** The element that shows the selection box; one is made if left out. */
@@ -331,8 +336,11 @@ interface MinimapColors {
   obstacle?: string;
   /** CSS colour of bridges. */
   bridge?: string;
-  /** Which of a faction's colours its units are drawn in. */
-  units?: 'primary' | 'accent';
+  /**
+   * The colour of units: `hud` is their faction's HUD colour (`bfrender.FactionStyle.hud`), which is
+   * `primary` unless the faction says otherwise or its hulls are grey.
+   */
+  units?: 'hud' | 'primary' | 'accent';
 }
 ```
 

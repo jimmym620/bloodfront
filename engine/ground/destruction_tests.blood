@@ -129,6 +129,16 @@ test "a crater dug below the water's surface floods" {
     assert t.water_depth(sc_v2(0.0, 0.0)) > 1.0
 }
 
+test "water is the level of the whole map, so a pit floods with or without a way to the river" {
+    let t = Terrain.flat(33, 17, 1.0, sc_v2(-16.0, -8.0), 1.0)
+    // A river along the west edge, and dry land that keeps the pit apart from it.
+    for iz in 0u64..17 { for ix in 0u64..4 { t.set_height(ix, iz, -1.0) } }
+    t.set_water(.Some(0.0))
+    assert t.water_depth(sc_v2(-15.0, 0.0)) > 0.5 && t.water_depth(sc_v2(8.0, 0.0)) == 0.0
+    assert t.crater(sc_v2(8.0, 0.0), 4.0, 2.0) > 0
+    assert t.water_depth(sc_v2(8.0, 0.0)) > 0.5 && t.water_depth(sc_v2(0.0, 0.0)) == 0.0
+}
+
 test "blasts strip cover only when asked to" (seed: u64) {
     for strip in [0.0f32, 40.0] {
         let b = sc_battle(33, seed)

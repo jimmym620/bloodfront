@@ -374,3 +374,19 @@ test "a game can thin its shots, and leave out ripples and status outlines" {
     }
     assert widths[1] == widths[0] * 0.5
 }
+
+test "the HUD shows a faction in its own colour, else the accent where its hulls are grey" {
+    let blue = Rgb.new(0.1, 0.3, 0.8)
+    let white = Rgb.new(0.9, 0.9, 0.9)
+    let grey = Rgb.new(0.2, 0.21, 0.22)
+    let black = Rgb.new(0.0, 0.0, 0.0)
+    let style = FactionStyle { primary: blue, secondary: blue, accent: white }
+    assert style.hud_color() == blue
+    assert FactionStyle { primary: white, accent: blue, ..style }.hud_color() == blue
+    assert FactionStyle { primary: grey, accent: blue, ..style }.hud_color() == blue
+    assert FactionStyle { primary: black, accent: blue, ..style }.hud_color() == blue
+    // Nothing to gain from an accent that is grey too
+    assert FactionStyle { primary: grey, accent: white, ..style }.hud_color() == grey
+    assert FactionStyle { primary: white, hud: .Some(grey), ..style }.hud_color() == grey
+    for i in 0..6u32 { assert default_faction_palette(i).hud_color() == default_faction_palette(i).primary }
+}

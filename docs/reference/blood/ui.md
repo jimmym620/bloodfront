@@ -68,8 +68,12 @@ pub struct FactionHud {
     pub name: str
     pub alive: u64
     pub orbital_dominance: f64
-    /// What its units are drawn in, `#rrggbb`. The host that draws them fills it in.
+    /// What the HUD shows it in, `#rrggbb`: that of its units unless its style says otherwise
+    /// (`bfrender.FactionStyle.hud`). The host that draws them fills it in.
     pub color: str
+    /// Where `color` is not that of its units: their primary and accent colours, six numbers, by which
+    /// the radar knows which units to show in `color`. Empty otherwise.
+    pub paint: Vec<f32>
 }
 ```
 

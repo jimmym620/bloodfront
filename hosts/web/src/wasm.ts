@@ -311,8 +311,10 @@ export interface FactionHud {
   name: string;
   alive: number;
   orbital_dominance: number;
-  /** What its units are drawn in, `#rrggbb`; missing from a WASM built before this. */
+  /** What the HUD shows it in, `#rrggbb`; missing from a WASM built before this. */
   color?: string;
+  /** Where `color` is not that of its units: their primary and accent colours, six numbers. */
+  paint?: number[];
 }
 
 export interface MinimapBlip {

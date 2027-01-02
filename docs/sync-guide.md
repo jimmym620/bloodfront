@@ -33,7 +33,7 @@ What used to need an edit, and what replaces it:
 | Day and night, rain, snow, fog, your own lights | `game.renderer.setTimeOfDay`, `setWeather`, `addLight` (section 13) |
 | Own effects or sounds from battle events | `onVfx`, `onPacket`, `particles`, `audio` |
 | Own HUD, menus, end screens | your HTML, filled in `onHud`; `setPaused` |
-| HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })` |
+| HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })`, or per faction `bfrender.FactionStyle.hud` (section 18) |
 | Clicks, hover, hotkeys of your own | `onPointerDown`, `onPointerMove`, `onKeyDown` |
 | State your rules keep, shown on the page | `game.hud.gameWords` (your `Battle.game`) |
 | Orders your rules understand | `game.dispatch({ kind: 'Game', ... })`, section 7 |
@@ -56,7 +56,7 @@ import { SHADER_ABI_VERSION } from './sdk'; // currently 18
 ### Current Bind-Group Contract (`SHADER_ABI_VERSION = 18`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights; the `w` of `cameraPos` is the theme's `unitRim`, new in 17), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15, and the `w` of eight others and of `lightGrid` clouds, mist and the land beyond the map, new in 16).
-  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16) (shadow passes bind `@group(0) @binding(0)` uniform-only).
+  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16), the `lampShadows` uniform and `lampShadowMap` (`texture_depth_2d_array`, a layer per casting light; bindings 9 and 10, new in 18) (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9, `occlusion` in 17) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 13) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
@@ -438,9 +438,11 @@ lamp.set({ intensity: 2 });
 beam.remove();
 ```
 
-- A light fades to nothing at its `radius`. Spotlights take a `cone`. **Lights cast no shadows**, spotlights included.
+- A light fades to nothing at its `radius`. Spotlights take a `cone`. **A light casts no shadows unless it asks**, see below.
 - `maxLights` of the quality preset is how many are drawn: 64 (low), 160 (medium), 320 (high), 640 (ultra); `qualityProfiles` may raise it to 1024. Explosions and muzzle flashes share it. Your lights come first, and effects always have up to 16 places left for them; with more lights than room, the ones nearest the camera are drawn.
 - A pixel only reads the lights listed for its 1/64th by 1/64th of the field, up to 128 of them. The cost is in how much lights overlap, so prefer small radii.
+- **Shadows:** `castShadow: true` on a light (off without) makes terrain, buildings, props, wrecks and units cast shadows in its light, so a street lamp throws the shadows of walls and soldiers over the ground. `lightShadows` of the quality preset is how many lights cast at once: 0 (low), 2 (medium), 6 (high), 8 (ultra, and the most there can be). The brightest on screen get them and the rest light without; a shadow fades over 0.4 s as its light gains or loses its place. Effects cast none, unless the preset also has `explosionShadows: true` (`qualityProfiles: { high: { explosionShadows: true } }`): then the brightest explosions take the places your lights leave free.
+- **Their limits:** a point light looks straight down through one wide view, so nothing is shadowed higher than about 75 degrees from straight below it (ground further out than 3.7 times its height, and the upper parts of walls beside it). One lower than 0.3 of its radius casts as if it hung that high, which keeps a fire on the ground from shadowing only its own feet but shortens its shadows. A spotlight casts over its cone, up to 75 degrees from the middle. Casters nearer than 0.8 m cast nothing, which leaves out a lamp's own housing. A still light keeps its picture until something in its reach changes; with units or fallen soldiers there it is redrawn every other frame.
 - `maxPrecipitation` of the preset is how many drops or flakes a `rain` or `snow` of 1 draws.
 
 ### Shading and quality presets
@@ -453,6 +455,7 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 | `shadowTileSize` | 256 | 512 | 1024 | 2048 | Pixels along one side of each shadow map |
 | `ssaoEnabled` | no | yes | yes | yes | Ambient occlusion: creases and the ground under things get less light from the sky |
 | `aoSlices` | 1 | 1 | 2 | 3 | How carefully that is worked out |
+| `lightShadows` | 0 | 2 | 6 | 8 | Lights with `castShadow` that cast at once |
 | `contactShadows` | no | no | yes | yes | Short sun shadows of what is too small for the shadow maps |
 | `shaftSteps` | 0 | 0 | 10 | 24 | Shafts of sunlight in `mist`; 0 for none |
 | `bloomEnabled` | no | yes | yes | yes | Bright light spills over what is around it |
@@ -536,7 +539,11 @@ await editor.close();         // the page is as before
 - While you edit, the pointer and the keys are the editor's: neither the engine's shortcuts nor your `onKeyDown` hooks run. During Play they are your game's again, except Space (pause), the full stop (one tick), Shift+F5 (stop) and those with Ctrl or Cmd.
 - The arrows pan the camera and a right drag turns it. While it is being dragged, letters fly it as in the game.
 - `game.on(hooks, { first: true })` puts a tool of your own before the other hooks in the same way.
-- The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open.
+- The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open, with `decodeMap` or `sim.loadMap(text)`.
+- **A game that used `MapEditorController` with its own `main.ts`** (no `createGame`): delete its import and wiring, then choose one.
+  - Move to `createGame` and call `attachEditor` as above. This is the supported way.
+  - Call `attachEditor(myGame)` with an object of your own that has what `EditorGame` (`attach_editor.ts`) lists: `canvas`, `camera`, `sim`, `ground`, `guard`, `on`, `paused`, `speed`, `setPaused`, `setSpeed`, `step`, `sampleHeight`, `worldToClient`, and `loadMap`, `updateMap`, `setMapHeights` and `saveMap` (`createMapHost` in `map_host_game.ts` makes those four from your `sim`, renderer and assets). `open` rejects without them. `on` has to pass your pointer and key events to the hooks it is given.
+  - Do without an editor in the game, and make maps with a page built on `createGame`.
 
 ## 17. Destructible obstacles, crater rims and stripped cover
 
@@ -557,3 +564,59 @@ let down = b.damage_obstacle(index, 120.0)  // true when this hit brings it down
 - **Stripped cover:** `Config.cover_strip` is the percent of cover that a blast of 100 damage takes from the cell at its centre, fading to nothing at its radius, so that woods thin out. A blast high above the ground takes none.
 - **Saves and hashes:** snapshots are `BFS8` and keep all of it.
 - **Action for a game:** none unless you use it. Rebuild the WASM and the web host together. Code that matches every `bfground.Event` needs an arm for `ObstacleDestroyed`, and code that builds `bfground.Obstacle` or reads `Terrain.obstacles` should check `standing()`.
+- **Water:** water is one level for the whole map (`Terrain.set_water`), so ground dug below it is under water, linked to a river or not: units wade or are stopped by it as anywhere else, and the web host draws it. A game that wants dry pits keeps its craters above the level, as the showcase did with a rule of its own until now.
+
+### Props that fall (web host)
+
+Mark a static prop `breakable` and blasts and heavy vehicles knock it over. Only drawn: the simulation, its hashes and its cover do not change (`cover_strip` above is what thins a wood's cover).
+
+```ts
+renderer.setStaticProps([
+  { meshId: PINE, x, y, z, sx: 4, sy: 8, sz: 4, breakable: {
+    reach: 0.8,                                     // felled within this share of a blast's radius
+    stump: { meshId: STUMP, x, y, z, sx: 0.5, sy: 0.6, sz: 0.5 },
+  } },
+  { meshId: WALL, x: x2, y, z, breakable: { gone: true, stump: { meshId: RUBBLE, x: x2, y, z } } },
+]);
+```
+
+- A blast near the ground lays a prop down away from it, about the foot of its mesh, to rest on the ground under its top. `gone: true` takes it away instead, for the `stump` to replace it.
+- A vehicle knocks props over when it moves, is on the ground and is at least 1.6 m wide (`ArchetypeDef.size`). Soldiers and aircraft do not.
+- A standing prop costs nothing each frame and instanced drawing stays. At most 96 fall at once; others wait their turn. Indexing 10,000 props takes 2 ms, 96 falling under 0.1 ms a frame, and 5,000 moving vehicles about 0.2 ms.
+- A prop stays down while you pass the same objects to `setStaticProps` again. `createGame` stands all up when another battle starts. It works for `setStaticProps` and `setMapProps`, not for the engine's own scattered rocks and tufts.
+- A page with its own loop calls `renderer.stepProps(dt, particles.blasts, sampleHeight, units, unitCount, particles)` after `particles.reactToSimVfx`, and `renderer.resetProps()` for another battle.
+
+### Ground that shelling turns to mud (web host)
+
+`createGame({ groundScars: true })`, or `{ groundScars: { layer: 'soil', strength: 0.45, reach: 0.65 } }`: every blast near the ground paints uneven patches of that layer into the ground paint (section 10), and they build up where shells keep falling. Off by default.
+
+- `layer` has to be one of the ground's layers; the engine's own have `mud`.
+- A map without paint works: it changes to the painted shader at its first scar, so from then on it costs what painted ground costs. Before that, and with the option off, nothing changes.
+- The paint is the game's own `game.ground`, so `sample` and `save` see the scars. Another battle restores the paint as it was before the first scar, in squares of 32 texels: paint of yours made in such a square afterwards goes too.
+- One blast is painted each frame (about 0.01 ms, and a small upload), and blasts beyond 64 waiting are dropped. A page with its own loop uses `new GroundScars(game.ground)`: `note(particles.blasts, sampleHeight)`, `step()` once a frame, `clear()`.
+- **Action for a game:** none unless you use these. Sync the web files; no shader or ABI change.
+
+## 18. Coming From v0.8.0 With a Web Host of Your Own
+
+### Which files go together
+
+- **`sdk.ts` re-exports the whole engine**, so it needs all of `hosts/web/src` (the `*.test.ts` files, `fake_*.ts` and `main.ts` aside), with `map_editor/`, `fonts/`, `vendor/` and the shaders. A copy of only some of it fails with `TS2307` (`Cannot find module './match_guard'`, `'./map_editor/map_document'` and so on).
+- **`sim_client.ts` alone** needs `sim_worker.ts`, `wasm.ts`, `net.ts`, `profiler.ts`, `layers.ts`, `match_guard.ts`, `ground_paint.ts`, `theme.ts`, `sky.ts`, `weather.ts`, `map_editor/map_file.ts` and `map_editor/map_document.ts`.
+- **Contact shadows:** `renderer.ts` and `tactical.wgsl` go together (the patch under a unit is now an indexed draw), so that slopes no longer cut it into hard wedges.
+
+Taking the whole folder, or moving to the package (first section), saves keeping these lists.
+
+### HUD colours
+
+The faction dots, capture points and radar of the engine's HUD now show a side in the colour of its `bfrender.FactionStyle`, not in a fixed blue and orange. That is its `primary`, or the `accent` where `primary` is white, grey or black and `accent` is not. To name another:
+
+```blood
+vr.set_faction(ALPHA, bfrender.FactionStyle { primary: hull, secondary: shade, accent: trim, hud: .Some(bfrender.Rgb.new(0.2, 0.6, 1.0)) })
+```
+
+- A HUD of your own reads it as `FactionHud.color`. Sync the Blood files, rebuild the WASM and sync the web files together.
+- `attachTacticalHud(game, { minimap: { units: 'primary' } })` (or `'accent'`) still draws the radar in the units' own paint.
+
+### Buildings look darker
+
+Static props no longer have the blue light on their edges that units have, which buildings drawn as props had up to v0.9.0. **No theme setting brings it back:** `unitRim` scales that light on units only. To make buildings lighter, give the props a lighter `primary` or texture.

@@ -75,6 +75,8 @@ export { ParticleEditor, effectFromJson, effectToJson, type ParticleEditorHooks 
 export { PARTICLE_TEXTURE_SIZE } from './particle_gpu';
 
 export { CollapseManager, MAX_RUBBLE, type BridgeSpan, type BrokenStructure, type DebrisInstance, type StructureBreaker } from './collapse';
+export { MAX_FALLING, PropFelling, type Breakable, type PropShape } from './felling';
+export { GroundScars, type GroundScarOptions } from './ground_scars';
 export { breakMesh, type BrokenMesh, type MeshPiece } from './fracture';
 export { Solids, type Solid } from './solids';
 export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';

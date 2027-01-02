@@ -128,7 +128,7 @@ export function renderPaintInspector(
     { type: 'button' },
   );
   const natSwatch = el('span', 'bfe-layer-swatch');
-  natSwatch.style.background = '#2a3644';
+  natSwatch.style.background = 'var(--surface-3)';
   const natInfo = el('span', 'bfe-layer-info');
   const natName = el('div', 'bfe-layer-info-name');
   natName.textContent = 'Natural ground';
@@ -146,7 +146,7 @@ export function renderPaintInspector(
     if (l.picture) {
       swatch.style.backgroundImage = `url(${l.picture})`;
     } else {
-      swatch.style.background = rgbCss(l.color, '#4c5c6e');
+      swatch.style.background = rgbCss(l.color, 'var(--surface-3)');
     }
     const info = el('span', 'bfe-layer-info');
     const nameEl = el('div', 'bfe-layer-info-name');

@@ -140,7 +140,7 @@ const STRESS_WAVE_SIZES = [200, 1000] as const;
 /** What a faction is shown in where the game's own colours are not known, by its number. */
 const FACTION_HEX = ['#4cc9f0', '#f06449', '#43d997', '#f0c44c', '#b478f0', '#9ab0c4'];
 
-/** A faction's colour in the HUD, by its number: that of its units. */
+/** A faction's colour in the HUD, by its number. */
 export const factionHex = (factions: readonly FactionHud[] | undefined, index: number): string =>
   factions?.find((f) => f.index === index)?.color || FACTION_HEX[index % FACTION_HEX.length]!;
 
@@ -269,6 +269,12 @@ function packBlipPixel(r: number, g: number, b: number): number {
   return ((255 << 24) | (channel(b) << 16) | (channel(g) << 8) | channel(r)) >>> 0;
 }
 
+/** The pixel of a `#rrggbb` colour. */
+function hexPixel(hex: string): number {
+  const rgb = Number.parseInt(hex.slice(1), 16);
+  return ((255 << 24) | ((rgb & 0xff) << 16) | (rgb & 0xff00) | (rgb >> 16)) >>> 0;
+}
+
 /** Fills a `2 * radius + 1` pixel square without its corners, clipped to the image. */
 function stampBlip(
   pixels: Uint32Array,
@@ -299,8 +305,11 @@ export interface MinimapColors {
   obstacle?: string;
   /** CSS colour of bridges. */
   bridge?: string;
-  /** Which of a faction's colours its units are drawn in. */
-  units?: 'primary' | 'accent';
+  /**
+   * The colour of units: `hud` is their faction's HUD colour (`bfrender.FactionStyle.hud`), which is
+   * `primary` unless the faction says otherwise or its hulls are grey.
+   */
+  units?: 'hud' | 'primary' | 'accent';
 }
 
 const DEFAULT_MINIMAP_COLORS: Required<MinimapColors> = {
@@ -309,7 +318,7 @@ const DEFAULT_MINIMAP_COLORS: Required<MinimapColors> = {
   water: [22, 58, 96],
   obstacle: 'rgba(180, 198, 214, 0.55)',
   bridge: 'rgb(150, 152, 150)',
-  units: 'primary',
+  units: 'hud',
 };
 
 /** Floats from the start of a render unit to each of its faction's colours. */
@@ -326,13 +335,20 @@ export function stampUnitBlips(
   units: Float32Array,
   count: number,
   world: { originX: number; originZ: number; worldWidth: number; worldDepth: number },
-  color: keyof typeof UNIT_COLOR_OFFSET = 'primary',
+  color: NonNullable<MinimapColors['units']> = 'hud',
+  factions: readonly FactionHud[] = [],
 ): void {
   const n = Math.min(count, Math.floor(units.length / RENDER_UNIT_STRIDE_FLOATS));
   const shrink = n > DENSE_BLIP_COUNT ? 1 : 0;
   const scaleX = width / world.worldWidth;
   const scaleZ = height / world.worldDepth;
-  const at = UNIT_COLOR_OFFSET[color];
+  const at = UNIT_COLOR_OFFSET[color === 'accent' ? 'accent' : 'primary'];
+  // Factions shown in another colour than their hulls are known by the two colours of their units
+  const repainted = color === 'hud' ? factions.filter((f) => f.paint?.length === 6 && f.color) : [];
+  const pixelOf = (b: number): number => {
+    const faction = repainted.find((f) => f.paint!.every((v, k) => Math.abs(units[b + (k < 3 ? 8 : 9) + k]! - v) < 1e-4));
+    return faction ? hexPixel(faction.color!) : packBlipPixel(units[b + at]!, units[b + at + 1]!, units[b + at + 2]!);
+  };
   const radiusOf = (flags: number): number => (flags & UNIT_FLAG_ON_FOOT ? 2 : 3) - shrink;
 
   for (let i = 0; i < n; i++) {
@@ -348,14 +364,22 @@ export function stampUnitBlips(
   let r = Number.NaN;
   let g = Number.NaN;
   let bl = Number.NaN;
+  let ar = Number.NaN;
+  let ag = Number.NaN;
+  let ab = Number.NaN;
   let pixel = 0;
   for (let i = 0; i < n; i++) {
     const b = i * RENDER_UNIT_STRIDE_FLOATS;
-    if (units[b + at] !== r || units[b + at + 1] !== g || units[b + at + 2] !== bl) {
+    // Sides with hulls alike may differ in their accents
+    const accents = repainted.length > 0 && (units[b + 12] !== ar || units[b + 13] !== ag || units[b + 14] !== ab);
+    if (accents || units[b + at] !== r || units[b + at + 1] !== g || units[b + at + 2] !== bl) {
       r = units[b + at]!;
       g = units[b + at + 1]!;
       bl = units[b + at + 2]!;
-      pixel = packBlipPixel(r, g, bl);
+      ar = units[b + 12]!;
+      ag = units[b + 13]!;
+      ab = units[b + 14]!;
+      pixel = pixelOf(b);
     }
     const px = Math.floor((units[b]! - world.originX) * scaleX);
     const py = Math.floor((units[b + 2]! - world.originZ) * scaleZ);
@@ -932,7 +956,7 @@ export class TacticalHud {
     }
 
     // Unit blips (both sources are already FoW-filtered by Blood)
-    if (unitsData && unitCount > 0) this.drawUnitBlips(unitsData, unitCount);
+    if (unitsData && unitCount > 0) this.drawUnitBlips(unitsData, unitCount, snap.factions);
     else this.drawSnapshotBlips(snap);
 
     // Camera frustum outline
@@ -953,7 +977,7 @@ export class TacticalHud {
   }
 
   /** Draws every unit from the render stream through one pixel buffer, at any army size. */
-  private drawUnitBlips(units: Float32Array, count: number): void {
+  private drawUnitBlips(units: Float32Array, count: number, factions: readonly FactionHud[]): void {
     const { width, height } = this.minimapCanvas;
     if (!this.blipCtx) {
       const canvas = document.createElement('canvas');
@@ -971,7 +995,7 @@ export class TacticalHud {
       originZ: this.originZ,
       worldWidth: this.worldWidth,
       worldDepth: this.worldDepth,
-    }, this.colors.units);
+    }, this.colors.units, factions);
     this.blipCtx.putImageData(this.blipImage!, 0, 0);
     this.minimapCtx.drawImage(this.blipCtx.canvas, 0, 0);
   }

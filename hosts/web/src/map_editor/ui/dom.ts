@@ -44,9 +44,9 @@ export function formatShortcut(shortcut: string, mac = detectMac()): string {
 }
 
 /** What an object that belongs to no faction is marked in. */
-export const NO_FACTION = '#7f93a8';
+export const NO_FACTION = 'var(--text-muted)';
 
-export function rgbCss(rgb: readonly [number, number, number] | null, fallback = '#4c5c6e'): string {
+export function rgbCss(rgb: readonly [number, number, number] | null, fallback = 'var(--surface-3)'): string {
   if (!rgb) return fallback;
   const r = Math.round(Math.max(0, Math.min(1, rgb[0])) * 255);
   const g = Math.round(Math.max(0, Math.min(1, rgb[1])) * 255);

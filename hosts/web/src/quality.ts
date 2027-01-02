@@ -16,6 +16,10 @@ export interface GraphicsQualityProfile {
   maxParticles: number;
   /** Point lights and spotlights drawn at once, the game's and those of battle effects, up to 1024. */
   maxLights: number;
+  /** Lights with `castShadow` that may cast shadows at once, up to 8; 0 for none. */
+  lightShadows: number;
+  /** The brightest explosions take the places of `lightShadows` that the game's lights leave free. */
+  explosionShadows: boolean;
   /** Drops or flakes drawn at a rain or snow of 1. */
   maxPrecipitation: number;
   /** Hot air bends the view of what is behind it. */
@@ -56,23 +60,23 @@ export const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>> 
 
 export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<GraphicsQualityProfile>>> = {
   low: {
-    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, maxLights: 64, maxPrecipitation: 4000, heatShimmer: false, msaa: false,
+    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, maxLights: 64, lightShadows: 0, explosionShadows: false, maxPrecipitation: 4000, heatShimmer: false, msaa: false,
     ssaoEnabled: false, aoSlices: 1, contactShadows: false, shaftSteps: 0, softShadows: false, groundPaintDetail: false, boulderDensity: 80 / 220, foliageDensity: 0,
     ragdolls: 0, ragdollDistance: 0,
   },
   medium: {
-    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, maxLights: 160, maxPrecipitation: 9000, heatShimmer: true, msaa: false,
+    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, maxLights: 160, lightShadows: 2, explosionShadows: false, maxPrecipitation: 9000, heatShimmer: true, msaa: false,
     ssaoEnabled: true, aoSlices: 1, contactShadows: false, shaftSteps: 0, softShadows: true, groundPaintDetail: true, boulderDensity: 0.5, foliageDensity: 0.5,
     ragdolls: 24, ragdollDistance: 80,
   },
   high: {
-    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 1.5, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
+    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 1.5, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, lightShadows: 6, explosionShadows: false, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
     ssaoEnabled: true, aoSlices: 2, contactShadows: true, shaftSteps: 10, softShadows: true, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
     ragdolls: 72, ragdollDistance: 120,
   },
   /** For strong graphics cards, and for pictures. */
   ultra: {
-    shadowTileSize: 2048, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 110, lod1Dist: 240, maxParticles: GPU_MAX_PARTICLES, maxLights: 640, maxPrecipitation: 24000, heatShimmer: true, msaa: true,
+    shadowTileSize: 2048, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 110, lod1Dist: 240, maxParticles: GPU_MAX_PARTICLES, maxLights: 640, lightShadows: 8, explosionShadows: true, maxPrecipitation: 24000, heatShimmer: true, msaa: true,
     ssaoEnabled: true, aoSlices: 3, contactShadows: true, shaftSteps: 24, softShadows: true, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
     ragdolls: 72, ragdollDistance: 160,
   },

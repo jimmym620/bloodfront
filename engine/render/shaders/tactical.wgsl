@@ -469,6 +469,82 @@ fn cone_share(light: Light, toLight: vec3<f32>) -> f32 {
   return smoothstep(0.0, 1.0, clamp(dot(-toLight, light.cone.xyz) - light.cone.w, 0.0, 1.0));
 }
 
+// ============================================================================
+// Lamp shadows (`hosts/web/src/light_shadows.ts`): a few point lights and
+// spotlights each have a layer of `lampShadowMap` with what stands in their light
+// ============================================================================
+
+// Where a layer looks from, as `writeTile` packs it
+struct LampTile {
+  // xyz: the eye, w: share of the shadows that shows
+  origin: vec4<f32>,
+  // xyz: the view's right, w: tangent of half its angle
+  right: vec4<f32>,
+  // xyz: its up, w: texels across a layer
+  up: vec4<f32>,
+  // xyz: where it looks, w: nearest caster
+  forward: vec4<f32>,
+  // The depth of what is z ahead is x + y / z
+  depth: vec4<f32>,
+}
+
+struct LampShadows {
+  // A byte per light of `lights`: 0 for no shadows, else its layer + 1
+  slots: array<vec4<u32>, 64>,
+  tiles: array<LampTile, 8>,
+}
+
+@group(0) @binding(9) var<uniform> lampShadows: LampShadows;
+@group(0) @binding(10) var lampShadowMap: texture_depth_2d_array;
+
+/// How much of a light of `lights` a surface gets, 0 in the full shadow of something. `n` is the
+/// surface's normal without the detail of its normal map.
+fn lamp_shadow(light: u32, worldPos: vec3<f32>, n: vec3<f32>) -> f32 {
+  let packed = lampShadows.slots[light >> 4u][(light >> 2u) & 3u];
+  let slot = (packed >> ((light & 3u) * 8u)) & 0xffu;
+  if (slot == 0u) {
+    return 1.0;
+  }
+  let tile = lampShadows.tiles[slot - 1u];
+  let rel = worldPos - tile.origin.xyz;
+  let ahead = dot(rel, tile.forward.xyz);
+  if (ahead <= tile.forward.w) {
+    return 1.0;
+  }
+  let tanHalf = tile.right.w;
+  let at = vec2<f32>(dot(rel, tile.right.xyz), dot(rel, tile.up.xyz)) / (ahead * tanHalf);
+  let edge = max(abs(at.x), abs(at.y));
+  if (edge >= 1.0) {
+    return 1.0;
+  }
+  // Metres a texel covers here. The surface is lifted off itself by about one, and a little toward the light.
+  let texel = 2.0 * tanHalf * ahead / tile.up.w;
+  let lifted = rel + n * (0.02 + texel * 1.2) - normalize(rel) * (0.02 + texel * 0.5);
+  let liftedAhead = dot(lifted, tile.forward.xyz);
+  let height = dot(n, lifted);
+  var vis = 0.0;
+  for (var i: u32 = 0u; i < 5u; i = i + 1u) {
+    // The middle and the four corners a texel out
+    var offset = vec2<f32>(0.0);
+    if (i > 0u) {
+      offset = vec2<f32>(select(-1.0, 1.0, (i & 1u) == 1u), select(-1.0, 1.0, i > 2u));
+    }
+    let ndc = vec2<f32>(dot(lifted, tile.right.xyz), dot(lifted, tile.up.xyz)) / (liftedAhead * tanHalf)
+      + offset * (2.0 / tile.up.w);
+    // Where the ray through this tap meets the surface's plane, so that slopes do not shade themselves
+    let ray = tile.forward.xyz + (tile.right.xyz * ndc.x + tile.up.xyz * ndc.y) * tanHalf;
+    let facing = dot(n, ray);
+    var z = liftedAhead;
+    if (abs(facing) > 0.05 * length(ray)) {
+      z = clamp(height / facing, liftedAhead - 6.0 * texel, liftedAhead + 6.0 * texel);
+    }
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    vis += textureSampleCompareLevel(lampShadowMap, shadowSampler, uv, slot - 1u, tile.depth.x + tile.depth.y / z);
+  }
+  let shows = tile.origin.w * (1.0 - smoothstep(0.85, 1.0, edge));
+  return mix(1.0, vis * 0.2, shows);
+}
+
 fn eval_point_lights(
   worldPos: vec3<f32>,
   albedo: vec3<f32>,
@@ -476,6 +552,7 @@ fn eval_point_lights(
   roughness: f32,
   n: vec3<f32>,
   viewDir: vec3<f32>,
+  surfaceNormal: vec3<f32>,
 ) -> vec3<f32> {
   let cell = light_cell(worldPos);
   let count = cell >> 24u;
@@ -488,7 +565,8 @@ fn eval_point_lights(
   var accum = vec3<f32>(0.0);
 
   for (var i: u32 = 0u; i < count; i = i + 1u) {
-    let light = lights[lightCells[first + i]];
+    let index = lightCells[first + i];
+    let light = lights[index];
     let toL = light.posRadius.xyz - worldPos;
     let distSq = dot(toL, toL);
     let radius = light.posRadius.w;
@@ -502,7 +580,11 @@ fn eval_point_lights(
       continue;
     }
     let falloff = clamp(1.0 - dist / radius, 0.0, 1.0);
-    let atten = (falloff * falloff) / (1.0 + distSq * 0.045) * cone_share(light, lDir);
+    var atten = (falloff * falloff) / (1.0 + distSq * 0.045) * cone_share(light, lDir);
+    if (atten <= 0.0) {
+      continue;
+    }
+    atten *= lamp_shadow(index, worldPos, surfaceNormal);
     let hVec = normalize(lDir + viewDir);
     let ndh = max(dot(n, hVec), 0.0);
     let D = ggx_distribution(ndh, r);
@@ -833,6 +915,11 @@ fn ground_offset(unit: UnitState, worldPos: vec3<f32>, height: f32, follow: f32)
 // The patch reaches this much past the unit's own width and length: a share of them, and metres.
 const CONTACT_REACH = vec2<f32>(0.4, 0.35);
 const CONTACT_DARKNESS: f32 = 0.55;
+// The patch is a fan of four triangles about the unit's middle (`CONTACT_INDICES` in renderer.ts), and
+// is flat between those five points of the ground, so the terrain rises through it here and there. It
+// is therefore drawn as if this much nearer the camera: metres, and a share of the patch's longer half.
+// A ridge thinner than that does not hide it.
+const CONTACT_PULL = vec2<f32>(0.4, 0.25);
 
 struct ContactOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -844,9 +931,9 @@ struct ContactOut {
 
 @vertex
 fn contact_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) index: u32) -> ContactOut {
-  var corners = array<vec2<f32>, 6>(
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0),
-    vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
+  var corners = array<vec2<f32>, 5>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
   );
   var out: ContactOut;
   out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -861,9 +948,14 @@ fn contact_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) index: u
     return out;
   }
   out.half = unit.scale.xz * 0.5;
-  out.at = corners[vid] * (out.half * (1.0 + CONTACT_REACH.x) + CONTACT_REACH.y);
+  let patch_half = out.half * (1.0 + CONTACT_REACH.x) + CONTACT_REACH.y;
+  out.at = corners[vid] * patch_half;
   var world = unit.pos + rotate_yaw(vec3<f32>(out.at.x, 0.0, out.at.y), unit.yaw);
   world.y = ground_height(world.xz) + 0.05;
+  // Towards the eye by the same share for all five points, which leaves every pixel where it was
+  let pull = CONTACT_PULL.x + CONTACT_PULL.y * max(patch_half.x, patch_half.y);
+  let share = min(pull / max(distance(unit.pos, frame.cameraPos.xyz), 1.0), 0.3);
+  world = mix(world, frame.cameraPos.xyz, share);
   out.clipPos = frame.viewProj * vec4<f32>(world, 1.0);
   return out;
 }
@@ -1558,7 +1650,7 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
 
   let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy);
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
-  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
+  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir, baseN);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
   color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * max(waterF * submerge, min(waterF, 0.3) * puddle);
@@ -1641,7 +1733,7 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
 
   let shadowVis = sample_shadow_pcf(input.worldPos, vec3<f32>(0.0, 1.0, 0.0), input.clipPos.xy);
   var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, 1.0);
-  color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
+  color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir, vec3<f32>(0.0, 1.0, 0.0));
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
   color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * (1.0 - foam));
   color = apply_fog_of_war(color, input.worldPos);
@@ -1990,7 +2082,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy) * groundContact;
   let baseAo = heightAo * underAo * mix(1.0, mrSample.r, unitMaterial.occlusion);
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, baseAo);
-  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
+  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir, baseN);
 
   // Selection / hover / hull-down / suppression tactical Fresnel rim
   // Rounding can put the dot product above 1, and a power of a negative number is not a number
@@ -2150,7 +2242,7 @@ fn obstacle_fs(input: ObstacleVsOut) -> @location(0) vec4<f32> {
   let groundContact = mix(0.72, 1.0, smoothstep(0.0, 0.1, input.localPos.y));
   let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy) * groundContact;
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, ao);
-  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
+  color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir, baseN);
   color += emissive;
   color = apply_fog_of_war(color, input.worldPos);
 
@@ -2201,7 +2293,7 @@ fn shade_prop(input: PropVsOut, albedo: vec3<f32>, roughness: f32, ao: f32) -> v
   }
   let shadowVis = sample_shadow_pcf(input.worldPos, n, input.clipPos.xy);
   var color = eval_pbr_lighting(surface.rgb, 0.0, surface.w, n, viewDir, shadowVis, ao);
-  color += eval_point_lights(input.worldPos, surface.rgb, 0.0, surface.w, n, viewDir);
+  color += eval_point_lights(input.worldPos, surface.rgb, 0.0, surface.w, n, viewDir, n);
   color = apply_fog_of_war(color, input.worldPos);
   return vec4<f32>(through_air(color, input.worldPos, dist, 0.92), 1.0);
 }

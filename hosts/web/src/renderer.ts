@@ -34,6 +34,7 @@ import {
 import { TEXTURE_COMPRESSION_FEATURES } from './ktx2';
 import type { DeathPose, FallenUnit, RagdollManager } from './ragdoll';
 import { RagdollLayer } from './ragdoll_gpu';
+import { type CasterGroup, type DrawRange, type LampScene, LightShadows, meshReach } from './light_shadows';
 import {
   type UnitLodSet,
   type UnitMeshGeometry,
@@ -60,6 +61,7 @@ import {
   type PropSet,
   groundProps,
   scatterEnvironmentProps,
+  sampleFieldHeight,
 } from './props';
 import {
   DEFAULT_GRAPHICS_QUALITY,
@@ -104,6 +106,9 @@ import { SunPass, sunPassWanted } from './sun_pass';
 import { TONE_TABLE_SIZE, type ColorGrade, toneTable } from './tone';
 import type { UnitInterpView } from './unit_interp';
 import type { BrokenStructure, DebrisInstance } from './collapse';
+import { PropFelling, type Breakable, type PropShape } from './felling';
+import type { Blast, GroundHeight } from './bodies';
+import type { VisualParticleSystem } from './particles';
 import { breakMesh, type MeshPiece } from './fracture';
 import { orderForVertexReuse, type IndexRange } from './vertex_order';
 import {
@@ -287,6 +292,7 @@ interface PropBatch {
   mesh: GpuLodMesh;
   instanceBuffer: GPUBuffer | null;
   count: number;
+  data?: Float32Array;
 }
 
 /** One registered mesh for static world props or 3D structures. */
@@ -328,6 +334,11 @@ export interface StaticPropInstance {
   obstacle?: number;
   /** Draws it only once its `obstacle` has fallen: the rubble left behind. It never breaks. */
   afterFall?: boolean;
+  /**
+   * Lets blasts and heavy vehicles knock it over, for looks only: a tree, a post. The renderer keeps how
+   * it lies by this object, so pass the same ones to `setStaticProps` again to keep them down.
+   */
+  breakable?: Breakable;
 }
 
 export interface StructureMeshBinding {
@@ -492,6 +503,32 @@ function inOnePart({ vertices, indices }: UnitMeshGeometry): UnitMeshGeometry {
 /** Broken concrete, for buildings drawn with an obstacle mesh. */
 const RUBBLE_COLOR = [0.45, 0.435, 0.4] as const;
 
+/** A prop that is no longer there keeps its place in the buffer, at no size. */
+const gone = (p: StaticPropInstance): StaticPropInstance => ({ ...p, sx: 0, sy: 0, sz: 0 });
+
+/** One prop as the GPU reads it, written at float `o`. */
+function writeStaticPropInstance(p: StaticPropInstance, data: Float32Array, o: number): void {
+  const primary = p.primary ?? [1, 1, 1];
+  const accent = p.accent ?? primary;
+  data[o] = p.x;
+  data[o + 1] = p.y;
+  data[o + 2] = p.z;
+  data[o + 3] = p.yaw ?? 0;
+  data[o + 4] = p.sx ?? 1;
+  data[o + 5] = p.sy ?? 1;
+  data[o + 6] = p.sz ?? 1;
+  data[o + 7] = p.hpFrac ?? 1;
+  data[o + 8] = primary[0];
+  data[o + 9] = primary[1];
+  data[o + 10] = primary[2];
+  data[o + 11] = p.flags ?? 0;
+  data[o + 12] = accent[0];
+  data[o + 13] = accent[1];
+  data[o + 14] = accent[2];
+  data[o + 15] = p.emissiveBoost ?? 0;
+  data.set(p.turn ?? NO_TURN, o + 16);
+}
+
 /** Groups static world props by `meshId` and packs them into 80-byte GPU instances. */
 export function packStaticPropInstances(
   props: readonly StaticPropInstance[],
@@ -511,26 +548,7 @@ export function packStaticPropInstances(
   for (const [meshId, list] of byMesh) {
     const firstInstance = cursor;
     for (const p of list) {
-      const o = cursor * STATIC_PROP_INSTANCE_FLOATS;
-      const primary = p.primary ?? [1, 1, 1];
-      const accent = p.accent ?? primary;
-      data[o] = p.x;
-      data[o + 1] = p.y;
-      data[o + 2] = p.z;
-      data[o + 3] = p.yaw ?? 0;
-      data[o + 4] = p.sx ?? 1;
-      data[o + 5] = p.sy ?? 1;
-      data[o + 6] = p.sz ?? 1;
-      data[o + 7] = p.hpFrac ?? 1;
-      data[o + 8] = primary[0];
-      data[o + 9] = primary[1];
-      data[o + 10] = primary[2];
-      data[o + 11] = p.flags ?? 0;
-      data[o + 12] = accent[0];
-      data[o + 13] = accent[1];
-      data[o + 14] = accent[2];
-      data[o + 15] = p.emissiveBoost ?? 0;
-      data.set(p.turn ?? NO_TURN, o + 16);
+      writeStaticPropInstance(p, data, cursor * STATIC_PROP_INSTANCE_FLOATS);
       cursor++;
     }
     batches.push({ meshId, firstInstance, count: list.length });
@@ -588,6 +606,9 @@ export function decalVertexCount(radius: number, cellSize: number): number {
   const side = Math.min(DECAL_MAX_SIDE, Math.ceil((2.2 * radius) / cellSize) + 1);
   return 6 * side * side;
 }
+
+/** A contact shadow's four triangles: its middle (0) and its corners. See `contact_vs` in tactical.wgsl. */
+export const CONTACT_INDICES = new Uint16Array([0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1]);
 
 function buildChunkIndices(widthSamples: number, depthSamples: number): Uint32Array {
   const qx = widthSamples - 1;
@@ -1178,6 +1199,14 @@ export class WebGpuRenderer {
   // First-class 3D static world props & RTS structure meshes (drawn via static_prop_vs + unit_fs)
   private staticPropInstanceBuffer: GPUBuffer | null = null;
   private staticPropBatches: StaticPropBatch[] = [];
+  private readonly felling = new PropFelling((meshId) => this.propShape(meshId));
+  /** The props in the instance buffer, and where each breakable one sits: found when one first moves. */
+  private uploadedProps: readonly StaticPropInstance[] = [];
+  private breakableSlots: Map<StaticPropInstance, number> | null = null;
+  private readonly movedProp = new Float32Array(STATIC_PROP_INSTANCE_FLOATS);
+  private readonly propShapes = new WeakMap<UnitMeshGeometry, PropShape>();
+  private stumpInstanceBuffer: GPUBuffer | null = null;
+  private stumpBatches: StaticPropBatch[] = [];
   private landmarkProps: StaticPropInstance[] = [];
   private mapProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
@@ -1234,6 +1263,7 @@ export class WebGpuRenderer {
   private decalCount = 0;
   /** Of the largest live mark: every mark is drawn with as many. */
   private decalVertices = 0;
+  private contactIndexBuffer!: GPUBuffer;
   private decalTerrain: GPUTexture | null = null;
   private decalBindGroup: GPUBindGroup | null = null;
 
@@ -1248,6 +1278,14 @@ export class WebGpuRenderer {
   private lightGrid: LightGrid = lightGridFor(0, 0, 128, 128);
   private lightCount = 0;
   private lightsStale = true;
+  private readonly lampShadows: LightShadows;
+  // The instances on the CPU, from which each lamp picks its casters
+  private obstacleData: Float32Array = new Float32Array(0);
+  private staticPropData: Float32Array = new Float32Array(0);
+  private wreckData: Float32Array = new Float32Array(0);
+  private debrisData: Float32Array = new Float32Array(0);
+  /** Which of `effectLights` are explosions. */
+  private readonly explosionLights: number[] = [];
   private readonly lightBuffer: GPUBuffer;
   private readonly lightCellBuffer: GPUBuffer;
   // Time of day, weather, and what they make of the theme in the frame being drawn
@@ -1386,6 +1424,7 @@ export class WebGpuRenderer {
       device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.lightBuffer = storage('Point Lights', MAX_LIGHTS * LIGHT_FLOATS * 4);
     this.lightCellBuffer = storage('Light Grid', LIGHT_CELL_WORDS * 4);
+    this.lampShadows = new LightShadows(device, UNIFORM_BUFFER_FLOATS);
     this.decalBgl = decalBgl;
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
@@ -1471,6 +1510,10 @@ export class WebGpuRenderer {
     this.unitBuffer = this.createUnitBuffer(256);
     this.prevUnitBuffer = this.createPrevUnitBuffer(256);
     this.visibleIndexBuffer = this.createVisibleIndexBuffer(2048);
+    this.contactIndexBuffer = device.createBuffer({
+      label: 'Contact Shadow Fan', size: CONTACT_INDICES.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.contactIndexBuffer, 0, CONTACT_INDICES.buffer, 0, CONTACT_INDICES.byteLength);
     this.indirectArgsBuffer = this.createIndirectArgsBuffer(64);
     this.bucketTableBuffer = device.createBuffer({
       label: 'Unit Bucket Table',
@@ -1707,6 +1750,7 @@ export class WebGpuRenderer {
         { binding: 6, resource: { buffer: this.lightCellBuffer } },
         { binding: 7, resource: this.cloudTexture.createView() },
         { binding: 8, resource: this.cloudSampler },
+        ...this.lampShadows.bindings(),
       ],
     });
   }
@@ -2159,6 +2203,8 @@ export class WebGpuRenderer {
         { binding: 6, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
         { binding: 7, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
       ],
     });
 
@@ -3293,12 +3339,14 @@ export class WebGpuRenderer {
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
   public setStaticProps(props: readonly StaticPropInstance[]): void {
     this.landmarkProps = props.slice();
+    this.felling.setProps([...this.landmarkProps, ...this.mapProps]);
     this.uploadCombinedStaticProps();
   }
 
   /** The props of a loaded map, beside the game's own of `setStaticProps`. */
   public setMapProps(props: readonly StaticPropInstance[]): void {
     this.mapProps = props.slice();
+    this.felling.setProps([...this.landmarkProps, ...this.mapProps]);
     this.uploadCombinedStaticProps();
   }
 
@@ -3349,8 +3397,16 @@ export class WebGpuRenderer {
     const combined = [...this.landmarkProps, ...this.mapProps, ...this.structureProps, ...this.deckProps]
       .filter((p) => p.obstacle === undefined || this.fallenObstacles.has(p.obstacle) === (p.afterFall ?? false));
     this.noteStructureLooks();
-    const packed = packStaticPropInstances(combined);
+    // Until something breaks, props that can are drawn like any other
+    const drawn = this.felling.brokenCount === 0
+      ? combined
+      : combined.map((p) => (p.breakable ? this.felling.drawn(p) ?? gone(p) : p));
+    const packed = packStaticPropInstances(drawn);
     this.staticPropBatches = packed.batches;
+    this.staticPropData = packed.data;
+    this.uploadedProps = combined;
+    this.breakableSlots = null;
+    this.uploadStumps();
     if (packed.data.length === 0) return;
     const bytes = packed.data.byteLength;
     if (!this.staticPropInstanceBuffer || this.staticPropInstanceBuffer.size < bytes) {
@@ -3365,10 +3421,105 @@ export class WebGpuRenderer {
     this.farShadowDirty = true;
   }
 
+  /** The foot, height and half width of a prop's mesh. */
+  private propShape(meshId: number): PropShape | null {
+    const geometry = this.staticPropMeshes.get(meshId)?.geometry;
+    if (!geometry) return null;
+    const known = this.propShapes.get(geometry);
+    if (known) return known;
+    const { vertices } = geometry;
+    const low = [Infinity, Infinity, Infinity];
+    const high = [-Infinity, -Infinity, -Infinity];
+    for (let o = 0; o < vertices.length; o += UNIT_VERTEX_FLOATS) {
+      for (let k = 0; k < 3; k++) {
+        low[k] = Math.min(low[k]!, vertices[o + k]!);
+        high[k] = Math.max(high[k]!, vertices[o + k]!);
+      }
+    }
+    // The foot is the middle of what touches the ground, which for a leaning trunk is not the middle of the box
+    let [x, z, n] = [0, 0, 0];
+    for (let o = 0; o < vertices.length; o += UNIT_VERTEX_FLOATS) {
+      if (vertices[o + 1]! > low[1]! + (high[1]! - low[1]!) * 0.04) continue;
+      x += vertices[o]!;
+      z += vertices[o + 2]!;
+      n++;
+    }
+    const shape: PropShape = {
+      foot: [x / Math.max(n, 1), low[1]!, z / Math.max(n, 1)],
+      height: high[1]! - low[1]!,
+      radius: Math.max(high[0]! - low[0]!, high[2]! - low[2]!) / 2,
+    };
+    this.propShapes.set(geometry, shape);
+    return shape;
+  }
+
+  /**
+   * Knocks over the `breakable` props that `blasts` (`particles.blasts`) and the heavy vehicles among
+   * `units` reach, and moves those on their way down. For looks only. `createGame` calls it each frame.
+   */
+  public stepProps(
+    dtSec: number, blasts: readonly Blast[], ground: GroundHeight, units?: Float32Array, unitCount = 0,
+    particles?: VisualParticleSystem,
+  ): void {
+    this.felling.topple(blasts, ground);
+    if (units && dtSec > 0) this.felling.crush(units, unitCount, ground);
+    const moved = this.felling.step(dtSec, particles);
+    for (const prop of moved) {
+      const slot = (this.breakableSlots ??= this.findBreakableSlots()).get(prop);
+      if (slot === undefined) continue;
+      writeStaticPropInstance(this.felling.drawn(prop) ?? gone(prop), this.movedProp, 0);
+      this.device.queue.writeBuffer(this.staticPropInstanceBuffer!, slot * STATIC_PROP_INSTANCE_FLOATS * 4, this.movedProp);
+      // Lamps pick what casts a shadow from here
+      this.staticPropData.set(this.movedProp, slot * STATIC_PROP_INSTANCE_FLOATS);
+    }
+    this.uploadStumps();
+  }
+
+  /** Stands the broken props up again, as when another battle starts. */
+  public resetProps(): void {
+    if (this.felling.reset().length > 0) this.uploadCombinedStaticProps();
+  }
+
+  /** Props broken so far, and those still on their way down. */
+  public getBrokenPropCounts(): { broken: number; falling: number } {
+    return { broken: this.felling.brokenCount, falling: this.felling.fallingCount };
+  }
+
+  /** `packStaticPropInstances` keeps the props of a mesh in their order. */
+  private findBreakableSlots(): Map<StaticPropInstance, number> {
+    const next = new Map(this.staticPropBatches.map((b) => [b.meshId, b.firstInstance]));
+    const slots = new Map<StaticPropInstance, number>();
+    for (const prop of this.uploadedProps) {
+      const slot = next.get(prop.meshId)!;
+      next.set(prop.meshId, slot + 1);
+      if (prop.breakable) slots.set(prop, slot);
+    }
+    return slots;
+  }
+
+  private uploadStumps(): void {
+    const stumps = this.felling.takeStumps();
+    if (!stumps) return;
+    const packed = packStaticPropInstances(stumps);
+    this.stumpBatches = packed.batches;
+    const bytes = packed.data.byteLength;
+    if (bytes === 0) return;
+    if (!this.stumpInstanceBuffer || this.stumpInstanceBuffer.size < bytes) {
+      this.stumpInstanceBuffer?.destroy();
+      this.stumpInstanceBuffer = this.device.createBuffer({
+        label: 'Stump Instance Buffer',
+        size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 64),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.stumpInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
+  }
+
   /** Uploads client-side fading corpses & burning vehicle wrecks (drawn with each unit's static mesh). */
   public setWrecks(wrecks: readonly StaticPropInstance[]): void {
     const packed = packStaticPropInstances(wrecks);
     this.wreckBatches = packed.batches;
+    this.wreckData = packed.data;
     if (packed.data.length === 0) return;
     const bytes = packed.data.byteLength;
     if (!this.wreckInstanceBuffer || this.wreckInstanceBuffer.size < bytes) {
@@ -3503,6 +3654,7 @@ export class WebGpuRenderer {
     if (pieces.length === 0) return;
     const packed = packStaticPropInstances(pieces.map((p) => ({ ...p, meshId: p.meshId * PIECES_PER_BUILDING + p.piece })));
     this.debrisBatches = packed.batches;
+    this.debrisData = packed.data;
     const bytes = packed.data.byteLength;
     if (!this.debrisInstanceBuffer || this.debrisInstanceBuffer.size < bytes) {
       this.debrisInstanceBuffer?.destroy();
@@ -3556,17 +3708,25 @@ export class WebGpuRenderer {
   }
 
   private drawStaticProps(pass: GPURenderPassEncoder, isShadow: boolean): number {
-    if (!this.staticPropInstanceBuffer || this.staticPropBatches.length === 0) return 0;
+    return this.drawPropList(pass, isShadow, this.staticPropInstanceBuffer, this.staticPropBatches)
+      // Stumps are too low for their shadows to be worth drawing
+      + (isShadow ? 0 : this.drawPropList(pass, isShadow, this.stumpInstanceBuffer, this.stumpBatches));
+  }
+
+  private drawPropList(
+    pass: GPURenderPassEncoder, isShadow: boolean, instances: GPUBuffer | null, batches: readonly StaticPropBatch[],
+  ): number {
+    if (!instances || batches.length === 0) return 0;
     pass.setPipeline(isShadow ? this.shadowStaticPropPipeline : this.scenePipelines.staticProp);
     if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
     let calls = 0;
-    for (const batch of this.staticPropBatches) {
+    for (const batch of batches) {
       if (batch.count <= 0) continue;
       const entry = this.staticPropMeshes.get(batch.meshId);
       if (!entry) continue;
       const { mesh } = entry;
       pass.setVertexBuffer(0, mesh.vertexBuffer);
-      pass.setVertexBuffer(1, this.staticPropInstanceBuffer, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
+      pass.setVertexBuffer(1, instances, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
       pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
       if (!isShadow && mesh.submeshes && mesh.submeshes.length > 0) {
         for (const sub of mesh.submeshes) {
@@ -3619,6 +3779,7 @@ export class WebGpuRenderer {
   private uploadPropBatch(kind: PropKind, data: Float32Array): void {
     const batch = this.propBatches[kind];
     batch.count = Math.floor(data.length / PROP_INSTANCE_FLOATS);
+    batch.data = data;
     if (batch.count === 0) return;
     const bytes = batch.count * PROP_INSTANCE_FLOATS * 4;
     if (!batch.instanceBuffer || batch.instanceBuffer.size < bytes) {
@@ -4047,6 +4208,7 @@ export class WebGpuRenderer {
     this.obstacleCount = count;
     const partitioned = partitionObstaclesByVariant(drawn);
     this.obstacleBatches = partitioned.batches;
+    this.obstacleData = partitioned.data;
     if (count <= 0) return;
     if (count > this.obstacleCap) {
       this.obstacleCap = Math.max(count * 2, 32);
@@ -4253,6 +4415,7 @@ export class WebGpuRenderer {
     let dCount = 0;
     let largestDecal = 0;
     let lCount = 0;
+    this.explosionLights.length = 0;
 
     if (count > 0) {
       if (count > this.vfxCap) {
@@ -4311,6 +4474,7 @@ export class WebGpuRenderer {
             const isSkyBeam = kRound === VFX_SKY_BEAM && alpha > 0.20;
             const isFlash = kRound === VFX_MUZZLE && alpha > 0.65 && rad >= 0.3;
             if (isExplosion || isSkyBeam || isFlash) {
+              if (isExplosion) this.explosionLights.push(lCount);
               packLight(this.effectLights, lCount * LIGHT_FLOATS, {
                 position: [data[srcOff]!, data[srcOff + 1]! + (isSkyBeam ? 4.0 : 1.4), data[srcOff + 2]!],
                 color: [data[srcOff + 6]!, data[srcOff + 7]!, data[srcOff + 8]!],
@@ -4807,6 +4971,8 @@ export class WebGpuRenderer {
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, u.byteOffset, u.byteLength);
 
+    // Whatever dirties the far cascade has changed what the lamps' layers show too
+    if (this.farShadowDirty) this.lampShadows.invalidate();
     const updateFarShadow = this.farShadowDirty
       || this.lastFarShadowTimeSec < 0
       || timeSec < this.lastFarShadowTimeSec
@@ -4880,6 +5046,20 @@ export class WebGpuRenderer {
       shadowFarPass.end();
     }
 
+    // Shadows of the lamps, for the lights that ask for them
+    drawCalls += this.lampShadows.encode(encoder, this.profile, {
+      lights: this.lightSet,
+      effects: this.effectLights,
+      explosions: this.explosionLights,
+      ownCount: this.lightSet.shown.length,
+      lightCount: this.lightCount,
+      eye: this.lastCameraEye,
+      view: this.renderFrustumPlanes,
+      seconds: timeSec,
+      uniforms: u,
+      groundHeight: (x, z) => (this.propField ? sampleFieldHeight(this.propField, x, z) : this.minHeight),
+    }, () => this.lampScene(), () => { this.frameBindGroup = this.createFrameBindGroup(); });
+
     // PASS 1C: GPU particle simulation. Its storage writes must stay outside the pass that draws the particles.
     this.particleGpu.encodeSimulation(encoder, this.renderFrustumPlanes, this.lastCameraEye, timeSec);
 
@@ -4944,7 +5124,8 @@ export class WebGpuRenderer {
       scenePass.setBindGroup(1, this.emptyBindGroup);
       scenePass.setBindGroup(2, this.emptyBindGroup);
       scenePass.setBindGroup(3, this.unitBindGroup);
-      scenePass.draw(6, this.unitCount);
+      scenePass.setIndexBuffer(this.contactIndexBuffer, 'uint16');
+      scenePass.drawIndexed(CONTACT_INDICES.length, this.unitCount);
       drawCalls++;
     }
     drawCalls += this.drawUnits(scenePass, 'camera');
@@ -5137,6 +5318,75 @@ export class WebGpuRenderer {
     }
   }
 
+  /** What can cast a shadow in a lamp's light, drawn as for the sun. */
+  private lampScene(): LampScene {
+    const groups: CasterGroup[] = [];
+    const add = (
+      pipeline: GPURenderPipeline,
+      mesh: { vertexBuffer: GPUBuffer; indexBuffer: GPUBuffer; indexCount: number },
+      instances: GPUBuffer | null,
+      data: Float32Array,
+      stride: number,
+      first: number,
+      count: number,
+      sizeAt: number,
+      reach: number,
+      draws: readonly DrawRange[] = [{ firstIndex: 0, indexCount: mesh.indexCount }],
+    ): void => {
+      if (instances && count > 0) {
+        groups.push({ pipeline, vertices: mesh.vertexBuffer, indices: mesh.indexBuffer, instances, data, stride, first, count, sizeAt, reach, draws });
+      }
+    };
+    const prop = this.shadowStaticPropPipeline;
+    const PROP = STATIC_PROP_INSTANCE_FLOATS;
+    for (const b of this.obstacleBatches) {
+      const mesh = this.obstacleMeshes.get(b.variant) ?? this.fortificationMesh;
+      add(this.shadowObstaclePipeline, mesh, this.obstacleInstanceBuffer, this.obstacleData, OBSTACLE_STRIDE_FLOATS, b.firstInstance, b.count, 3, 1);
+    }
+    for (const b of this.staticPropBatches) {
+      const entry = this.staticPropMeshes.get(b.meshId);
+      if (entry) add(prop, entry.mesh, this.staticPropInstanceBuffer, this.staticPropData, PROP, b.firstInstance, b.count, 4, meshReach(entry.geometry));
+    }
+    for (const b of this.wreckBatches) {
+      const unit = this.meshes.get(b.meshId) ?? this.meshes.get(0);
+      const entry = unit ? undefined : this.staticPropMeshes.get(b.meshId);
+      const mesh = unit ? unit.wreck ?? unit.lods[1] : entry?.mesh;
+      if (mesh) add(prop, mesh, this.wreckInstanceBuffer, this.wreckData, PROP, b.firstInstance, b.count, 4, entry ? meshReach(entry.geometry) : 1);
+    }
+    for (const b of this.debrisBatches) {
+      const source = Math.floor(b.meshId / PIECES_PER_BUILDING);
+      const mesh = this.brokenMeshes.get(source);
+      const piece = mesh?.pieces[b.meshId - source * PIECES_PER_BUILDING];
+      const geometry = this.staticPropMeshes.get(source)?.geometry;
+      if (mesh && piece) add(prop, mesh, this.debrisInstanceBuffer, this.debrisData, PROP, b.firstInstance, b.count, 4, geometry ? meshReach(geometry) : 1, piece.draws);
+    }
+    const boulder = this.propBatches.boulder;
+    if (this.propsEnabled && this.bouldersEnabled && boulder.data) {
+      const drawn = Math.round(boulder.count * this.profile.boulderDensity);
+      add(this.shadowPropPipeline, boulder.mesh, boulder.instanceBuffer, boulder.data, PROP_INSTANCE_FLOATS, 0, drawn, 4, 1);
+    }
+    return {
+      terrain: { pipeline: this.shadowTerrainPipeline, chunks: this.terrainChunks },
+      groups,
+      units: {
+        count: this.unitCount,
+        f32: this.unitPacker.f32,
+        u32: this.unitPacker.u32,
+        bindGroup: this.unitBindGroup,
+        empty: this.emptyBindGroup,
+        mesh: (code) => {
+          const entry = this.meshes.get(code);
+          if (!entry) return undefined;
+          const mesh = entry.lods[1];
+          const skin = mesh.isSkinned ? entry.skinBindGroup ?? null : null;
+          const pipeline = skin ? this.shadowSkinnedUnitPipeline : this.shadowUnitPipeline;
+          return { pipeline, vertices: mesh.vertexBuffer, indices: mesh.indexBuffer, indexCount: mesh.indexCount, skin };
+        },
+      },
+      ragdolls: this.ragdollLayer.active ? (pass) => this.ragdollLayer.draw(pass, 0, this.meshes, this.frameBindGroup) : null,
+    };
+  }
+
   /** Uploads the lights and which of them reach each cell of the ground, if anything has changed. */
   private updateLights(eye: ArrayLike<number>): void {
     if (!this.lightsStale && !this.lightSet.dirty && !this.lightSet.crowded) return;
@@ -5176,6 +5426,7 @@ export class WebGpuRenderer {
     this.destroyed = true;
     this.lightBuffer.destroy();
     this.lightCellBuffer.destroy();
+    this.lampShadows.destroy();
     this.text.destroy();
     for (const chunk of this.terrainChunks) {
       chunk.vertexBuffer.destroy();
@@ -5199,6 +5450,7 @@ export class WebGpuRenderer {
       for (const tex of entry.textures) tex.destroy();
     }
     this.footingTerrain?.destroy();
+    this.stumpInstanceBuffer?.destroy();
     this.staticPropInstanceBuffer?.destroy();
     this.ragdollLayer.destroy();
     this.wreckInstanceBuffer?.destroy();
@@ -5209,7 +5461,7 @@ export class WebGpuRenderer {
     this.vfxQuadBuffer.destroy();
     for (const buffer of [
       this.unitBuffer, this.prevUnitBuffer, this.visibleIndexBuffer, this.indirectArgsBuffer, this.bucketTableBuffer,
-      this.cullParamsBuffer, this.cullStatsBuffer, ...this.frameReadbacks.map((slot) => slot.buffer),
+      this.cullParamsBuffer, this.cullStatsBuffer, this.contactIndexBuffer, ...this.frameReadbacks.map((slot) => slot.buffer),
     ]) buffer.destroy();
     this.timestampResolveBuffer?.destroy();
     this.timestampQuerySet?.destroy();
