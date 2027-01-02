@@ -8,6 +8,8 @@
  */
 export const SHADER_ABI_VERSION = 18;
 
+import type { ColorGrade } from './tone';
+
 export type Rgb3 = readonly [number, number, number];
 export type BiomeThemeName = 'temperate' | 'arid' | 'arctic' | 'ash';
 
@@ -18,6 +20,8 @@ export interface Mist {
   readonly height: number;
   /** World height where it is thickest, such as the water's. 0 if left out. */
   readonly level?: number;
+  /** How bright the shafts of sunlight in it are, 1 if left out and 0 for none. Presets from High on draw them. */
+  readonly shafts?: number;
 }
 
 export interface Horizon {
@@ -91,6 +95,8 @@ export interface BiomeTheme {
   readonly horizon?: Horizon;
   /** Multiplies the light of the night sky, for `setTimeOfDay`. 1 if left out; a theme with a bright sky needs less. */
   readonly nightLight?: number;
+  /** The curve that fits light to the screen, and the game's own colour grading. Plain ACES if left out. */
+  readonly grade?: ColorGrade;
 }
 
 /** Float offset into `FrameUniforms` where the 16 biome `vec4<f32>` entries begin. */

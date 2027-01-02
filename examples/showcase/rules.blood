@@ -50,12 +50,18 @@ const RESERVE_SECTORS: [u64; 6] = [4, 5, 3, 6, 2, 7]
 
 const FIRST_TANK: u64 = 1380
 const FIRST_CARRIER: u64 = 1428
+const FIRST_FLAK: u64 = 1462
 const FIRST_HOWITZER: u64 = 1468
 const FIRST_GUNSHIP: u64 = 1488
+const FIRST_JET: u64 = 1496
 /// Vehicles stand four abreast between the lines of infantry.
 const TROOP: u64 = 4
 const VEHICLE_SPACING: f32 = 9.6
 const TANK_SECTORS: [u64; 12] = [1, 2, 7, 8, 4, 5, 0, 9, 1, 8, 2, 7]
+/// The flak guns stand alone, spread along the front.
+const FLAK_SECTORS: [u64; 6] = [1, 2, 4, 5, 7, 8]
+/// One man in sixty of the three lines behind the first flies drones: fifteen of a side's 1,500.
+const OPERATOR_IN: u64 = 60
 
 /// How far an assault carries the front over a ford, and how long one line follows another.
 const ASSAULT_DEPTH: f32 = 44.0
@@ -63,9 +69,14 @@ const LINE_DELAY: f32 = 2.5
 
 /// The archetype that holds `post`.
 pub fn kind_of(post: u64) -> u32 {
-    if post < FIRST_TANK { return if post % 6 == 5 { ROCKETEER.index } else { SOLDIER.index } }
-    if post < FIRST_CARRIER { TANK.index } else if post < FIRST_HOWITZER { CARRIER.index }
-    else if post < FIRST_GUNSHIP { HOWITZER.index } else { GUNSHIP.index }
+    if post < FIRST_TANK {
+        let behind = post >= SECTORS * PLATOON && post < 4 * SECTORS * PLATOON
+        if behind && post % OPERATOR_IN == 33 { return OPERATOR.index }
+        return if post % 6 == 5 { ROCKETEER.index } else { SOLDIER.index }
+    }
+    if post < FIRST_CARRIER { TANK.index } else if post < FIRST_FLAK { CARRIER.index }
+    else if post < FIRST_HOWITZER { FLAK.index } else if post < FIRST_GUNSHIP { HOWITZER.index }
+    else if post < FIRST_JET { GUNSHIP.index } else { JET.index }
 }
 
 /// Whether a side of `army` units fills `post`: all of them in the show, an even share in tests.
@@ -161,7 +172,7 @@ priv fn place(faction: u32, post: u64, t: f32, bridge_open: bool) -> Place {
         depth = FIRST_LINE + line * LINE_DEPTH + 9.5 + scatter(squad * 11 + 5) * 8.0 + out * 0.85 * angle.sin()
         across = ((member / SQUAD).to_f32() - 1.0) * SQUAD_WIDTH + scatter(squad * 11 + 7) * 3.0 + out * 1.1 * angle.cos()
     } else {
-        let first = if post < FIRST_CARRIER { FIRST_TANK } else if post < FIRST_HOWITZER { FIRST_CARRIER } else { FIRST_HOWITZER }
+        let first = if post < FIRST_CARRIER { FIRST_TANK } else if post < FIRST_FLAK { FIRST_CARRIER } else if post < FIRST_HOWITZER { FIRST_FLAK } else { FIRST_HOWITZER }
         let troop = (post - first) / TROOP
         let member = (post - first) % TROOP
         // Abreast, but nobody in line with his neighbour.
@@ -172,9 +183,13 @@ priv fn place(faction: u32, post: u64, t: f32, bridge_open: bool) -> Place {
             if step_up(post) > 0 && bridge_open && push(t) { return on_bridge(s, 9.0 + (post - BRIDGE_TANKS).to_f32() * 12.5, 0.0) }
             sector = TANK_SECTORS[troop]
             line = if troop < 6 { 0.75 } else { 2.75 }
-        } else if post < FIRST_HOWITZER {
+        } else if post < FIRST_FLAK {
             sector = troop
             line = 1.75
+        } else if post < FIRST_HOWITZER {
+            sector = FLAK_SECTORS[post - FIRST_FLAK]
+            line = 2.3
+            across = scatter(post * 7 + 3) * 16.0
         } else {
             sector = 3 + troop
             line = 5.0
@@ -195,7 +210,7 @@ priv fn place(faction: u32, post: u64, t: f32, bridge_open: bool) -> Place {
 /// Gunships fly in pairs. A pair hovers behind its own front and fires, then goes to another place along
 /// it, and every third time it goes in over the enemy's first line before it comes back.
 const PAIR: u64 = 2
-const PAIRS: u64 = 6
+const PAIRS: u64 = 4
 const HOVER_SECONDS: f32 = 9.0
 
 /// The place gunship `n` of a side holds or heads for, `t` seconds into the battle.
@@ -205,10 +220,29 @@ priv fn station(faction: u32, n: u64, t: f32) -> bfcore.Vec2 {
     let turn = (t / HOVER_SECONDS + scatter(pair * 17 + faction.to_u64() * 5) + 1.0).to_u64()
     let pick = (turn * 31 + pair) * 2 + faction.to_u64()
     // The pairs share out the front; each keeps to its own part of it.
-    let middle = (pair.to_f32() - (PAIRS - 1).to_f32() * 0.5) * 58.0
+    let middle = (pair.to_f32() - (PAIRS - 1).to_f32() * 0.5) * 84.0
     let z = middle + scatter(pick * 3 + 1) * 64.0 + (if n % PAIR == 0 { 0.0 } else { 17.0 })
     let depth = if (turn + pair) % 3 == 0 { -24.0 } else { 30.0 + scatter(pick * 3 + 2) * 30.0 }
     v2(river_x(z) + s * (depth + (if n % PAIR == 0 { 0.0 } else { 9.0 })), z)
+}
+
+/// How long a jet flies for one point before it turns to the next.
+const LEG_SECONDS: f32 = 5.0
+
+/// The point jet `n` of a side flies over, `t` seconds into the battle: in across the river and over the
+/// enemy's lines, then home behind its own, each time somewhere else along the front.
+priv fn run(faction: u32, n: u64, t: f32) -> bfcore.Vec2 {
+    let s = side_of(faction)
+    let leg = (t / LEG_SECONDS + scatter(n * 13 + faction.to_u64() * 7) + 1.0).to_u64()
+    let pick = (leg * 31 + n) * 2 + faction.to_u64()
+    let z = scatter(pick * 3 + 1) * 250.0
+    let depth = if leg % 2 == 0 { -70.0 - (scatter(pick * 3 + 2) + 0.5) * 50.0 } else { 90.0 + (scatter(pick * 3 + 2) + 0.5) * 40.0 }
+    v2(s * depth, z)
+}
+
+/// Where whoever flies from `post` is to be, `t` seconds into the battle.
+priv fn flight(faction: u32, post: u64, t: f32) -> bfcore.Vec2 {
+    if post < FIRST_JET { station(faction, post - FIRST_GUNSHIP, t) } else { run(faction, post - FIRST_JET, t) }
 }
 
 priv fn seconds(b: bfground.Battle) -> f32 { b.world.tick.to_f32() * DT }
@@ -242,7 +276,7 @@ fn deploy(mut b: bfground.Battle, army: u64) {
     for post in 0..ARMY {
         if !filled(army, post) { continue }
         for faction in 0u32..2 {
-            let at = if post >= FIRST_GUNSHIP { station(faction, post - FIRST_GUNSHIP, 0.0) } else { place(faction, post, 0.0, true).at }
+            let at = if post >= FIRST_GUNSHIP { flight(faction, post, 0.0) } else { place(faction, post, 0.0, true).at }
             enlist(mut b, faction, post, at)
         }
     }
@@ -257,7 +291,7 @@ priv fn send(mut b: bfground.Battle, i: u64) {
     let faction = b.world.faction[i]
     let post = b.world.squad_slot[i].to_u64()
     let to = if post >= FIRST_GUNSHIP {
-        Place { at: station(faction, post - FIRST_GUNSHIP, seconds(b)), level: 0 }
+        Place { at: flight(faction, post, seconds(b)), level: 0 }
     } else {
         place(faction, post, seconds(b), !blown(b))
     }
@@ -272,7 +306,7 @@ priv fn send(mut b: bfground.Battle, i: u64) {
 
 /// Ticks between two musters, and the most newcomers of each kind a side gets in one.
 const MUSTER_TICKS: u64 = 30
-const MUSTER: [u64; 6] = [60, 14, 3, 3, 2, 2]
+const MUSTER: [u64; 10] = [60, 14, 3, 3, 2, 1, 1, 1, 2, 0]
 const NOBODY: u32 = std.u32.MAX
 
 /// The post whose holder steps up to the empty `post` of the side whose posts start at `from`, or
@@ -288,7 +322,7 @@ priv fn relief(posts: Vec<u32>, from: u64, post: u64, vanguard: bool) -> u64 {
         }
     }
     let behind = post + SECTORS * PLATOON
-    if post < FIRST_TANK && behind < 4 * SECTORS * PLATOON && posts[from + behind] != NOBODY { behind } else { ARMY }
+    if post < FIRST_TANK && behind < 4 * SECTORS * PLATOON && posts[from + behind] != NOBODY && kind_of(behind) == kind_of(post) { behind } else { ARMY }
 }
 
 /// Closes the ranks of both sides and brings in newcomers from their own edge.
@@ -296,7 +330,8 @@ priv fn muster(mut b: bfground.Battle) {
     let army = army_of(b)
     let posts: Vec<u32> = Vec.filled(ARMY * 2, NOBODY)
     for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) { posts[b.world.faction[i].to_u64() * ARMY + b.world.squad_slot[i].to_u64()] = i.to_u32() }
+        // A drone has no post of its own.
+        if b.world.is_live_at(i) && b.world.archetype[i] != DRONE.index { posts[b.world.faction[i].to_u64() * ARMY + b.world.squad_slot[i].to_u64()] = i.to_u32() }
     }
     let vanguard = !blown(b) && push(seconds(b))
     // Which side comes first changes each time.
@@ -305,7 +340,7 @@ priv fn muster(mut b: bfground.Battle) {
         let faction = (first + turn) % 2
         let from = faction * ARMY
         let s = side_of(faction.to_u32())
-        let come: [u64; 6] = [0; 6]
+        let come: [u64; 10] = [0; 10]
         for post in 0..ARMY {
             if posts[from + post] != NOBODY || !filled(army, post) { continue }
             // Whoever is behind steps up, and leaves his own post to be filled in turn.
@@ -404,14 +439,70 @@ priv fn on_command(mut b: bfground.Battle, call: bfsim.GameCommand) -> bool {
     true
 }
 
+/// Ticks between two looks at the drones, and how many looks go by before an operator launches the next.
+const DRONE_TICKS: u64 = 15
+const LAUNCH_LOOKS: u64 = 20
+const DRONE_REACH: f32 = 120.0
+
+/// Someone on the ground for a drone that starts at `from` to fly at: a vehicle if it finds one among the
+/// units it happens to look at, or else a soldier.
+priv fn prey(mut b: bfground.Battle, faction: u32, from: bfcore.Vec2) -> Option<bfcore.EntityId> {
+    let found: Option<bfcore.EntityId> = .None
+    for _ in 0..40 {
+        let i = (b.world.rng.next_f32() * b.world.capacity().to_f32()).to_u64() % b.world.capacity()
+        if !b.world.is_live_at(i) || b.world.faction[i] == faction || b.world.ground_position(i).dist(from) > DRONE_REACH { continue }
+        let kind = b.registry.archetype(b.world.archetype[i]).locomotion
+        if kind == bfsim.Locomotion.Vehicle { return .Some(b.world.id_at(i)) }
+        if kind == bfsim.Locomotion.Foot { found = .Some(b.world.id_at(i)) }
+    }
+    found
+}
+
+/// The drones: each operator has one in the air at most, it flies at its prey and goes off there.
+priv fn fly_drones(mut b: bfground.Battle) {
+    let spent: Vec<bfcore.EntityId> = []
+    for s in b.shots {
+        if s.age <= 2 && b.world.index_of(s.shooter) is .Some(i) {
+            if b.world.archetype[i] == DRONE.index { spent.push(s.shooter) }
+        }
+    }
+    for id in spent { let _ = b.world.despawn(id) }
+    if b.world.tick % DRONE_TICKS != 0 { return }
+
+    let up: Vec<bool> = Vec.filled(ARMY * 2, false)
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) || b.world.archetype[i] != DRONE.index { continue }
+        let faction = b.world.faction[i]
+        up[faction.to_u64() * ARMY + b.world.squad_slot[i].to_u64()] = true
+        if b.world.order[i] is .Focus { .. } { continue }
+        // What it flew at is gone.
+        if prey(mut b, faction, b.world.ground_position(i)) is .Some(target) {
+            let _ = b.world.apply(.FocusTarget { unit: b.world.id_at(i), target })
+        }
+    }
+    let look = b.world.tick / DRONE_TICKS
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) || b.world.archetype[i] != OPERATOR.index { continue }
+        let post = b.world.squad_slot[i].to_u64()
+        let faction = b.world.faction[i]
+        if up[faction.to_u64() * ARMY + post] || (look + post / 7) % LAUNCH_LOOKS != 0 { continue }
+        let from = b.world.ground_position(i)
+        let .Some(target) = prey(mut b, faction, from) else { continue }
+        let id = b.spawn(DRONE, bfsim.FactionId { index: faction }, from, b.world.yaw[i], bfsim.NO_SQUAD)
+        b.world.squad_slot[id.index.to_u64()] = post.to_u32()
+        let _ = b.world.apply(.FocusTarget { unit: id, target })
+    }
+}
+
 priv fn on_tick(mut b: bfground.Battle) {
     let tick = b.world.tick
     if tick == BLOW_TICK && !blown(b) { blow(mut b) }
     if tick > 0 && tick % MUSTER_TICKS == 0 { muster(mut b) }
     heal(mut b)
+    fly_drones(mut b)
     for i in 0..b.world.capacity() {
         if !b.world.is_live_at(i) { continue }
-        if (tick + i) % LOOK_TICKS == 0 {
+        if (tick + i) % LOOK_TICKS == 0 && b.world.archetype[i] != DRONE.index {
             send(mut b, i)
         }
     }

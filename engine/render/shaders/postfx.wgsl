@@ -1,17 +1,17 @@
 // Bloodfront HDR Post-Processing Shaders:
-// 1. Bright-pass bloom extraction
-// 2. Separable Gaussian blur (horizontal & vertical)
-// 3. Half-resolution horizon-based ambient occlusion from the depth buffer + depth-aware blur
-// 4. MSAA resolve of colour and depth
-// 5. FXAA anti-aliasing + AO + sharpening of a scaled-up scene + ACES filmic tonemapping + bloom composite + radial vignette
+// 1. Bloom: bright parts halved in size again and again, and added back up
+// 2. Half-resolution ground-truth ambient occlusion from the depth buffer + depth-aware blur
+// 3. MSAA resolve of colour and depth
+// 4. Composite: FXAA, AO, contact shadows, light in the mist, sharpening of a scaled-up scene, bloom, tone curve, vignette
+// Contact shadows and the light in the mist come from `sun_pass.wgsl`.
 
 struct PostParams {
-  // x: texelW, y: texelH, z: bloomThreshold, w: bloomIntensity; the composite instead has
-  // z: 1 to run FXAA, 0 after MSAA
+  // xy: size of a pixel of the scene, z: 1 to run FXAA, 0 after MSAA, w: bloom strength
   p0: vec4<f32>,
-  // x: exposure, y: vignetteStrength, zw: blur direction; the composite instead has
-  // z: aoStrength, w: render scale (scene pixels per screen pixel along one axis)
+  // x: exposure, y: vignette strength, z: AO strength, w: render scale (scene pixels per screen pixel along one axis)
   p1: vec4<f32>,
+  // x: 1 when `toneTable` makes the colours, 0 for plain ACES
+  p2: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> post: PostParams;
@@ -21,6 +21,10 @@ struct PostParams {
 @group(0) @binding(4) var aoTex: texture_2d<f32>;
 // How far hot air bends the view, in shares of the screen: `heat_fs` in tactical.wgsl. Black without any.
 @group(0) @binding(5) var heatTex: texture_2d<f32>;
+// rgb: light the mist adds, a: share of the scene's light that contact shadows leave. From `sun_pass.wgsl`.
+@group(0) @binding(6) var sunTex: texture_2d<f32>;
+// What `hosts/web/src/tone.ts` makes of each colour
+@group(0) @binding(7) var toneTable: texture_3d<f32>;
 
 struct FullscreenOut {
   @builtin(position) pos: vec4<f32>,
@@ -42,28 +46,71 @@ fn fullscreen_vs(@builtin(vertex_index) vid: u32) -> FullscreenOut {
   return out;
 }
 
-@fragment
-fn bloom_extract_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
-  let c = textureSample(srcTex, linearSampler, input.uv).rgb;
+const BLOOM_THRESHOLD: f32 = 0.92;
+const BLOOM_KNEE: f32 = 0.35;
+// Each size adds this share of what the smaller ones add up to
+const BLOOM_SPREAD: f32 = 0.85;
+
+fn bright_part(c: vec3<f32>) -> vec3<f32> {
   let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let threshold = post.p0.z;
-  let knee = 0.35;
-  let soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
-  let contrib = max(luma - threshold, (soft * soft) / max(4.0 * knee, 1e-4));
-  let factor = contrib / max(luma, 1e-4);
-  return vec4<f32>(c * factor, 1.0);
+  let soft = clamp(luma - BLOOM_THRESHOLD + BLOOM_KNEE, 0.0, 2.0 * BLOOM_KNEE);
+  return c * (max(luma - BLOOM_THRESHOLD, soft * soft / (4.0 * BLOOM_KNEE)) / max(luma, 1e-4));
+}
+
+// Thirteen looks at the source in five overlapping squares (after Jimenez, "Next Generation Post Processing in
+// Call of Duty: Advanced Warfare"). `first` takes the bright part, and lets a square with a very bright spot count
+// for less, or sparks would flicker as they cross pixels.
+fn bloom_down(uv: vec2<f32>, first: bool) -> vec3<f32> {
+  let t = 1.0 / vec2<f32>(textureDimensions(srcTex));
+  var c: array<vec3<f32>, 13>;
+  var at = array<vec2<f32>, 13>(
+    vec2<f32>(-2.0, -2.0), vec2<f32>(0.0, -2.0), vec2<f32>(2.0, -2.0),
+    vec2<f32>(-2.0, 0.0), vec2<f32>(0.0, 0.0), vec2<f32>(2.0, 0.0),
+    vec2<f32>(-2.0, 2.0), vec2<f32>(0.0, 2.0), vec2<f32>(2.0, 2.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
+  );
+  for (var i = 0; i < 13; i = i + 1) {
+    let s = textureSampleLevel(srcTex, linearSampler, uv + at[i] * t, 0.0).rgb;
+    c[i] = select(s, bright_part(s), first);
+  }
+  var squares = array<vec3<f32>, 5>(
+    (c[9] + c[10] + c[11] + c[12]) * 0.25,
+    (c[0] + c[1] + c[3] + c[4]) * 0.25,
+    (c[1] + c[2] + c[4] + c[5]) * 0.25,
+    (c[3] + c[4] + c[6] + c[7]) * 0.25,
+    (c[4] + c[5] + c[7] + c[8]) * 0.25,
+  );
+  var sum = vec3<f32>(0.0);
+  var weight = 0.0;
+  for (var i = 0; i < 5; i = i + 1) {
+    let w = select(0.125, 0.5, i == 0) * select(1.0, 1.0 / (1.0 + max(squares[i].r, max(squares[i].g, squares[i].b))), first);
+    sum += squares[i] * w;
+    weight += w;
+  }
+  return sum / weight;
 }
 
 @fragment
-fn bloom_blur_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
-  let stepUv = vec2<f32>(post.p0.x * post.p1.z, post.p0.y * post.p1.w);
-  // 9-tap Gaussian kernel
-  var sum = textureSample(srcTex, linearSampler, input.uv).rgb * 0.227027;
-  sum += textureSample(srcTex, linearSampler, input.uv + stepUv * 1.384615).rgb * 0.316216;
-  sum += textureSample(srcTex, linearSampler, input.uv - stepUv * 1.384615).rgb * 0.316216;
-  sum += textureSample(srcTex, linearSampler, input.uv + stepUv * 3.230769).rgb * 0.070270;
-  sum += textureSample(srcTex, linearSampler, input.uv - stepUv * 3.230769).rgb * 0.070270;
-  return vec4<f32>(sum, 1.0);
+fn bloom_first_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(bloom_down(input.uv, true), 1.0);
+}
+
+@fragment
+fn bloom_down_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(bloom_down(input.uv, false), 1.0);
+}
+
+@fragment
+fn bloom_up_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
+  let t = 1.0 / vec2<f32>(textureDimensions(srcTex));
+  var sum = vec3<f32>(0.0);
+  for (var y = -1; y <= 1; y = y + 1) {
+    for (var x = -1; x <= 1; x = x + 1) {
+      let w = f32((2 - abs(x)) * (2 - abs(y))) / 16.0;
+      sum += textureSampleLevel(srcTex, linearSampler, input.uv + vec2<f32>(f32(x), f32(y)) * t, 0.0).rgb * w;
+    }
+  }
+  return vec4<f32>(sum * BLOOM_SPREAD, 0.0);
 }
 
 // ============================================================================
@@ -75,6 +122,8 @@ struct SsaoUniforms {
   proj: vec4<f32>,
   // x: sample radius in metres, y: power, z: metres at which the effect starts to fade, w: and is gone
   params: vec4<f32>,
+  // x: cuts through the view around a pixel, y: looks along each half of one
+  detail: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> ssao: SsaoUniforms;
@@ -82,8 +131,6 @@ struct SsaoUniforms {
 @group(0) @binding(2) var rawAoTex: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
-const AO_DIRECTIONS: u32 = 4u;
-const AO_STEPS: u32 = 2u;
 const AO_FLOOR: f32 = 0.35;
 // Farthest a sample may reach, in full-resolution pixels; keeps close-ups cheap on the texture cache
 const AO_MAX_RADIUS_PX: f32 = 72.0;
@@ -127,24 +174,39 @@ fn ssao_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   // Interleaved gradient of five rotations, laid out so that the five taps of `ssao_blur_fs` always cover
   // each of them once: the blur then averages the pattern away completely on any flat surface
   let noise = fract(dot(floor(input.pos.xy), vec2<f32>(0.2, 0.6)) + 0.01);
-  // A sample must rise this far above the surface to count, which hides facets of smooth ground
-  let bias = 0.12;
-  var occlusion = 0.0;
-  for (var i: u32 = 0u; i < AO_DIRECTIONS; i = i + 1u) {
-    let angle = (f32(i) + noise) * (2.0 * PI / f32(AO_DIRECTIONS));
-    let dir = vec2<f32>(cos(angle), sin(angle));
-    var horizon = 0.0;
-    for (var s: u32 = 0u; s < AO_STEPS; s = s + 1u) {
-      let reach = (f32(s) + 0.35 + 0.65 * fract(noise * 7.0 + f32(i) * 0.37)) / f32(AO_STEPS);
-      let v = ao_view_pos(pixel + vec2<i32>(round(dir * reach * radiusPx))) - p;
-      let dist = max(length(v), 1e-4);
-      // Anything beyond the radius is a separate object in front, not a crevice
-      let falloff = clamp(1.0 - (dist * dist) / (radius * radius), 0.0, 1.0);
-      horizon = max(horizon, clamp((dot(v, n) / dist - bias) / (1.0 - bias), 0.0, 1.0) * falloff);
+  // Ground-truth ambient occlusion (Jimenez et al. 2016): each cut through the view finds how far up something
+  // rises on both sides, and the light of an even sky between the two, by how it falls on the surface
+  let view = normalize(-p);
+  let slices = ssao.detail.x;
+  let steps = ssao.detail.y;
+  var seen = 0.0;
+  for (var slice = 0.0; slice < slices; slice += 1.0) {
+    let phi = (slice + noise) * PI / slices;
+    let across = vec3<f32>(cos(phi), sin(phi), 0.0);
+    let onPlane = across - view * dot(across, view);
+    let axis = normalize(cross(onPlane, view));
+    let inCut = n - axis * dot(n, axis);
+    let share = max(length(inCut), 1e-4);
+    let tilt = sign(dot(onPlane, inCut)) * acos(clamp(dot(inCut, view) / share, -1.0, 1.0));
+    for (var side = 0; side < 2; side = side + 1) {
+      let way = f32(side * 2 - 1);
+      // The surface itself is the lowest the horizon can be
+      let low = cos(tilt + way * PI * 0.5);
+      var horizon = low;
+      for (var i = 0.0; i < steps; i += 1.0) {
+        let reach = (i + 0.25 + 0.75 * fract(noise * 3.0 + slice * 0.37)) / steps;
+        // Pixels count down the screen, the view up
+        let v = ao_view_pos(pixel + vec2<i32>(round(vec2<f32>(across.x, -across.y) * (way * reach * reach * radiusPx + way)))) - p;
+        let dist = max(length(v), 1e-4);
+        // Anything beyond the radius is a separate object in front, not a crevice
+        let falloff = clamp(1.25 * (1.0 - (dist * dist) / (radius * radius)), 0.0, 1.0);
+        horizon = max(horizon, mix(low, dot(v, view) / dist, falloff));
+      }
+      let h = way * acos(clamp(horizon, -1.0, 1.0));
+      seen += share * 0.25 * (cos(tilt) + 2.0 * h * sin(tilt) - cos(2.0 * h - tilt));
     }
-    occlusion += horizon;
   }
-  let open = pow(clamp(1.0 - occlusion / f32(AO_DIRECTIONS), 0.0, 1.0), ssao.params.y);
+  let open = pow(clamp(seen / slices, 0.0, 1.0), ssao.params.y);
   return vec4<f32>(vec3<f32>(mix(1.0, max(open, AO_FLOOR), fade)), 1.0);
 }
 
@@ -182,6 +244,27 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
   let d = 0.59;
   let e = 0.14;
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+/// What the screen shows of `light`, linear.
+fn tone(light: vec3<f32>) -> vec3<f32> {
+  if (post.p2.x < 0.5) {
+    return aces_filmic(light);
+  }
+  // `toneTableLight` in `tone.ts` the other way round
+  let n = f32(textureDimensions(toneTable).x);
+  let at = log2(max(light, vec3<f32>(0.0)) * 1024.0 + 1.0) / 16.0;
+  let shown = textureSampleLevel(toneTable, linearSampler, (clamp(at, vec3<f32>(0.0), vec3<f32>(1.0)) * (n - 1.0) + 0.5) / n, 0.0).rgb;
+  return pow(shown, vec3<f32>(2.2));
+}
+
+// Light that bounces about in a corner takes the corner's colour, so a coloured one is less dark (Jimenez et al. 2016)
+fn coloured_occlusion(open: f32, color: vec3<f32>) -> vec3<f32> {
+  let albedo = color * (0.45 / max(max(color.r, max(color.g, color.b)), 1e-4));
+  let a = 2.0404 * albedo - 0.3324;
+  let b = -4.7951 * albedo + 0.6417;
+  let c = 2.7552 * albedo + 0.6903;
+  return max(vec3<f32>(open), ((open * a + b) * open + c) * open);
 }
 
 // Contrast Adaptive Sharpening (after AMD FidelityFX) of a pixel and its four neighbours in 0..1. It
@@ -282,19 +365,22 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   }
   // Lasers, smoke and overlay lines lower the scene's alpha by their own coverage, so what is drawn over
   // the opaque scene is not darkened by the crevices behind it
-  let ao = mix(1.0, textureSample(aoTex, linearSampler, uv).r, post.p1.z * center.a);
+  let open = textureSample(aoTex, linearSampler, uv).r;
+  let sun = textureSample(sunTex, linearSampler, uv);
+  let crevices = mix(vec3<f32>(1.0), coloured_occlusion(open, smoothed), post.p1.z);
+  let ao = mix(vec3<f32>(1.0), crevices * sun.a, center.a);
   let hdr = ao * smoothed;
 
-  let bloom = textureSample(bloomTex, linearSampler, uv).rgb;
-  let bloomAdd = bloom * post.p0.w;
+  // What is added to the scene: bloom, and light in the mist, which smoke in front of it hides
+  let added = textureSample(bloomTex, linearSampler, uv).rgb * post.p0.w + sun.rgb * center.a;
 
-  var col = aces_filmic((hdr + bloomAdd) * exposure);
+  var col = tone((hdr + added) * exposure);
 
   // Subtle edge-aware local contrast enhancement (crisp terrain & armor detail without ringing on AA edges)
-  let colN = aces_filmic((hdrN * ao + bloomAdd) * exposure);
-  let colS = aces_filmic((hdrS * ao + bloomAdd) * exposure);
-  let colW = aces_filmic((hdrW * ao + bloomAdd) * exposure);
-  let colE = aces_filmic((hdrE * ao + bloomAdd) * exposure);
+  let colN = tone((hdrN * ao + added) * exposure);
+  let colS = tone((hdrS * ao + added) * exposure);
+  let colW = tone((hdrW * ao + added) * exposure);
+  let colE = tone((hdrE * ao + added) * exposure);
   let renderScale = post.p1.w;
   if (renderScale < 0.99) {
     // Half resolution gets the full amount. Like AMD's, this runs on the antialiased, tonemapped colour

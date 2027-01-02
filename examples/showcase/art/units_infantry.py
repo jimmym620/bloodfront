@@ -1,12 +1,13 @@
-"""Builds the two animated skinned infantry units for Bloodfront's showcase:
-  - soldier   (2.6 m tall, rifle held in both hands)
-  - rocketeer (2.6 m tall, shoulder-mounted AT launcher held in both hands)
+"""Builds the three animated skinned infantry units for Bloodfront's showcase:
+  - soldier        (2.6 m tall, rifle held in both hands)
+  - rocketeer      (2.6 m tall, shoulder-mounted AT launcher held in both hands)
+  - drone_operator (2.6 m tall, FPV goggles, handheld controller in both hands, antenna backpack)
 
 20-bone humanoid skeleton with smooth skinning and 5 clips:
   idle, walk (stride 2.34 m / 0.90 s = 2.60 m/s), run (stride 3.60 m / 0.60 s = 6.00 m/s), fire, die.
 
 Usage:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/units_infantry.py -- --textures-dir /tmp/bloodfront-pbr-scans --out-dir <raw_glb_dir> [--sheets-dir <sheets_dir>] [--only soldier,rocketeer]
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/units_infantry.py -- --textures-dir /tmp/bloodfront-units/scans --out-dir <raw_glb_dir> [--sheets-dir <sheets_dir>] [--only soldier,rocketeer,drone_operator]
 
 Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
   green_metal_rust/  (green_metal_rust_{diff,rough,nor_gl,ao}_1k.jpg)
@@ -79,7 +80,7 @@ BONE_DEFS: list[tuple[str, str | None, tuple[float, float, float], tuple[float, 
 ]
 
 
-def _build_armature(name: str, is_rocketeer: bool) -> bpy.types.Object:
+def _build_armature(name: str, variant: str) -> bpy.types.Object:
     arm_data = bpy.data.armatures.new(f"{name}_rig")
     arm_obj = bpy.data.objects.new(f"{name}_rig", arm_data)
     bpy.context.scene.collection.objects.link(arm_obj)
@@ -91,10 +92,14 @@ def _build_armature(name: str, is_rocketeer: bool) -> bpy.types.Object:
 
     created: dict[str, bpy.types.EditBone] = {}
     for bname, parent, head, tail in BONE_DEFS:
-        if bname == "weapon" and is_rocketeer:
+        if bname == "weapon" and variant == "rocketeer":
             # Launcher rests high on right shoulder (-X is right side when facing -Y)
             head = (-0.28, -0.05, 2.12)
             tail = (-0.28, -0.85, 2.12)
+        elif bname == "weapon" and variant == "drone_operator":
+            # Handheld FPV controller centered in front of chest
+            head = (0.0, -0.44, 1.62)
+            tail = (0.0, -0.84, 1.62)
         eb = arm_data.edit_bones.new(bname)
         eb.head = Vector(head)
         eb.tail = Vector(tail)
@@ -111,10 +116,12 @@ def _build_armature(name: str, is_rocketeer: bool) -> bpy.types.Object:
 # Mesh builders (body + weapon, smoothly skinned)
 # ---------------------------------------------------------------------------
 
-def _add_body_parts(pal: dict, is_rocketeer: bool) -> dict[str, bpy.types.Object]:
+def _add_body_parts(pal: dict, variant: str) -> dict[str, bpy.types.Object]:
     """Build body as anatomically separated regions so smooth skinning never cross-bleeds
     between arms, torso, and legs, then join after weighting.
     """
+    is_rocketeer = variant == "rocketeer"
+    is_operator = variant == "drone_operator"
     torso = PartBuilder("region_torso", pal)
     arm_l = PartBuilder("region_arm_l", pal)
     arm_r = PartBuilder("region_arm_r", pal)
@@ -140,7 +147,7 @@ def _add_body_parts(pal: dict, is_rocketeer: bool) -> dict[str, bpy.types.Object
     # --- PELVIS & TACTICAL BELT ---
     torso.add_prism((0.0, 0.0, 1.18), (0.48, 0.30), (0.50, 0.32), 0.30, mat_key="cloth", bevel=0.04)
     torso.add_box((0.0, 0.0, 1.38), (0.54, 0.36, 0.12), "gear", bevel=0.02)
-    # Front ammo pouches on belt
+    # Front ammo / battery pouches on belt
     for px in (-0.16, 0.0, 0.16):
         torso.add_box((px, -0.20, 1.38), (0.12, 0.09, 0.15), "armor_dark", bevel=0.015)
 
@@ -149,26 +156,59 @@ def _add_body_parts(pal: dict, is_rocketeer: bool) -> dict[str, bpy.types.Object
     # Armored chest plate carrier
     torso.add_prism((0.0, -0.02, 1.54), (0.46, 0.38), (0.54, 0.42), 0.48, mat_key="armor", bevel=0.035)
     # Team-colored chest & upper back identification plates
-    torso.add_box((0.0, -0.22, 1.84), (0.34, 0.06, 0.20), "team", bevel=0.012)
-    torso.add_box((0.0, 0.22, 1.86), (0.38, 0.08, 0.24), "team", bevel=0.015)
-    # Backpack (heavier with spare rocket tube for rocketeer)
-    torso.add_box((0.0, 0.28, 1.78), (0.42, 0.22, 0.46), "armor_dark", bevel=0.03)
-    if is_rocketeer:
-        torso.add_cylinder((0.20, 0.34, 1.88), 0.095, 0.095, 0.78, segments=10, mat_key="gunmetal", rot_deg=(0, 8, 0))
-        torso.add_cylinder((0.20, 0.34, 2.18), 0.10, 0.10, 0.14, segments=10, mat_key="team", rot_deg=(0, 8, 0))
+    torso.add_box((0.0, -0.22, 1.84), (0.38, 0.06, 0.22), "team", bevel=0.012)
+    torso.add_box((0.0, 0.22, 1.86), (0.42, 0.08, 0.24), "team", bevel=0.015)
+
+    # Backpack (variant-specific silhouette + bold team top cap for 150 m top-down read!)
+    if is_operator:
+        # Larger hard-shell drone-transport / ground-station comms pack with tall twin V-antennas
+        torso.add_box((0.0, 0.34, 1.82), (0.52, 0.30, 0.62), "armor_dark", bevel=0.035)
+        # Molded ribs & side battery pods on comms pack
+        for sx in (-0.28, 0.28):
+            torso.add_box((sx, 0.34, 1.78), (0.08, 0.22, 0.40), "gear", bevel=0.015)
+        # Bold team-colored top cap on backpack
+        torso.add_box((0.0, 0.34, 2.15), (0.48, 0.26, 0.08), "team", bevel=0.015)
+        # Tall twin V-splayed comms/telemetry antennas + folded directional patch dish (unmistakable at 40 m!)
+        torso.add_cylinder((0.18, 0.36, 2.58), 0.022, 0.012, 0.96, segments=6, mat_key="gunmetal", rot_deg=(0, 14, 0))
+        torso.add_cylinder((-0.18, 0.36, 2.52), 0.022, 0.012, 0.84, segments=6, mat_key="gunmetal", rot_deg=(0, -16, 0))
+        # Antenna mushroom/cloverleaf omnidirectional tip caps
+        torso.add_sphere((0.30, 0.36, 3.04), 0.055, segments=8, ring_count=6, mat_key="team")
+        torso.add_sphere((-0.30, 0.36, 2.92), 0.048, segments=8, ring_count=6, mat_key="air_dark")
+        # Small telemetry relay box mounted on upper pack rear
+        torso.add_box((0.0, 0.50, 1.94), (0.30, 0.08, 0.22), "air_grey", bevel=0.015)
     else:
-        torso.add_cylinder((0.16, 0.32, 2.16), 0.018, 0.012, 0.36, segments=6, mat_key="gunmetal")
+        torso.add_box((0.0, 0.28, 1.78), (0.44, 0.24, 0.48), "armor_dark", bevel=0.03)
+        # Bold team-colored backpack top cap (clear from straight above!)
+        torso.add_box((0.0, 0.28, 2.04), (0.40, 0.20, 0.07), "team", bevel=0.015)
+        if is_rocketeer:
+            torso.add_cylinder((0.20, 0.34, 1.88), 0.095, 0.095, 0.78, segments=10, mat_key="gunmetal", rot_deg=(0, 8, 0))
+            torso.add_cylinder((0.20, 0.34, 2.18), 0.10, 0.10, 0.16, segments=10, mat_key="team", rot_deg=(0, 8, 0))
+        else:
+            torso.add_cylinder((0.16, 0.32, 2.16), 0.018, 0.012, 0.36, segments=6, mat_key="gunmetal")
 
     # --- NECK, HEAD & COMBAT HELMET (top at z = 2.60) ---
     torso.add_cylinder((0.0, 0.0, 2.14), 0.105, 0.095, 0.18, segments=8, mat_key="cloth")
-    torso.add_sphere((0.0, -0.01, 2.36), 0.185, scale=(0.95, 1.02, 1.08), segments=12, ring_count=8, mat_key="gear")
+    torso.add_sphere((0.0, -0.01, 2.36), 0.185, scale=(0.95, 1.02, 1.08), segments=12, ring_count=8, mat_key="skin" if is_operator else "gear")
     torso.add_sphere((0.0, 0.0, 2.43), 0.215, scale=(1.02, 1.10, 0.84), segments=12, ring_count=7, mat_key="armor")
-    torso.add_box((0.0, 0.0, 2.57), (0.24, 0.36, 0.07), "team", bevel=0.02)
-    torso.add_box((0.0, -0.17, 2.36), (0.28, 0.10, 0.12), "visor", bevel=0.02)
+    # Prominent team-colored helmet band & crown stripe (readable from 150 m and straight above!)
+    torso.add_cylinder((0.0, 0.0, 2.46), 0.228, 0.222, 0.09, segments=14, mat_key="team", smooth=True)
+    torso.add_box((0.0, 0.0, 2.57), (0.28, 0.38, 0.08), "team", bevel=0.02)
 
-    # --- SHOULDERS & ARMS ---
+    if is_operator:
+        # Bulky FPV drone pilot goggles strapped over eyes + twin front stubby patch/omni antennas!
+        torso.add_box((0.0, -0.20, 2.35), (0.36, 0.17, 0.15), "air_dark", bevel=0.025)
+        torso.add_box((0.0, -0.28, 2.35), (0.30, 0.05, 0.11), "visor", bevel=0.012)
+        # Elastic goggle head strap wrapping around helmet sides
+        torso.add_box((0.0, 0.02, 2.35), (0.40, 0.38, 0.06), "rubber", bevel=0.01)
+        # Twin stubby FPV goggle antennas sticking up from front brow
+        for gx in (-0.13, 0.13):
+            torso.add_cylinder((gx, -0.24, 2.47), 0.016, 0.014, 0.14, segments=6, mat_key="gunmetal", rot_deg=(18, 0, 0))
+    else:
+        torso.add_box((0.0, -0.17, 2.36), (0.28, 0.10, 0.12), "visor", bevel=0.02)
+
+    # --- SHOULDERS & ARMS (bold team shoulder pauldrons!) ---
     for sign, arm in ((1.0, arm_l), (-1.0, arm_r)):
-        arm.add_box((sign * 0.37, 0.0, 1.96), (0.20, 0.26, 0.24), "team", rot_deg=(0, sign * -14, 0), bevel=0.03)
+        arm.add_box((sign * 0.38, 0.0, 1.97), (0.24, 0.30, 0.27), "team", rot_deg=(0, sign * -14, 0), bevel=0.03)
         arm.add_capsule((sign * 0.34, 0.0, 1.95), (sign * 0.42, -0.10, 1.56), 0.105, 0.090, segments=8, mat_key="cloth")
         arm.add_sphere((sign * 0.42, -0.08, 1.56), 0.082, segments=8, ring_count=6, mat_key="gear")
         arm.add_capsule((sign * 0.42, -0.10, 1.56), (sign * 0.36, -0.36, 1.44), 0.088, 0.074, segments=8, mat_key="cloth")
@@ -183,9 +223,9 @@ def _add_body_parts(pal: dict, is_rocketeer: bool) -> dict[str, bpy.types.Object
     }
 
 
-def _add_weapon_mesh(pal: dict, is_rocketeer: bool) -> bpy.types.Object:
+def _add_weapon_mesh(pal: dict, variant: str) -> bpy.types.Object:
     w = PartBuilder("infantry_weapon", pal)
-    if not is_rocketeer:
+    if variant == "soldier":
         # Futuristic assault rifle centered around weapon bone (-0.14, -0.30..-0.95, 1.72)
         wx, wy, wz = -0.14, -0.52, 1.72
         # Main receiver & handguard
@@ -201,7 +241,7 @@ def _add_weapon_mesh(pal: dict, is_rocketeer: bool) -> bpy.types.Object:
         # Barrel & muzzle brake
         w.add_cylinder((wx, wy - 0.62, wz + 0.02), 0.032, 0.028, 0.44, segments=8, mat_key="gunmetal", rot_deg=(90, 0, 0))
         w.add_box((wx, wy - 0.84, wz + 0.02), (0.06, 0.10, 0.06), "gunmetal", bevel=0.008)
-    else:
+    elif variant == "rocketeer":
         # Heavy shoulder-mounted anti-tank rocket launcher centered around (-0.28, -0.05, 2.12)
         wx, wy, wz = -0.28, -0.15, 2.12
         # Main launch tube (long & unmistakable silhouette: 1.85 m long)
@@ -218,6 +258,23 @@ def _add_weapon_mesh(pal: dict, is_rocketeer: bool) -> bpy.types.Object:
         # Dual bottom handgrips (for right & left hands)
         w.add_box((wx, wy - 0.22, wz - 0.18), (0.08, 0.10, 0.20), "rubber", bevel=0.01)
         w.add_box((wx, wy - 0.56, wz - 0.18), (0.08, 0.10, 0.20), "rubber", bevel=0.01)
+    else:
+        # Ruggedized handheld FPV drone controller & tablet screen centered at (0.0, -0.44, 1.62)
+        wx, wy, wz = 0.0, -0.46, 1.62
+        # Main controller body tilted toward operator's face
+        w.add_box((wx, wy, wz), (0.48, 0.28, 0.10), "air_dark", rot_deg=(28, 0, 0), bevel=0.018)
+        # Left & right ergonomic rubber side grips
+        for sx in (-0.25, 0.25):
+            w.add_box((sx, wy + 0.02, wz - 0.02), (0.08, 0.24, 0.12), "rubber", rot_deg=(28, 0, 0), bevel=0.015)
+        # Top mounted ruggedized telemetry display screen hinged directly onto front edge of controller
+        w.add_box((wx, wy - 0.11, wz + 0.10), (0.36, 0.06, 0.20), "armor_dark", rot_deg=(-28, 0, 0), bevel=0.012)
+        w.add_box((wx, wy - 0.08, wz + 0.11), (0.30, 0.02, 0.15), "glass", rot_deg=(-28, 0, 0))
+        # Twin control thumbsticks
+        for sx in (-0.11, 0.11):
+            w.add_cylinder((sx, wy + 0.02, wz + 0.06), 0.018, 0.014, 0.06, segments=6, mat_key="gunmetal", rot_deg=(28, 0, 0))
+        # Dual front folding controller antennas rooted directly in the top edge of the controller
+        for sx in (-0.16, 0.16):
+            w.add_cylinder((sx, wy - 0.13, wz + 0.18), 0.015, 0.010, 0.28, segments=6, mat_key="gunmetal", rot_deg=(-12, sx * 35, 0))
 
     return w.build_object()
 
@@ -392,7 +449,7 @@ def _foot_cycle(phase: float, stride: float, lift: float, stance_frac: float) ->
 
 def _pose_frame(
     arm_obj: bpy.types.Object,
-    is_rocketeer: bool,
+    variant: str,
     pelvis_offset: Vector,
     pelvis_euler: tuple[float, float, float],
     spine_euler: tuple[float, float, float],
@@ -434,15 +491,19 @@ def _pose_frame(
     set_fk("head", None, (head_euler[0] * 0.6, head_euler[1] * 0.6, head_euler[2] * 0.6), m_neck)
     m_weapon = set_fk("weapon", weapon_offset, weapon_euler, m_chest)
 
-    # --- BOTH ARMS IK-LOCKED TO WEAPON GRIPS ---
-    if not is_rocketeer:
+    # --- BOTH ARMS IK-LOCKED TO WEAPON / CONTROLLER GRIPS ---
+    if variant == "soldier":
         # Rifle grips in weapon-bone local space (bone head at (-0.14, -0.30, 1.72), +Y points along -Y world)
         grip_r_world = m_weapon @ Vector((0.0, 0.06, -0.10))
         grip_l_world = m_weapon @ Vector((0.04, 0.36, -0.06))
-    else:
+    elif variant == "rocketeer":
         # Rocket launcher twin grips under tube (bone head at (-0.28, -0.05, 2.12), +Y points along -Y world)
         grip_r_world = m_weapon @ Vector((0.0, 0.32, -0.18))
         grip_l_world = m_weapon @ Vector((0.04, 0.66, -0.18))
+    else:
+        # FPV controller left & right side grips (bone head at (0.0, -0.44, 1.62), +Y along -Y world)
+        grip_l_world = m_weapon @ Vector((0.24, 0.02, -0.02))
+        grip_r_world = m_weapon @ Vector((-0.24, 0.02, -0.02))
 
     for side, grip_w, pole_x in (("l", grip_l_world, 1.0), ("r", grip_r_world, -1.0)):
         m_sh = set_fk(f"shoulder_{side}", None, (0.0, 0.0, 0.0), m_chest)
@@ -481,7 +542,7 @@ def _pose_frame(
             pb.keyframe_insert(data_path="location", frame=frame)
 
 
-def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
+def _create_clips(arm_obj: bpy.types.Object, variant: str) -> None:
     """Author all 5 canonical clips (`idle`, `walk`, `run`, `fire`, `die`) onto NLA tracks."""
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -508,13 +569,14 @@ def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
         t = i / 8.0
         frame = 1 + int(round(t * 60))
         breath = math.sin(2.0 * math.pi * t)
+        head_pitch = 0.16 if variant == "drone_operator" else -0.05
         _pose_frame(
-            arm_obj, is_rocketeer,
+            arm_obj, variant,
             pelvis_offset=Vector((0.0, 0.0, -0.04 + 0.012 * breath)),
-            pelvis_euler=(0.0, 0.0, -0.10),
-            spine_euler=(0.04 + 0.015 * breath, 0.0, 0.05),
-            chest_euler=(0.03 + 0.015 * breath, 0.0, 0.05),
-            head_euler=(-0.05, 0.0, 0.02 * math.sin(2.0 * math.pi * t)),
+            pelvis_euler=(0.0, 0.0, 0.0 if variant == "drone_operator" else -0.10),
+            spine_euler=(0.04 + 0.015 * breath, 0.0, 0.0 if variant == "drone_operator" else 0.05),
+            chest_euler=(0.03 + 0.015 * breath, 0.0, 0.0 if variant == "drone_operator" else 0.05),
+            head_euler=(head_pitch, 0.0, 0.02 * math.sin(2.0 * math.pi * t)),
             weapon_offset=Vector((0.0, 0.0, 0.008 * breath)),
             weapon_euler=(0.0, 0.0, 0.0),
             foot_l_world=Vector((stance_x, -0.10, ankle_z)),
@@ -540,7 +602,7 @@ def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
         sway = 0.045 * math.sin(2.0 * math.pi * p)
         hip_yaw = 0.11 * math.cos(2.0 * math.pi * p)
         _pose_frame(
-            arm_obj, is_rocketeer,
+            arm_obj, variant,
             pelvis_offset=Vector((sway, 0.0, bob)),
             pelvis_euler=(0.05, -0.03 * math.sin(2.0 * math.pi * p), hip_yaw),
             spine_euler=(0.06, 0.0, -hip_yaw * 0.6),
@@ -569,14 +631,14 @@ def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
         sway = 0.055 * math.sin(2.0 * math.pi * p)
         hip_yaw = 0.16 * math.cos(2.0 * math.pi * p)
         _pose_frame(
-            arm_obj, is_rocketeer,
+            arm_obj, variant,
             pelvis_offset=Vector((sway, 0.0, bob)),
             pelvis_euler=(0.14, -0.05 * math.sin(2.0 * math.pi * p), hip_yaw),
             spine_euler=(0.14, 0.0, -hip_yaw * 0.65),
             chest_euler=(0.10, 0.0, -hip_yaw * 0.55),
             head_euler=(-0.22, 0.0, 0.0),
             weapon_offset=Vector((0.0, 0.0, 0.02 * math.sin(4.0 * math.pi * p))),
-            weapon_euler=(-0.12 if not is_rocketeer else -0.06, 0.0, 0.0),
+            weapon_euler=(-0.12 if variant == "soldier" else -0.06, 0.0, 0.0),
             foot_l_world=Vector((stance_x, yl, ankle_z + zl)),
             foot_r_world=Vector((-stance_x, yr, ankle_z + zr)),
             foot_l_pitch=pl,
@@ -585,24 +647,24 @@ def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
         )
     finish_action("run", act)
 
-    # 4. FIRE (0.50 s = 15 frames, braced firing stance with crisp recoil kick)
+    # 4. FIRE (0.50 s = 15 frames, braced firing stance / drone-launch control input)
     act = start_action("fire")
     fire_keys = [
         (1, 0.0),
-        (3, 1.0),    # Sharp recoil kick back
+        (3, 1.0),    # Sharp recoil kick back (or controller tilt for drone operator)
         (7, 0.35),   # Recovery
         (11, 0.08),
         (16, 0.0),
     ]
-    recoil_scale = 1.45 if is_rocketeer else 1.0
+    recoil_scale = 1.45 if variant == "rocketeer" else (0.25 if variant == "drone_operator" else 1.0)
     for frame, k in fire_keys:
         _pose_frame(
-            arm_obj, is_rocketeer,
+            arm_obj, variant,
             pelvis_offset=Vector((0.0, 0.04 * k * recoil_scale, -0.10 - 0.02 * k)),
-            pelvis_euler=(0.06 - 0.04 * k, 0.0, -0.16),
-            spine_euler=(0.06 - 0.08 * k * recoil_scale, 0.0, 0.08),
-            chest_euler=(0.02 - 0.09 * k * recoil_scale, 0.0, 0.08),
-            head_euler=(-0.05 + 0.06 * k, 0.0, 0.0),
+            pelvis_euler=(0.06 - 0.04 * k, 0.0, 0.0 if variant == "drone_operator" else -0.16),
+            spine_euler=(0.06 - 0.08 * k * recoil_scale, 0.0, 0.0 if variant == "drone_operator" else 0.08),
+            chest_euler=(0.02 - 0.09 * k * recoil_scale, 0.0, 0.0 if variant == "drone_operator" else 0.08),
+            head_euler=((0.20 if variant == "drone_operator" else -0.05) + 0.06 * k, 0.0, 0.0),
             weapon_offset=Vector((0.0, 0.14 * k * recoil_scale, 0.04 * k * recoil_scale)),
             weapon_euler=(0.14 * k * recoil_scale, 0.0, 0.0),
             foot_l_world=Vector((stance_x + 0.04, -0.22, ankle_z)),
@@ -624,7 +686,7 @@ def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
     ]
     for frame, poff, peul, seul, (fl_y, fr_y), fz in die_keys:
         _pose_frame(
-            arm_obj, is_rocketeer,
+            arm_obj, variant,
             pelvis_offset=poff,
             pelvis_euler=peul,
             spine_euler=seul,
@@ -642,10 +704,9 @@ def _create_clips(arm_obj: bpy.types.Object, is_rocketeer: bool) -> None:
 
 
 def build_infantry(name: str) -> tuple[bpy.types.Object, bpy.types.Object, dict]:
-    is_rocketeer = name == "rocketeer"
     pal = get_palette()
-    parts = _add_body_parts(pal, is_rocketeer=is_rocketeer)
-    parts["weapon"] = _add_weapon_mesh(pal, is_rocketeer=is_rocketeer)
+    parts = _add_body_parts(pal, variant=name)
+    parts["weapon"] = _add_weapon_mesh(pal, variant=name)
     part_objs = list(parts.values())
 
     # Unwrap & bake all regions into ONE 512x512 atlas material
@@ -654,7 +715,7 @@ def build_infantry(name: str) -> tuple[bpy.types.Object, bpy.types.Object, dict]
         part_objs, model_name=name, tex_size=512, ao_samples=20, ao_strength=0.42,
     )
 
-    arm_obj = _build_armature(name, is_rocketeer=is_rocketeer)
+    arm_obj = _build_armature(name, variant=name)
     mesh_obj = _assign_smooth_weights(parts, arm_obj)
     mesh_obj.name = name
 
@@ -663,7 +724,7 @@ def build_infantry(name: str) -> tuple[bpy.types.Object, bpy.types.Object, dict]
     mod = mesh_obj.modifiers.new(name="Armature", type="ARMATURE")
     mod.object = arm_obj
 
-    _create_clips(arm_obj, is_rocketeer=is_rocketeer)
+    _create_clips(arm_obj, variant=name)
     return arm_obj, mesh_obj, {"final_mat": final_mat}
 
 
@@ -673,13 +734,13 @@ def main() -> None:
     parser.add_argument("--out-dir", required=True, help="Directory for raw exported GLBs")
     parser.add_argument("--textures-dir", default="", help="Directory of downloaded Poly Haven CC0 PBR scans")
     parser.add_argument("--sheets-dir", default="", help="Optional directory for JPEG contact sheets")
-    parser.add_argument("--only", default="soldier,rocketeer", help="Comma-separated list of models")
+    parser.add_argument("--only", default="soldier,rocketeer,drone_operator", help="Comma-separated list of models")
     args = parser.parse_args(argv)
     set_textures_dir(args.textures_dir or None)
 
     names = [n.strip() for n in args.only.split(",") if n.strip()]
     for name in names:
-        if name not in ("soldier", "rocketeer"):
+        if name not in ("soldier", "rocketeer", "drone_operator"):
             print(f"ERROR: unknown infantry '{name}'", file=sys.stderr)
             sys.exit(1)
 

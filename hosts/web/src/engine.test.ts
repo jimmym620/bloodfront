@@ -2261,7 +2261,7 @@ describe('hardware benchmark', () => {
     expect(parseBenchmarkReportJson(JSON.stringify(report))).toEqual(report);
     const preset = makeReport(2, { gfxQuality: 'medium' });
     expect(parseBenchmarkReportJson(JSON.stringify(preset))).toEqual(preset);
-    expect(parseBenchmarkReportJson(JSON.stringify(preset).replace('"medium"', '"ultra"'))).toBeNull();
+    expect(parseBenchmarkReportJson(JSON.stringify(preset).replace('"medium"', '"extreme"'))).toBeNull();
     const scaled = makeReport(2, { renderScaleMode: '75', effectiveRenderScale: 0.75 });
     expect(parseBenchmarkReportJson(JSON.stringify(scaled))).toEqual(scaled);
     expect(parseBenchmarkReportJson(JSON.stringify(scaled).replace('0.75', '1.5'))).toBeNull();
@@ -2735,6 +2735,7 @@ describe('graphics quality', () => {
       ['low', 256, false, 1, 35, 85, 4096, false, false, false, 80, 0],
       ['medium', 512, true, 1.25, 55, 125, 16384, false, true, true, 110, 275],
       ['high', 1024, true, 2, 75, 165, 131072, true, true, true, 220, 550],
+      ['ultra', 2048, true, 2, 110, 240, 131072, true, true, true, 220, 550],
     ]);
   });
 
@@ -2747,7 +2748,7 @@ describe('graphics quality', () => {
       expect(saved.get('bloodfront.gfxQuality')).toBe(quality);
       expect(loadGraphicsQuality()).toBe(quality);
     }
-    saved.set(GRAPHICS_QUALITY_STORAGE_KEY, 'ultra');
+    saved.set(GRAPHICS_QUALITY_STORAGE_KEY, 'extreme');
     expect(loadGraphicsQuality()).toBe('high');
   });
 

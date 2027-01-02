@@ -678,9 +678,10 @@ fn Battle.level_now(b: Battle, level: u32) -> u32 { if b.terrain.deck(level).is_
     b.terrain.footstep(b.world.level[i], b.class_at(i), b.registry.archetype(b.world.archetype[i]).radius, from, to)
 }
 
-/// Puts unit `i`, which does not fly, at `at`, where `reach` said it can go, and on the level that leads to.
+/// Puts unit `i` at `at`, where `reach` said it can go, and on the level that leads to. Whoever flies over a
+/// bridge does not get on it.
 @inline(always) fn Battle.put(mut b: Battle, i: u64, at: bfcore.Vec2) {
-    if b.terrain.decks.len() > 0 { b.world.level[i] = b.reach(i, at).level }
+    if b.terrain.decks.len() > 0 && !b.flies(i) { b.world.level[i] = b.reach(i, at).level }
     b.world.pos_x[i] = at.x
     b.world.pos_z[i] = at.y
 }

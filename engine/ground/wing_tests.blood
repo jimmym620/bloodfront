@@ -66,6 +66,20 @@ test "a jet ordered to a point passes over it again and again and never slows be
     assert (b.world.pos_y[0] - 30.0).abs() < 0.01
 }
 
+test "a jet and a helicopter keep their height over a bridge" {
+    let b = wg_battle(101)
+    let _ = b.terrain.add_deck(Deck.bridge(bfcore.Vec3 { x: -30.0, y: 0.0, z: 0.0 }, bfcore.Vec3 { x: 30.0, y: 0.0, z: 0.0 }, 8.0))
+    for kind in [WG_JET, WG_HELI] {
+        let id = sc_place(mut b, kind, SC_US, -60.0, 0.0)
+        b.world.yaw[id.index.to_u64()] = std.f32.PI * 0.5
+        b.command(0, .Move { unit: id, to: sc_v2(60.0, 0.0) })
+    }
+    for _ in 0..240 {
+        b.step()
+        for i in 0u64..2 { assert b.world.level[i] == 0 && (b.world.pos_y[i] - 30.0).abs() < 0.01 }
+    }
+}
+
 test "a goal in a corner or by the edge keeps the jet on the map and does not make it wriggle" {
     for goal in [sc_v2(199.0, 199.0), sc_v2(-200.0, 3.0), sc_v2(0.0, 200.0)] {
         let b = wg_battle(201)

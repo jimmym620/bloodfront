@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`DEFAULT_PARTICLE_EFFECTS`](#default_particle_effects) · [`GPU_MAX_PARTICLES`](#gpu_max_particles) · [`GPU_PARTICLE_FLOATS`](#gpu_particle_floats) · [`GpuParticleFrame`](#gpuparticleframe) · [`LAYER_LIMITS`](#layer_limits) · [`MAX_DECALS`](#max_decals) · [`MAX_PARTICLES`](#max_particles) · [`PARTICLE_TEXTURE_SIZE`](#particle_texture_size) · [`ParticleEditor`](#particleeditor) · [`ParticleEditorHooks`](#particleeditorhooks) · [`ParticleEffect`](#particleeffect) · [`ParticleEffects`](#particleeffects) · [`ParticleLayer`](#particlelayer) · [`ParticleLook`](#particlelook) · [`VFX_DROP_TRAIL`](#vfx_drop_trail) · [`VFX_EXPLOSION`](#vfx_explosion) · [`VFX_FIRE`](#vfx_fire) · [`VFX_KIND_DECAL`](#vfx_kind_decal) · [`VFX_MUZZLE`](#vfx_muzzle) · [`VFX_SHIELD_RIPPLE`](#vfx_shield_ripple) · [`VFX_SHOCK_RING`](#vfx_shock_ring) · [`VFX_SKY_BEAM`](#vfx_sky_beam) · [`VFX_SMOKE`](#vfx_smoke) · [`VFX_TRACER`](#vfx_tracer) · [`VisualParticleSystem`](#visualparticlesystem) · [`blastShake`](#blastshake) · [`effectFromJson`](#effectfromjson) · [`effectToJson`](#effecttojson) · [`parseParticleEffect`](#parseparticleeffect)
+[`DEFAULT_PARTICLE_EFFECTS`](#default_particle_effects) · [`GPU_MAX_PARTICLES`](#gpu_max_particles) · [`GPU_PARTICLE_FLOATS`](#gpu_particle_floats) · [`GpuParticleFrame`](#gpuparticleframe) · [`LAYER_LIMITS`](#layer_limits) · [`MAX_DECALS`](#max_decals) · [`MAX_PARTICLES`](#max_particles) · [`PARTICLE_TEXTURE_SIZE`](#particle_texture_size) · [`ParticleEditor`](#particleeditor) · [`ParticleEditorHooks`](#particleeditorhooks) · [`ParticleEffect`](#particleeffect) · [`ParticleEffects`](#particleeffects) · [`ParticleEmitter`](#particleemitter) · [`ParticleLayer`](#particlelayer) · [`ParticleLook`](#particlelook) · [`VFX_DROP_TRAIL`](#vfx_drop_trail) · [`VFX_EXPLOSION`](#vfx_explosion) · [`VFX_FIRE`](#vfx_fire) · [`VFX_KIND_DECAL`](#vfx_kind_decal) · [`VFX_MUZZLE`](#vfx_muzzle) · [`VFX_SHIELD_RIPPLE`](#vfx_shield_ripple) · [`VFX_SHOCK_RING`](#vfx_shock_ring) · [`VFX_SKY_BEAM`](#vfx_sky_beam) · [`VFX_SMOKE`](#vfx_smoke) · [`VFX_TRACER`](#vfx_tracer) · [`VisualParticleSystem`](#visualparticlesystem) · [`blastShake`](#blastshake) · [`effectFromJson`](#effectfromjson) · [`effectToJson`](#effecttojson) · [`parseParticleEffect`](#parseparticleeffect)
 
 ## DEFAULT_PARTICLE_EFFECTS
 
@@ -156,6 +156,31 @@ interface ParticleEffects {
 ```
 
 The effects the engine plays by itself.
+
+## ParticleEmitter
+
+```ts
+class ParticleEmitter {
+  /** Seconds left; runs until `stop` by default. */
+  secondsLeft: number;
+  /** Where it was when it last spawned. */
+  readonly from: [number, number, number];
+  /** Parts of a particle owed by each layer's rate. */
+  readonly owed: number[];
+  constructor(
+    public readonly effect: ParticleEffect,
+    public x: number, public y: number, public z: number,
+    public readonly options: EmitOptions,
+    seconds: number,
+  );
+  moveTo(x: number, y: number, z: number): void;
+  get playing(): boolean;
+  /** Spawns no more. What is already in the air lives on. */
+  stop(): void;
+}
+```
+
+An effect that keeps going, made by `VisualParticleSystem.play`. Move it freely; it leaves no gaps.
 
 ## ParticleLayer
 

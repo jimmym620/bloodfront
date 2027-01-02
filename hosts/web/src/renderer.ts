@@ -72,7 +72,7 @@ import {
 } from './quality';
 import { Reflections } from './reflections';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
-import { cullCode, postfxCode, shaderCode } from './shaders';
+import { cullCode, postfxCode, shaderCode, sunPassCode } from './shaders';
 import { GroundPaintGpu, groundPaintLayout, loadPicture } from './ground_paint_gpu';
 import type { GroundPaint } from './ground_paint';
 import { splitDeckSurfaces, type DeckSurface } from './deck_meshes';
@@ -99,6 +99,9 @@ import {
   resolveBiomeTheme,
   writeThemeUniforms,
 } from './theme';
+import { Bloom, type BloomPipelines, createBloomPipelines } from './bloom';
+import { SunPass } from './sun_pass';
+import { TONE_TABLE_SIZE, type ColorGrade, toneTable } from './tone';
 import type { UnitInterpView } from './unit_interp';
 import type { BrokenStructure, DebrisInstance } from './collapse';
 import { breakMesh, type MeshPiece } from './fracture';
@@ -357,9 +360,11 @@ interface FrameReadback {
 export const STATIC_PROP_INSTANCE_FLOATS = 20;
 const UNIFORM_BUFFER_FLOATS = THEME_UNIFORM_OFFSET + THEME_UNIFORM_FLOATS;
 const UNIFORM_BUFFER_SIZE = UNIFORM_BUFFER_FLOATS * 4;
-const POST_UNIFORM_SIZE = 32; // 2 * vec4<f32>
+const POST_UNIFORM_SIZE = 48; // 3 * vec4<f32>
 const BLOOM_INTENSITY = 0.58;
-const SSAO_UNIFORM_SIZE = 32; // 2 * vec4<f32>
+const SSAO_UNIFORM_SIZE = 48; // 3 * vec4<f32>
+/** Looks along each half of a cut, see `GraphicsQualityProfile.aoSlices`. */
+const AO_STEPS = 3;
 const SSAO_RADIUS = 1.8;
 const SSAO_POWER = 1.5;
 const SSAO_FADE_START = 160;
@@ -1093,24 +1098,20 @@ export class WebGpuRenderer {
   private bgSsao: GPUBindGroup | null = null;
   private bgSsaoBlur: GPUBindGroup | null = null;
 
-  // Post-processing (Bloom + FXAA + ACES Filmic Tonemapping)
+  // Post-processing (Bloom + FXAA + Tonemapping)
   private readonly postBindGroupLayout: GPUBindGroupLayout;
-  private readonly bloomExtractPipeline: GPURenderPipeline;
-  private readonly bloomBlurPipeline: GPURenderPipeline;
+  private readonly bloomPipelines: BloomPipelines;
   private readonly compositePipeline: GPURenderPipeline;
-  private readonly postUniformExtract: GPUBuffer;
-  private readonly postUniformBlurH: GPUBuffer;
-  private readonly postUniformBlurV: GPUBuffer;
   private readonly postUniformComposite: GPUBuffer;
+  private readonly sunPass: SunPass;
+  /** One colour, unless the theme has a grade. */
+  private toneTexture: GPUTexture;
+  private grade: ColorGrade | undefined;
   private hdrTexture: GPUTexture | null = null;
   /** Set while the scene is drawn with MSAA. */
   private msaa: MsaaTargets | null = null;
   private msaaAllowed = true;
-  private bloomTexA: GPUTexture | null = null;
-  private bloomTexB: GPUTexture | null = null;
-  private bgExtract: GPUBindGroup | null = null;
-  private bgBlurH: GPUBindGroup | null = null;
-  private bgBlurV: GPUBindGroup | null = null;
+  private bloom: Bloom | null = null;
   private bgComposite: GPUBindGroup | null = null;
   /** The same while hot air bends the view. */
   private bgCompositeHeat: GPUBindGroup | null = null;
@@ -1367,8 +1368,8 @@ export class WebGpuRenderer {
       layerDepth: GPURenderPipeline;
       layerSolid: GPURenderPipeline;
       cull: GPUComputePipeline;
-      bloomExtract: GPURenderPipeline;
-      bloomBlur: GPURenderPipeline;
+      bloom: BloomPipelines;
+      sun: SunPass;
       composite: GPURenderPipeline;
       ssao: GPURenderPipeline;
       ssaoBlur: GPURenderPipeline;
@@ -1422,15 +1423,13 @@ export class WebGpuRenderer {
     this.particlePipelines = { particle: pipelines.particle, flash: pipelines.flash, depth: pipelines.layerDepth, solid: pipelines.layerSolid, heat: pipelines.heat };
     this.particleGpu = particleGpu;
     this.cullPipeline = pipelines.cull;
-    this.bloomExtractPipeline = pipelines.bloomExtract;
-    this.bloomBlurPipeline = pipelines.bloomBlur;
+    this.bloomPipelines = pipelines.bloom;
+    this.sunPass = pipelines.sun;
+    this.toneTexture = this.createToneTexture(null);
     this.compositePipeline = pipelines.composite;
     this.ssaoPipeline = pipelines.ssao;
     this.ssaoBlurPipeline = pipelines.ssaoBlur;
 
-    this.postUniformExtract = this.createUniformBuffer('Post Extract UB', POST_UNIFORM_SIZE);
-    this.postUniformBlurH = this.createUniformBuffer('Post BlurH UB', POST_UNIFORM_SIZE);
-    this.postUniformBlurV = this.createUniformBuffer('Post BlurV UB', POST_UNIFORM_SIZE);
     this.postUniformComposite = this.createUniformBuffer('Post Composite UB', POST_UNIFORM_SIZE);
     this.ssaoUniformBuffer = this.createUniformBuffer('SSAO UB', SSAO_UNIFORM_SIZE);
 
@@ -2087,7 +2086,7 @@ export class WebGpuRenderer {
     context.configure({ device, format: swapFormat, alphaMode: 'opaque' });
 
     const [shaderModule, postModule, cullModule] = [
-      device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: shaderCode }),
+      device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: `${shaderCode}\n${sunPassCode}` }),
       device.createShaderModule({ label: 'Bloodfront HDR PostFX WGSL', code: postfxCode }),
       device.createShaderModule({ label: 'Bloodfront Unit Culling WGSL', code: cullCode }),
     ];
@@ -2224,6 +2223,8 @@ export class WebGpuRenderer {
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '3d' } },
       ],
     });
 
@@ -2576,8 +2577,8 @@ export class WebGpuRenderer {
       layerSolid,
       heat,
       cull,
-      bloomExtract,
-      bloomBlur,
+      bloom,
+      sun,
       composite,
       ssao,
       ssaoBlur,
@@ -2670,22 +2671,10 @@ export class WebGpuRenderer {
         layout: cullLayout,
         compute: { module: cullModule, entryPoint: 'cull_cs' },
       }),
+      createBloomPipelines(device, postModule),
+      SunPass.create(device, shaderModule, frameBgl),
       device.createRenderPipelineAsync({
-        label: 'Bloom Extract Pipeline',
-        layout: postLayout,
-        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
-        fragment: { module: postModule, entryPoint: 'bloom_extract_fs', targets: [{ format: hdrFormat }] },
-        primitive: { topology: 'triangle-list' },
-      }),
-      device.createRenderPipelineAsync({
-        label: 'Bloom Blur Pipeline',
-        layout: postLayout,
-        vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
-        fragment: { module: postModule, entryPoint: 'bloom_blur_fs', targets: [{ format: hdrFormat }] },
-        primitive: { topology: 'triangle-list' },
-      }),
-      device.createRenderPipelineAsync({
-        label: 'FXAA + ACES Composite Pipeline',
+        label: 'FXAA + Tone Composite Pipeline',
         layout: postLayout,
         vertex: { module: postModule, entryPoint: 'fullscreen_vs' },
         fragment: { module: postModule, entryPoint: 'composite_fs', targets: [{ format: swapFormat }] },
@@ -2745,8 +2734,8 @@ export class WebGpuRenderer {
         layerDepth,
         layerSolid,
         cull,
-        bloomExtract,
-        bloomBlur,
+        bloom,
+        sun,
         composite,
         ssao,
         ssaoBlur,
@@ -2774,8 +2763,7 @@ export class WebGpuRenderer {
     this.depthTexture?.destroy();
     this.hdrTexture?.destroy();
     this.destroyMsaaTargets();
-    this.bloomTexA?.destroy();
-    this.bloomTexB?.destroy();
+    this.bloom?.destroy();
     this.ssaoTexture?.destroy();
     this.ssaoBlurTexture?.destroy();
 
@@ -2798,19 +2786,8 @@ export class WebGpuRenderer {
     if (msaaPipelines) this.msaa = this.createMsaaTargets(msaaPipelines, w, h);
     const bw = Math.max(1, Math.floor(w / 2));
     const bh = Math.max(1, Math.floor(h / 2));
-    this.bloomTexA = this.device.createTexture({
-      label: 'Bloom A',
-      size: { width: bw, height: bh },
-      format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    });
-    this.bloomTexB = this.device.createTexture({
-      label: 'Bloom B',
-      size: { width: bw, height: bh },
-      format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    });
-
+    this.bloom = this.profile.bloomEnabled ? new Bloom(this.device, this.bloomPipelines, this.linearSampler, this.hdrTexture, w, h) : null;
+    this.sunPass.resize(depthView, this.whiteTexture.createView(), w, h, this.profile);
     this.ssaoTexture = null;
     this.ssaoBlurTexture = null;
     this.bgSsao = null;
@@ -2840,32 +2817,48 @@ export class WebGpuRenderer {
       this.bgSsaoBlur = makeSsaoBg(this.ssaoTexture);
     }
 
-    const noHeat = this.defaultEmissiveTexture.createView();
-    const makePostBg = (ub: GPUBuffer, src: GPUTexture, bloom: GPUTexture, ao = this.whiteTexture, heat = noHeat): GPUBindGroup =>
+    this.createCompositeBindGroups();
+    this.writeCompositeUniform();
+  }
+
+  private createCompositeBindGroups(): void {
+    // Black and solid: no glow, no bend, nothing added and nothing darkened
+    const none = this.defaultEmissiveTexture.createView();
+    const group = (heat: GPUTextureView): GPUBindGroup =>
       this.device.createBindGroup({
         layout: this.postBindGroupLayout,
         entries: [
-          { binding: 0, resource: { buffer: ub } },
+          { binding: 0, resource: { buffer: this.postUniformComposite } },
           { binding: 1, resource: this.linearSampler },
-          { binding: 2, resource: src.createView() },
-          { binding: 3, resource: bloom.createView() },
-          { binding: 4, resource: ao.createView() },
+          { binding: 2, resource: this.hdrTexture!.createView() },
+          { binding: 3, resource: this.bloom?.view ?? none },
+          { binding: 4, resource: (this.ssaoBlurTexture ?? this.whiteTexture).createView() },
           { binding: 5, resource: heat },
+          { binding: 6, resource: this.sunPass.view ?? none },
+          { binding: 7, resource: this.toneTexture.createView() },
         ],
       });
+    this.bgComposite = group(none);
+    this.bgCompositeHeat = group(this.particleGpu.heatView!);
+  }
 
-    this.bgExtract = makePostBg(this.postUniformExtract, this.hdrTexture, this.bloomTexB);
-    this.bgBlurH = makePostBg(this.postUniformBlurH, this.bloomTexA, this.bloomTexA);
-    this.bgBlurV = makePostBg(this.postUniformBlurV, this.bloomTexB, this.bloomTexB);
-    const compositeGroup = (heat?: GPUTextureView): GPUBindGroup => makePostBg(this.postUniformComposite, this.hdrTexture!, this.bloomTexA!, this.ssaoBlurTexture ?? this.whiteTexture, heat);
-    this.bgComposite = compositeGroup();
-    this.bgCompositeHeat = compositeGroup(this.particleGpu.heatView!);
+  private createToneTexture(table: Uint8Array<ArrayBuffer> | null): GPUTexture {
+    const side = table ? TONE_TABLE_SIZE : 1;
+    const size = { width: side, height: side, depthOrArrayLayers: side };
+    const texture = this.device.createTexture({
+      label: 'Tone Table', size, dimension: '3d', format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    if (table) this.device.queue.writeTexture({ texture }, table, { bytesPerRow: side * 4, rowsPerImage: side }, size);
+    return texture;
+  }
 
-    const bloomTexW = 1 / bw;
-    const bloomTexH = 1 / bh;
-    this.device.queue.writeBuffer(this.postUniformExtract, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, BLOOM_INTENSITY, 1.05, 0.24, 0, 0]));
-    this.device.queue.writeBuffer(this.postUniformBlurH, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, BLOOM_INTENSITY, 1.05, 0.24, 1.35, 0]));
-    this.device.queue.writeBuffer(this.postUniformBlurV, 0, new Float32Array([bloomTexW, bloomTexH, 0.92, BLOOM_INTENSITY, 1.05, 0.24, 0, 1.35]));
+  /** Makes the table for the theme's grade, if that is another than it was. */
+  private updateGrade(): void {
+    if (this.theme.grade === this.grade) return;
+    this.grade = this.theme.grade;
+    this.toneTexture.destroy();
+    this.toneTexture = this.createToneTexture(toneTable(this.grade));
+    this.createCompositeBindGroups();
     this.writeCompositeUniform();
   }
 
@@ -2923,7 +2916,7 @@ export class WebGpuRenderer {
     this.device.queue.writeBuffer(
       this.postUniformComposite,
       0,
-      new Float32Array([1 / this.sceneWidth, 1 / this.sceneHeight, this.msaa ? 0 : 1, bloom, this.exposure, 0.24, ao, this.renderScale]),
+      new Float32Array([1 / this.sceneWidth, 1 / this.sceneHeight, this.msaa ? 0 : 1, bloom, this.exposure, 0.24, ao, this.renderScale, this.toneTexture.width > 1 ? 1 : 0, 0, 0, 0]),
     );
   }
 
@@ -4735,8 +4728,7 @@ export class WebGpuRenderer {
     timeSec: number,
     focus?: readonly [number, number, number],
   ): void {
-    if (!this.depthTexture || !this.hdrTexture || !this.bloomTexA || !this.bloomTexB) return;
-    if (!this.bgExtract || !this.bgBlurH || !this.bgBlurV || !this.bgComposite || !this.particleGpu.sceneBindGroup) return;
+    if (!this.depthTexture || !this.hdrTexture || !this.bgComposite || !this.particleGpu.sceneBindGroup) return;
 
     // Keep the camera for the next frame's selection rings, and extract planes for unit & chunk culling
     this.lastViewProj.set(viewProj);
@@ -4747,6 +4739,7 @@ export class WebGpuRenderer {
     extractFrustumPlanes(viewProj, this.renderFrustumPlanes);
 
     this.updateAtmosphere(timeSec);
+    this.updateGrade();
     const { theme, shadowStrength, daylight } = this.atmosphere;
     const weather = this.weatherState.current;
     this.updateLights(this.lastCameraEye);
@@ -5075,7 +5068,7 @@ export class WebGpuRenderer {
 
     // PASS 3: Half-resolution ambient occlusion from the depth buffer, then a depth-aware blur
     if (this.ssaoTexture && this.ssaoBlurTexture && this.bgSsao && this.bgSsaoBlur) {
-      this.ssaoUniformData.set([SSAO_RADIUS, SSAO_POWER, SSAO_FADE_START, SSAO_FADE_END], 4);
+      this.ssaoUniformData.set([SSAO_RADIUS, SSAO_POWER, SSAO_FADE_START, SSAO_FADE_END, this.profile.aoSlices, AO_STEPS], 4);
       this.device.queue.writeBuffer(this.ssaoUniformBuffer, 0, this.ssaoUniformData);
       for (const [label, target, pipeline, bindGroup] of [
         ['SSAO', this.ssaoTexture, this.ssaoPipeline, this.bgSsao],
@@ -5093,42 +5086,13 @@ export class WebGpuRenderer {
       }
     }
 
-    if (this.profile.bloomEnabled) {
-      // PASS 4A: Bloom Bright Extract (HDR -> BloomA)
-      const extractPass = encoder.beginRenderPass({
-        label: 'Bloom Extract',
-        colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      extractPass.setPipeline(this.bloomExtractPipeline);
-      extractPass.setBindGroup(0, this.bgExtract);
-      extractPass.draw(3);
-      extractPass.end();
+    // PASS 4: Contact shadows and light in the mist, then the glow of what is bright
+    drawCalls += this.sunPass.encode(encoder, this.frameBindGroup, theme, this.profile, shadowStrength);
+    if (this.bloom) drawCalls += this.bloom.encode(encoder);
 
-      // PASS 4B: Bloom Horizontal Blur (BloomA -> BloomB)
-      const blurHPass = encoder.beginRenderPass({
-        label: 'Bloom Blur H',
-        colorAttachments: [{ view: this.bloomTexB.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      blurHPass.setPipeline(this.bloomBlurPipeline);
-      blurHPass.setBindGroup(0, this.bgBlurH);
-      blurHPass.draw(3);
-      blurHPass.end();
-
-      // PASS 4C: Bloom Vertical Blur (BloomB -> BloomA)
-      const blurVPass = encoder.beginRenderPass({
-        label: 'Bloom Blur V',
-        colorAttachments: [{ view: this.bloomTexA.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      blurVPass.setPipeline(this.bloomBlurPipeline);
-      blurVPass.setBindGroup(0, this.bgBlurV);
-      blurVPass.draw(3);
-      blurVPass.end();
-      drawCalls += 3;
-    }
-
-    // PASS 5 (its uniform zeroes AO and bloom when passes 3 and 4 are off): FXAA + AO + ACES Filmic Tonemap + Bloom Composite -> Swapchain
+    // PASS 5: FXAA + what passes 3 and 4 found + tone curve -> Swapchain
     const compPass = encoder.beginRenderPass({
-      label: 'FXAA + ACES Composite',
+      label: 'FXAA + Tone Composite',
       timestampWrites: querySet ? { querySet, endOfPassWriteIndex: 1 } : undefined,
       colorAttachments: [
         {
@@ -5284,17 +5248,15 @@ export class WebGpuRenderer {
     this.destroyMsaaTargets();
     this.reflections.destroy();
     this.hdrTexture?.destroy();
-    this.bloomTexA?.destroy();
-    this.bloomTexB?.destroy();
+    this.bloom?.destroy();
+    this.sunPass.destroy();
+    this.toneTexture.destroy();
     this.depthTexture?.destroy();
     this.ssaoTexture?.destroy();
     this.ssaoBlurTexture?.destroy();
     this.ssaoUniformBuffer.destroy();
     this.uniformBuffer.destroy();
     this.shadowFarUniformBuffer.destroy();
-    this.postUniformExtract.destroy();
-    this.postUniformBlurH.destroy();
-    this.postUniformBlurV.destroy();
     this.postUniformComposite.destroy();
     this.device.destroy();
   }

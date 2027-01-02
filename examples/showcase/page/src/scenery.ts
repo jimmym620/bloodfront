@@ -4,7 +4,7 @@ import { BRIDGE_END, FIELDS, FORDS, FORD_HALF_WIDTH, HALF, HAMLET, ROAD, TRACKS,
 /** Files in `public/assets/props`, in mesh id order. */
 const MODELS = [
   'pine_a', 'pine_b', 'oak_a', 'oak_b', 'birch_a', 'bush_a', 'dead_tree', 'farmhouse_a', 'farmhouse_b', 'barn', 'chapel',
-  'ruin_a', 'ruin_b', 'stone_wall', 'sandbags', 'lamp_post', 'hay_bale', 'cart', 'crates', 'tank_trap',
+  'ruin_a', 'ruin_b', 'stone_wall', 'sandbags', 'lamp_post', 'hay_bale', 'cart', 'crates', 'tank_trap', 'rubble_a', 'rubble_b',
 ] as const;
 type Model = (typeof MODELS)[number];
 /** Clear of the ids a map's own props would use. */
@@ -99,17 +99,22 @@ export async function buildScenery(game: Game): Promise<Scenery> {
   renderer.registerObstacleMesh(0, { vertices: new Float32Array(27), indices: new Uint32Array(3) });
 
   const props: StaticPropInstance[] = [];
-  const add = (model: Model, x: number, z: number, yaw: number, scale = 1, obstacle?: number): void => {
+  const add = (model: Model, x: number, z: number, yaw: number, scale = 1, fall: Pick<StaticPropInstance, 'obstacle' | 'afterFall'> = {}): void => {
     const id = MODELS.indexOf(model);
     const { offset, size } = boxes[id]!;
     const [ox, oy, oz] = offset.map((v) => v * scale) as [number, number, number];
     const [c, s] = [Math.cos(yaw), Math.sin(yaw)];
     props.push({
       meshId: FIRST_ID + id, yaw, x: x + ox * c + oz * s, y: game.sampleHeight(x, z) + oy, z: z - ox * s + oz * c,
-      sx: size[0]! * scale, sy: size[1]! * scale, sz: size[2]! * scale, obstacle,
+      sx: size[0]! * scale, sy: size[1]! * scale, sz: size[2]! * scale, ...fall,
     });
   };
-  BUILDINGS.forEach(([model, x, z, yaw], house) => add(model, x, z, yaw, 1, house));
+  const width = (model: Model): number => boxes[MODELS.indexOf(model)]!.size[0]!;
+  BUILDINGS.forEach(([model, x, z, yaw], obstacle) => {
+    add(model, x, z, yaw, 1, { obstacle });
+    const rubble = model === 'farmhouse_a' || model === 'ruin_a' ? 'rubble_a' : 'rubble_b';
+    add(rubble, x, z, yaw, (width(model) / width(rubble)) * 1.15, { obstacle, afterFall: true });
+  });
   for (const [model, x, z, yaw] of DRESSING) add(model, x, z, yaw);
   scatterTrees(game, add);
 
