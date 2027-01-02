@@ -1360,10 +1360,11 @@ function mipPipeline(device: GPUDevice, format: GPUTextureFormat): GPURenderPipe
  * Fills every mip level below the first by averaging the one above. Normals are left as short as the
  * average makes them: `unit_fs` reads from their length how rough the surface looks from far away.
  */
-function fillMipLevels(device: GPUDevice, texture: GPUTexture): void {
+export function fillMipLevels(device: GPUDevice, texture: GPUTexture, layer = 0): void {
   const pipeline = mipPipeline(device, texture.format);
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  const level = (baseMipLevel: number): GPUTextureView => texture.createView({ baseMipLevel, mipLevelCount: 1 });
+  const level = (baseMipLevel: number): GPUTextureView =>
+    texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel, mipLevelCount: 1 });
   const encoder = device.createCommandEncoder({ label: 'glTF mip chain' });
   for (let i = 1; i < texture.mipLevelCount; i++) {
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: level(i), loadOp: 'clear', storeOp: 'store' }] });

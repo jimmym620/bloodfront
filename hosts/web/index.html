@@ -147,6 +147,7 @@
           <button class="ctrl-btn" data-editor-tool="flatten" type="button">FLATTEN</button>
           <button class="ctrl-btn" data-editor-tool="obstacle" type="button">OBSTACLE</button>
           <button class="ctrl-btn" data-editor-tool="spawn" type="button">SPAWN</button>
+          <button class="ctrl-btn" data-editor-tool="paint" type="button">PAINT</button>
         </div>
         <label class="drawer-field">
           <div class="drawer-field-row">
@@ -154,6 +155,10 @@
             <span id="editor-radius-val">8m</span>
           </div>
           <input id="editor-radius" class="drawer-range" type="range" min="2" max="30" step="1" value="8" />
+        </label>
+        <label class="drawer-field">
+          <span>GROUND LAYER (PAINT)</span>
+          <select id="editor-layer" class="drawer-select"></select>
         </label>
         <div class="drawer-two-col">
           <label class="drawer-field">

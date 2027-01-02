@@ -283,7 +283,7 @@ async function boot(): Promise<void> {
         hud.setModeBanner(null);
       }
     },
-  });
+  }, game.ground);
 
   const fxEditor = new ParticleEditor(requireElement<HTMLElement>('fx-panel'), particles, {
     getSpot: () => {
