@@ -73,6 +73,7 @@ import {
   scaledSceneSize,
   softPassSize,
 } from './quality';
+import { Reflections } from './reflections';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { EnvironmentMap, type EnvironmentPictureOptions } from './environment';
 import { cullCode, environmentCode, postfxCode, shaderCode, sunPassCode } from './shaders';
@@ -1346,6 +1347,7 @@ export class WebGpuRenderer {
 
   private adapterLabel = FALLBACK_ADAPTER_LABEL;
   private depthTexture: GPUTexture | null = null;
+  private reflections!: Reflections;
   private width = 1;
   private height = 1;
   // The 3D scene may be drawn smaller than the canvas, which the composite pass then scales up
@@ -2298,10 +2300,13 @@ export class WebGpuRenderer {
     const shadowUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, emptyBgl, unitBgl] });
     const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl, unitBgl] });
     const paintBgl = groundPaintLayout(device);
-    const paintedTerrainLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl, paintBgl] });
+    const reflections = new Reflections(device, shaderModule);
+    // The pipelines that reflect read last frame's picture from `@group(3)`
+    const terrainLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl, emptyBgl, reflections.layout] });
+    const paintedTerrainLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl, paintBgl, reflections.layout] });
+    const waterLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, emptyBgl, emptyBgl, reflections.layout] });
     const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
     const decalLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, decalBgl] });
-    const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
     const staticPropLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
     const contactLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, emptyBgl, emptyBgl, unitBgl] });
     const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, emptyBgl, unitBgl] });
@@ -2482,7 +2487,7 @@ export class WebGpuRenderer {
         }),
         make({
           label: 'PBR Terrain Pipeline',
-          layout: texturedLayout,
+          layout: terrainLayout,
           vertex: { module: shaderModule, entryPoint: 'terrain_vs', buffers: [terrainVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'terrain_fs', targets: [{ format: hdrFormat }] },
           primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
@@ -2498,7 +2503,7 @@ export class WebGpuRenderer {
         }),
         make({
           label: 'Water Surface Pipeline',
-          layout: sharedLayout,
+          layout: waterLayout,
           vertex: { module: shaderModule, entryPoint: 'water_vs', buffers: [terrainVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'water_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
           // Flattened, a steep bank may turn a triangle over.
@@ -2797,6 +2802,7 @@ export class WebGpuRenderer {
       },
     );
     renderer.adapterLabel = describeAdapter(adapter);
+    renderer.reflections = reflections;
     renderer.ragdollLayer = new RagdollLayer(
       device,
       shaderModule,
@@ -3782,6 +3788,9 @@ export class WebGpuRenderer {
     if (level === null) return 0;
     pass.setPipeline(this.scenePipelines.water);
     pass.setBindGroup(0, this.frameBindGroup);
+    pass.setBindGroup(1, this.emptyBindGroup);
+    pass.setBindGroup(2, this.emptyBindGroup);
+    pass.setBindGroup(3, this.reflections.bindGroup);
     let draws = 0;
     for (const chunk of this.terrainChunks) {
       if (chunk.minY >= level) continue;
@@ -4928,6 +4937,7 @@ export class WebGpuRenderer {
     this.updateAnimatedPbrMeshes(timeSec);
     this.refreshScatteredProps(timeSec);
     writeProjectionTerms(viewProj, this.ssaoUniformData);
+    this.reflections.prepare(this.profile.reflections, viewProj, this.lastCameraEye, this.ssaoUniformData[2]!, this.ssaoUniformData[3]!, this.sceneWidth, this.sceneHeight);
 
     const u = this.uniformData;
     u.set(viewProj, 0);
@@ -5112,7 +5122,8 @@ export class WebGpuRenderer {
       scenePass.setPipeline(paintBindGroup ? this.scenePipelines.terrainPainted : this.scenePipelines.terrain);
       scenePass.setBindGroup(0, this.frameBindGroup);
       scenePass.setBindGroup(1, this.losBindGroup);
-      if (paintBindGroup) scenePass.setBindGroup(2, paintBindGroup);
+      scenePass.setBindGroup(2, paintBindGroup ?? this.emptyBindGroup);
+      scenePass.setBindGroup(3, this.reflections.bindGroup);
       for (let i = 0; i < this.terrainChunks.length; i++) {
         const chunk = this.terrainChunks[i]!;
         if (!isAabbInFrustum(this.renderFrustumPlanes, chunk.minX, chunk.minY, chunk.minZ, chunk.maxX, chunk.maxY, chunk.maxZ)) {
@@ -5161,7 +5172,8 @@ export class WebGpuRenderer {
     scenePass.draw(3);
     drawCalls++;
 
-    drawCalls += this.drawWater(scenePass);
+    const waterDraws = this.drawWater(scenePass);
+    drawCalls += waterDraws;
 
     if (precipitation.rain + precipitation.snow > 0) {
       scenePass.setPipeline(this.scenePipelines.precipitation);
@@ -5258,6 +5270,12 @@ export class WebGpuRenderer {
       }
       vfxPass.end();
     }
+
+    // Only if something in view can reflect it: the simulation's water, the theme's in a low basin, or puddles
+    const reflects = waterDraws > 0
+      || (this.simWater === null && this.waterEnabled && this.minHeight < this.waterLevel)
+      || (this.profile.reflections === 3 && weather.wetness > 0);
+    this.reflections.capture(encoder, this.hdrTexture, this.depthTexture, reflects);
 
     // PASS 3: Half-resolution ambient occlusion from the depth buffer, then a depth-aware blur
     if (this.ssaoTexture && this.ssaoBlurTexture && this.bgSsao && this.bgSsaoBlur) {
@@ -5510,6 +5528,7 @@ export class WebGpuRenderer {
     this.losTexture.destroy();
     this.fowTexture.destroy();
     this.destroyMsaaTargets();
+    this.reflections.destroy();
     this.hdrTexture?.destroy();
     this.bloom?.destroy();
     this.sunPass.destroy();
