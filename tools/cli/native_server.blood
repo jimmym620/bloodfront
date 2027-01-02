@@ -39,6 +39,13 @@ priv struct TickSpec {
 @derive(Show)
 priv struct BadRequest { reason: str }
 
+/// Ticks between responses that only tell how far buildings under construction have risen. Every other
+/// change of the boxes is sent at once. The same as in `sim_worker.ts`.
+const BOX_HEIGHT_TICKS: u64 = 8
+
+@derive(Copy)
+priv enum BoxChange { None, Height, Other }
+
 /// One connection: the session it plays and the buffers it reuses.
 priv struct Server {
     /// 0 until `OP_INIT`.
@@ -47,6 +54,9 @@ priv struct Server {
     rules: bfground.GameRules
     /// Chunks an explicit read marked clean before a tick sent them.
     owed: Vec<bool>
+    /// The boxes of the last response that had them, and its tick.
+    sent_boxes: Vec<f32>
+    boxes_sent_at: u64
     floats: Vec<f32>
     bytes: Vec<u8>
     out: std.bytes.Bytes
@@ -161,10 +171,57 @@ priv fn Server.put_layers(mut s: Server, changed: bool) {
     put_floats(mut s.out, s.floats, n.to_u64())
 }
 
-priv fn Server.put_obstacles(mut s: Server) {
+/// Reads the boxes into `s.floats` and returns how many floats they are.
+priv fn Server.read_obstacles(mut s: Server) -> u64 {
     s.room_f32(bfweb.obstacle_count(s.handle).to_u64() * bfrender.OBSTACLE_FLOATS)
-    let written = bfweb.write_obstacles(s.handle, mut s.floats)
-    put_floats(mut s.out, s.floats, written.to_u64() * bfrender.OBSTACLE_FLOATS)
+    bfweb.write_obstacles(s.handle, mut s.floats).to_u64() * bfrender.OBSTACLE_FLOATS
+}
+
+priv fn Server.put_obstacles(mut s: Server) {
+    let n = s.read_obstacles()
+    put_floats(mut s.out, s.floats, n)
+}
+
+/// How the first `n` of `now` differ from the boxes `sent` before.
+priv fn box_change(sent: [f32], now: [f32], n: u64) -> BoxChange {
+    if sent.len() != n { return .Other }
+    let change = BoxChange.None
+    for i in 0..n {
+        if sent[i] != now[i] {
+            let field = i % bfrender.OBSTACLE_FLOATS
+            if field != 1 && field != 4 { return .Other }
+            change = .Height
+        }
+    }
+    change
+}
+
+/// Appends the boxes after a 1 if the host has to hear of them, or a 0. Their number alone misses one
+/// sold as another is placed.
+priv fn put_changed_obstacles(mut s: Server, same_number: bool) {
+    let n = s.read_obstacles()
+    let tick = bfweb.tick(s.handle)
+    if same_number {
+        let since = std.num.max(tick, s.boxes_sent_at) - std.num.min(tick, s.boxes_sent_at)
+        let wait = match box_change(s.sent_boxes, s.floats, n) {
+            .None => true,
+            .Height => since < BOX_HEIGHT_TICKS,
+            .Other => false,
+        }
+        if wait {
+            s.out.push_byte(0)
+            return
+        }
+    }
+    s.out.push_byte(1)
+    s.put_noted_obstacles(n)
+}
+
+/// Appends the `n` floats of boxes just read and remembers that the host has them.
+priv fn Server.put_noted_obstacles(mut s: Server, n: u64) {
+    s.sent_boxes = s.floats[0..n].to_vec()
+    s.boxes_sent_at = bfweb.tick(s.handle)
+    put_floats(mut s.out, s.floats, n)
 }
 
 priv fn Server.put_los(mut s: Server) {
@@ -251,12 +308,7 @@ priv fn Server.put_frame(mut s: Server, t: TickSpec) needs { std.tasks.Tasks } {
         s.out.push_u32_le(0)
         s.out.push_byte(0)
     }
-    if obstacles != t.known_obstacles {
-        s.out.push_byte(1)
-        s.put_obstacles()
-    } else {
-        s.out.push_byte(0)
-    }
+    put_changed_obstacles(mut s, obstacles == t.known_obstacles)
     if t.los { s.put_los() } else { s.out.push_u32_le(0) }
     if t.vision { s.put_vision() } else { s.out.push_u32_le(0) }
     if t.hud { s.put_hud() } else { s.out.push_u32_le(0) }
@@ -302,7 +354,8 @@ priv fn Server.init(mut s: Server, seed: u64, create: u64 -> u64) needs { std.ta
     s.put_heights()
     s.put_chunks(true)
     s.owed.clear()
-    s.put_obstacles()
+    let boxes = s.read_obstacles()
+    s.put_noted_obstacles(boxes)
     s.put_frame(TickSpec {
         steps: 0, dt_sec: 0.0, fast: true, orders: true, los: false, vision: false, hud: true, hash: true
         known_terrain: bfweb.terrain_version(s.handle)
@@ -550,7 +603,7 @@ priv fn Server.serve(mut s: Server, create: u64 -> u64) -> bool needs { std.sys.
 /// Plays sessions made by `create` (which takes a seed and returns a `bfweb` handle) for the
 /// process at the other end of stdin and stdout, under the game's `rules`. Returns the exit code.
 pub fn serve_native(create: u64 -> u64, rules: bfground.GameRules = bfground.GameRules.none()) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
-    let s = Server { handle: 0, seed: DEFAULT_SEED, rules, owed: [], floats: [], bytes: [], out: std.bytes.Bytes.new() }
+    let s = Server { handle: 0, seed: DEFAULT_SEED, rules, owed: [], sent_boxes: [], boxes_sent_at: 0, floats: [], bytes: [], out: std.bytes.Bytes.new() }
     let clean = try { s.serve(create)? } catch {
         std.sys.IoError { .. } => false,
     }

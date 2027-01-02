@@ -183,3 +183,28 @@ test "serve-native ends cleanly between requests and reports a broken one" {
     }
     assert (try parse(["serve-native", "--seed", "1"])).is_err()
 }
+
+/// Whether a response to a host that knows the number of boxes has them, which are `now`.
+priv fn sends(mut s: Server) -> bool {
+    s.out = std.bytes.Bytes.new()
+    put_changed_obstacles(mut s, true)
+    s.out.view_of()[0] == 1
+}
+
+test "serve-native sends boxes that changed while their number stayed" {
+    let handle = bfweb.adopt(tiny(DEFAULT_SEED))
+    assert bfweb.add_obstacle(handle, 4.0, 4.0, 2.0, 2.0, 2.0) > 0
+    let s = Server {
+        handle, seed: DEFAULT_SEED, rules: bfground.GameRules.none(), owed: [], sent_boxes: [], boxes_sent_at: 0, floats: [], bytes: [], out: std.bytes.Bytes.new()
+    }
+    assert sends(mut s) && !sends(mut s)
+    // Another building in the place of the one the host knows
+    s.sent_boxes[0] += 6.0
+    assert sends(mut s) && !sends(mut s)
+    // One that only rises is sent now and then
+    s.sent_boxes[4] -= 0.1
+    assert !sends(mut s)
+    let _ = bfweb.step_fast(handle, 8)
+    assert sends(mut s) && !sends(mut s)
+    assert bfweb.destroy(handle) == 1
+}
