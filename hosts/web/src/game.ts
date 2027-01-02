@@ -1353,6 +1353,8 @@ export async function createGame(options: GameOptions) {
     renderer,
     /** Names over units, damage numbers and labels on the map: `text.label` and `text.popup`. */
     text: renderer.text,
+    /** Paints ground layers on the terrain, for looks only (`ground_paint.ts`). */
+    ground: renderer.groundPaint,
     sim,
     camera,
     inputMap,

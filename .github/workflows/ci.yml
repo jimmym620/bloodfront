@@ -127,6 +127,12 @@ jobs:
           bun test tools/import-glb.test.ts
           bun test tools/exports.test.ts tools/upgrade.test.ts tools/version.test.ts
 
+      - name: Test compressed assets (optional encoders)
+        run: |
+          (cd hosts/web && bun install --frozen-lockfile)
+          (cd tools && bun install --frozen-lockfile)
+          bun test tools/compress-glb.test.ts
+
       - name: Test and build hosts/web
         working-directory: hosts/web
         run: |

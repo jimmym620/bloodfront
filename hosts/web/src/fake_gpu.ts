@@ -150,6 +150,7 @@ export class FakeGpu {
     createPipelineLayout: () => ({}),
     createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
     createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
     createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createBindGroup: (desc: GPUBindGroupDescriptor): FakeBindGroup => {
       const resources: FakeResource[] = [];

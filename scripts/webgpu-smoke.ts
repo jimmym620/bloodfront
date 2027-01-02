@@ -4,9 +4,11 @@
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
 // how textured units are coloured, lit and lean, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
+// Draws a compressed model (meshopt, KTX2) beside its original, and uploads KTX2 textures in every format.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
+//   (cd tools && bun install)   # the mesh and texture encoders
 //   mkdir -p /tmp/dawn && (cd /tmp/dawn && bun add webgpu)
 //   BF_DAWN=/tmp/dawn/node_modules/webgpu bun scripts/webgpu-smoke.ts [captureDir]
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -258,6 +260,26 @@ function assert(ok: boolean, label: string): void {
   await check('a building collapsing');
   assert(collapses.count > 8, 'a destroyed building breaks into pieces');
   renderer.setDebris([]);
+}
+
+{
+  // Painted ground: the default layers in every slot, drawn with and without the detail of the higher presets
+  const before = await (async () => { renderFramesQuietly(2); await device.queue.onSubmittedWorkDone(); return (await readPixels()).rgb; })();
+  const ground = renderer.groundPaint;
+  ground.fill('grass');
+  ground.layers.forEach((layer: { name: string }, i: number) => ground.paint({ x: stats.centerX - 28 + i * 8, z: stats.centerZ, radius: 9, layer: layer.name }));
+  for (const quality of ['low', 'high'] as const) {
+    renderer.setGraphicsQuality(quality);
+    renderFrames(3);
+    await check(`painted ground, ${quality}`);
+  }
+  renderFramesQuietly(2);
+  await device.queue.onSubmittedWorkDone();
+  const painted = (await readPixels()).rgb;
+  assert(painted.reduce((n, v, i) => n + Number(Math.abs(v - before[i]!) > 8), 0) > painted.length * 0.1, 'paint shows on the terrain');
+  ground.fill(null);
+  renderFrames(2);
+  await check('paint taken off again');
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1308,6 +1330,108 @@ assert(withFeature.join() === '0,0,0,0,5,6,7,0', `firstInstance 4 with its featu
 // Without the feature the draw is skipped, which is why the renderer binds bucket slices by offset
 const withoutFeature = await probeFirstInstance([]);
 assert(withoutFeature.every((v) => v === 0), `firstInstance 4 without its feature: nothing is drawn (${withoutFeature})`);
+
+// ---------------------------------------------------------------------------------------------------
+// Compressed models
+// ---------------------------------------------------------------------------------------------------
+{
+  const { fixture, pixels, bumps, bumpsTwoChannel, markTwoChannel, roughness, SIDE, albedo } = await import('../tools/compress-fixtures.ts');
+  const { compressGlb, encodeKtx2 } = await import('../tools/compress-glb.ts');
+  const { loadGlbPbrAsset, createGltfGpuTexture } = await import(join(web, 'src/gltf_pbr.ts'));
+
+  const plain: Uint8Array = await fixture('tank', false);
+  const load = (bytes: Uint8Array) => loadGlbPbrAsset(Uint8Array.from(bytes).buffer);
+  /** `asset` with other images on all its materials. */
+  const withImages = (asset: { material: object; submeshes: { material: object }[] }, images: object) => ({
+    ...asset,
+    material: { ...asset.material, ...images },
+    submeshes: asset.submeshes.map((s) => ({ ...s, material: { ...s.material, ...images } })),
+  });
+  // The stand-in image decoder above takes raw pixels, so the original's PNGs are given as those
+  const original = withImages(await load(plain), { albedoImageBytes: pixels(albedo), normalImageBytes: pixels(bumps), metallicRoughnessImageBytes: pixels(roughness) });
+  const compressed = await load((await compressGlb(plain)).bytes);
+
+  renderer.setEnvironmentPropsEnabled(false);
+  particles.clear();
+  // Above every hill, so that nothing of it is hidden
+  const above = stats.maxHeight + 2;
+  camera.focusWorld(stats.centerX, above, stats.centerZ, 8);
+  const unit = makeCrowd(1, 1, [40]);
+  unit.set([stats.centerX, above, stats.centerZ], 0);
+  unit[15] = 0;
+  const draw = async (asset: unknown, label: string): Promise<Uint8Array> => {
+    await renderer.registerPbrAsset(40, asset);
+    renderer.uploadVfx(new Float32Array(0), 0);
+    renderer.uploadUnitsAndOverlays(unit, 1, new Float32Array(0), 0);
+    // A few frames at one instant, for the camera and the shadows to settle
+    for (let i = 0; i < 40; i++) {
+      camera.update(1 / 30, renderer.resize().aspect);
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+    }
+    await check(label);
+    return (await readPixels()).rgb;
+  };
+  /** Mean difference over the pixels that `model` changed from the empty view, and how many those are. */
+  const apart = (a: Uint8Array, b: Uint8Array, empty: Uint8Array): { mean: number; pixels: number } => {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < a.length; i += 3) {
+      if (a[i] === empty[i] && a[i + 1] === empty[i + 1] && a[i + 2] === empty[i + 2]) continue;
+      sum += Math.abs(a[i]! - b[i]!) + Math.abs(a[i + 1]! - b[i + 1]!) + Math.abs(a[i + 2]! - b[i + 2]!);
+      count++;
+    }
+    return { mean: sum / (count * 3), pixels: count };
+  };
+
+  renderer.uploadUnitsAndOverlays(unit, 0, new Float32Array(0), 0);
+  for (let i = 0; i < 40; i++) {
+    camera.update(1 / 30, renderer.resize().aspect);
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+  }
+  await device.queue.onSubmittedWorkDone();
+  const empty = (await readPixels()).rgb;
+  const before = await draw(original, 'uncompressed model');
+  const after = await draw(compressed, 'compressed model');
+  const same = apart(before, after, empty);
+  assert(same.pixels > 2000 && same.mean < 4, `a compressed model looks like its original: ${same.mean.toFixed(2)} of 255 over ${same.pixels} pixels`);
+  // How much the normal map counts, so that the limits here mean something
+  const flat = await draw(withImages(original, { normalImageBytes: undefined }), 'without its normal map');
+  const missing = apart(before, flat, empty);
+  const normals = markTwoChannel(await encodeKtx2(pixels(bumpsTwoChannel), SIDE, SIDE, { color: false, normal: true }));
+  const twoChannel = await draw(withImages(original, { normalImageBytes: normals }), 'two-channel normal map');
+  const rebuilt = apart(before, twoChannel, empty);
+  assert(rebuilt.mean < missing.mean / 3, `a two-channel normal map reads like the three-channel one: ${rebuilt.mean.toFixed(2)} of 255, against ${missing.mean.toFixed(2)} without it`);
+
+  // Painted ground takes compressed pictures too
+  const { DEFAULT_GROUND_LAYERS } = await import(join(web, 'src/ground_paint.ts'));
+  const ground = renderer.groundPaint;
+  const paintWith = async (picture: Uint8Array, normal: Uint8Array): Promise<Uint8Array> => {
+    await ground.setLayers([{ name: 'picture', albedo: picture, normal }]);
+    ground.fill('picture');
+    return draw(original, 'ground painted with a picture');
+  };
+  const paintedPlain = await paintWith(pixels(albedo), pixels(bumps));
+  const paintedCompressed = await paintWith(await encodeKtx2(pixels(albedo), SIDE, SIDE, { color: true }), normals);
+  const painted = apart(paintedPlain, paintedCompressed, before);
+  assert(painted.pixels > 2000 && painted.mean < 4, `compressed ground pictures look like their originals: ${painted.mean.toFixed(2)} of 255 over ${painted.pixels} pixels`);
+  ground.fill(null);
+  await ground.setLayers(DEFAULT_GROUND_LAYERS);
+  renderer.setEnvironmentPropsEnabled(true);
+
+  // Every format the transcoder can be asked for, on a device that has only that one
+  const wide = await encodeKtx2(new Uint8Array(pixels(albedo).subarray(0, SIDE * 64 * 4)), SIDE, 64, { color: true });
+  const adapter = (await navigator.gpu.requestAdapter())!;
+  for (const feature of ['texture-compression-bc', 'texture-compression-astc', 'texture-compression-etc2', null] as const) {
+    if (feature && !adapter.features.has(feature)) continue;
+    const other = await (await navigator.gpu.requestAdapter())!.requestDevice({ requiredFeatures: feature ? [feature] : [] });
+    other.pushErrorScope('validation');
+    const textures = [await createGltfGpuTexture(other, wide, 'image/ktx2', 'rgba8unorm-srgb'), await createGltfGpuTexture(other, normals, 'image/ktx2', 'rgba8unorm')];
+    await other.queue.onSubmittedWorkDone();
+    const error = await other.popErrorScope();
+    assert(!error, `KTX2 upload with ${feature ?? 'no compression'}: ${textures.map((t) => t.format).join(', ')}${error ? ` ${error.message}` : ''}`);
+    other.destroy();
+  }
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Cost per frame, high preset

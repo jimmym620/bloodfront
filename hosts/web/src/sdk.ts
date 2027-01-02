@@ -143,6 +143,7 @@ export {
 export {
   createSkinningScratch,
   evaluateSkinnedVertices,
+  loadGlbPbrAsset,
   parseGlbPbrAsset,
   sampleAnimationClip,
   type PbrMaterialData,
@@ -197,6 +198,15 @@ export {
 } from './game';
 export { attachTacticalHud, type TacticalHudOptions } from './game_hud';
 export { TacticalHud, type MinimapColors } from './hud';
+export {
+  DEFAULT_GROUND_LAYERS,
+  GroundPaint,
+  MAX_GROUND_LAYERS,
+  type GroundArea,
+  type GroundBrush,
+  type GroundLayer,
+  type GroundSnapshot,
+} from './ground_paint';
 export { ShapeList, type DomeOptions, type ShapeColor, type ShapePoint } from './shapes';
 export { DEFAULT_CAMERA_LIMITS, type CameraLimits } from './camera';
 export type { QualityOverrides } from './quality';
