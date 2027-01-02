@@ -235,20 +235,29 @@ const D_STRIDE = 12;
 /** Camera trauma per second while a heavy explosion, or the beam of an orbital strike, is fresh. */
 const BLAST_SHAKE_PER_SEC = 21;
 const BEAM_SHAKE_PER_SEC = 33;
+/** Up to this distance from the camera, about that of its default zoom, a blast shakes it in full. */
+const SHAKE_FULL_WITHIN = 150;
+/** From this distance on, not at all. */
+const SHAKE_NONE_BEYOND = 400;
 
 /**
- * Camera trauma per second that the effects in `vfxData` cause now. Give
- * `TacticalCamera.addTrauma` this times the length of the frame, so that the same blast shakes the
- * view as much at any frame rate.
+ * Camera trauma per second that the effects in `vfxData` cause now, for a camera at `eye`: that of the
+ * strongest one, where distance weakens each. Give `TacticalCamera.addTrauma` this times the length of
+ * the frame, so that the same blast shakes the view as much at any frame rate.
  */
-export function blastShake(vfxData: Float32Array, vfxCount: number): number {
+export function blastShake(vfxData: Float32Array, vfxCount: number, eye: ArrayLike<number>): number {
   let shake = 0;
   for (let i = 0; i < vfxCount; i++) {
     const b = i * VFX_STRIDE_FLOATS;
     const kind = Math.round(vfxData[b + 11]!);
     const alpha = vfxData[b + 9]!;
-    if (kind === VFX_SKY_BEAM && alpha > 0.82) return BEAM_SHAKE_PER_SEC;
-    if (kind === VFX_EXPLOSION && alpha > 0.85 && vfxData[b + 10]! >= 1.8) shake = BLAST_SHAKE_PER_SEC;
+    let strength = 0;
+    if (kind === VFX_SKY_BEAM && alpha > 0.82) strength = BEAM_SHAKE_PER_SEC;
+    else if (kind === VFX_EXPLOSION && alpha > 0.85 && vfxData[b + 10]! >= 1.8) strength = BLAST_SHAKE_PER_SEC;
+    if (strength <= shake) continue;
+    const distance = Math.hypot(vfxData[b]! - eye[0]!, vfxData[b + 1]! - eye[1]!, vfxData[b + 2]! - eye[2]!);
+    const nearness = (SHAKE_NONE_BEYOND - distance) / (SHAKE_NONE_BEYOND - SHAKE_FULL_WITHIN);
+    shake = Math.max(shake, strength * Math.min(1, Math.max(0, nearness)));
   }
   return shake;
 }

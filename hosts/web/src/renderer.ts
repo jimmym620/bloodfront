@@ -925,9 +925,8 @@ export class WebGpuRenderer {
   private readonly defaultNormalTexture: GPUTexture;
   private readonly defaultMrTexture: GPUTexture;
   private readonly defaultEmissiveTexture: GPUTexture;
-  /** `UnitMaterial` uniforms of `tactical.wgsl`, shared by all materials without and with an albedo map. */
-  private readonly plainMaterialBuffer: GPUBuffer;
-  private readonly texturedMaterialBuffer: GPUBuffer;
+  /** `UnitMaterial` uniforms of `tactical.wgsl`, one for each kind of material and shared by all of that kind. */
+  private readonly unitMaterialBuffers = new Map<string, GPUBuffer>();
   private readonly defaultUnitMatBindGroup: GPUBindGroup;
 
   private quality: GraphicsQuality = DEFAULT_GRAPHICS_QUALITY;
@@ -1269,8 +1268,6 @@ export class WebGpuRenderer {
     this.defaultNormalTexture = this.createSolid1x1Texture('Default Flat Normal', 'rgba8unorm', [128, 128, 255, 255]);
     this.defaultMrTexture = this.createSolid1x1Texture('Default MetallicRoughness', 'rgba8unorm', [255, 140, 40, 0]);
     this.defaultEmissiveTexture = this.createSolid1x1Texture('Default Black Emissive', 'rgba8unorm-srgb', [0, 0, 0, 255]);
-    this.plainMaterialBuffer = this.createUnitMaterialBuffer(false);
-    this.texturedMaterialBuffer = this.createUnitMaterialBuffer(true);
     this.defaultUnitMatBindGroup = this.createUnitMatBindGroup(
       this.whiteTexture,
       this.defaultNormalTexture,
@@ -1530,6 +1527,7 @@ export class WebGpuRenderer {
     mrTex: GPUTexture,
     emissiveTex: GPUTexture,
     hasAlbedoMap = false,
+    teamColor?: PbrMaterialData['teamColor'],
   ): GPUBindGroup {
     return this.device.createBindGroup({
       label: 'Unit PBR Material BindGroup',
@@ -1540,18 +1538,23 @@ export class WebGpuRenderer {
         { binding: 2, resource: normalTex.createView() },
         { binding: 3, resource: mrTex.createView() },
         { binding: 4, resource: emissiveTex.createView() },
-        { binding: 5, resource: { buffer: hasAlbedoMap ? this.texturedMaterialBuffer : this.plainMaterialBuffer } },
+        { binding: 5, resource: { buffer: this.unitMaterialBuffer(hasAlbedoMap, teamColor) } },
       ],
     });
   }
 
-  private createUnitMaterialBuffer(hasAlbedoMap: boolean): GPUBuffer {
-    const buffer = this.device.createBuffer({
-      label: `Unit Material (${hasAlbedoMap ? 'textured' : 'plain'})`,
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(buffer, 0, new Uint32Array([hasAlbedoMap ? 1 : 0]));
+  private unitMaterialBuffer(hasAlbedoMap: boolean, teamColor: PbrMaterialData['teamColor']): GPUBuffer {
+    const kind = `${hasAlbedoMap ? 'textured' : 'plain'}, team colour: ${teamColor ?? 'unmarked'}`;
+    let buffer = this.unitMaterialBuffers.get(kind);
+    if (!buffer) {
+      buffer = this.device.createBuffer({
+        label: `Unit Material (${kind})`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(buffer, 0, new Uint32Array([hasAlbedoMap ? 1 : 0, teamColor === 'alpha' ? 2 : teamColor ? 1 : 0]));
+      this.unitMaterialBuffers.set(kind, buffer);
+    }
     return buffer;
   }
 
@@ -1758,7 +1761,8 @@ export class WebGpuRenderer {
    * Registers a full glTF 2.0 PBR asset including all 4 embedded PBR maps, material factors, and animation clips.
    * `extraLods` supply its LOD1 and LOD2, drawn with the asset's own textures; without them LOD1 is the
    * asset itself and LOD2 a generic prism. An asset with several materials is drawn once per material.
-   * A material with an albedo map keeps its own colours on every team and part; others take the team's.
+   * A material with an albedo map keeps its own colours on every team and part, except where its
+   * `teamColor` says otherwise; others take the team's.
    */
   public async registerPbrAsset(meshCode: number, asset: PbrMeshAsset, extraLods: PbrExtraLods = {}): Promise<void> {
     const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
@@ -1829,6 +1833,7 @@ export class WebGpuRenderer {
         mrTex,
         emissiveTex ?? this.defaultEmissiveTexture,
         albedo !== null,
+        mat.teamColor,
       ),
       textures: [albedoTex, normal, mrTex, emissiveTex].filter((t) => t !== null && t !== undefined),
     };
@@ -4422,8 +4427,7 @@ export class WebGpuRenderer {
     this.defaultNormalTexture.destroy();
     this.defaultMrTexture.destroy();
     this.defaultEmissiveTexture.destroy();
-    this.plainMaterialBuffer.destroy();
-    this.texturedMaterialBuffer.destroy();
+    for (const buffer of this.unitMaterialBuffers.values()) buffer.destroy();
     this.shadowTexture.destroy();
     this.losTexture.destroy();
     this.fowTexture.destroy();

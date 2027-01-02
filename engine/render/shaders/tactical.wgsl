@@ -60,8 +60,11 @@ struct FrameUniforms {
 @group(1) @binding(4) var emissiveTexture: texture_2d<f32>;
 
 struct UnitMaterial {
-  // 1 when `auxTexture` is the asset's own albedo map: its colours are final, with no team or part colours
+  // 1 when `auxTexture` is the asset's own albedo map: its colours are final, with no part colours, and
+  // the team's only where `teamColor` asks for them
   hasAlbedoMap: u32,
+  // What takes the team's colour in the brightness of the texture: 0 nothing, 1 everything, 2 by its alpha
+  teamColor: u32,
 }
 @group(1) @binding(5) var<uniform> unitMaterial: UnitMaterial;
 
@@ -1043,7 +1046,8 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let suppression = clamp(input.vetAndSupp.y, 0.0, 1.0);
 
   // Sample all 4 glTF PBR maps & screen-space derivatives unconditionally in uniform control flow
-  let texSample = textureSample(auxTexture, texSampler, input.uv).rgb;
+  let albedoSample = textureSample(auxTexture, texSampler, input.uv);
+  let texSample = albedoSample.rgb;
   let normalSample = textureSample(normalTexture, texSampler, input.uv).rgb;
   let mrSample = textureSample(mrTexture, texSampler, input.uv);
   let emissiveSample = textureSample(emissiveTexture, texSampler, input.uv).rgb;
@@ -1087,8 +1091,9 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   var roughness = 0.44;
   var emissive = vec3<f32>(0.0);
 
-  if (unitMaterial.hasAlbedoMap != 0u) {
-    albedo = texSample;
+  if (unitMaterial.hasAlbedoMap != 0u || unitMaterial.teamColor != 0u) {
+    let teamShare = select(f32(unitMaterial.teamColor), albedoSample.a, unitMaterial.teamColor == 2u);
+    albedo = mix(texSample, primLin * dot(texSample, vec3<f32>(0.2126, 0.7152, 0.0722)), teamShare);
   } else if (input.partId > 0.5 && input.partId < 1.15) {
     // Part 1.0: tracks, wheels, dark undercarriage
     albedo = primLin * 0.32 * texSample;

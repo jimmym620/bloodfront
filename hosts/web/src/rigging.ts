@@ -1094,6 +1094,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     const emisRef = addTex(mat.emissiveImageBytes, mat.emissiveMimeType);
     if (emisRef) matObj.emissiveTexture = emisRef;
     if (mat.emissiveFactor.some((v) => v !== 0)) matObj.emissiveFactor = [...mat.emissiveFactor];
+    if (mat.teamColor) matObj.extras = { teamColor: mat.teamColor };
     return matObj;
   };
   const materials = multiMaterial

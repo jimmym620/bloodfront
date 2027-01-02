@@ -17,6 +17,11 @@ export interface PbrMaterialData {
   metallicRoughnessMimeType?: string;
   emissiveImageBytes?: Uint8Array;
   emissiveMimeType?: string;
+  /**
+   * What takes the team's colour, from `extras.teamColor` of the glTF material: `true` for all of it,
+   * `'alpha'` for where the base colour texture's alpha is high. Left out, a textured material keeps its own.
+   */
+  teamColor?: true | 'alpha';
 }
 
 /** The run of `PbrMeshAsset.indices` drawn with one material. */
@@ -137,6 +142,7 @@ interface GltfMaterial {
   normalTexture?: { index: number };
   emissiveTexture?: { index: number };
   emissiveFactor?: [number, number, number];
+  extras?: { teamColor?: unknown };
 }
 
 interface GltfNode {
@@ -373,6 +379,10 @@ function readMaterial(
     material.emissiveImageBytes = emissiveTex.bytes;
     material.emissiveMimeType = emissiveTex.mimeType;
   }
+  const teamColor = def?.extras?.teamColor;
+  // Blender writes a ticked box as `true` and a whole number as 1
+  if (teamColor === true || teamColor === 1) material.teamColor = true;
+  else if (teamColor === 'alpha' && albedoTex) material.teamColor = 'alpha';
   return material;
 }
 
