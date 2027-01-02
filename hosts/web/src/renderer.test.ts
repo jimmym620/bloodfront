@@ -178,6 +178,98 @@ describe('MSAA', () => {
   });
 });
 
+describe('screen-space reflections', () => {
+  let copies: number;
+  /** What the shader was last told to reflect: 0 nothing, 1 water, 2 water and puddles. */
+  let mode: number;
+
+  beforeEach(() => {
+    copies = 0;
+    mode = -1;
+    const device = renderer.getDevice();
+    const { queue } = device;
+    const write = queue.writeBuffer.bind(queue) as (...args: unknown[]) => undefined;
+    queue.writeBuffer = (buffer: GPUBuffer, offset: number, data: BufferSource | SharedArrayBuffer) => {
+      if (buffer.label === 'Reflection Uniforms') mode = (data as Float32Array)[18]!;
+      return write(buffer, offset, data);
+    };
+    const encoder = device.createCommandEncoder.bind(device);
+    device.createCommandEncoder = (desc) => {
+      const made = encoder(desc);
+      const copy = made.copyTextureToTexture.bind(made);
+      made.copyTextureToTexture = (...args) => {
+        copies++;
+        copy(...args);
+      };
+      return made;
+    };
+  });
+
+  /** A camera at `x` that looks along -z. */
+  function view(x = 0, turn = 0): void {
+    const viewProj = Float32Array.from([1, 0, 0, Math.sin(turn), 0, 1, 0, 0, 0, 0, -1, -Math.cos(turn), 0, 0, 0, 10]);
+    renderer.render(viewProj, identity, new Float32Array([x, 20, 20]), ++frame / 60);
+  }
+
+  test('the first frame shows the sky, the next the frame before it', () => {
+    view();
+    expect(mode).toBe(0);
+    expect(copies).toBe(2);
+    view();
+    expect(mode).toBe(2);
+    view(1, 0.05);
+    expect(mode).toBe(2);
+  });
+
+  test('a camera that jumps or swings round starts over', () => {
+    view();
+    view(200);
+    expect(mode).toBe(0);
+    view(200);
+    expect(mode).toBe(2);
+    view(200, 2);
+    expect(mode).toBe(0);
+  });
+
+  test('a new size starts over, with textures of that size', () => {
+    view();
+    view();
+    renderer.setRenderScale(0.5);
+    view();
+    expect(mode).toBe(0);
+    const history = gpu.live('Reflection History') as unknown as { height: number }[];
+    expect(history.map((t) => t.height)).toEqual([100, 100]);
+    view();
+    expect(mode).toBe(2);
+  });
+
+  test('off keeps and copies nothing, and another preset starts over', () => {
+    view();
+    view();
+    renderer.setGraphicsQuality('low');
+    copies = 0;
+    view();
+    view();
+    expect(mode).toBe(0);
+    expect(copies).toBe(0);
+    expect(gpu.live('Reflection History')).toEqual([]);
+    renderer.setGraphicsQuality('medium');
+    view();
+    expect(mode).toBe(0);
+    view();
+    expect(mode).toBe(1);
+    renderer.setGraphicsQuality('high');
+    view();
+    expect(mode).toBe(0);
+  });
+
+  test('destroy releases every texture and buffer of theirs', () => {
+    view();
+    renderer.destroy();
+    expect(gpu.live('Reflection')).toEqual([]);
+  });
+});
+
 describe('static prop PBR registration', () => {
   /** Every decode waits until the test lets it through. */
   let decodes: Array<() => void>;

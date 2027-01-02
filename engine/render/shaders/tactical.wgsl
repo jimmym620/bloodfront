@@ -1559,7 +1559,19 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
   // Extra mirror sheen on open water beyond what its low F0 gives at tactical camera angles
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * max(waterF * submerge, min(waterF, 0.3) * puddle);
+  let mirrorShare = max(waterF * submerge, min(waterF, 0.3) * puddle);
+  let mirrorDir = reflect(-viewDir, n);
+  var mirrored = eval_sky_ibl(mirrorDir, 0.06, shadowVis);
+  // Water reflects what is on screen at either level, a puddle only at the higher one, and softer
+  let soft = submerge <= 0.0;
+  if (mirrorShare > 0.005 && reflections.params.z > select(0.5, 1.5, soft)) {
+    var mirrorAt = input.worldPos;
+    if (!soft) {
+      mirrorAt.y = waterLevel;
+    }
+    mirrored = reflected_light(mirrorAt, mirrorDir, shadowVis, input.clipPos.xy, select(0.0, 2.5, soft));
+  }
+  color += mirrored * mirrorShare;
 
   // Screen-space derivatives unconditionally in uniform control flow
   let minorInterval = select(2.0, 1.0, hSpan < 8.0);
@@ -1615,6 +1627,126 @@ fn shade_terrain(input: TerrainVsOut, paint: GroundPaint) -> vec4<f32> {
   return vec4<f32>(color, 1.0);
 }
 
+// ============================================================================
+// Screen-space reflections. `hosts/web/src/reflections.ts` fills these: last frame's picture and depth,
+// which the ray of a mirroring surface is marched through. Only the terrain and water pipelines use them.
+// ============================================================================
+
+struct Reflections {
+  // The camera that drew `reflectionColor` and `reflectionDepth`
+  viewProj: mat4x4<f32>,
+  // xy: its P10 and P14, z: 0 off or nothing to reflect yet, 1 water, 2 water and puddles, w: farthest metres
+  params: vec4<f32>,
+  // x: steps of the march, y: halvings after a hit
+  march: vec4<f32>,
+}
+@group(3) @binding(3) var<uniform> reflections: Reflections;
+@group(3) @binding(4) var reflectionSampler: sampler;
+@group(3) @binding(5) var reflectionColor: texture_2d<f32>;
+@group(3) @binding(6) var reflectionDepth: texture_depth_2d;
+
+// How many metres a point `depth` metres from last frame's camera lies behind what that frame showed at
+// `uv`, negative before it. Far behind nothing for the sky.
+fn reflection_behind(uv: vec2<f32>, depth: f32) -> f32 {
+  let size = vec2<i32>(textureDimensions(reflectionDepth));
+  let scene = textureLoad(reflectionDepth, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1), 0);
+  if (scene >= 1.0) {
+    return -1e9;
+  }
+  return depth - reflections.params.y / min(scene + reflections.params.x, -1e-7);
+}
+
+// What the ray from `pos` toward `dir` meets on screen, and in `a` how far to trust that. `spread` blurs
+// it over that many pixels.
+fn trace_reflection(pos: vec3<f32>, dir: vec3<f32>, pixel: vec2<f32>, spread: f32) -> vec4<f32> {
+  let none = vec4<f32>(0.0);
+  // What is behind the camera is on no picture, so rays that come back toward it fade out
+  let facing = 1.0 - smoothstep(0.35, 0.75, dot(dir, normalize(frame.cameraPos.xyz - pos)));
+  if (facing <= 0.0) {
+    return none;
+  }
+  let near = 0.5;
+  let start = reflections.viewProj * vec4<f32>(pos, 1.0);
+  var end = reflections.viewProj * vec4<f32>(pos + dir * reflections.params.w, 1.0);
+  if (start.w < near) {
+    return none;
+  }
+  var reachWorld = 1.0;
+  if (end.w < near) {
+    reachWorld = (start.w - near) / (start.w - end.w);
+    end = mix(start, end, reachWorld);
+  }
+  // Steps are even on screen, over which position and one over the depth change linearly
+  let a = start.xy / start.w;
+  let delta = end.xy / end.w - a;
+  if (max(abs(a.x), abs(a.y)) > 1.0) {
+    return none;
+  }
+  let edges = (select(vec2<f32>(-1.0), vec2<f32>(1.0), delta > vec2<f32>(0.0)) - a) / select(delta, vec2<f32>(1e-6), abs(delta) < vec2<f32>(1e-6));
+  let reach = clamp(min(edges.x, edges.y), 0.0, 1.0);
+  let ka = 1.0 / start.w;
+  let kb = 1.0 / end.w;
+
+  let steps = i32(reflections.march.x);
+  let jitter = interleaved_gradient_noise(pixel);
+  var before = 0.0;
+  var wasBehind = false;
+  for (var i = 0; i < steps; i++) {
+    let s = reach * pow((f32(i) + 0.7 + 0.3 * jitter) / f32(steps), 1.5);
+    let depth = 1.0 / mix(ka, kb, s);
+    let uv = (a + delta * s) * vec2<f32>(0.5, -0.5) + 0.5;
+    let isBehind = reflection_behind(uv, depth) > 0.05 + depth * 0.001;
+    // Every step from before something to behind it is narrowed down, so that the jitter does not decide
+    // what is hit
+    if (isBehind && !wasBehind) {
+      var lo = before;
+      var hi = s;
+      for (var k = 0; k < i32(reflections.march.y); k++) {
+        let mid = 0.5 * (lo + hi);
+        let midUv = (a + delta * mid) * vec2<f32>(0.5, -0.5) + 0.5;
+        if (reflection_behind(midUv, 1.0 / mix(ka, kb, mid)) > 0.0) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      let hitDepth = 1.0 / mix(ka, kb, hi);
+      let hitUv = (a + delta * hi) * vec2<f32>(0.5, -0.5) + 0.5;
+      // Still far behind once narrowed down: the ray passes behind something nearer instead of into it
+      if (reflection_behind(hitUv, hitDepth) < max(1.0, hitDepth * 0.015)) {
+        let blur = vec2<f32>(spread) / vec2<f32>(textureDimensions(reflectionColor));
+        var color = textureSampleLevel(reflectionColor, reflectionSampler, hitUv, 0.0).rgb;
+        if (spread > 0.0) {
+          color = 0.2 * (color
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv + blur, 0.0).rgb
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv - blur, 0.0).rgb
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv + blur * vec2<f32>(-0.5, 2.0), 0.0).rgb
+            + textureSampleLevel(reflectionColor, reflectionSampler, hitUv - blur * vec2<f32>(-0.5, 2.0), 0.0).rgb);
+        }
+        let inside = smoothstep(vec2<f32>(0.0), vec2<f32>(0.07), min(hitUv, 1.0 - hitUv));
+        let along = reachWorld * hi * kb / mix(ka, kb, hi);
+        let trust = facing * inside.x * inside.y * (1.0 - smoothstep(0.7, 1.0, along));
+        // A glint many times brighter than its surroundings would sparkle from frame to frame
+        return vec4<f32>(min(color, vec3<f32>(12.0)), trust);
+      }
+    }
+    before = s;
+    wasBehind = isBehind;
+  }
+  return none;
+}
+
+// The sky a surface mirrors along `dir`, with what stands between on screen laid over it
+fn reflected_light(pos: vec3<f32>, dir: vec3<f32>, sunVis: f32, pixel: vec2<f32>, spread: f32) -> vec3<f32> {
+  // The ripples bend the ray only part of the way from a still mirror's: at the full angle, which suits the
+  // smooth sky, banks and hulls would break into specks
+  let eye = normalize(frame.cameraPos.xyz - pos);
+  let bent = mix(vec3<f32>(-eye.x, eye.y, -eye.z), dir, 0.3);
+  // A ripple may turn the ray down into the surface it left
+  let hit = trace_reflection(pos, normalize(vec3<f32>(bent.x, max(bent.y, 0.03), bent.z)), pixel, spread);
+  return mix(eval_sky_ibl(dir, 0.06, sunVis), hit.rgb, hit.a);
+}
+
 // The surface of the simulation's water, drawn over the ground and all that stands in it: the ground's
 // own mesh laid flat at the water's level. Ground above the water hides it by depth.
 struct WaterVsOut {
@@ -1648,7 +1780,10 @@ fn water_fs(input: WaterVsOut) -> @location(0) vec4<f32> {
   var color = eval_pbr_lighting(albedo, 0.0, roughness, n, viewDir, shadowVis, 1.0);
   color += eval_point_lights(input.worldPos, albedo, 0.0, roughness, n, viewDir);
   let waterF = fresnel_schlick(max(dot(n, viewDir), 0.0), vec3<f32>(0.06)).r;
-  color += eval_sky_ibl(reflect(-viewDir, n), 0.06, shadowVis) * (waterF * (1.0 - foam));
+  let mirrorShare = waterF * (1.0 - foam);
+  if (mirrorShare > 0.005) {
+    color += reflected_light(input.worldPos, reflect(-viewDir, n), shadowVis, input.clipPos.xy, 0.0) * mirrorShare;
+  }
   color = apply_fog_of_war(color, input.worldPos);
   color = through_air(color, input.worldPos, dist, 0.92);
 

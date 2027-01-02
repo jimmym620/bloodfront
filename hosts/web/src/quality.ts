@@ -1,6 +1,7 @@
 // Live graphics quality presets and their `localStorage` persistence. No DOM or GPU access.
 
 import { GPU_MAX_PARTICLES } from './particles';
+import type { ReflectionLevel } from './reflections';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
@@ -26,6 +27,8 @@ export interface GraphicsQualityProfile {
   ssaoEnabled: boolean;
   /** Rotates the shadow filter per pixel, which trades banding for fine grain. */
   softShadows: boolean;
+  /** Water mirrors what is on screen (1), and so do the puddles of wet ground, with more steps (2). */
+  reflections: ReflectionLevel;
   /** Painted ground shows three layers a pixel with normals, roughness and anti-tiling; two in colour only otherwise. */
   groundPaintDetail: boolean;
   /**
@@ -50,17 +53,17 @@ export const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>> 
 export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<GraphicsQualityProfile>>> = {
   low: {
     shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, maxLights: 64, maxPrecipitation: 4000, heatShimmer: false, msaa: false,
-    ssaoEnabled: false, softShadows: false, groundPaintDetail: false, boulderDensity: 80 / 220, foliageDensity: 0,
+    ssaoEnabled: false, softShadows: false, reflections: 0, groundPaintDetail: false, boulderDensity: 80 / 220, foliageDensity: 0,
     ragdolls: 0, ragdollDistance: 0,
   },
   medium: {
     shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, maxLights: 160, maxPrecipitation: 9000, heatShimmer: true, msaa: false,
-    ssaoEnabled: true, softShadows: true, groundPaintDetail: true, boulderDensity: 0.5, foliageDensity: 0.5,
+    ssaoEnabled: true, softShadows: true, reflections: 1, groundPaintDetail: true, boulderDensity: 0.5, foliageDensity: 0.5,
     ragdolls: 24, ragdollDistance: 80,
   },
   high: {
     shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, maxLights: 320, maxPrecipitation: 16000, heatShimmer: true, msaa: true,
-    ssaoEnabled: true, softShadows: true, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
+    ssaoEnabled: true, softShadows: true, reflections: 2, groundPaintDetail: true, boulderDensity: 1, foliageDensity: 1,
     ragdolls: 72, ragdollDistance: 120,
   },
 };
