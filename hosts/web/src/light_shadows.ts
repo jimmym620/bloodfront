@@ -23,6 +23,9 @@ const TILE_FLOATS = 20;
 const UNIFORM_BYTES = SLOT_WORDS * 4 + MAX_LAMP_SHADOWS * TILE_FLOATS * 4;
 /** Seconds for a shadow to come or go as its light enters or leaves the budget. */
 const FADE_SECONDS = 0.4;
+/** How often a layer is looked at for what has moved in its light's reach, and how many are in one frame, the longest left first. */
+const LOOK_SECONDS = 1 / 30;
+const LOOKS_PER_FRAME = 2;
 /** How much brighter another light has to be to take a layer from the one that holds it. */
 const HOLD = 1.3;
 /** Widest view of a light: a point light's ground beyond about 3.7 times its height has no shadows. */
@@ -272,6 +275,9 @@ interface Layer {
   view: View | null;
   /** What the layer was last drawn from; empty before it is drawn. */
   drawn: string;
+  /** When it was last looked at, and how the light shone then. */
+  lookedAt: number;
+  pose: string;
 }
 
 const signatureBits = new DataView(new ArrayBuffer(4));
@@ -293,7 +299,6 @@ export class LightShadows {
   private layerCount = 1;
   private unitIndices: GPUBuffer | null = null;
   private unitCapacity = 0;
-  private frame = 0;
   private lastSeconds: number | null = null;
   private written = false;
   /** Layers drawn in the last frame. */
@@ -334,7 +339,6 @@ export class LightShadows {
     rebind: () => void,
   ): number {
     this.tilesDrawn = 0;
-    this.frame++;
     const elapsed = this.lastSeconds === null ? 0 : Math.min(Math.max(frame.seconds - this.lastSeconds, 0), 0.1);
     const first = this.lastSeconds === null;
     this.lastSeconds = frame.seconds;
@@ -362,10 +366,8 @@ export class LightShadows {
       rebind();
     }
 
-    const casting = scene();
-    this.ensureUnitIndices(casting.units.count);
     this.slotWords.fill(0);
-    let calls = 0;
+    const looks: { i: number; layer: Layer; spec: LightSpec; view: View; pose: string }[] = [];
     for (const [i, slot] of this.slotState.slots.entries()) {
       const spec = this.specOf(slot, frame);
       const layer = this.layer(i);
@@ -375,19 +377,35 @@ export class LightShadows {
       }
       this.slotWords[slot.index >> 2]! |= (i + 1) << ((slot.index & 3) * 8);
       const view = lightView(spec, frame.groundHeight(spec.position[0], spec.position[2]));
-      const casters = this.gather(casting, spec);
-      const dynamic = casters.units.size > 0 || casting.ragdolls !== null;
-      // `dynamic` too: a layer is drawn once more when the last mover has left, or its shadow would stay
-      const state = `${view.origin},${view.forward},${view.tanHalf},${view.far},${casters.signature},${dynamic}`;
-      // A layer with something moving in it is drawn every other frame, half of them each frame
-      if (layer.drawn !== state || (dynamic && (this.frame + i) % 2 === 0)) {
+      looks.push({ i, layer, spec, view, pose: `${view.origin},${view.forward},${view.tanHalf},${view.far}` });
+    }
+
+    // A new or moved light is drawn at once. The others take turns, which costs the same on a fast screen.
+    const isNew = ({ layer, pose }: (typeof looks)[number]): boolean => layer.drawn === '' || layer.pose !== pose;
+    const turn = looks
+      .filter((l) => !isNew(l) && frame.seconds - l.layer.lookedAt > LOOK_SECONDS - 0.002)
+      .sort((a, b) => a.layer.lookedAt - b.layer.lookedAt)
+      .slice(0, LOOKS_PER_FRAME);
+    const now = [...looks.filter(isNew), ...turn];
+    let calls = 0;
+    if (now.length > 0) {
+      const casting = scene();
+      this.ensureUnitIndices(casting.units.count);
+      for (const { i, layer, spec, view, pose } of now) {
+        const casters = this.gather(casting, spec);
+        const dynamic = casters.units.size > 0 || casting.ragdolls !== null;
+        // `dynamic` too: a layer is drawn once more when the last mover has left, or its shadow would stay
+        const state = `${pose},${casters.signature},${dynamic}`;
+        layer.lookedAt = frame.seconds;
+        if (layer.drawn === state && !dynamic) continue;
         calls += this.draw(encoder, i, layer, view, casting, casters, frame.uniforms);
         layer.drawn = state;
+        layer.pose = pose;
         layer.view = view;
         this.tilesDrawn++;
       }
-      this.writeTile(i, layer.view!, slot.strength);
     }
+    for (const { i, layer } of looks) this.writeTile(i, layer.view!, this.slotState.slots[i]!.strength);
     this.device.queue.writeBuffer(this.uniform, 0, this.uniformData);
     this.written = true;
     return calls;
@@ -579,7 +597,7 @@ export class LightShadows {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       const bindGroup = this.device.createBindGroup({ label: `Lamp Shadow View ${index} BG`, layout: this.layout, entries: [{ binding: 0, resource: { buffer } }] });
-      layer = this.layers[index] = { buffer, bindGroup, view: null, drawn: '' };
+      layer = this.layers[index] = { buffer, bindGroup, view: null, drawn: '', lookedAt: 0, pose: '' };
     }
     return layer;
   }

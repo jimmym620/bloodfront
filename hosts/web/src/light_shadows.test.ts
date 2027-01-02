@@ -136,17 +136,23 @@ describe('what the renderer draws for them', () => {
     expect(draw(2)).toEqual([0, 0]);
   });
 
-  test('with a unit in its reach it is drawn every other frame', () => {
+  test('with a unit in its reach it is drawn 30 times a second', () => {
     renderer.addLight(light());
     draw(2);
     unitAt(3);
-    // At once as it arrives, then half the time
-    expect(draw(1)).toEqual([1]);
-    expect(draw(4).reduce((a, b) => a + b)).toBe(2);
+    expect(draw(60).reduce((a, b) => a + b)).toBe(30);
     unitAt(300);
     // Once more without it, or its shadow would stay
-    expect(draw(1)).toEqual([1]);
+    expect(draw(2).reduce((a, b) => a + b)).toBe(1);
     expect(draw(3)).toEqual([0, 0, 0]);
+  });
+
+  test('with units about all of them, two lights are drawn in a frame, in turns', () => {
+    for (let i = 0; i < 6; i++) renderer.addLight(light({ position: [i, 5, 0] }));
+    unitAt(3);
+    expect(draw(1)).toEqual([6]);
+    draw(5);
+    expect(draw(9)).toEqual([2, 2, 2, 2, 2, 2, 2, 2, 2]);
   });
 
   test('no more lights cast than the preset allows', () => {

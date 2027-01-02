@@ -187,6 +187,10 @@ const AUTO_MAX_SAMPLE_MS = 33;
 const AUTO_FULL = 0.85;
 const AUTO_BUSY = 0.5;
 const AUTO_IDLE = 0.55;
+/** Above this share of a fast screen's time no resolution worth having would do, so half its rate is taken at once. */
+const AUTO_HOPELESS = 1.4;
+/** A frame is late when it took this many times what it had. Short of 1.5, where a fast screen's half rate misses by one refresh. */
+const LATE = 1.4;
 /** Share of late frames that shows. */
 const AUTO_LATE_SHARE = 0.1;
 /** Frames that lateness is judged by. */
@@ -221,6 +225,11 @@ export class DynamicScaleController {
   private tryUpAfter = AUTO_TRY_UP_MS;
   /** When a rung up was last tried without room to spare. */
   private triedUp: number | null = null;
+  /** How long half rate has to go easily before the full one is tried again, and when it last was. */
+  private tryFastAfter = AUTO_TRY_UP_MS;
+  private triedFast: number | null = null;
+  /** Since when a frame at half rate would have fitted the full one. */
+  private fitsSince: number | null = null;
 
   constructor(mode: RenderScaleMode = DEFAULT_RENDER_SCALE_MODE) {
     this.mode = mode;
@@ -247,17 +256,30 @@ export class DynamicScaleController {
     this.halfRate = false;
     this.tryUpAfter = AUTO_TRY_UP_MS;
     this.triedUp = null;
+    this.tryFastAfter = AUTO_TRY_UP_MS;
+    this.triedFast = null;
     this.restart(null);
   }
 
-  /** Takes note of a frame that began at `nowMs`. Call it for every frame, with the time `requestAnimationFrame` gives. */
+  /**
+   * Whether to draw at this refresh of the screen. Where a fast screen's own rate is out of reach, `auto` draws at
+   * every second refresh: as fast as it goes, frames would take one, two or three refreshes in turns, which
+   * looks worse than the lower rate. Ask it at every `requestAnimationFrame`, and skip the frame if it says no.
+   */
+  public due(nowMs: number): boolean {
+    // Half of what a 90 Hz screen shows would be too few
+    const paced = this.mode === 'auto' && this.halfRate && this.screenMs * 2 < SLOWEST_SCREEN_MS * 1.05;
+    return !paced || this.lastFrame === null || nowMs - this.lastFrame > this.screenMs * 1.5;
+  }
+
+  /** Takes note of a frame that is drawn, at the time `nowMs` that `requestAnimationFrame` gives. Call it once for each. */
   public frame(nowMs: number): void {
     const gap = this.lastFrame === null ? 0 : nowMs - this.lastFrame;
     this.lastFrame = nowMs;
     if (gap <= 0 || gap > PAUSE_MS) return;
     this.gaps.push(gap);
     if (this.gaps.length > AUTO_WINDOW) this.gaps.shift();
-    if (gap > this.frameMs() * 1.5) this.lastLate = nowMs;
+    if (gap > this.frameMs() * LATE) this.lastLate = nowMs;
     if (this.gaps.length === AUTO_WINDOW && gap < this.screenMs * 0.9) {
       const quick = [...this.gaps].sort((a, b) => a - b)[AUTO_WINDOW >> 2]!;
       this.screenMs = Math.max(FASTEST_SCREEN_MS, Math.min(this.screenMs, quick));
@@ -274,16 +296,28 @@ export class DynamicScaleController {
 
     const budget = this.frameMs();
     const load = this.smoothedMs / budget;
-    const late = this.gaps.filter((gap) => gap > budget * 1.5).length > this.gaps.length * AUTO_LATE_SHARE;
+    const late = this.gaps.filter((gap) => gap > budget * LATE).length > this.gaps.length * AUTO_LATE_SHARE;
     // Late frames of a GPU that is not busy come from elsewhere, and fewer pixels would not help
     if (load > AUTO_FULL || (late && load > AUTO_BUSY)) {
-      if (this.screenMs < SLOWEST_SCREEN_MS * 0.75 && !this.halfRate && this.rung <= AUTO_LEAST_FOR_FAST) {
+      if (this.screenMs < SLOWEST_SCREEN_MS * 0.75 && !this.halfRate && (this.rung <= AUTO_LEAST_FOR_FAST || load > AUTO_HOPELESS)) {
         this.halfRate = true;
+        if (this.triedFast !== null) this.tryFastAfter = Math.min(this.tryFastAfter * 2, AUTO_MOST_TRY_UP_MS);
+        this.triedFast = null;
+        // With twice the time the full picture may do
+        this.rung = AUTO_SCALE_LADDER.length - 1;
         this.restart(nowMs);
       } else {
         if (this.triedUp !== null && nowMs - this.triedUp < AUTO_TRY_UP_MS) this.tryUpAfter = Math.min(this.tryUpAfter * 2, AUTO_MOST_TRY_UP_MS);
         this.triedUp = null;
         this.step(-1, nowMs);
+      }
+    } else if (this.halfRate && this.rung === AUTO_SCALE_LADDER.length - 1) {
+      // Back to the screen's own rate once the full picture has fitted it for a while
+      if (this.smoothedMs > this.screenMs * AUTO_FULL || this.fitsSince === null) this.fitsSince = nowMs;
+      if (nowMs - Math.max(this.fitsSince, this.lastLate) > this.tryFastAfter) {
+        this.halfRate = false;
+        this.triedFast = nowMs;
+        this.restart(nowMs);
       }
     } else if (!late && load < AUTO_IDLE) {
       this.step(1, nowMs);
@@ -310,6 +344,7 @@ export class DynamicScaleController {
   private restart(nowMs: number | null): void {
     this.smoothedMs = null;
     this.settledFrom = nowMs;
+    this.fitsSince = null;
     this.gaps.length = 0;
   }
 }
