@@ -216,6 +216,18 @@ function assert(ok: boolean, label: string): void {
 }
 
 {
+  // A game's own marks: rings and lines on the overlay, domes and triangles that blend over the scene.
+  const [x, y, z] = [stats.centerX, stats.centerY + 2, stats.centerZ];
+  renderer.shapes.dome([x, y, z], 14, [0.2, 0.8, 1], 0.35);
+  renderer.shapes.ring([x, y + 0.5, z], 20, [1, 0.85, 0.2], 1);
+  renderer.shapes.triangle([x - 30, y + 1, z], [x - 18, y + 1, z + 12], [x - 18, y + 1, z - 12], [1, 0.2, 0.3], 0.6);
+  renderer.shapes.line([x - 24, y + 1, z], [x + 24, y + 12, z], [0.4, 1, 0.4]);
+  renderFrames(2);
+  await check('a game\'s own shapes');
+  renderer.shapes.clear();
+}
+
+{
   const { CollapseManager } = await import(join(web, 'src/collapse.ts'));
   const collapses = new CollapseManager(renderer);
   const [x, y, z] = [stats.centerX, stats.centerY, stats.centerZ];
