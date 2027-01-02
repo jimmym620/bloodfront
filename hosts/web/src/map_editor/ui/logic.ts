@@ -252,7 +252,7 @@ export function objectLabel(obj: MapObject): string {
     case 'tunnel':
       return `${obj.model ?? 'Tunnel'} ${metres(span(obj))} m`;
     case 'capture_point':
-      return `Capture point ${metres(obj.radius)} m`;
+      return `Point ${metres(obj.radius)} m`;
     case 'resource_node':
       return `${obj.resource} ${metres(obj.amount)}`;
   }

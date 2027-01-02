@@ -139,7 +139,7 @@ A file the map brings along, so that it can be passed on as one file.
 ## MapObject
 
 ```ts
-type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck;
+type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck | MapCapturePoint | MapResourceNode;
 ```
 
 ## MapTerrain

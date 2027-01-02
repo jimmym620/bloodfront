@@ -59,7 +59,7 @@ is released as a tag, `--engine` can be left out.
   can join it.
 - Painted ground does not change movement, and your own lights cast no shadows.
 - Text in the world has no kerning or line breaking.
-- Maps do not hold capture points, resource nodes or movement costs yet.
+- Maps do not hold movement costs, or cover that a scenario places by code.
 
 ## Working on the engine
 

@@ -266,8 +266,9 @@ pub fn bfground.Battle.map_json(b: Battle, name: str) -> str
 ```
 
 The battle as a map file, for the editor: its definitions, ground, water, bridges and tunnels still
-standing, obstacles, live units and standing structures, as `load_map_json` reads them. Cover,
-movement costs and what is going on (orders, damage, economy) are not part of a map.
+standing, obstacles, live units, standing structures, capture points and resource nodes, as `load_map_json`
+reads them. Cover, movement costs and what is going on (orders, damage, economy, a capture under way)
+are not part of a map.
 
 #### Battle.may_enter
 

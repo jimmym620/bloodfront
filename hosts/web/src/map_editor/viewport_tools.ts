@@ -166,6 +166,10 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
   const doc = (): MapDocument => session.document;
   const pick = (input: PointerInput): ObjectId | null =>
     pickObject(doc(), view.rayAt(input.clientX, input.clientY), ground(input));
+  const isCircle = (id: ObjectId): boolean => {
+    const kind = doc().objects.find((o) => o.id === id)?.kind;
+    return kind === 'capture_point' || kind === 'resource_node';
+  };
   const ground = (input: PointerInput): Vec3 | null => view.groundAt(input.clientX, input.clientY);
 
   /** Finishes the drag under way, keeping or taking back what it did. */
@@ -492,11 +496,12 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
       if (grabHandle(input)) return;
       const id = pick(input);
       // A circle covers much ground, and a box has to be able to start on it
-      const picked = doc().objects.find((o) => o.id === id);
-      if (id === null || picked?.kind === 'capture_point' || picked?.kind === 'resource_node') boxSelect(input, id);
+      if (id === null || isCircle(id)) boxSelect(input, id);
       else click(input, () => session.select([id], input.shiftKey ? 'add' : 'replace'));
     } else if (tool === 'move' || tool === 'rotate') {
-      const id = pick(input);
+      const under = pick(input);
+      // Ground inside a circle is still ground to drag a selection by
+      const id = under !== null && session.selection.size && isCircle(under) ? null : under;
       if (id !== null && !session.selection.has(id)) session.select([id], input.shiftKey ? 'add' : 'replace');
       if (tool === 'move') moveSelection(input, id);
       else rotateSelection(input);

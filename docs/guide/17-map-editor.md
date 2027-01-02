@@ -123,8 +123,8 @@ Two things to know:
 - **The map brings its own data.** Its tables replace what `units.blood` registers. Your rules
   (`rules.blood`) still run, and find units and factions by the same ids as long as the tables keep
   their order.
-- **Capture points, resource nodes and movement costs are not part of a map.** On a loaded map the
-  hill of Hill War still scores, as that is a rule of ours, but it pays no ore.
+- **Your code's own places stay in your code.** The capture point of Hill War is part of the map and can
+  be moved, but the score of chapter 8 still counts around `hill()` in `map.blood`.
 
 [Upgrading a game](../sync-guide.md) has the details, in its sections on maps and the editor. Back to
 [the list of chapters](README.md).

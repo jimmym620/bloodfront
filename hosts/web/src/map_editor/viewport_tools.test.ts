@@ -371,6 +371,20 @@ test('capture points and resource nodes are placed, picked by their circle, draw
   e.drag([-6, -8], [15, -1]);
   expect([...e.session.selection]).toEqual(['s1']);
 
+  // Move drags what is selected, also by ground inside a circle
+  const at = (id: string) => { const o = e.session.document.objects.find((v) => v.id === id) as any; return [o.x, o.z]; };
+  const before = at('s1');
+  e.session.setTool('move');
+  e.drag([-6, -8], [-6, 0]);
+  expect(at('s1')).toEqual([before[0], before[1] + 8]);
+  expect(at(point.id)).toEqual([-10, -8]);
+  e.session.undo();
+  e.session.select([point.id]);
+  e.drag([-6, -8], [-6, 0]);
+  expect(at(point.id)).toEqual([-10, 0]);
+  e.session.undo();
+  e.session.setTool('select');
+
   const shapes = new ShapeList();
   e.tools.draw(shapes);
   expect(shapes.lines.count).toBeGreaterThan(0);
