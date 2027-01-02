@@ -56,7 +56,7 @@ import { SHADER_ABI_VERSION } from './sdk'; // currently 18
 ### Current Bind-Group Contract (`SHADER_ABI_VERSION = 18`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `176` floats (`704` bytes) — `92` base floats, then `lightGrid`, `weather`, `precipitation`, `wind` and `flash` (`vec4` each, new in 14, replacing the two arrays of 16 lights; the `w` of `cameraPos` is the theme's `unitRim`, new in 17), then `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 112`, with `fogColor.w` carrying GPU sub-tick `interpAlpha` and the `w` of the six terrain colours the theme's deep and shallow water colours, new in 15, and the `w` of eight others and of `lightGrid` clouds, mist and the land beyond the map, new in 16).
-  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16), the `lampShadows` uniform and `lampShadowMap` (`texture_depth_2d_array`, a layer per casting light; bindings 9 and 10, new in 18) (shadow passes bind `@group(0) @binding(0)` uniform-only).
+  - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap`, `lights` and `lightCells` (storage buffers, bindings 5 and 6, new in 14), `cloudMap` and `cloudSampler` (bindings 7 and 8, new in 16), the `lampShadows` uniform and `lampShadowMap` (`texture_depth_2d_array`, a layer per casting light; bindings 9 and 10, new in 18), `envMap` (binding 11, a cube; `textureNumLevels` of 1 means there is none, new in 18) (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9, `occlusion` in 17) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
   - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10; then `gait`, `ground`, 32 fixed walk and run poses and their turret `vec4`s, new in 13) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(2)` on painted terrain (`terrain_painted_fs`, new in 12): `paintSampler`, `paintWeights`, `paintAlbedo`, `paintSurface` (2D arrays) and the `paintInfo` uniform (bindings 0..4, made by `groundPaintLayout`).
@@ -456,6 +456,7 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 | `ssaoEnabled` | no | yes | yes | yes | Ambient occlusion: creases and the ground under things get less light from the sky |
 | `aoSlices` | 1 | 1 | 2 | 3 | How carefully that is worked out |
 | `lightShadows` | 0 | 2 | 6 | 8 | Lights with `castShadow` that cast at once |
+| `environmentMap` | no | no | yes | yes | Surfaces reflect a picture of the sky, clouds included; see below |
 | `contactShadows` | no | no | yes | yes | Short sun shadows of what is too small for the shadow maps |
 | `shaftSteps` | 0 | 0 | 10 | 24 | Shafts of sunlight in `mist`; 0 for none |
 | `bloomEnabled` | no | yes | yes | yes | Bright light spills over what is around it |
@@ -466,6 +467,23 @@ There are four presets: `low`, `medium`, `high` (the default) and `ultra`, which
 The **Auto** render scale goes by the screen: it lowers the resolution when frames come late because of the GPU, or are about to, and raises it again when they do not. It does not go by GPU time alone, because a graphics card with time to spare slows itself down and then looks just as busy. A page that runs its own loop with `DynamicScaleController` has to call `frame(now)` once for every frame now, beside `update`; `createGame` does it for you.
 
 A game that lists the presets in its own menu should read `GRAPHICS_QUALITIES` and `GRAPHICS_QUALITY_LABELS`, since `ultra` is new.
+
+### What surfaces reflect
+
+On `high` and `ultra` (`environmentMap` in the quality profile), metal, wet ground, glass and water reflect a picture of the sky: a 128-texel cube map with the theme's sky colours, sun glow, clouds and ground bounce, blurred for each roughness, plus the light it throws on matte surfaces. The sun disc is not in it, as direct light covers the sun. `low` and `medium` keep the two-colour sky of `eval_sky_ibl`.
+
+It is drawn again when the sun, the sky's colours or the clouds have changed enough, one face of one blur level a frame, so reflections follow a sudden change of time or theme after 41 frames. Lightning is added in the shader.
+
+To light surfaces with your own picture instead, give an equirectangular one, a Radiance `.hdr` or any image the browser reads, as a URL or its bytes:
+
+```ts
+await game.renderer.setEnvironmentPicture('/hangar.hdr', { intensity: 0.8, rotation: Math.PI / 2 });
+await game.renderer.setEnvironmentPicture(null); // the sky again
+```
+
+- The middle of the picture faces -z, with +x to its right; `rotation` (radians) turns it. It is shrunk to 512 x 256.
+- It changes only what surfaces reflect and the light they get from around: the sky you see stays the theme's, and the picture does not follow the time of day (set `intensity` again for that).
+- On `low` and `medium` it is kept but not shown. `.hdr` files must be in the usual `-Y +X` order.
 
 ## 14. Bridges and tunnels
 

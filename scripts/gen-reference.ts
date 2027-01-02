@@ -168,7 +168,7 @@ const SUBJECTS: ReadonlyArray<[file: string, title: string, modules: string[]]> 
   ['simulation', 'The simulation', ['sim_client', 'sim_worker', 'wasm', 'unit_interp']],
   ['input', 'Camera and input', ['camera', 'input', 'controls', 'gamepad', 'touch']],
   ['rendering', 'Rendering and quality', ['renderer', 'quality', 'meshes', 'shapes', 'props', 'clips', 'parts']],
-  ['sky', 'Themes, sky, weather and lights', ['theme', 'sky', 'weather', 'lights', 'tone']],
+  ['sky', 'Themes, sky, weather and lights', ['theme', 'sky', 'weather', 'lights', 'tone', 'environment']],
   ['ground', 'Painted ground, water and bridges', ['ground_paint', 'ground_scars', 'decks', 'layers']],
   ['models', 'Models and assets', ['assets', 'gltf_pbr']],
   ['particles', 'Particles', ['particles', 'particle_effects', 'particle_editor', 'particle_gpu']],

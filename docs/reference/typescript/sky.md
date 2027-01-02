@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`Atmosphere`](#atmosphere) · [`BIOME_THEMES`](#biome_themes) · [`BiomeTheme`](#biometheme) · [`BiomeThemeName`](#biomethemename) · [`CLEAR_WEATHER`](#clear_weather) · [`ColorGrade`](#colorgrade) · [`EFFECT_LIGHT_RESERVE`](#effect_light_reserve) · [`LightCone`](#lightcone) · [`LightHandle`](#lighthandle) · [`LightSpec`](#lightspec) · [`MAX_LIGHTS`](#max_lights) · [`Rgb3`](#rgb3) · [`SHADER_ABI_VERSION`](#shader_abi_version) · [`THEME_UNIFORM_FLOATS`](#theme_uniform_floats) · [`THEME_UNIFORM_OFFSET`](#theme_uniform_offset) · [`ToneCurve`](#tonecurve) · [`Weather`](#weather) · [`gradeColor`](#gradecolor) · [`isBiomeThemeName`](#isbiomethemename) · [`resolveBiomeTheme`](#resolvebiometheme) · [`skyAt`](#skyat) · [`writeThemeUniforms`](#writethemeuniforms)
+[`Atmosphere`](#atmosphere) · [`BIOME_THEMES`](#biome_themes) · [`BiomeTheme`](#biometheme) · [`BiomeThemeName`](#biomethemename) · [`CLEAR_WEATHER`](#clear_weather) · [`ColorGrade`](#colorgrade) · [`EFFECT_LIGHT_RESERVE`](#effect_light_reserve) · [`EnvironmentPictureOptions`](#environmentpictureoptions) · [`LightCone`](#lightcone) · [`LightHandle`](#lighthandle) · [`LightSpec`](#lightspec) · [`MAX_LIGHTS`](#max_lights) · [`Rgb3`](#rgb3) · [`SHADER_ABI_VERSION`](#shader_abi_version) · [`THEME_UNIFORM_FLOATS`](#theme_uniform_floats) · [`THEME_UNIFORM_OFFSET`](#theme_uniform_offset) · [`ToneCurve`](#tonecurve) · [`Weather`](#weather) · [`gradeColor`](#gradecolor) · [`isBiomeThemeName`](#isbiomethemename) · [`resolveBiomeTheme`](#resolvebiometheme) · [`skyAt`](#skyat) · [`writeThemeUniforms`](#writethemeuniforms)
 
 ## Atmosphere
 
@@ -138,6 +138,17 @@ const EFFECT_LIGHT_RESERVE = 16
 ```
 
 Places kept free for battle effects when the game asks for more lights than there is room for.
+
+## EnvironmentPictureOptions
+
+```ts
+interface EnvironmentPictureOptions {
+  /** Multiplies the picture's light, 1 if left out. */
+  intensity?: number;
+  /** Turns the picture about the vertical, in radians. */
+  rotation?: number;
+}
+```
 
 ## LightCone
 

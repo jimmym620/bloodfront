@@ -108,6 +108,7 @@ function fakeEncoder() {
     },
     beginComputePass: (): FakePass => new FakePass(referenced),
     clearBuffer: (buffer: FakeResource) => void referenced.add(buffer),
+    copyTextureToTexture: (from: { texture: FakeResource }, to: { texture: FakeResource }) => void referenced.add(from.texture).add(to.texture),
     copyBufferToBuffer: (from: FakeResource, _a: number, to: FakeResource) => void referenced.add(from).add(to),
     resolveQuerySet: () => {},
     finish: () => ({ referenced }),

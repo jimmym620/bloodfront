@@ -84,6 +84,9 @@ struct Light {
 // How thick clouds are, in even shares from 0 to 1. `bakeCloudMap` in `hosts/web/src/clouds.ts` makes it.
 @group(0) @binding(7) var cloudMap: texture_2d<f32>;
 @group(0) @binding(8) var cloudSampler: sampler;
+// The sky blurred for each roughness, and last the light on a matte surface, drawn by `environment.wgsl`. One
+// texel with one level where there is none (`environment.ts`).
+@group(0) @binding(11) var envMap: texture_cube<f32>;
 
 @group(1) @binding(0) var texSampler: sampler;
 @group(1) @binding(1) var auxTexture: texture_2d<f32>;
@@ -426,9 +429,32 @@ fn antialiased_roughness(roughness: f32, normalSpread: f32, mapLength: f32) -> f
   return sqrt(sqrt(min(a * a + min(0.1 * normalSpread + 0.25 * mapSpread, 0.18), 1.0)));
 }
 
-// Light arriving from around `dir`, averaged over a lobe that widens with `roughness`: stands in for a
-// prefiltered sky cubemap, and at roughness 1 for its irradiance. `sunVis` shadows the sun's own glow.
+fn has_env_map() -> bool {
+  return textureNumLevels(envMap) > 1u;
+}
+
+// Level of `envMap` for roughness 1; the one after it holds the light on a matte surface
+const ENV_ROUGHEST: f32 = 4.0;
+
+// How much of the light from around a surface it mirrors, by the angle it is seen at and its roughness: Karis'
+// fit to the split-sum table, which is within a few hundredths of it and needs no texture. Light that a rough
+// surface would bounce twice is given back, so that rough metal does not lose brightness.
+fn env_brdf(f0: vec3<f32>, roughness: f32, ndv: f32) -> vec3<f32> {
+  let r = roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+  let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+  return (f0 * ab.x + vec3<f32>(ab.y)) * (vec3<f32>(1.0) + f0 * (1.0 / clamp(ab.x + ab.y, 0.05, 1.0) - 1.0));
+}
+
+// Light arriving from around `dir`, averaged over a lobe that widens with `roughness`, and at roughness 1 the
+// light on a matte surface. Read from `envMap` where there is one; else two colours of sky stand in for it, and
+// `sunVis` shadows the sun's own glow.
 fn eval_sky_ibl(dir: vec3<f32>, roughness: f32, sunVis: f32) -> vec3<f32> {
+  if (has_env_map()) {
+    let level = select(roughness * ENV_ROUGHEST, ENV_ROUGHEST + 1.0, roughness >= 1.0);
+    // Lightning is gone before the cube could be drawn again
+    return textureSampleLevel(envMap, cloudSampler, dir, level).rgb + vec3<f32>(0.5, 0.58, 0.8) * (0.3 * frame.flash.w);
+  }
   let sun = normalize(frame.sunDir.xyz);
   let blur = mix(0.05, 0.75, roughness);
 
@@ -646,7 +672,13 @@ fn eval_pbr_lighting(
   let envDiff = eval_sky_ibl(n, 1.0, 0.0);
   let envSpec = eval_sky_ibl(reflect(-viewDir, n), r, shadowVis);
   let envKd = (vec3<f32>(1.0) - envF) * (1.0 - metallic);
-  let ibl = (envKd * albedo * envDiff * 0.95 + envF * envSpec) * ao;
+  var mirrored = envF;
+  if (has_env_map()) {
+    // A rough matte surface keeps the sheen it had: the table takes most of it away at grazing angles, which
+    // darkens open ground seen from low down
+    mirrored = mix(env_brdf(f0, r, ndv), envF, smoothstep(0.35, 0.8, r) * (1.0 - metallic));
+  }
+  let ibl = (envKd * albedo * envDiff * 0.95 + mirrored * envSpec) * ao;
 
   var lit = direct + ibl;
   if (frame.flash.w > 0.0) {

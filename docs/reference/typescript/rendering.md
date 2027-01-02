@@ -136,6 +136,8 @@ interface GraphicsQualityProfile {
   ssaoEnabled: boolean;
   /** Cuts through the view around a pixel that it is worked out from, 1 to 4. More are smoother and truer. */
   aoSlices: number;
+  /** Surfaces reflect a cube map of the sky, drawn again when it changes, in place of two colours of sky. */
+  environmentMap: boolean;
   /** Short shadows under what is too small for the shadow maps, such as feet, straps and stones. Half resolution. */
   contactShadows: boolean;
   /** Looks along each pixel's way through the mist for shafts of sunlight, 0 for none. Only for a theme with `mist`. */
@@ -487,6 +489,12 @@ class WebGpuRenderer {
     theme: BiomeThemeName | Partial<BiomeTheme>,
     options?: { applyDefaults?: boolean },
   ): BiomeTheme;
+  /**
+   * Lights surfaces with a picture of the game's own in place of the sky, on presets with `environmentMap`
+   * (high and ultra): equirectangular, `.hdr` or any image the browser reads, as bytes or a URL. `null` goes
+   * back to the sky. The sky behind the scene stays the theme's.
+   */
+  setEnvironmentPicture(source: string | Uint8Array | null, options?: EnvironmentPictureOptions): Promise<void>;
   /** Returns the currently active biome theme configuration. */
   getTheme(): Readonly<BiomeTheme>;
   /**

@@ -74,7 +74,8 @@ import {
   softPassSize,
 } from './quality';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
-import { cullCode, postfxCode, shaderCode, sunPassCode } from './shaders';
+import { EnvironmentMap, type EnvironmentPictureOptions } from './environment';
+import { cullCode, environmentCode, postfxCode, shaderCode, sunPassCode } from './shaders';
 import { GroundPaintGpu, groundPaintLayout, loadPicture } from './ground_paint_gpu';
 import type { GroundPaint } from './ground_paint';
 import { splitDeckSurfaces, type DeckSurface } from './deck_meshes';
@@ -1125,6 +1126,9 @@ export class WebGpuRenderer {
   private readonly compositePipeline: GPURenderPipeline;
   private readonly postUniformComposite: GPUBuffer;
   private readonly sunPass: SunPass;
+  private readonly environment: EnvironmentMap;
+  /** The view of `environment` in `frameBindGroup`. */
+  private boundEnvironment: GPUTextureView | null = null;
   /** One colour, unless the theme has a grade. */
   private toneTexture: GPUTexture;
   private grade: ColorGrade | undefined;
@@ -1407,6 +1411,7 @@ export class WebGpuRenderer {
       cull: GPUComputePipeline;
       bloom: BloomPipelines;
       sun: SunPass;
+      environment: EnvironmentMap;
       composite: GPURenderPipeline;
       ssao: GPURenderPipeline;
       ssaoBlur: GPURenderPipeline;
@@ -1463,6 +1468,7 @@ export class WebGpuRenderer {
     this.cullPipeline = pipelines.cull;
     this.bloomPipelines = pipelines.bloom;
     this.sunPass = pipelines.sun;
+    this.environment = pipelines.environment;
     this.toneTexture = this.createToneTexture(null);
     this.compositePipeline = pipelines.composite;
     this.ssaoPipeline = pipelines.ssao;
@@ -1491,6 +1497,7 @@ export class WebGpuRenderer {
     this.cloudSampler = this.device.createSampler({
       addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
     });
+    this.environment.attach(this.cloudTexture.createView(), this.cloudSampler);
     this.frameBindGroup = this.createFrameBindGroup();
 
     // Built-in 3-tier LOD procedural kitbash meshes (codes 0..5)
@@ -1737,6 +1744,7 @@ export class WebGpuRenderer {
   }
 
   private createFrameBindGroup(): GPUBindGroup {
+    this.boundEnvironment = this.environment.view;
     return this.device.createBindGroup({
       label: 'Frame + Shadow + FOW BG',
       layout: this.frameBgl,
@@ -1751,6 +1759,7 @@ export class WebGpuRenderer {
         { binding: 7, resource: this.cloudTexture.createView() },
         { binding: 8, resource: this.cloudSampler },
         ...this.lampShadows.bindings(),
+        { binding: 11, resource: this.boundEnvironment },
       ],
     });
   }
@@ -2129,7 +2138,7 @@ export class WebGpuRenderer {
     context.configure({ device, format: swapFormat, alphaMode: 'opaque' });
 
     const [shaderModule, postModule, cullModule] = [
-      device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: `${shaderCode}\n${sunPassCode}` }),
+      device.createShaderModule({ label: 'Bloodfront PBR + Shadow WGSL', code: `${shaderCode}\n${sunPassCode}\n${environmentCode}` }),
       device.createShaderModule({ label: 'Bloodfront HDR PostFX WGSL', code: postfxCode }),
       device.createShaderModule({ label: 'Bloodfront Unit Culling WGSL', code: cullCode }),
     ];
@@ -2205,6 +2214,7 @@ export class WebGpuRenderer {
         { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: 'cube' } },
       ],
     });
 
@@ -2621,6 +2631,7 @@ export class WebGpuRenderer {
       cull,
       bloom,
       sun,
+      environment,
       composite,
       ssao,
       ssaoBlur,
@@ -2715,6 +2726,7 @@ export class WebGpuRenderer {
       }),
       createBloomPipelines(device, postModule),
       SunPass.create(device, shaderModule, frameBgl),
+      EnvironmentMap.create(device, shaderModule, UNIFORM_BUFFER_SIZE),
       device.createRenderPipelineAsync({
         label: 'FXAA + Tone Composite Pipeline',
         layout: postLayout,
@@ -2778,6 +2790,7 @@ export class WebGpuRenderer {
         cull,
         bloom,
         sun,
+        environment,
         composite,
         ssao,
         ssaoBlur,
@@ -3117,6 +3130,15 @@ export class WebGpuRenderer {
     if (resolved.fogEnd !== undefined) this.fogEnd = resolved.fogEnd;
     this.farShadowDirty = true;
     return resolved;
+  }
+
+  /**
+   * Lights surfaces with a picture of the game's own in place of the sky, on presets with `environmentMap`
+   * (high and ultra): equirectangular, `.hdr` or any image the browser reads, as bytes or a URL. `null` goes
+   * back to the sky. The sky behind the scene stays the theme's.
+   */
+  public setEnvironmentPicture(source: string | Uint8Array | null, options?: EnvironmentPictureOptions): Promise<void> {
+    return this.environment.setPicture(source, options);
   }
 
   /** Returns the currently active biome theme configuration. */
@@ -5059,6 +5081,9 @@ export class WebGpuRenderer {
       uniforms: u,
       groundHeight: (x, z) => (this.propField ? sampleFieldHeight(this.propField, x, z) : this.minHeight),
     }, () => this.lampScene(), () => { this.frameBindGroup = this.createFrameBindGroup(); });
+    // The sky cube that surfaces reflect, a part a frame while the sky changes
+    drawCalls += this.environment.update(encoder, u, this.profile.environmentMap, this.weatherState.flashLevel > 0);
+    if (this.environment.view !== this.boundEnvironment) this.frameBindGroup = this.createFrameBindGroup();
 
     // PASS 1C: GPU particle simulation. Its storage writes must stay outside the pass that draws the particles.
     this.particleGpu.encodeSimulation(encoder, this.renderFrustumPlanes, this.lastCameraEye, timeSec);
@@ -5488,6 +5513,7 @@ export class WebGpuRenderer {
     this.hdrTexture?.destroy();
     this.bloom?.destroy();
     this.sunPass.destroy();
+    this.environment.destroy();
     this.toneTexture.destroy();
     this.depthTexture?.destroy();
     this.ssaoTexture?.destroy();
