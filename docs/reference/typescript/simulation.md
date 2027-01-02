@@ -88,6 +88,7 @@ interface BloodWasmExports {
   bf_map_bytes_len?: (handle: bigint) => number;
   bf_write_map_json?: (handle: bigint, ptr: number, len: number) => number;
   bf_set_heights?: (handle: bigint, x0: number, z0: number, x1: number, z1: number, ptr: number, len: number) => number;
+  bf_set_costs?: (handle: bigint, x0: number, z0: number, x1: number, z1: number, ptr: number, len: number) => number;
   // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
   bf_selected_count?: (handle: bigint) => number;
   bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
@@ -688,6 +689,8 @@ class WasmSim {
   writeMap(name: string): string;
   /** Sets the grid points from `(x0, z0)` up to `(x1, z1)`, row by row. Returns how many changed. */
   setHeights(x0: number, z0: number, x1: number, z1: number, values: Float32Array): number;
+  /** Sets the movement costs of the same points as `setHeights`, row by row. Returns how many were given. */
+  setCosts(x0: number, z0: number, x1: number, z1: number, values: Uint8Array): number;
   setPlayerFaction(faction: number): void;
   pickUnit(
     origin: [number, number, number],

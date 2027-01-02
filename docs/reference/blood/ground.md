@@ -267,8 +267,8 @@ pub fn bfground.Battle.map_json(b: Battle, name: str) -> str
 
 The battle as a map file, for the editor: its definitions, ground, water, bridges and tunnels still
 standing, obstacles, live units, standing structures, capture points and resource nodes, as `load_map_json`
-reads them. Cover, movement costs and what is going on (orders, damage, economy, a capture under way)
-are not part of a map.
+reads them, with movement costs and cover. What is going on (orders, damage, economy, a capture under
+way) is not part of a map.
 
 #### Battle.may_enter
 
@@ -1342,6 +1342,14 @@ fn bfground.Terrain.boards(t: Terrain, class: u32) -> bool
 
 Whether class `class` can go onto bridges and into tunnels.
 
+#### Terrain.box_cells
+
+```blood
+fn bfground.Terrain.box_cells(t: Terrain, bounds: bfcore.Aabb) -> Vec<u64>
+```
+
+The cells whose sample lies inside the footprint of `bounds`.
+
 #### Terrain.bridge_hit
 
 ```blood
@@ -1749,6 +1757,19 @@ pub fn bfground.Terrain.set_cost(mut t: Terrain, ix: u64, iz: u64, cost: u8)
 
 Sets the movement cost multiplier of a cell; 0 closes it.
 
+#### Terrain.set_costs
+
+```blood
+pub fn bfground.Terrain.set_costs(
+    mut t: Terrain,
+    r: CellRect,
+    values: [u8],
+) requires r.min_x <= r.max_x && r.min_z <= r.max_z && r.max_x < t.width && r.max_z < t.depth requires values.len() == (r.max_x - r.min_x + 1) * (r.max_z - r.min_z + 1)
+```
+
+`set_cost` for all of `r` at once, `values` row by row. Cells under obstacles stay closed, as on a
+map that is loaded.
+
 #### Terrain.set_cover
 
 ```blood
@@ -2094,7 +2115,8 @@ pub fn bfground.load_map_json(
 ```
 
 A new battle from a map file, at tick 0. The file gives the definitions (registry, resources,
-techs, structures), the ground, water, bridges, tunnels, obstacles, units and structures. `running`
+techs, structures), the ground, water, movement costs, cover, bridges, tunnels, obstacles, units and
+structures. `running`
 gives what a file does not hold: `Config`, the tick length, the steepest climb, the victory point
 target, the base supply cap and, if the file has no `heights`, the ground itself. `rng` is the
 random state to start from and `theater` the orbital theater overhead. Units stand exactly where the

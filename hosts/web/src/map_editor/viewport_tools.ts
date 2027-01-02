@@ -4,9 +4,11 @@
 import { type GroundBrush } from '../ground_paint';
 import { FACTION_HEX } from '../hud';
 import { type ShapeColor, type ShapeList, type ShapePoint } from '../shapes';
-import { addObjects, type HeightRect, type NewObject, patchObjects, setHeights, setPaint } from './edits';
-import { cutHeights, type LiveSession, union } from './live_session';
-import { type MapDeck, type MapDocument, type MapObject, type MapTerrain, type ObjectId, type Vec3 } from './map_document';
+import { addObjects, type HeightRect, type NewObject, patchObjects, setCells, setHeights, setPaint } from './edits';
+import { cut } from './history';
+import { type LiveSession, union } from './live_session';
+import { cellGrid, type MapDeck, type MapDocument, type MapObject, type MapTerrain, type ObjectId, type Vec3 } from './map_document';
+import { brushCells, createPassageOverlay, passageCost } from './passage';
 import { centreOf, heightAt, pickObject, propRadius, volumes } from './picking';
 import { type ToolId, type ToolSettings } from './session';
 
@@ -34,6 +36,8 @@ const WATER_PER_PIXEL = 0.05;
 const ROTATE_STEP = Math.PI / 12;
 
 const SCULPT = new Set<ToolId>(['raise', 'lower', 'flatten', 'smooth']);
+/** The tools with a round brush of `radius`, which the wheel resizes. */
+const BRUSHED = new Set<ToolId>([...SCULPT, 'paint', 'passage']);
 
 // The editor's accent, drawn over a dark outline so that it shows on light and dark ground
 const ACCENT: ShapeColor = [0.3, 0.79, 0.94];
@@ -162,6 +166,10 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
   let hover: Vec3 | null = null;
   /** The deck being dragged out. */
   let span: { from: Vec3; to: Vec3 } | null = null;
+  /** The movement costs as a stroke under way has them, and how often it has changed them. */
+  let brushed: Uint8Array | null = null;
+  let brushes = 0;
+  const showPassage = createPassageOverlay();
 
   const doc = (): MapDocument => session.document;
   const pick = (input: PointerInput): ObjectId | null =>
@@ -409,7 +417,7 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
       session.strokeHeights(rect, heights);
     }, () => {
       if (total) {
-        session.commit(`${tool[0]!.toUpperCase()}${tool.slice(1)} ground`, setHeights(doc(), total, cutHeights(heights, terrain.width, total)));
+        session.commit(`${tool[0]!.toUpperCase()}${tool.slice(1)} ground`, setHeights(doc(), total, cut(heights, terrain.width, total)));
       }
       session.endStroke(true);
     }, () => session.endStroke(false));
@@ -437,6 +445,35 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
     }, () => {
       if (before) painted.load(before);
       else painted.fill(null);
+    });
+  };
+
+  /** Brushes movement costs. The battle is given them when the stroke ends; until then only the tint moves. */
+  const passage = (down: PointerInput): void => {
+    const { terrain } = doc();
+    const cells = cellGrid(doc(), 'cost').slice();
+    let total: HeightRect | null = null;
+    let from: Vec3 | null = null;
+    const brush = (input: PointerInput): void => {
+      const at = ground(input);
+      if (!at) return;
+      const [x, , z] = from ?? at;
+      total = union(total, brushCells(cells, terrain, session.settings.radius, x, z, at[0], at[2], passageCost(session.settings)));
+      from = at;
+      brushed = cells;
+      brushes++;
+    };
+    brush(down);
+    begin({
+      move: brush,
+      end: (up) => {
+        brush(up);
+        brushed = null;
+        if (total) session.commit('Passage', setCells(doc(), 'cost', total, cut(cells, terrain.width, total)));
+      },
+      cancel: () => {
+        brushed = null;
+      },
     });
   };
 
@@ -517,6 +554,8 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
       sculpt(input, tool);
     } else if (tool === 'paint') {
       paint(input);
+    } else if (tool === 'passage') {
+      passage(input);
     } else if (tool === 'water') {
       dragWater(input);
     } else if (tool === 'bridge' || tool === 'tunnel') {
@@ -629,6 +668,8 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
     const { tool, selection, settings } = session;
     const document = doc();
     const sizes = volumes(document);
+    const costs = brushed ?? document.cost;
+    if (tool === 'passage' && costs) showPassage(shapes, costs, document.terrain, brushes);
     // Nothing else draws these, so they all show, selected or not
     for (const o of document.objects) {
       if ((o.kind === 'capture_point' || o.kind === 'resource_node') && !selection.has(o.id)) zone(shapes, o);
@@ -638,7 +679,7 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
     if (deck) for (const [x, y, z] of [deck.from, deck.to]) shapes.ring([x, y + 0.3, z], 1.2, ACCENT, 1, 16);
     if (span) footprint(shapes, span.from, span.to, settings.deck.width, 1);
     if (!hover) return;
-    if (SCULPT.has(tool) || tool === 'paint') ring(shapes, hover[0], hover[2], settings.radius, 1, 48);
+    if (BRUSHED.has(tool)) ring(shapes, hover[0], hover[2], settings.radius, 1, 48);
     else if (tool === 'place') {
       const object = ghost();
       if (object) outline(shapes, sizes, object, 0.7);
@@ -671,7 +712,7 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
     },
     /** The wheel over the view. Answers whether it resized the brush rather than being the camera's. */
     wheel(deltaY: number): boolean {
-      if (session.play !== 'editing' || session.workspace !== 'map' || !(SCULPT.has(session.tool) || session.tool === 'paint')) return false;
+      if (session.play !== 'editing' || session.workspace !== 'map' || !BRUSHED.has(session.tool)) return false;
       const radius = session.settings.radius * Math.exp(-deltaY * 0.001);
       session.setSettings({ radius: Math.round(Math.min(100, Math.max(1, radius)) * 10) / 10 });
       return true;

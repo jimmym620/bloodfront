@@ -48,6 +48,7 @@ const DIGIT_TOOLS: Readonly<Record<string, ToolId>> = {
   '7': 'bridge',
   '8': 'tunnel',
   '9': 'sky',
+  '0': 'passage',
 };
 
 const LETTER_TOOLS: Readonly<Record<string, ToolId>> = {

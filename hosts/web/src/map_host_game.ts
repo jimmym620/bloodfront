@@ -4,8 +4,8 @@
 import type { AssetManager } from './assets';
 import { GroundPaint, type GroundLayer } from './ground_paint';
 import { type HeightRect, same, setHeights } from './map_editor/edits';
-import { changedParts } from './map_editor/history';
-import { type MapDocument, type MapObject, type MapTerrain } from './map_editor/map_document';
+import { changedParts, cut } from './map_editor/history';
+import { cellGrid, type MapDocument, type MapObject } from './map_editor/map_document';
 import { decodeMap, encodeMap, MapError } from './map_editor/map_file';
 import type { MapAsset, MapHost } from './map_editor/map_host';
 import { heightAt } from './map_editor/picking';
@@ -17,7 +17,7 @@ import type { Weather } from './weather';
 export const MAP_MESH_BASE = 0x5000_0000;
 
 export interface MapHostParts {
-  sim: Pick<SimClient, 'loadMap' | 'setHeights' | 'writeMap' | 'tick'>;
+  sim: Pick<SimClient, 'loadMap' | 'setHeights' | 'setCosts' | 'writeMap' | 'tick'>;
   renderer: Pick<
     WebGpuRenderer,
     | 'groundPaint' | 'registerStaticPropPbrAsset' | 'setMapProps'
@@ -27,7 +27,7 @@ export interface MapHostParts {
   mapAssets: readonly MapAsset[];
   /** Whether the battle may be replaced now; tells the player when not. */
   allow: () => boolean;
-  /** Heights changed in the standing battle, which the next frame is to show. */
+  /** Heights or costs changed in the standing battle, which the next frame is to show. */
   onBrushed: () => void;
 }
 
@@ -55,12 +55,6 @@ function touchesDeck(doc: MapDocument, { x0, z0, x1, z1 }: HeightRect): boolean 
     return gx > x0 - 2 && gx < x1 + 1 && gz > z0 - 2 && gz < z1 + 1;
   };
   return doc.objects.some((o) => 'from' in o && (inside(o.from) || inside(o.to)));
-}
-
-function cut({ width, heights }: MapTerrain, { x0, z0, x1, z1 }: HeightRect): Float32Array {
-  const out = new Float32Array((x1 - x0) * (z1 - z0));
-  for (let z = z0; z < z1; z++) out.set(heights.subarray(z * width + x0, z * width + x1), (z - z0) * (x1 - x0));
-  return out;
 }
 
 export function createMapHost({ sim, renderer, assets, mapAssets, allow, onBrushed }: MapHostParts): GameMapHost {
@@ -215,14 +209,23 @@ export function createMapHost({ sim, renderer, assets, mapAssets, allow, onBrush
     const before: MapDocument = shown;
     const parts = changedParts(before, to);
     const brushed = parts.heights;
+    const costs = parts.cost;
     const reload = unsettled || parts.terrain || parts.water || parts.data.length > 0 || !same(solid(before), solid(to))
+      // Only costs have a way into the standing battle, and only before it has run
+      || parts.cover !== null || (costs !== null && sim.tick > 0)
       // Brushing the ground is only as good as a load while the battle stands and no deck is near
       || (brushed !== null && (sim.tick > 0 || touchesDeck(to, brushed)));
     if (reload) return load(to, before, !parts.terrain && !brushed && sim.tick === 0);
     await checkLook(to);
     await loadModels(to);
     if (brushed) {
-      await sim.setHeights(brushed.x0, brushed.z0, brushed.x1, brushed.z1, cut(to.terrain, brushed));
+      const values = cut(to.terrain.heights, to.terrain.width, brushed);
+      await sim.setHeights(brushed.x0, brushed.z0, brushed.x1, brushed.z1, values);
+      onBrushed();
+    }
+    if (costs) {
+      const values = cut(cellGrid(to, 'cost'), to.terrain.width, costs);
+      await sim.setCosts(costs.x0, costs.z0, costs.x1, costs.z1, values);
       onBrushed();
     }
     await showLook(before, to);

@@ -1411,6 +1411,19 @@ pub fn set_heights(handle: u64, x0: u32, z0: u32, x1: u32, z1: u32, values: [f32
     } ?? 0
 }
 
+/// Sets the movement costs of the same rectangle of grid points as `set_heights` takes, row by row.
+/// Cells under obstacles stay closed. Returns the points given, or 0 for a rectangle off the grid or
+/// values that do not fill it.
+pub fn set_costs(handle: u64, x0: u32, z0: u32, x1: u32, z1: u32, values: [u8]) -> u32 {
+    std.hot.try_with_box_mut<HostSession, u32>(handle) { s =>
+        let (left, near, right, far) = (x0.to_u64(), z0.to_u64(), x1.to_u64(), z1.to_u64())
+        if !(left < right && near < far && right <= s.battle.terrain.width && far <= s.battle.terrain.depth) { return 0u32 }
+        if values.len() != (right - left) * (far - near) { return 0u32 }
+        s.battle.terrain.set_costs(bfground.CellRect { min_x: left, min_z: near, max_x: right - 1, max_z: far - 1 }, values)
+        values.len().to_u32()
+    } ?? 0
+}
+
 /// Stands a rigid `sx` x `sy` x `sz` box on the ground at `(cx, cz)`. Returns the number of
 /// terrain obstacles there are now, or 0 for a point off the field or a size that is not positive.
 pub fn add_obstacle(handle: u64, cx: f32, cz: f32, sx: f32, sy: f32, sz: f32) -> u32 {

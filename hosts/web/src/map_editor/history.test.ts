@@ -1,7 +1,7 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
 import {
-  addData, addObjects, copyObjects, createMap, removeData, removeObjects, renameMap, setEnvironment, setHeights, setPaint,
+  addData, addObjects, copyObjects, createMap, removeData, removeObjects, renameMap, setCells, setEnvironment, setHeights, setPaint,
   setWater, updateData, updateObjects,
 } from './edits';
 import { changedParts, History } from './history';
@@ -25,7 +25,7 @@ const LAYERS = ['road', 'dirt', 'sand', 'rock'];
 function randomEdit(doc: MapDocument, random: (n: number) => number): MapDocument {
   const { width, depth } = doc.terrain;
   const id = doc.objects[random(doc.objects.length)]?.id ?? 'none';
-  switch (random(12)) {
+  switch (random(13)) {
     case 0: return addObjects(doc, [{ kind: 'obstacle', x: random(16) - 8, z: random(12) - 6, size: [1, 1, 1] }]).doc;
     case 1: return removeObjects(doc, [id]);
     case 2: return updateObjects(doc, [id], { x: random(100) / 10 });
@@ -53,6 +53,14 @@ function randomEdit(doc: MapDocument, random: (n: number) => number): MapDocumen
       const last = doc.data.resources.at(-1);
       const result = last && removeData(doc, 'resources', last.name);
       return result?.removed ? result.doc : doc;
+    }
+    case 11: {
+      const [x0, z0] = [random(width), random(depth)];
+      const rect = { x0, z0, x1: x0 + 1 + random(width - x0), z1: z0 + 1 + random(depth - z0) };
+      // Often the untouched value, so that a grid comes and goes whole
+      const [key, fill, other] = random(2) ? (['cost', 1, 0] as const) : (['cover', 0, 40] as const);
+      const value = random(2) ? fill : other;
+      return setCells(doc, key, rect, new Uint8Array((rect.x1 - x0) * (rect.z1 - z0)).fill(value));
     }
     default: return renameMap(doc, `map ${random(5)}`);
   }
@@ -193,7 +201,7 @@ describe('what changed between two maps', () => {
 
   test('nothing', () => {
     expect(changedParts(doc, testMap())).toEqual({
-      name: false, terrain: false, heights: null, water: false, paint: false, groundLayers: false, environment: false, assets: false,
+      name: false, terrain: false, heights: null, cost: null, cover: null, water: false, paint: false, groundLayers: false, environment: false, assets: false,
       data: [], objects: { added: [], removed: [], changed: [] },
     });
   });

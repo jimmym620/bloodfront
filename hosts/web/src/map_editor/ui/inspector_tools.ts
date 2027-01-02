@@ -186,6 +186,48 @@ export function renderPaintInspector(
   body.append(layerSec, brushSec);
 }
 
+export function renderPassageInspector(
+  titleEl: HTMLElement,
+  subEl: HTMLElement,
+  body: HTMLElement,
+  session: EditorSession,
+): void {
+  const { passage, slowCost, radius } = session.settings;
+  titleEl.textContent = 'Passage';
+  subEl.textContent = 'Movement';
+
+  const sec = el('div', 'bfe-section');
+  sec.appendChild(selectField(
+    'bfe-passage', 'Ground', ['normal', 'slow', 'blocked'], passage,
+    (v) => session.setSettings({ passage: v as ToolSettings['passage'] }),
+  ));
+  if (passage === 'slow') {
+    sec.appendChild(createNumberField({
+      id: 'bfe-passage-cost',
+      label: 'Movement cost',
+      value: slowCost,
+      min: 2,
+      max: 255,
+      step: 1,
+      onChange: (v) => session.setSettings({ slowCost: Math.round(Math.min(255, Math.max(2, v))) }),
+    }).root);
+  }
+  sec.appendChild(createRangeField({
+    id: 'bfe-passage-radius',
+    label: 'Brush radius',
+    min: 1,
+    max: 60,
+    step: 1,
+    value: radius,
+    formatValue: (v) => `${v} m`,
+    onChange: (v) => session.setSettings({ radius: v }),
+  }).root);
+  const hint = el('p', 'bfe-field-hint');
+  hint.textContent = 'Blocked ground is red, slow ground amber. Routes avoid slow ground where another way is cheaper.';
+  sec.appendChild(hint);
+  body.appendChild(sec);
+}
+
 export function renderWaterInspector(
   titleEl: HTMLElement,
   subEl: HTMLElement,

@@ -49,6 +49,7 @@ export type IconName =
   | 'flatten'
   | 'smooth'
   | 'paint'
+  | 'passage'
   | 'water'
   | 'bridge'
   | 'tunnel'
@@ -72,6 +73,7 @@ const ICON_PATHS: Record<IconName, { paths: readonly string[]; solid?: boolean }
   flatten: { paths: ['M2 10h12', 'M5 4l3 3 3-3'] },
   smooth: { paths: ['M2 10c2-3 4-3 6 0s4 3 6 0'] },
   paint: { paths: ['M10.5 2.5l3 3-6.5 6.5H4v-3l6.5-6.5z', 'M3 13.5h10'] },
+  passage: { paths: ['circle:8:8:6', 'M3.8 3.8l8.4 8.4'] },
   water: { paths: ['M2 9c1.5-1.5 3-1.5 4.5 0s3 1.5 4.5 0 2-1 3 0', 'M2 12.5c1.5-1.5 3-1.5 4.5 0s3 1.5 4.5 0 2-1 3 0'] },
   bridge: { paths: ['M2 6h12', 'M3 12c0-3 2.2-5 5-5s5 2 5 5', 'M3 6v6M13 6v6'] },
   tunnel: { paths: ['M2 12h12', 'M4.5 12V8.5a3.5 3.5 0 0 1 7 0V12', 'M2 9l2-5h8l2 5'] },

@@ -303,6 +303,28 @@ pub fn Terrain.set_cost(mut t: Terrain, ix: u64, iz: u64, cost: u8) {
     t.changed(CellRect { min_x: ix, min_z: iz, max_x: ix, max_z: iz }, true)
 }
 
+/// `set_cost` for all of `r` at once, `values` row by row. Cells under obstacles stay closed, as on a
+/// map that is loaded.
+pub fn Terrain.set_costs(mut t: Terrain, r: CellRect, values: [u8])
+    requires r.min_x <= r.max_x && r.min_z <= r.max_z && r.max_x < t.width && r.max_z < t.depth
+    requires values.len() == (r.max_x - r.min_x + 1) * (r.max_z - r.min_z + 1)
+{
+    let next: u64 = 0
+    for iz in r.min_z..=r.max_z {
+        for ix in r.min_x..=r.max_x {
+            t.put_cost(t.index(ix, iz), values[next])
+            next += 1
+        }
+    }
+    for k in 0..t.obstacles.len() {
+        for cell in t.box_cells(t.obstacles[k].bounds) {
+            let (ix, iz) = (cell % t.width, cell / t.width)
+            if ix >= r.min_x && ix <= r.max_x && iz >= r.min_z && iz <= r.max_z { t.put_cost(cell, 0) }
+        }
+    }
+    t.changed(r, true)
+}
+
 /// Sets a cell's own cost. Under a structure that only shows once the structure is gone.
 priv fn Terrain.put_cost(mut t: Terrain, cell: u64, cost: u8) {
     for k in 0..t.built.len() {
@@ -370,18 +392,27 @@ priv fn Terrain.only(t: Terrain, cell: u64) -> CellRect {
     CellRect { min_x: x, min_z: z, max_x: x, max_z: z }
 }
 
-/// Adds a rigid box and closes every cell whose sample lies inside its footprint.
-pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb) {
-    t.obstacles.push(Obstacle { bounds })
-    for iz in 0..t.depth {
+/// The cells whose sample lies inside the footprint of `bounds`.
+fn Terrain.box_cells(t: Terrain, bounds: bfcore.Aabb) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lo = t.cell_at(bfcore.Vec2 { x: bounds.min.x, y: bounds.min.z })
+    let hi = t.cell_at(bfcore.Vec2 { x: bounds.max.x, y: bounds.max.z })
+    for iz in lo.1..=hi.1 {
         let z = t.world_z(iz)
         if z >= bounds.min.z && z <= bounds.max.z {
-            for ix in 0..t.width {
+            for ix in lo.0..=hi.0 {
                 let x = t.world_x(ix)
-                if x >= bounds.min.x && x <= bounds.max.x { t.put_cost(t.index(ix, iz), 0) }
+                if x >= bounds.min.x && x <= bounds.max.x { out.push(t.index(ix, iz)) }
             }
         }
     }
+    out
+}
+
+/// Adds a rigid box and closes every cell whose sample lies inside its footprint.
+pub fn Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb) {
+    t.obstacles.push(Obstacle { bounds })
+    for cell in t.box_cells(bounds) { t.put_cost(cell, 0) }
     let lo = t.cell_at(bfcore.Vec2 { x: bounds.min.x, y: bounds.min.z })
     let hi = t.cell_at(bfcore.Vec2 { x: bounds.max.x, y: bounds.max.z })
     t.changed(CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 }, true)

@@ -291,3 +291,85 @@ test "a file without heights keeps the ground the battle stands on" {
     // Only a field of the same shape.
     assert mf_refusal(running, text.replace("\"cell_size\":2", "\"cell_size\":3")) == "map.terrain.heights: missing"
 }
+
+/// A 33 x 33 field of 2 m cells centred on the origin, closed along x = 0 up to z = 20 but for its far end.
+priv fn mf_walled(seed: u64) -> Battle {
+    let t = Terrain.flat(33, 33, 2.0, sc_v2(-32.0, -32.0), 0.0)
+    for iz in 0u64..27 { t.set_cost(16, iz, 0) }
+    for ix in 0u64..33 { t.set_cost(ix, 3, 7) }
+    t.set_cover(2, 2, 40)
+    t.set_cover(32, 32, 100)
+    Battle.new(sc_registry(), move t, bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, Config.default())
+}
+
+test "a loaded battle keeps movement costs and cover, and routes around a blocked strip as the saved one did" (seed: u64) {
+    let b = mf_walled(seed)
+    let walker = sc_place(mut b, SC_RIFLE, SC_US, -20.0, -10.0)
+    let first = b.map_json("walled")
+    let loaded = mf_load(b, first)?
+    assert loaded.map_json("walled") == first
+    assert loaded.terrain.cost == b.terrain.cost && loaded.terrain.cover == b.terrain.cover
+    let _ = b.apply(bfsim.Command.Move { unit: walker, to: sc_v2(20.0, -10.0) })
+    let _ = loaded.apply(bfsim.Command.Move { unit: walker, to: sc_v2(20.0, -10.0) })
+    let far: f32 = -32.0
+    for _ in 0..900 {
+        b.run(1)
+        loaded.run(1)
+        far = std.f32.max(far, loaded.world.pos_z[0])
+        assert loaded.world.pos_x[0] == b.world.pos_x[0] && loaded.world.pos_z[0] == b.world.pos_z[0]
+    }
+    // Through the gap past z = 20, and on to the other side.
+    assert far > 19.0 && loaded.world.pos_x[0] > 15.0
+}
+
+test "ground nobody changed and ground under obstacles and structures adds no costs to a map" (seed: u64) {
+    let b = Battle.new(sc_registry(), Terrain.flat(17, 17, 2.0, sc_v2(-16.0, -16.0), 0.0), bforbital.OrbitalTheater.new(), seed, 1.0 / 30.0, Config.default())
+    b.terrain.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: -5.0, y: 0.0, z: -5.0 }, max: bfcore.Vec3 { x: -1.0, y: 2.0, z: -1.0 } })
+    let ore = b.rts.add_resource("ore", 100.0, 0.0)
+    let yard = b.rts.add_structure_def(bfsim.StructureDef {
+        name: "yard", max_health: 100.0, build_ticks: 1, radius: 3.0, supply_grant: 0
+        costs: [bfsim.ResourceCost { resource: ore.index, amount: 1.0 }], recipes: [], prereq_tech: .None
+    })
+    let _ = b.rts.place_structure(0, yard, sc_v2(8.0, 8.0), true)
+    b.run(1)
+    assert b.terrain.cost[b.terrain.index_at(sc_v2(8.0, 8.0))] == 0
+    let text = b.map_json("plain")
+    assert !text.contains("\"cost\": ") && !text.contains("\"cover\": ")
+    // A slow cell under the structure is the ground's own, and is what the file holds.
+    let (ix, iz) = b.terrain.cell_at(sc_v2(8.0, 8.0))
+    b.terrain.set_cost(ix, iz, 4)
+    let loaded = mf_load(b, b.map_json("slow"))?
+    assert loaded.terrain.cost[loaded.terrain.index(ix, iz)] == 4
+}
+
+test "costs set in one go match cells set one at a time, and leave obstacles closed" {
+    let b = sc_battle(9, 1)
+    let t = b.terrain
+    t.add_obstacle(bfcore.Aabb { min: bfcore.Vec3 { x: -1.0, y: 0.0, z: -1.0 }, max: bfcore.Vec3 { x: 1.0, y: 2.0, z: 1.0 } })
+    let middle = t.index_at(sc_v2(0.0, 0.0))
+    let before = t.nav_version
+    t.set_costs(CellRect { min_x: 3, min_z: 3, max_x: 5, max_z: 5 }, [2u8, 2, 2, 0, 9, 2, 2, 2, 2])
+    assert t.cost[t.index(3, 3)] == 2 && t.cost[t.index(3, 4)] == 0 && t.cost[t.index(5, 5)] == 2
+    assert t.cost[middle] == 0 && t.nav_version > before
+}
+
+test "a file with cost and cover grids sets them, and a wrong one is refused" {
+    let running = mf_running()
+    let grids = "\"cost\": \"AQEBAQEBAQABAQEBBQEBAQEBAQEBAQEBAQ==\", \"cover\": \"AAAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAZA==\", \"water\": null"
+    // An obstacle wide enough to stand on samples of this coarse grid.
+    let text = MF_FILE.replace("\"water\": null", grids).replace("\"size\":[1,2,1]", "\"size\":[3,2,3]")
+    let b = mf_load(running, text)?
+    assert b.terrain.cost[7] == 0 && b.terrain.cost[12] == 5 && b.terrain.cost[4] == 1
+    assert b.terrain.cover[3] == 40 && b.terrain.cover[24] == 100
+    // The obstacle's ground is closed whatever the grid says.
+    assert b.terrain.cost[b.terrain.index_at(sc_v2(-3.0, -3.0))] == 0
+    let cases = [
+        ("\"cost\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"", "map.cost: expected 25 bytes for 5 x 5 points, and there are 24"),
+        ("\"cost\": 3", "map.cost: expected a string"),
+        ("\"cost\": \"*\"", "map.cost: not base64"),
+        ("\"cover\": \"AAAAZQAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"", "map.cover[3]: expected 0 to 100")
+    ]
+    for (field, wanted) in cases {
+        assert mf_refusal(running, MF_FILE.replace("\"water\": null", "$field, \"water\": null")) == wanted
+    }
+}

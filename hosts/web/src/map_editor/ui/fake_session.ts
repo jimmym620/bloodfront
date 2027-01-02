@@ -251,6 +251,8 @@ export function createFakeSession(): EditorSession & FakeSessionExtras {
     strength: 0.6,
     falloff: 'soft',
     flattenTo: null,
+    passage: 'blocked',
+    slowCost: 3,
     paintLayer: 'Gravel road',
     place: { kind: 'unit', archetype: 'mbt_vanguard', faction: 'Vanguard' },
     deck: { width: 9, thickness: 1.2, headroom: 6, maxHealth: 900 },

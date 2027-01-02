@@ -3,8 +3,8 @@
 
 import { DATA_FIELDS, type FieldSpec } from './checks';
 import {
-  DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument,
-  type ObjectId, type ObjectWithout, OBJECT_FIELDS, type MapFile,
+  CELL_GRIDS, type CellGridKey, cellGrid, DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument,
+  type MapTerrain, type ObjectId, type ObjectWithout, OBJECT_FIELDS, type MapFile, withCellGrid,
 } from './map_document';
 import {
   checkEnvironment, checkObject, checkPaint, checkSection, checkWater, clearEnvironment, fail, flatTerrain, isRecord, nameRecipes,
@@ -89,24 +89,38 @@ export function copyObjects(doc: MapDocument, ids: Iterable<ObjectId>, dx = 2, d
   }));
 }
 
-/** Puts `values`, row by row, into `rect` of the heights. */
-export function setHeights(doc: MapDocument, rect: HeightRect, values: Float32Array): MapDocument {
-  const { width, depth, heights } = doc.terrain;
+/** `grid` with `values`, row by row, in `rect`, or `null` when they are there already. */
+function putRect<T extends Float32Array | Uint8Array>(
+  grid: T, { width, depth }: Readonly<MapTerrain>, rect: HeightRect, values: T, path: string, noun: string,
+): T | null {
   const { x0, z0, x1, z1 } = rect;
   if (![x0, z0, x1, z1].every(Number.isInteger) || x0 < 0 || z0 < 0 || x1 > width || z1 > depth || x1 < x0 || z1 < z0) {
-    fail('map.terrain.heights', 'the rectangle is not on the terrain');
+    fail(path, 'the rectangle is not on the terrain');
   }
   const across = x1 - x0;
-  if (values.length !== across * (z1 - z0)) fail('map.terrain.heights', `expected ${across * (z1 - z0)} heights`);
+  if (values.length !== across * (z1 - z0)) fail(path, `expected ${across * (z1 - z0)} ${noun}`);
   let changed = false;
   for (let i = 0; i < values.length; i++) {
-    if (!Number.isFinite(values[i])) fail('map.terrain.heights', 'expected a finite number');
-    changed ||= !Object.is(values[i], heights[(z0 + Math.floor(i / across)) * width + x0 + (i % across)]);
+    if (!Number.isFinite(values[i])) fail(path, 'expected a finite number');
+    changed ||= !Object.is(values[i], grid[(z0 + Math.floor(i / across)) * width + x0 + (i % across)]);
   }
-  if (!changed) return doc;
-  const next = heights.slice();
+  if (!changed) return null;
+  const next = grid.slice() as T;
   for (let z = z0; z < z1; z++) next.set(values.subarray((z - z0) * across, (z - z0 + 1) * across), z * width + x0);
-  return { ...doc, terrain: { ...doc.terrain, heights: next } };
+  return next;
+}
+
+/** Puts `values`, row by row, into `rect` of the heights. */
+export function setHeights(doc: MapDocument, rect: HeightRect, values: Float32Array): MapDocument {
+  const heights = putRect(doc.terrain.heights, doc.terrain, rect, values, 'map.terrain.heights', 'heights');
+  return heights ? { ...doc, terrain: { ...doc.terrain, heights } } : doc;
+}
+
+/** Puts `values`, row by row, into `rect` of the movement costs or the cover. */
+export function setCells(doc: MapDocument, key: CellGridKey, rect: HeightRect, values: Uint8Array): MapDocument {
+  if (values.some((v) => v > CELL_GRIDS[key].most)) fail(`map.${key}`, `expected 0 to ${CELL_GRIDS[key].most}`);
+  const next = putRect(cellGrid(doc, key), doc.terrain, rect, values, `map.${key}`, 'values');
+  return next ? withCellGrid(doc, key, next) : doc;
 }
 
 export function setWater(doc: MapDocument, water: number | null): MapDocument {

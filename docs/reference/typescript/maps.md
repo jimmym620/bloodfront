@@ -87,6 +87,9 @@ interface MapDocument {
   /** Height of the water's surface, or `null` for a dry map. */
   readonly water: number | null;
   readonly objects: readonly Readonly<MapObject>[];
+  /** See `CELL_GRIDS`; each is left out when every cell is untouched. Base64 in the file. */
+  readonly cost?: Uint8Array;
+  readonly cover?: Uint8Array;
   /** What `GroundPaint.save` gave, or `null` for unpainted ground. */
   readonly paint: Uint8Array | null;
   /** Layers of the map's own; `null` for the game's. */

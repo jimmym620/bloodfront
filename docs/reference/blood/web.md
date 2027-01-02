@@ -611,6 +611,16 @@ pub fn bfweb.selection_center(handle: u64, mut out: [f32]) -> u32
 
 Writes `[x, y, z]` of the current selection's world centroid into `out`. Returns 1 if non-empty.
 
+### set_costs
+
+```blood
+pub fn bfweb.set_costs(handle: u64, x0: u32, z0: u32, x1: u32, z1: u32, values: [u8]) -> u32
+```
+
+Sets the movement costs of the same rectangle of grid points as `set_heights` takes, row by row.
+Cells under obstacles stay closed. Returns the points given, or 0 for a rectangle off the grid or
+values that do not fill it.
+
 ### set_fog_of_war
 
 ```blood

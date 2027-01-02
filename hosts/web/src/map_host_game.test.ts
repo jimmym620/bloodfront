@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { installFakePage } from './fake_page';
 import { createGame, type Game } from './game';
-import { setHeights } from './map_editor/edits';
+import { setCells, setHeights } from './map_editor/edits';
 import { type MapDocument } from './map_editor/map_document';
 import { encodeMap, MapError } from './map_editor/map_file';
 import type { MapHost } from './map_editor/map_host';
@@ -120,6 +120,27 @@ describe.skipIf(!built)('maps in createGame', () => {
     await game.updateMap(doc, next);
     expect(game.sim.stateHash).toBe(stroked);
     expect(await hashOf(next)).toBe(stroked);
+  });
+
+  test('costs and cover reach the battle, live or by a load, and come back in what is saved', async () => {
+    await game.loadMap(doc);
+    const plain = game.sim.stateHash;
+    const rect = { x0: 2, z0: 2, x1: 5, z1: 3 };
+    const costed = setCells(doc, 'cost', rect, new Uint8Array([0, 5, 0]));
+    // Live: the same grid, no load
+    await game.updateMap(doc, costed);
+    await page.frames(2);
+    const live = game.sim.stateHash;
+    expect(live).not.toBe(plain);
+    expect(await hashOf(costed)).toBe(live);
+    const covered = setCells(costed, 'cover', rect, new Uint8Array([10, 20, 30]));
+    await game.updateMap(costed, covered);
+    const saved = await game.saveMap('saved');
+    expect(saved.cost).toEqual(covered.cost!);
+    expect(saved.cover).toEqual(covered.cover!);
+    await game.updateMap(covered, doc);
+    await page.frames(2);
+    expect(game.sim.stateHash).toBe(plain);
   });
 
   test('several updates asked for at once end on the last one', async () => {

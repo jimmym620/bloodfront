@@ -1,9 +1,12 @@
 // One undo and redo list. Documents share their parts, so a step is mostly two references; but the
-// heights and paint of a big map are megabytes, so of those it keeps only what changed. The history is
+// heights, cell grids and paint of a big map are megabytes, so of those it keeps only what changed. The history is
 // capped by bytes, dropping the oldest steps.
 
 import { same } from './edits';
-import { DATA_SECTIONS, type DataSection, type MapDocument, type MapObject } from './map_document';
+import {
+  CELL_GRID_KEYS, type CellGridKey, cellGrid, DATA_SECTIONS, type DataSection, type MapDocument, type MapObject,
+  withCellGrid,
+} from './map_document';
 
 export const HISTORY_BYTES = 128 * 1024 * 1024;
 
@@ -21,6 +24,9 @@ export interface ChangedParts {
   terrain: boolean;
   /** The rectangle of heights that differs, or `null`. */
   heights: ChangedRect | null;
+  /** The same for movement costs and cover. */
+  cost: ChangedRect | null;
+  cover: ChangedRect | null;
   water: boolean;
   paint: boolean;
   groundLayers: boolean;
@@ -36,14 +42,11 @@ export interface ChangedParts {
   };
 }
 
-function heightsRect(a: MapDocument['terrain'], b: MapDocument['terrain']): ChangedRect | null {
-  if (a.heights === b.heights) return null;
-  if (a.width !== b.width || a.depth !== b.depth) return { x0: 0, z0: 0, x1: b.width, z1: b.depth };
-  // By their bits, so that an undo gives back exactly what was there, signed zeros included
-  const [p, q] = [a.heights, b.heights].map((h) => new Uint32Array(h.buffer, h.byteOffset, h.length)) as [Uint32Array, Uint32Array];
-  let [x0, z0, x1, z1] = [b.width, b.depth, 0, 0];
-  for (let z = 0, i = 0; z < b.depth; z++) {
-    for (let x = 0; x < b.width; x++, i++) {
+/** The rectangle of the points at which `p` and `q`, grids of `width` x `depth`, differ. */
+function differingRect(p: Uint32Array | Uint8Array, q: Uint32Array | Uint8Array, width: number, depth: number): ChangedRect | null {
+  let [x0, z0, x1, z1] = [width, depth, 0, 0];
+  for (let z = 0, i = 0; z < depth; z++) {
+    for (let x = 0; x < width; x++, i++) {
       if (p[i] === q[i]) continue;
       x0 = Math.min(x0, x);
       x1 = Math.max(x1, x + 1);
@@ -52,6 +55,24 @@ function heightsRect(a: MapDocument['terrain'], b: MapDocument['terrain']): Chan
     }
   }
   return x1 > 0 ? { x0, z0, x1, z1 } : null;
+}
+
+const sameSize = (a: MapDocument['terrain'], b: MapDocument['terrain']): boolean => a.width === b.width && a.depth === b.depth;
+
+const whole = ({ width, depth }: MapDocument['terrain']): ChangedRect => ({ x0: 0, z0: 0, x1: width, z1: depth });
+
+function heightsRect(a: MapDocument['terrain'], b: MapDocument['terrain']): ChangedRect | null {
+  if (a.heights === b.heights) return null;
+  if (!sameSize(a, b)) return whole(b);
+  // By their bits, so that an undo gives back exactly what was there, signed zeros included
+  const [p, q] = [a.heights, b.heights].map((h) => new Uint32Array(h.buffer, h.byteOffset, h.length)) as [Uint32Array, Uint32Array];
+  return differingRect(p, q, b.width, b.depth);
+}
+
+function cellsRect(a: MapDocument, b: MapDocument, key: CellGridKey): ChangedRect | null {
+  if (a[key] === b[key]) return null;
+  if (!sameSize(a.terrain, b.terrain)) return whole(b.terrain);
+  return differingRect(cellGrid(a, key), cellGrid(b, key), b.terrain.width, b.terrain.depth);
 }
 
 const sameShape = (a: MapDocument['terrain'], b: MapDocument['terrain']): boolean =>
@@ -63,6 +84,8 @@ export function changedParts(a: MapDocument, b: MapDocument): ChangedParts {
     name: a.name !== b.name,
     terrain: !sameShape(a.terrain, b.terrain),
     heights: heightsRect(a.terrain, b.terrain),
+    cost: cellsRect(a, b, 'cost'),
+    cover: cellsRect(a, b, 'cover'),
     water: a.water !== b.water,
     paint: !same(a.paint, b.paint),
     groundLayers: !same(a.groundLayers, b.groundLayers),
@@ -83,29 +106,41 @@ export function changedParts(a: MapDocument, b: MapDocument): ChangedParts {
   return parts;
 }
 
-// What of the heights and the paint one step changed. `sides[0]` is before it and `sides[1]` after.
+// What of the grids and the paint one step changed. `sides[0]` is before it and `sides[1]` after.
 
-interface GridChange {
+type Grid = Float32Array | Uint8Array;
+
+interface GridChange<T extends Grid = Grid> {
   /** `null` when the grid has another size, and the sides are whole. */
   rect: ChangedRect | null;
-  sides: [Float32Array, Float32Array];
+  sides: [T, T];
 }
 
-function cut(heights: Float32Array, width: number, { x0, z0, x1, z1 }: ChangedRect): Float32Array {
-  const out = new Float32Array((x1 - x0) * (z1 - z0));
-  for (let z = z0; z < z1; z++) out.set(heights.subarray(z * width + x0, z * width + x1), (z - z0) * (x1 - x0));
+/** The values of `rect` of a grid `width` points across, row by row. */
+export function cut<T extends Grid>(grid: T, width: number, { x0, z0, x1, z1 }: ChangedRect): T {
+  const out = new (grid.constructor as new (length: number) => T)((x1 - x0) * (z1 - z0));
+  for (let z = z0; z < z1; z++) out.set(grid.subarray(z * width + x0, z * width + x1), (z - z0) * (x1 - x0));
   return out;
 }
 
-function gridChange(a: MapDocument['terrain'], b: MapDocument['terrain']): GridChange | null {
-  if (a.width !== b.width || a.depth !== b.depth) return { rect: null, sides: [a.heights, b.heights] };
-  const rect = heightsRect(a, b);
-  return rect && { rect, sides: [cut(a.heights, a.width, rect), cut(b.heights, b.width, rect)] };
+function gridChange<T extends Grid>(a: T, b: T, rect: ChangedRect | null, terrain: MapDocument['terrain']): GridChange<T> | null {
+  return rect && { rect, sides: [cut(a, terrain.width, rect), cut(b, terrain.width, rect)] };
 }
 
-function putGrid(heights: Float32Array, width: number, { rect, sides }: GridChange, side: 0 | 1): Float32Array {
+function heightsChange(a: MapDocument['terrain'], b: MapDocument['terrain']): GridChange<Float32Array> | null {
+  if (!sameSize(a, b)) return { rect: null, sides: [a.heights, b.heights] };
+  return gridChange(a.heights, b.heights, heightsRect(a, b), b);
+}
+
+function cellsChange(a: MapDocument, b: MapDocument, key: CellGridKey): GridChange<Uint8Array> | null {
+  if (a[key] === b[key]) return null;
+  if (!sameSize(a.terrain, b.terrain)) return { rect: null, sides: [cellGrid(a, key), cellGrid(b, key)] };
+  return gridChange(cellGrid(a, key), cellGrid(b, key), cellsRect(a, b, key), b.terrain);
+}
+
+function putGrid<T extends Grid>(grid: T, width: number, { rect, sides }: GridChange<T>, side: 0 | 1): T {
   if (!rect) return sides[side];
-  const out = heights.slice();
+  const out = grid.slice() as T;
   const across = rect.x1 - rect.x0;
   for (let z = rect.z0; z < rect.z1; z++) {
     out.set(sides[side].subarray((z - rect.z0) * across, (z - rect.z0 + 1) * across), z * width + rect.x0);
@@ -178,19 +213,23 @@ const NO_HEIGHTS = new Float32Array(0);
 
 interface Step {
   label: string;
-  /** The documents before and after, without their heights and paint. */
+  /** The documents before and after, without their grids and paint. */
   shells: [MapDocument, MapDocument];
-  grid: GridChange | null;
+  grid: GridChange<Float32Array> | null;
+  cells: Record<CellGridKey, GridChange<Uint8Array> | null>;
   paint: PaintChange | null;
   bytes: number;
 }
 
-const shellOf = (doc: MapDocument): MapDocument => ({ ...doc, terrain: { ...doc.terrain, heights: NO_HEIGHTS }, paint: null });
+const shellOf = (doc: MapDocument): MapDocument => {
+  const shell = { ...doc, terrain: { ...doc.terrain, heights: NO_HEIGHTS }, paint: null };
+  return CELL_GRID_KEYS.reduce((out, key) => withCellGrid(out, key, undefined), shell as MapDocument);
+};
 
 /** A rough count of what a step holds that nothing else shares. */
-function weigh(a: MapDocument, b: MapDocument, grid: GridChange | null, paint: PaintChange | null): number {
+function weigh(a: MapDocument, b: MapDocument, grids: readonly (GridChange | null)[], paint: PaintChange | null): number {
   let bytes = 500;
-  if (grid) bytes += grid.sides[0].byteLength + grid.sides[1].byteLength;
+  for (const grid of grids) if (grid) bytes += grid.sides[0].byteLength + grid.sides[1].byteLength;
   if (paint) {
     const held = 'whole' in paint ? paint.whole : paint.pieces.flatMap((p) => p?.sides ?? []);
     bytes += held.reduce((sum, side) => sum + (side?.length ?? 0), 0);
@@ -292,15 +331,20 @@ export class History {
     const { grid, paint } = step;
     const heights = grid ? putGrid(now.terrain.heights, now.terrain.width, grid, side) : now.terrain.heights;
     const terrain = !grid && sameShape(shell.terrain, now.terrain) ? now.terrain : { ...shell.terrain, heights };
-    this.current = { ...shell, terrain, paint: paint ? putPaint(now.paint, paint, side) : now.paint };
+    this.current = CELL_GRID_KEYS.reduce((doc, key) => {
+      const change = step.cells[key];
+      return withCellGrid(doc, key, change ? putGrid(cellGrid(now, key), now.terrain.width, change, side) : now[key]);
+    }, { ...shell, terrain, paint: paint ? putPaint(now.paint, paint, side) : now.paint } as MapDocument);
     return true;
   }
 
   private push(label: string, from: MapDocument): void {
     const to = this.current;
-    const grid = gridChange(from.terrain, to.terrain);
+    const grid = heightsChange(from.terrain, to.terrain);
+    const cells = { cost: cellsChange(from, to, 'cost'), cover: cellsChange(from, to, 'cover') };
     const paint = paintChange(from.paint, to.paint);
-    const step: Step = { label, shells: [shellOf(from), shellOf(to)], grid, paint, bytes: weigh(from, to, grid, paint) };
+    const bytes = weigh(from, to, [grid, cells.cost, cells.cover], paint);
+    const step: Step = { label, shells: [shellOf(from), shellOf(to)], grid, cells, paint, bytes };
     for (const dropped of this.future) this.bytes -= dropped.bytes;
     this.future = [];
     this.past.push(step);

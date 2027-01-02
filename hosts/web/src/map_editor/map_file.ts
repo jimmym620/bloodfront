@@ -11,6 +11,8 @@
 //                  "cell_size", "origin_x", "origin_z",                               metres
 //                  "heights": base64 }          width * depth little-endian f32 metres, row by row along x
 //     "water": number | null,                   height of the surface
+//     "cost": base64,                           width * depth bytes, row by row along x: movement cost, 0 closed
+//     "cover": base64,                          the same, percent of damage absorbed; each left out when all 1 / 0
 //     "objects": [ { "kind", "id", ... } ],     `id` is unique; `yaw` is in radians
 //         unit       archetype, faction (names), x, z, yaw
 //         structure  structure, faction (names), x, z
@@ -41,8 +43,9 @@ import { type GroundLayer, MAX_GROUND_LAYERS } from '../ground_paint';
 import { base64ToBytes, bytesToBase64 } from '../net';
 import { CLEAR_WEATHER, type Weather } from '../weather';
 import {
-  DATA_SECTIONS, type DataEntry, type DataSection, type MapData, type MapDocument, type MapEnvironment,
-  type MapFile, type MapObject, type MapTerrain, MAP_VERSION, OBJECT_FIELDS,
+  CELL_GRID_KEYS, CELL_GRIDS, type CellGridKey, DATA_SECTIONS, type DataEntry, type DataSection, type MapData,
+  type MapDocument, type MapEnvironment, type MapFile, type MapObject, type MapTerrain, MAP_VERSION, OBJECT_FIELDS,
+  withCellGrid,
 } from './map_document';
 
 export const MAX_TERRAIN_SIDE = 4097;
@@ -161,6 +164,15 @@ export function checkHeights(heights: Float32Array, path = 'map.terrain.heights'
   }
 }
 
+export function checkCellGrid(grid: Uint8Array, key: CellGridKey, width: number, depth: number): void {
+  const path = `map.${key}`;
+  if (grid.length !== width * depth) {
+    fail(path, `expected ${width * depth} bytes for ${width} x ${depth} points, and there are ${grid.length}`);
+  }
+  const over = grid.findIndex((v) => v > CELL_GRIDS[key].most);
+  if (over >= 0) fail(`${path}[${over}]`, `expected 0 to ${CELL_GRIDS[key].most}`);
+}
+
 export function checkWater(water: unknown, path = 'map.water'): number | null {
   return water === null ? null : num(water, path);
 }
@@ -264,6 +276,10 @@ export function encodeMap(doc: MapDocument, withHeights = true): string {
     ['water', JSON.stringify(doc.water)],
     ['objects', lines(objects)],
     ['paint', JSON.stringify(doc.paint && bytesToBase64(doc.paint))],
+    ...CELL_GRID_KEYS.flatMap((key): [string, string][] => {
+      const grid = withCellGrid(doc, key, doc[key])[key];
+      return grid ? [[key, JSON.stringify(bytesToBase64(grid))]] : [];
+    }),
     ['ground_layers', layers ? lines(layers) : 'null'],
     ['environment', JSON.stringify({
       ...environment,
@@ -364,7 +380,9 @@ function checkIds(objects: readonly MapObject[]): void {
 }
 
 function readMap(value: unknown, data: MapData): MapDocument {
-  const { name, terrain, water, objects, paint, ground_layers: layers, environment, assets, ...mapExtra } = record(value, 'map');
+  const {
+    name, terrain, water, objects, paint, cost, cover, ground_layers: layers, environment, assets, ...mapExtra
+  } = record(value, 'map');
   const list = array(objects, 'map.objects').map((o, i) => checkObject(rename(record(o, `map.objects[${i}]`), flip(OBJECT_KEYS)), `map.objects[${i}]`));
   checkIds(list);
   const paintBytes = paint === null || paint === undefined ? null : fromBase64(paint, 'map.paint');
@@ -375,7 +393,7 @@ function readMap(value: unknown, data: MapData): MapDocument {
     const weather = { ...CLEAR_WEATHER, ...rename(e.weather === undefined ? {} : record(e.weather, 'map.environment.weather'), flip(WEATHER_KEYS)) } as Weather;
     sky = checkEnvironment({ hours: null, ...e, weather });
   }
-  return {
+  const doc: MapDocument = {
     name: text(name, 'map.name'),
     terrain: readTerrain(terrain),
     water: water === undefined ? null : checkWater(water),
@@ -387,6 +405,13 @@ function readMap(value: unknown, data: MapData): MapDocument {
     ...(assets === undefined ? {} : { assets: checkAssets(assets) }),
     ...(Object.keys(mapExtra).length ? { mapExtra } : {}),
   };
+  const grids = { cost, cover };
+  return CELL_GRID_KEYS.reduce((out, key) => {
+    if (grids[key] === null || grids[key] === undefined) return out;
+    const grid = fromBase64(grids[key], `map.${key}`);
+    checkCellGrid(grid, key, out.terrain.width, out.terrain.depth);
+    return withCellGrid(out, key, grid);
+  }, doc);
 }
 
 /** The `editor_map` that the first editor exported: heights as numbers, units by index. */

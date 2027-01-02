@@ -96,6 +96,9 @@ Start the game with `bun run dev` and press F2. The battle stops, and you edit i
   Shift+click adds to the selection, and a drag over empty ground selects everything in a box.
 - **Raise, Lower, Flatten, Smooth, Paint** (1 to 5) shape and paint the ground.
 - **Water, Bridge, Tunnel, Sky** (6 to 9). Drag from one bank to the other to lay a bridge.
+- **Passage** (0) brushes where units can go: normal, slow or blocked ground. Slow ground has a
+  movement cost, and routes go round it when that is cheaper. Red and amber show both while the tool
+  is active.
 - **The camera:** drag with the right button to turn, hold Shift as well to pan, and use the wheel to
   zoom. **Reset view** shows the whole map.
 - **Import** takes models (`.glb`) and textures. Drag a model onto the map to place it, or a texture to

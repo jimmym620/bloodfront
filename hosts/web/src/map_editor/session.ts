@@ -8,7 +8,7 @@ export type Workspace = 'map' | 'data' | 'fx' | 'rigging';
 export type ToolId =
   | 'select' | 'move' | 'rotate' | 'place'
   | 'raise' | 'lower' | 'flatten' | 'smooth' | 'paint'
-  | 'water' | 'bridge' | 'tunnel' | 'sky';
+  | 'passage' | 'water' | 'bridge' | 'tunnel' | 'sky';
 
 export interface ToolSettings {
   /** Metres, for the terrain tools and painting. */
@@ -18,6 +18,10 @@ export interface ToolSettings {
   falloff: 'soft' | 'linear' | 'flat';
   /** Metres, for Flatten; `null` takes the height where the stroke begins. */
   flattenTo: number | null;
+  /** What the Passage tool gives the ground. */
+  passage: 'normal' | 'slow' | 'blocked';
+  /** The movement cost of slow ground, 2 to 255: how many times as dear as normal ground routes take it for. */
+  slowCost: number;
   /** Name of a ground layer, or `null` to bring back the natural ground. */
   paintLayer: string | null;
   /** What Place puts down: an object without its id and place. */

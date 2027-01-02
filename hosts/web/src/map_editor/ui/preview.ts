@@ -188,7 +188,7 @@ function drawPreview() {
   for (const o of doc.objects) drawObj(o);
 
   // Brush circle preview for terrain/paint tools
-  if (['raise', 'lower', 'flatten', 'smooth', 'paint'].includes(session.tool) && session.cursor) {
+  if (['raise', 'lower', 'flatten', 'smooth', 'paint', 'passage'].includes(session.tool) && session.cursor) {
     const [bx, by] = toScreen(session.cursor.x, session.cursor.z);
     ctx.strokeStyle = '#4cc9f0';
     ctx.lineWidth = 1.5;

@@ -484,6 +484,8 @@ export const SIM_API = {
     h.sim.sculptTerrain(x, z, radius, deltaH, mode),
   setHeights: (h: SimHost, x0: number, z0: number, x1: number, z1: number, values: Float32Array) =>
     h.sim.setHeights(x0, z0, x1, z1, values),
+  setCosts: (h: SimHost, x0: number, z0: number, x1: number, z1: number, values: Uint8Array) =>
+    h.sim.setCosts(x0, z0, x1, z1, values),
   writeMap: (h: SimHost, name: string) => h.sim.writeMap(name),
   addObstacle: (h: SimHost, cx: number, cz: number, sx: number, sy: number, sz: number) =>
     h.sim.addObstacle(cx, cz, sx, sy, sz),

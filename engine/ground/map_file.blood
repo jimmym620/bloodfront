@@ -1,8 +1,8 @@
 namespace bfground
 
 // A whole map in one JSON document: the data sections `bfsim.load_registry_json` and
-// `bfsim.load_rts_defs_json` read, and under `"map"` the ground, water, bridges, tunnels, obstacles,
-// units, structures, capture points and resource nodes. The web editor writes it (the format is described in
+// `bfsim.load_rts_defs_json` read, and under `"map"` the ground, water, movement costs, cover, bridges,
+// tunnels, obstacles, units, structures, capture points and resource nodes. The web editor writes it (the format is described in
 // `hosts/web/src/map_editor/map_file.ts`) and `Battle.map_json` writes a running battle as one.
 // Errors name the place in the file (`map.objects[3].archetype`), in the editor's words.
 
@@ -191,6 +191,23 @@ priv fn read_terrain(n: std.json.DocNode, keep: Terrain) -> Terrain fails { bfsi
     t
 }
 
+/// A byte for every grid point, row by row along x, or `.None` where the file leaves the grid out.
+priv fn read_grid(map: std.json.DocNode, key: str, t: Terrain, most: u8) -> Option<Vec<u8>> fails { bfsim.LoadError } {
+    let .Some(v) = map.get(key) else { return .None }
+    if v.is_null() { return .None }
+    let path = "map.$key"
+    let decoded = try std.enc.base64_decode_vec(bfsim.to_text(v, path)?, std.enc.Base64.Standard)
+    let .Ok(bytes) = decoded else { fail refused(path, "not base64") }
+    let cells = t.width * t.depth
+    if bytes.len() != cells {
+        fail refused(path, "expected $cells bytes for ${t.width} x ${t.depth} points, and there are ${bytes.len()}")
+    }
+    for i in 0..cells {
+        if bytes[i] > most { fail refused("$path[$i]", "expected 0 to $most") }
+    }
+    .Some(move bytes)
+}
+
 priv fn index_of_name(names: Vec<str>, name: str, path: str) -> u32 fails { bfsim.LoadError } {
     let .Some(i) = bfsim.position_of(names, name) else { fail refused(path, "`$name` is not defined") }
     i
@@ -206,7 +223,8 @@ priv fn box_on_ground(t: Terrain, at: bfcore.Vec2, size: bfcore.Vec3) -> bfcore.
 }
 
 /// A new battle from a map file, at tick 0. The file gives the definitions (registry, resources,
-/// techs, structures), the ground, water, bridges, tunnels, obstacles, units and structures. `running`
+/// techs, structures), the ground, water, movement costs, cover, bridges, tunnels, obstacles, units and
+/// structures. `running`
 /// gives what a file does not hold: `Config`, the tick length, the steepest climb, the victory point
 /// target, the base supply cap and, if the file has no `heights`, the ground itself. `rng` is the
 /// random state to start from and `theater` the orbital theater overhead. Units stand exactly where the
@@ -250,6 +268,10 @@ pub fn load_map_json(
     if map.get("water") is .Some(w) {
         if !w.is_null() { terrain.set_water(.Some(bfsim.to_number(w, "map.water")?)) }
     }
+    // Before the obstacles, which close their own ground whatever the grid says. Nothing has routed over
+    // this ground yet, so the grids go in whole.
+    if read_grid(map, "cost", terrain, 255)? is .Some(g) { terrain.cost = move g }
+    if read_grid(map, "cover", terrain, 100)? is .Some(g) { terrain.cover = move g }
 
     let resource_names = [d.name.clone() for d in rts.resource_defs]
     // Names and places, then the ground's own parts, which units stand on and beside.
@@ -499,10 +521,30 @@ priv fn name_json(names: Vec<str>, index: u32) -> str {
     if index.to_u64() < names.len() { quoted(names[index.to_u64()]) } else { "null" }
 }
 
+/// What the ground itself costs: a cell under a structure as it was before, and one an obstacle closed
+/// as open ground, since the file's obstacles close it again.
+priv fn own_costs(t: Terrain) -> Vec<u8> {
+    let out = t.cost.clone()
+    for b in t.built { out[b.cell] = b.cost }
+    for o in t.obstacles {
+        for cell in t.box_cells(o.bounds) {
+            if out[cell] == 0 { out[cell] = 1 }
+        }
+    }
+    out
+}
+
+/// A grid of the map, left out when every cell is as on ground nobody has touched.
+priv fn grid_field(mut out: Vec<str>, key: str, grid: Vec<u8>, untouched: u8) {
+    if (grid.any() { v => v != untouched }) {
+        out.push("\"$key\": \"${std.enc.base64_str(grid, std.enc.Base64.Standard)}\"")
+    }
+}
+
 /// The battle as a map file, for the editor: its definitions, ground, water, bridges and tunnels still
 /// standing, obstacles, live units, standing structures, capture points and resource nodes, as `load_map_json`
-/// reads them. Cover, movement costs and what is going on (orders, damage, economy, a capture under way)
-/// are not part of a map.
+/// reads them, with movement costs and cover. What is going on (orders, damage, economy, a capture under
+/// way) is not part of a map.
 pub fn Battle.map_json(b: Battle, name: str) -> str {
     let t = b.terrain
     let resources = [d.name.clone() for d in b.rts.resource_defs]
@@ -562,6 +604,8 @@ pub fn Battle.map_json(b: Battle, name: str) -> str {
         "\"water\": $water"
         "\"objects\": ${lines(objects)}"
     ]
+    grid_field(mut map, "cost", own_costs(t), 1)
+    grid_field(mut map, "cover", t.cover, 0)
     let file: Vec<str> = ["\"bfmap\": ${MAP_VERSION}"]
     for section in write_data(b) { file.push(section.clone()) }
     file.push("\"map\": {\n${std.text.join(map, ",\n")}\n}")
