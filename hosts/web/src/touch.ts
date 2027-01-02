@@ -49,6 +49,7 @@ export class TouchControls {
     pointer: VirtualPointer,
     host: ControlsHost,
     root: EventTarget = window,
+    signal?: AbortSignal,
   ) {
     this.canvas = canvas;
     this.camera = camera;
@@ -58,7 +59,7 @@ export class TouchControls {
     // Stops the page scrolling and zooming under the map.
     canvas.style.touchAction = 'none';
     // And stops the browser following a tap with made-up mouse events and a click.
-    canvas.addEventListener('touchend', (e) => e.preventDefault(), { passive: false });
+    canvas.addEventListener('touchend', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false, signal });
 
     const take = (handle: (e: PointerEvent) => void) => (e: Event): void => {
       const event = e as PointerEvent;
@@ -67,11 +68,11 @@ export class TouchControls {
       event.stopPropagation();
       handle(event);
     };
-    root.addEventListener('pointerdown', take((e) => this.down(e)), true);
-    root.addEventListener('pointermove', take((e) => this.move(e)), true);
-    root.addEventListener('pointerup', take((e) => this.up(e)), true);
-    root.addEventListener('pointercancel', take((e) => this.cancel(e)), true);
-    root.addEventListener('blur', () => this.reset());
+    root.addEventListener('pointerdown', take((e) => this.down(e)), { capture: true, signal });
+    root.addEventListener('pointermove', take((e) => this.move(e)), { capture: true, signal });
+    root.addEventListener('pointerup', take((e) => this.up(e)), { capture: true, signal });
+    root.addEventListener('pointercancel', take((e) => this.cancel(e)), { capture: true, signal });
+    root.addEventListener('blur', () => this.reset(), { signal });
   }
 
   /** Forgets every finger, without selecting or ordering anything. */

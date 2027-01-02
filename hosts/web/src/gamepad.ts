@@ -42,6 +42,46 @@ const PRESS_AT = 0.5;
 /** A press of the select button shorter than this is a click, however far the map moved. */
 const CLICK_MS = 250;
 
+/**
+ * The cursor's look, added by code so that a page without `style.css` has it too. `:where` gives
+ * the rules no weight, so any rule of the page's own wins.
+ */
+const CURSOR_CSS = `
+:where(.pad-cursor) {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border: 2px solid var(--accent-cyan, #4cc9f0);
+  border-radius: 50%;
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+  z-index: 9;
+}
+:where(.pad-cursor)::after {
+  content: '';
+  position: absolute;
+  inset: 7px;
+  border-radius: 50%;
+  background: var(--accent-cyan, #4cc9f0);
+}
+:where(.pad-cursor.hidden) {
+  display: none;
+}
+`;
+
+let cursorStyleAdded = false;
+
+function addCursorStyle(): void {
+  if (cursorStyleAdded || !document.head) return;
+  cursorStyleAdded = true;
+  const style = document.createElement('style');
+  style.textContent = CURSOR_CSS;
+  document.head.prepend(style);
+}
+
 export class GamepadControls {
   /** Share of a stick's or trigger's travel that is ignored, `0..1`. */
   public deadZone = 0.15;
@@ -79,6 +119,7 @@ export class GamepadControls {
     pointer: VirtualPointer,
     host: ControlsHost,
     root: EventTarget = window,
+    signal?: AbortSignal,
   ) {
     this.canvas = canvas;
     this.camera = camera;
@@ -89,9 +130,14 @@ export class GamepadControls {
     const wake = (): void => {
       this.present = true;
     };
-    root.addEventListener('gamepadconnected', wake);
-    root.addEventListener('gamepaddisconnected', wake);
+    root.addEventListener('gamepadconnected', wake, { signal });
+    root.addEventListener('gamepaddisconnected', wake, { signal });
     this.showCursor();
+    const stopFollowing = onInputDeviceChange(() => this.showCursor());
+    signal?.addEventListener('abort', () => {
+      stopFollowing();
+      this.cursorElement?.remove();
+    });
   }
 
   /** Reads the pad and acts on it. `nowMs` is the frame's time. */
@@ -151,7 +197,7 @@ export class GamepadControls {
 
   /** The pad in use, moving to another when it is gone or idle while the other is used. */
   private choosePad(): Gamepad | null {
-    const pads = navigator.getGamepads();
+    const pads = navigator.getGamepads?.() ?? [];
     let current: Gamepad | null = null;
     let first: Gamepad | null = null;
     let busy: Gamepad | null = null;
@@ -333,7 +379,7 @@ export class GamepadControls {
       element.className = 'pad-cursor hidden';
       document.body.append(element);
       this.cursorElement = element;
-      onInputDeviceChange(() => this.showCursor());
+      addCursorStyle();
     }
     this.cursorElement.classList.toggle('hidden', lastInputDevice !== 'gamepad' || this.index < 0);
   }

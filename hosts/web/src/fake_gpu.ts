@@ -73,6 +73,11 @@ class FakePass {
     this.check();
   }
 
+  public dispatchWorkgroupsIndirect(args: FakeResource): void {
+    this.refer(args, 'read for an indirect dispatch');
+    this.check();
+  }
+
   public end(): void {}
 
   private refer(resource: FakeResource, how: string): void {

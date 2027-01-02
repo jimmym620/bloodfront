@@ -50,6 +50,9 @@ export interface BloodWasmExports {
   // Wave 3 explicit-entity & explicit-faction lockstep commands (optional for older WASMs)
   bf_selected_count?: (handle: bigint) => number;
   bf_write_selected_ids?: (handle: bigint, ptr: number, len: number) => number;
+  bf_select_units?: (handle: bigint, ptr: number, len: number, additive: number) => number;
+  bf_game_word_count?: (handle: bigint) => number;
+  bf_write_game_words?: (handle: bigint, ptr: number, len: number) => number;
   bf_order_move_units?: (
     handle: bigint,
     ptr: number,
@@ -388,6 +391,8 @@ export interface HudSnapshot {
   blips: MinimapBlip[];
   control_groups: number[];
   rts?: RtsHud;
+  /** What the game's own rules keep in `Battle.game`; left out when that is empty. */
+  gameWords?: bigint[];
 }
 
 export interface SpaceHardpointHud {
@@ -939,16 +944,65 @@ export class WasmSim {
   }
 
   public readSelectedIds(): bigint[] {
-    if (
-      typeof this.exports.bf_selected_count !== 'function' ||
-      typeof this.exports.bf_write_selected_ids !== 'function'
-    ) {
-      return [];
+    return this.readWords(this.exports.bf_selected_count, this.exports.bf_write_selected_ids);
+  }
+
+  /** Selects these units of the player's; returns how many are then selected. */
+  public selectUnits(ids: readonly bigint[], additive: boolean): number {
+    if (typeof this.exports.bf_select_units !== 'function') return 0;
+    const { ptr, len } = this.writeEntityIdsScratch(ids);
+    return this.exports.bf_select_units(this.handle, ptr, len, additive ? 1 : 0);
+  }
+
+  /** Calls a game's own export, passing this battle's handle before `args`. */
+  public callExport(name: string, args: readonly (number | bigint)[]): number | bigint {
+    return this.gameExport(name, args.length + 1)(this.handle, ...args);
+  }
+
+  /**
+   * The JSON a game's own export writes, or `null` if it writes nothing. The export takes the
+   * handle, `args` and `mut out: [u8]`, and returns the length of the whole text in bytes,
+   * writing it only when `out` is long enough.
+   */
+  public readExportJson(name: string, args: readonly (number | bigint)[]): unknown {
+    // The buffer is two parameters to WASM: where it is and how long.
+    const write = this.gameExport(name, args.length + 3);
+    let cap = Math.max(this.scratchU8.bytes, 4096);
+    for (;;) {
+      const ptr = this.ensureScratch(this.scratchU8, cap);
+      const len = Number(write(this.handle, ...args, ptr, cap)) >>> 0;
+      if (len === 0) return null;
+      if (len <= cap) return JSON.parse(this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, len)));
+      cap = len;
     }
-    const count = this.exports.bf_selected_count(this.handle);
+  }
+
+  private gameExport(name: string, params: number): (...args: (number | bigint)[]) => number | bigint {
+    const found = (this.exports as unknown as Record<string, unknown>)[name];
+    if (typeof found !== 'function') {
+      throw new Error(`The simulation build has no export "${name}". Add @export("${name}") to your .blood package and rebuild.`);
+    }
+    // WASM would quietly turn a missing argument into zero and drop an extra one.
+    if (found.length !== params) {
+      throw new Error(`Export "${name}" takes ${found.length} WASM parameters, but this call passes ${params}.`);
+    }
+    return found as (...args: (number | bigint)[]) => number | bigint;
+  }
+
+  /** The words a game's rules keep in `Battle.game`; empty if the build lacks the exports. */
+  public readGameWords(): bigint[] {
+    return this.readWords(this.exports.bf_game_word_count, this.exports.bf_write_game_words);
+  }
+
+  private readWords(
+    countOf: BloodWasmExports['bf_selected_count'],
+    write: BloodWasmExports['bf_write_selected_ids'],
+  ): bigint[] {
+    if (typeof countOf !== 'function' || typeof write !== 'function') return [];
+    const count = countOf(this.handle);
     if (count <= 0) return [];
     const ptr = this.ensureScratch(this.scratchU64, count * 8);
-    const written = this.exports.bf_write_selected_ids(this.handle, ptr, count);
+    const written = write(this.handle, ptr, count);
     if (written <= 0) return [];
     const view = new BigUint64Array(this.exports.memory.buffer, ptr, Math.min(count, written));
     const out: bigint[] = new Array(view.length);
@@ -1398,7 +1452,10 @@ export class WasmSim {
     const written = this.exports.bf_write_hud_json(this.handle, ptr, len);
     if (written <= 0) return null;
     const text = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, ptr, written));
-    return JSON.parse(text) as HudSnapshot;
+    const snapshot = JSON.parse(text) as HudSnapshot;
+    const gameWords = this.readGameWords();
+    if (gameWords.length > 0) snapshot.gameWords = gameWords;
+    return snapshot;
   }
 
   public audioSampleRate(): number {

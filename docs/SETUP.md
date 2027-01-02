@@ -75,11 +75,16 @@ Headless visual QA (`./bloodfront capture ...`, `./bloodfront pick ...`) runs in
 
 ## 4. Creating an External Game Repository
 
+The game depends on the engine as an installed package, pinned to the release it was made with
+(`--engine <dependency spec>` chooses another, such as `file:../bloodfront`). Move to another
+version with `bun run bloodfront upgrade [version]`.
+
 ```bash
 ./bloodfront new ../my-rts-game
 cd ../my-rts-game
-blood check && blood test .
-./scripts/build-web.sh
+bun install
+bun run check && bun run test
+bun run dev
 ```
 
 Validate custom Blender / glTF 2.0 `.glb` unit meshes before dropping them into your game:

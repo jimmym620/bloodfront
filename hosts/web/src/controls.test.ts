@@ -86,7 +86,7 @@ function makePage() {
   const root = new EventTarget();
   const add = root.addEventListener.bind(root);
   root.addEventListener = (type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
-    if (options === true) {
+    if (options === true || (options as { capture?: boolean } | undefined)?.capture) {
       captured.push(listener as (e: Event) => void);
       types.set(listener as (e: Event) => void, type);
     } else add(type, listener as EventListener);

@@ -42,7 +42,7 @@ The F3 panel's `SCALE` row sets the resolution of the 3D scene, not of the HUD. 
 Create a standalone external game repo:
 
 ```sh
-./bloodfront new ../my-rts-game
+./bloodfront new ../my-rts-game   # a playable game that installs the engine as a package
 ./bloodfront validate-asset ../my-rts-game/assets/unit.glb --max-tris 12000 --json
 ```
 

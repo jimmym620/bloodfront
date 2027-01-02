@@ -25,14 +25,14 @@ export function setLastInputDevice(device: InputDevice): void {
 }
 
 /** Follows the player's real mouse, keyboard and touches. */
-export function watchInputDevices(root: EventTarget): void {
+export function watchInputDevices(root: EventTarget, signal?: AbortSignal): void {
   const note = (e: Event): void => {
     // Events made up for a controller or a touch are not the player's mouse.
     if (e.isTrusted === false) return;
     setLastInputDevice((e as PointerEvent).pointerType === 'touch' ? 'touch' : 'mouse');
   };
   for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel']) {
-    root.addEventListener(type, note, { capture: true, passive: true });
+    root.addEventListener(type, note, { capture: true, passive: true, signal });
   }
 }
 
@@ -113,17 +113,21 @@ export interface ControlsHost {
   };
 }
 
-/** Adds controller and touch support to a battlefield canvas. Call `gamepad.poll()` every frame. */
+/**
+ * Adds controller and touch support to a battlefield canvas. Call `gamepad.poll()` every frame.
+ * Aborting `signal` takes the listeners and the controller's cursor away again.
+ */
 export function attachControls(
   canvas: HTMLCanvasElement,
   camera: TacticalCamera,
   inputMap: InputActionMap,
   host: ControlsHost,
+  signal?: AbortSignal,
 ): { gamepad: GamepadControls; touch: TouchControls } {
-  watchInputDevices(window);
+  watchInputDevices(window, signal);
   const pointer = new VirtualPointer(canvas);
   return {
-    gamepad: new GamepadControls(canvas, camera, inputMap, pointer, host),
-    touch: new TouchControls(canvas, camera, pointer, host),
+    gamepad: new GamepadControls(canvas, camera, inputMap, pointer, host, window, signal),
+    touch: new TouchControls(canvas, camera, pointer, host, window, signal),
   };
 }

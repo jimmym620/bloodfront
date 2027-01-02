@@ -2026,6 +2026,7 @@ describe('11. Native simulation: binary protocol & client mode', () => {
     expect(await client.selectionCenter()).toEqual([1, 2, 3]);
     expect(await client.spaceSnapshot()).toBeNull();
     expect(await client.saveSnapshot()).toEqual({ bytes: new Uint8Array([1, 2]), tick: 1, stateHash: 100n });
+    await expect(client.queryExport('bf_game_score')).rejects.toThrow('native simulation has no WASM exports');
     // A refused command fails only its caller.
     await expect(client.orderFacing(0)).rejects.toThrow('bad yaw');
     expect(client.requestTick(STEP_REQUEST)).toBe(true);

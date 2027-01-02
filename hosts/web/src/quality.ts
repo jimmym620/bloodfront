@@ -50,6 +50,9 @@ export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonl
   },
 };
 
+/** Parts of the presets a game replaces with its own values. */
+export type QualityOverrides = Partial<Record<GraphicsQuality, Partial<GraphicsQualityProfile>>>;
+
 export const DEFAULT_GRAPHICS_QUALITY: GraphicsQuality = 'high';
 export const GRAPHICS_QUALITY_STORAGE_KEY = 'bloodfront.gfxQuality';
 

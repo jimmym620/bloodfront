@@ -1935,29 +1935,6 @@ kbd {
   outline-offset: 1px;
 }
 
-/* The controller's cursor: the middle of the screen, with the map moving under it. */
-.pad-cursor {
-  position: fixed;
-  left: 50%;
-  top: 50%;
-  width: 22px;
-  height: 22px;
-  margin: -11px 0 0 -11px;
-  border: 2px solid var(--accent-cyan);
-  border-radius: 50%;
-  box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
-  pointer-events: none;
-  z-index: 9;
-}
-
-.pad-cursor::after {
-  content: '';
-  position: absolute;
-  inset: 7px;
-  border-radius: 50%;
-  background: var(--accent-cyan);
-}
-
 /* Touch: dragging on the canvases is the map's, and the page itself does not zoom. */
 html,
 body {
@@ -1977,5 +1954,10 @@ body {
   .faction-chip {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  /* Mouse and keyboard hints; on a narrow screen they would also cover the panels. */
+  .panel-hints {
+    display: none;
   }
 }
