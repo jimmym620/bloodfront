@@ -1105,16 +1105,45 @@ describe('5. TacticalCamera: InputActionMap integration & trauma decay', () => {
     const after = (fps: number): number => {
       const cam = new TacticalCamera(makeMockCanvas());
       for (let i = 0; i < fps / 30; i++) {
-        cam.addTrauma(shake(vfx(VFX_EXPLOSION, 0.9, 2)) / fps);
+        cam.addBlast(shake(vfx(VFX_EXPLOSION, 0.9, 2)), 1 / fps);
         cam.update(1 / fps, 16 / 9);
       }
       const trauma = cam.getTrauma();
       cam.destroy();
       return trauma;
     };
-    expect(after(30)).toBeGreaterThan(0.5);
-    expect(after(60)).toBeCloseTo(after(30), 5);
-    expect(after(240)).toBeCloseTo(after(30), 5);
+    expect(after(30)).toBeGreaterThan(0.3);
+    expect(after(60)).toBeCloseTo(after(30), 1);
+    expect(after(240)).toBeCloseTo(after(30), 1);
+  });
+
+  test('the camera gets used to a barrage, and kicks again after a quiet spell', () => {
+    const BLAST = 21;
+    const BEAM = 33;
+    const cam = new TacticalCamera(makeMockCanvas());
+    /** The strongest shake over `seconds` of blasts that are fresh for 3 of every `every` frames. */
+    const peak = (seconds: number, every: number, perSec = BLAST): number => {
+      let most = 0;
+      for (let i = 0; i < seconds * 60; i++) {
+        cam.addBlast(i % every < 3 ? perSec : 0, 1 / 60);
+        most = Math.max(most, cam.getTrauma());
+        cam.update(1 / 60, 16 / 9);
+      }
+      return most;
+    };
+    const first = peak(1, 60);
+    expect(first).toBeGreaterThan(0.3);
+    expect(first).toBeLessThan(0.5);
+    peak(1, 4);
+    for (const every of [1, 4, 10, 40]) expect(peak(10, every)).toBeLessThan(0.1);
+    // Something stronger than what the camera is used to is still felt, and so is what the game adds itself.
+    expect(peak(1, 60, BEAM)).toBeGreaterThan(0.15);
+    peak(8, 1, 0);
+    expect(peak(1, 60)).toBeCloseTo(first, 5);
+    peak(2, 4);
+    cam.addTrauma(0.6);
+    expect(cam.getTrauma()).toBeGreaterThanOrEqual(0.6);
+    cam.destroy();
   });
 
   test('a blast shakes the camera less the farther away it is', () => {

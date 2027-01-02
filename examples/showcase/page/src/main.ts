@@ -34,6 +34,8 @@ try {
     canvas: need<HTMLCanvasElement>('viewport'),
     wasmUrl: 'bloodfront_sim.wasm',
     theme: THEME,
+    // Only the bridge shakes the view, see `show.ts`.
+    cameraShake: false,
     camera: { minPitch: 0.16, minDistance: 14, maxDistance: 420, far: 1400, pickDistance: 1000 },
     hooks: {
       onError: (title, message) =>

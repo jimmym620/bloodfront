@@ -188,7 +188,7 @@ export interface GameOptions {
   map?: MapDocument | string;
   /** Draw units between ticks. True by default. */
   interpolate?: boolean;
-  /** Shake the camera for nearby blasts. True by default. */
+  /** Shake the camera for nearby blasts; it gets used to a barrage. True by default. */
   cameraShake?: boolean;
   /** The element that shows the selection box; one is made if left out. */
   marquee?: HTMLElement;
@@ -1356,7 +1356,7 @@ export async function createGame(options: GameOptions) {
 
     // Heavy explosions & orbital sky beams shake the camera, and drive dynamic audio tension.
     // No shake in the exact view: every machine must draw the same one.
-    if (cameraShake && !exactView) camera.addTrauma(blastShake(vfx, vfxCount, camera.eye) * dt);
+    if (cameraShake && !exactView) camera.addBlast(blastShake(vfx, vfxCount, camera.eye), dt);
 
     const targetIntensity = Math.min(1, vfxCount / 18 + cuesSinceFrame / 10);
     cuesSinceFrame = 0;
