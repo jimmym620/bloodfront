@@ -495,7 +495,7 @@ export async function createGame(options: GameOptions) {
   };
 
   // Nothing but a committed turn may change the battle of a lockstep match.
-  const guard = new MatchGuard((what) => toast(`${what} IS OFF IN A LOCKSTEP MATCH`));
+  const guard = new MatchGuard((what) => toast(`${what} is off in a lockstep match`));
   sim.guard = guard;
   let match: LockstepMatch | null = null;
 
@@ -515,7 +515,7 @@ export async function createGame(options: GameOptions) {
     } else if (match.state === 'running') {
       void queueLockstepCommand(cmd, sim.selectedIds());
     } else {
-      toast('LOCKSTEP NOT READY — ORDER DROPPED');
+      toast('Lockstep not ready — order dropped');
     }
     hudDirty = true;
   };
@@ -524,11 +524,11 @@ export async function createGame(options: GameOptions) {
     armed.attackMove = false;
     armed.buildDefId = null;
     armed.ability = slot;
-    call('onModeBanner', `TARGETING ${slot.label} — LMB ON MAP TO LAUNCH · RMB/ESC CANCEL`);
+    call('onModeBanner', `Targeting ${slot.label} — click map to launch · right-click or Esc to cancel`);
     hudDirty = true;
   };
 
-  const toggleAttackMove = (banner = 'ATTACK-MOVE ARMED — LMB/RMB ON MAP TO ADVANCE · ESC CANCEL'): void => {
+  const toggleAttackMove = (banner = 'Attack-move — click map to advance · Esc to cancel'): void => {
     armed.ability = null;
     armed.buildDefId = null;
     armed.attackMove = !armed.attackMove;
@@ -537,13 +537,13 @@ export async function createGame(options: GameOptions) {
   };
 
   const structureName = (defId: number): string =>
-    lastHud?.rts?.structure_defs?.find((d) => d.index === defId)?.name ?? 'FACTORY';
+    lastHud?.rts?.structure_defs?.find((d) => d.index === defId)?.name ?? 'Factory';
 
   const armBuild = (defId: number): void => {
     armed.attackMove = false;
     armed.ability = null;
     armed.buildDefId = defId;
-    call('onModeBanner', `BUILD ${structureName(defId).toUpperCase()} ARMED — LMB ON TERRAIN TO PLACE · RMB/ESC CANCEL`);
+    call('onModeBanner', `Place ${structureName(defId)} — click ground to build · right-click or Esc to cancel`);
     hudDirty = true;
   };
 
@@ -854,7 +854,7 @@ export async function createGame(options: GameOptions) {
     fowDirty = true;
     hudDirty = true;
     stateChanged();
-    toast(fowEnabled ? 'FOG OF WAR ENABLED' : 'FOG OF WAR DISABLED');
+    toast(fowEnabled ? 'Fog of war on' : 'Fog of war off');
   };
 
   const toggleAudio = (): void => {
@@ -872,10 +872,10 @@ export async function createGame(options: GameOptions) {
     hudDirty = true;
   };
 
-  const loadSnapshot = async (bytes: Uint8Array, message = 'SNAPSHOT RESTORED'): Promise<boolean> => {
-    if (!guard.allow('LOADING A SNAPSHOT')) return false;
+  const loadSnapshot = async (bytes: Uint8Array, message = 'Snapshot restored'): Promise<boolean> => {
+    if (!guard.allow('Loading a snapshot')) return false;
     if (!(await sim.loadSnapshot(bytes))) {
-      toast('INVALID OR INCOMPATIBLE SNAPSHOT');
+      toast('Invalid or incompatible snapshot');
       return false;
     }
     clearArmed();
@@ -886,9 +886,9 @@ export async function createGame(options: GameOptions) {
 
   const spawnStressWave = (countPerSide: number): void => {
     audio.unlock(sim);
-    if (!guard.allow('THE STRESS TEST')) return;
+    if (!guard.allow('Stress test')) return;
     void sim.spawnStressWave(countPerSide).then((count) => {
-      toast(count > 0 ? `STRESS WAVE: +${count} UNITS` : 'STRESS WAVE: NO UNITS COULD BE PLACED');
+      toast(count > 0 ? `Spawned +${count} units` : 'No units could be placed');
       hashDirty = true;
       hudDirty = true;
     });
@@ -939,7 +939,7 @@ export async function createGame(options: GameOptions) {
         if (ground) {
           const name = structureName(armed.buildDefId);
           dispatch({ kind: 'PlaceStructure', structureKind: armed.buildDefId, x: ground[0], z: ground[2] });
-          toast(`${name.toUpperCase()} PLACED`);
+          toast(`${name} placed`);
         }
         clearArmed();
         return;
@@ -949,7 +949,7 @@ export async function createGame(options: GameOptions) {
         if (ground) {
           const { asset, slot, label } = armed.ability;
           dispatch({ kind: 'CallSupport', asset, slot, x: ground[0], z: ground[2] });
-          toast(`DISPATCHED ${label}`);
+          toast(`Dispatched ${label}`);
         }
         clearArmed();
         return;
@@ -1145,7 +1145,7 @@ export async function createGame(options: GameOptions) {
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
           void sim.controlGroup(digit, true, false).then((n) => {
-            toast(`CONTROL GROUP ${digit} ASSIGNED (${n})`);
+            toast(`Control group ${digit} assigned (${n})`);
           });
           hudDirty = true;
         } else if (!e.altKey) {

@@ -20,9 +20,9 @@ type NumberKey = keyof typeof LAYER_LIMITS;
 /** The effects a layer can hold. */
 type Part = 'trail' | 'onHit' | 'onEnd';
 const PARTS: ReadonlyArray<readonly [part: Part, name: string, title: string]> = [
-  ['trail', 'TRAIL', 'What this layer leaves on its way'],
-  ['onHit', 'GROUND HIT', 'What appears where it hits the ground'],
-  ['onEnd', 'END', 'What appears where its life runs out'],
+  ['trail', 'trail', 'What this layer leaves on its way'],
+  ['onHit', 'ground hit', 'What appears where it hits the ground'],
+  ['onEnd', 'end', 'What appears where its life runs out'],
 ];
 
 /** Sliders by section: key, label, slider range and step. Typed numbers may go to the field's own limits. */
@@ -269,7 +269,7 @@ export class ParticleEditor {
       this.effects.set(name, effect);
       if (Object.hasOwn(DEFAULT_PARTICLE_EFFECTS, name)) this.particles.setEffects({ [name]: effect } as Partial<ParticleEffects>);
       this.select(name);
-      this.hooks.onToast(`LOADED ${name.toUpperCase()}: ${effect.length} LAYERS`);
+      this.hooks.onToast(`Loaded ${name}: ${effect.length} layers`);
     });
   }
 
@@ -297,27 +297,27 @@ export class ParticleEditor {
     this.selected = Math.min(this.selected, Math.max(0, this.layers.length - 1));
 
     const header = make('header', 'drawer-header');
-    header.append(make('span', '', 'FX EDITOR'), make('span', 'drawer-hint', 'PLAYS AT SCREEN CENTER'));
+    header.append(make('span', '', 'FX editor'), make('span', 'drawer-hint', 'Plays at screen center'));
 
     const effect = this.choice([...this.effects.keys()], this.name, (name) => this.select(name));
     effect.setAttribute('aria-label', 'Effect');
     const transport = make('div', 'fx-row');
-    const loop = button('LOOP', 'Play it over and over', () => {
+    const loop = button('Loop', 'Play it over and over', () => {
       this.looping = !this.looping;
       this.render();
       this.replay();
     });
     loop.classList.toggle('active', this.looping);
     loop.setAttribute('aria-pressed', String(this.looping));
-    transport.append(effect, button('PLAY', 'Play it now', () => this.replay(), 'ctrl-btn ctrl-btn-primary'), loop);
+    transport.append(effect, button('Play', 'Play it now', () => this.replay(), 'ctrl-btn ctrl-btn-primary'), loop);
 
     const files = make('div', 'fx-row fx-files');
     files.append(
-      button('IMPORT', 'Load an effect from a JSON file', () => this.importEffect()),
-      button('EXPORT', 'Save this effect as a JSON file', () => {
+      button('Import', 'Load an effect from a JSON file', () => this.importEffect()),
+      button('Export', 'Save this effect as a JSON file', () => {
         this.hooks.download(effectToJson(this.name, this.current), 'application/json', `${this.name.replace(/\W+/g, '_')}.fx.json`);
       }),
-      button('RESET', 'Undo all changes to this effect', () => this.reset()),
+      button('Reset', 'Undo all changes to this effect', () => this.reset()),
     );
 
     const body = make('div', 'fx-body');
@@ -333,7 +333,7 @@ export class ParticleEditor {
     const inside = this.path[this.path.length - 1];
     if (inside) {
       const name = PARTS.find(([part]) => part === inside.part)![1];
-      list.append(button(`← ${name} OF LAYER ${inside.layer + 1}`, 'Back to that layer', () => {
+      list.append(button(`← ${name} of layer ${inside.layer + 1}`, 'Back to that layer', () => {
         this.selected = inside.layer;
         this.path = this.path.slice(0, -1);
         this.render();
@@ -351,7 +351,7 @@ export class ParticleEditor {
       pick.append(swatch, make('span', '', layer.look), make('span', 'fx-amount', amount));
       if (i === this.selected) pick.setAttribute('aria-current', 'true');
       const isMuted = this.muted.has(layer);
-      const mute = button(isMuted ? 'OFF' : 'ON', 'Leave this layer out of the preview', () => {
+      const mute = button(isMuted ? 'Off' : 'On', 'Leave this layer out of the preview', () => {
         if (!this.muted.delete(layer)) this.muted.add(layer);
         this.render();
         this.replay();
@@ -371,7 +371,7 @@ export class ParticleEditor {
       );
       list.append(row);
     });
-    list.append(button('+ ADD LAYER', 'Add a layer', () => {
+    list.append(button('+ Add layer', 'Add a layer', () => {
       this.setLayers([...this.layers, inside ? firstLayer(inside.part, this.isBorn) : { ...NEW_LAYER }]);
       this.selected = this.layers.length - 1;
       this.render();
@@ -412,14 +412,14 @@ export class ParticleEditor {
       if (isRibbon || (part === 'trail' ? this.path[this.path.length - 1]?.part === 'trail' : depth >= MAX_EFFECT_DEPTH)) continue;
       const row = make('div', 'fx-row');
       const held = layer[part];
-      row.append(button(held ? `EDIT ${name} (${held.length})` : `ADD ${name}`, title, () => {
+      row.append(button(held ? `Edit ${name} (${held.length})` : `Add ${name}`, title, () => {
         // Nothing hits the ground that passes through it
         if (!held) this.change({ [part]: [firstLayer(part, this.isBorn)], ...(part === 'onHit' && { collide: layer.collide && layer.collide !== 'none' ? layer.collide : 'bounce' }) });
         this.path = [...this.path, { layer: this.selected, part }];
         this.selected = 0;
         this.render();
       }));
-      if (held) row.append(button(`REMOVE ${name}`, 'Take it out of this layer', () => this.change({ [part]: undefined }, true)));
+      if (held) row.append(button(`Remove ${name}`, 'Take it out of this layer', () => this.change({ [part]: undefined }, true)));
       sections.push(row);
     }
     return [choices, ...sections];

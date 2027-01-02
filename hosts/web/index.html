@@ -21,17 +21,17 @@
           </div>
           <span id="status-pill" class="status-pill status-live">
             <span class="status-dot"></span>
-            <span id="status-label">LIVE</span>
+            <span id="status-label">Live</span>
           </span>
         </header>
 
         <dl class="telemetry-grid">
           <div class="telemetry-cell">
-            <dt>TICK</dt>
+            <dt>Tick</dt>
             <dd id="tel-tick">0</dd>
           </div>
           <div class="telemetry-cell">
-            <dt>UNITS</dt>
+            <dt>Units</dt>
             <dd id="tel-units">0</dd>
           </div>
           <div class="telemetry-cell">
@@ -39,7 +39,7 @@
             <dd id="tel-fps">--</dd>
           </div>
           <div class="telemetry-cell telemetry-hash">
-            <dt>STATE HASH</dt>
+            <dt>State hash</dt>
             <dd id="tel-hash">0000000000000000</dd>
           </div>
         </dl>
@@ -60,26 +60,26 @@
       <section class="panel panel-controls" aria-label="Simulation and Overlay Controls">
         <div class="theater-seg" role="group" aria-label="Theater Mode">
           <button id="btn-theater-ground" class="ctrl-btn active" type="button" title="Ground Tactical 3D Theater">
-            <span>GROUND</span>
+            <span>Ground</span>
           </button>
           <button id="btn-theater-space" class="ctrl-btn" type="button" title="Space Fleet Combat Theater">
-            <span>SPACE</span>
+            <span>Space</span>
           </button>
           <button id="btn-theater-galaxy" class="ctrl-btn" type="button" title="4X Strategic Galaxy Map">
-            <span>4X MAP</span>
+            <span>4X map</span>
           </button>
         </div>
         <button id="btn-editor" class="ctrl-btn" type="button" title="Map editor">
-          <span>EDIT</span>
+          <span>Edit</span>
         </button>
         <button id="btn-rig" class="ctrl-btn" type="button" title="Toggle Browser Rigging Studio">
-          <span>RIG</span>
+          <span>Rig</span>
         </button>
         <button id="btn-fx" class="ctrl-btn" type="button" title="Toggle Particle Effect Editor">
           <span>FX</span>
         </button>
         <button id="btn-play" class="ctrl-btn ctrl-btn-primary" type="button" title="Toggle Play/Pause (Space)">
-          <span id="btn-play-label">PAUSE</span>
+          <span id="btn-play-label">Pause</span>
           <kbd>Space</kbd>
         </button>
         <button id="btn-step" class="ctrl-btn" type="button" title="Advance 1 Tick (.)">
@@ -90,45 +90,45 @@
           <span id="btn-speed-label">1x</span>
         </button>
         <button id="btn-reset-sim" class="ctrl-btn" type="button" title="Reset Simulation (Shift+R)">
-          <span>RESET</span>
+          <span>Reset</span>
           <kbd>⇧R</kbd>
         </button>
         <button id="btn-grid" class="ctrl-btn" type="button" title="Cycle Contours / Wireframe / Clean (Shift+G)">
-          <span id="btn-grid-label">CONTOURS</span>
+          <span id="btn-grid-label">Contours</span>
         </button>
         <button id="btn-los" class="ctrl-btn" type="button" title="Toggle LOS / Defilade Overlay (L)">
           <span>LOS</span>
           <kbd>L</kbd>
         </button>
         <button id="btn-orders" class="ctrl-btn active" type="button" title="Toggle Order Lines Overlay (O)">
-          <span>ORDERS</span>
+          <span>Orders</span>
           <kbd>O</kbd>
         </button>
         <button id="btn-fow" class="ctrl-btn" type="button" title="Toggle Fog of War (G)">
-          <span>FOW</span>
+          <span>Fog</span>
           <kbd>G</kbd>
         </button>
         <button id="btn-perf" class="ctrl-btn" type="button" title="Toggle Performance Profiler (F3)">
-          <span>PERF</span>
+          <span>Perf</span>
           <kbd>F3</kbd>
         </button>
         <button id="btn-bench" class="ctrl-btn" type="button" title="Run the Automated Hardware Benchmark">
-          <span>BENCH</span>
+          <span>Bench</span>
         </button>
         <button id="btn-save" class="ctrl-btn" type="button" title="Download Binary Snapshot (Ctrl+S / F5)">
-          <span>SAVE</span>
+          <span>Save</span>
           <kbd>⌃S</kbd>
         </button>
         <button id="btn-load-snap" class="ctrl-btn" type="button" title="Load Binary Snapshot (.bfsnap)">
-          <span>LOAD</span>
+          <span>Load</span>
         </button>
         <input id="input-load-snap" type="file" accept=".bfsnap" class="hidden" />
         <button id="btn-audio" class="ctrl-btn active" type="button" title="Toggle Procedural Audio (M)">
-          <span id="btn-audio-label">AUDIO</span>
+          <span id="btn-audio-label">Audio</span>
           <kbd>M</kbd>
         </button>
         <button id="btn-keys" class="ctrl-btn" type="button" title="Configure Keybindings">
-          <span>KEYS</span>
+          <span>Keys</span>
         </button>
       </section>
 
@@ -138,52 +138,52 @@
       <!-- Collapsible Right Drawer: Browser Rigging Studio -->
       <section id="rig-panel" class="panel panel-drawer panel-rig hidden" aria-label="Browser Rigging Studio">
         <header class="drawer-header">
-          <span>RIGGING STUDIO</span>
-          <span class="drawer-hint">GPU SKINNING</span>
+          <span>Rigging studio</span>
+          <span class="drawer-hint">GPU skinning</span>
         </header>
         <div class="drawer-two-col">
           <label class="drawer-field">
-            <span>RIG PRESET</span>
+            <span>Preset</span>
             <select id="rig-preset" class="drawer-select">
-              <option value="humanoid">HUMANOID</option>
-              <option value="mech">MECH</option>
-              <option value="tank">TANK</option>
-              <option value="turret">TURRET</option>
-              <option value="ship">SHIP</option>
+              <option value="humanoid">Humanoid</option>
+              <option value="mech">Mech</option>
+              <option value="tank">Tank</option>
+              <option value="turret">Turret</option>
+              <option value="ship">Ship</option>
             </select>
           </label>
           <label class="drawer-field">
-            <span>MESH SLOT</span>
+            <span>Mesh slot</span>
             <select id="rig-mesh-slot" class="drawer-select">
-              <option value="0">0 · ARMOR</option>
-              <option value="1">1 · INFANTRY</option>
-              <option value="2">2 · ARTILLERY</option>
-              <option value="3">3 · EMPLACEMENT</option>
-              <option value="4">4 · SCOUT</option>
+              <option value="0">0 · Armor</option>
+              <option value="1">1 · Infantry</option>
+              <option value="2">2 · Artillery</option>
+              <option value="3">3 · Emplacement</option>
+              <option value="4">4 · Scout</option>
             </select>
           </label>
         </div>
         <div class="drawer-stack">
           <button id="btn-rig-generate" class="ctrl-btn ctrl-btn-primary drawer-full-btn" type="button">
-            GENERATE RIGGED GLB
+            Generate rigged GLB
           </button>
           <button id="btn-rig-autorig" class="ctrl-btn drawer-full-btn" type="button">
-            AUTO-RIG LOADED GLB
+            Auto-rig loaded GLB
           </button>
         </div>
         <div class="drawer-field">
-          <span>ANIMATION CLIP</span>
+          <span>Animation clip</span>
           <div class="drawer-clip-row">
-            <button class="ctrl-btn active" data-rig-clip="auto" type="button" title="Each unit plays the clip that fits what it is doing">AUTO</button>
-            <button class="ctrl-btn" data-rig-clip="idle" type="button">IDLE</button>
-            <button class="ctrl-btn" data-rig-clip="walk" type="button">WALK</button>
-            <button class="ctrl-btn" data-rig-clip="fire" type="button">FIRE</button>
-            <button class="ctrl-btn" data-rig-clip="die" type="button">DIE</button>
+            <button class="ctrl-btn active" data-rig-clip="auto" type="button" title="Each unit plays the clip that fits what it is doing">Auto</button>
+            <button class="ctrl-btn" data-rig-clip="idle" type="button">Idle</button>
+            <button class="ctrl-btn" data-rig-clip="walk" type="button">Walk</button>
+            <button class="ctrl-btn" data-rig-clip="fire" type="button">Fire</button>
+            <button class="ctrl-btn" data-rig-clip="die" type="button">Die</button>
           </div>
         </div>
         <div class="drawer-two-col">
-          <button id="btn-rig-bones" class="ctrl-btn" type="button">SHOW BONES</button>
-          <button id="btn-rig-export" class="ctrl-btn ctrl-btn-primary" type="button">EXPORT .GLB</button>
+          <button id="btn-rig-bones" class="ctrl-btn" type="button">Show bones</button>
+          <button id="btn-rig-export" class="ctrl-btn ctrl-btn-primary" type="button">Export GLB</button>
         </div>
       </section>
 
@@ -196,7 +196,7 @@
       <!-- Bottom-left: Interactive Tactical Minimap / Radar -->
       <section class="panel panel-minimap" aria-label="Tactical Radar Minimap">
         <div class="subpanel-header">
-          <span>TACTICAL RADAR</span>
+          <span>Radar</span>
           <span class="subpanel-hint">LMB pan · RMB move</span>
         </div>
         <canvas id="minimap-canvas" width="196" height="156"></canvas>
@@ -236,12 +236,12 @@
         <header class="keys-header">
           <div class="title-badge">
             <span class="title-accent"></span>
-            <h2 id="keys-modal-title" class="keys-title">KEYBINDINGS</h2>
+            <h2 id="keys-modal-title" class="keys-title">Keybindings</h2>
           </div>
           <div class="keys-header-actions">
-            <button id="btn-keys-reset" class="ctrl-btn" type="button">RESET DEFAULTS</button>
+            <button id="btn-keys-reset" class="ctrl-btn" type="button">Reset defaults</button>
             <button id="btn-keys-close" class="ctrl-btn ctrl-btn-primary" type="button">
-              <span>CLOSE</span>
+              <span>Close</span>
               <kbd>Esc</kbd>
             </button>
           </div>
@@ -256,10 +256,10 @@
         <header class="keys-header">
           <div class="title-badge">
             <span class="title-accent"></span>
-            <h2 id="bench-modal-title" class="keys-title">HARDWARE BENCHMARK</h2>
+            <h2 id="bench-modal-title" class="keys-title">Benchmark</h2>
           </div>
           <button id="btn-bench-close" class="ctrl-btn ctrl-btn-primary" type="button">
-            <span>CLOSE</span>
+            <span>Close</span>
             <kbd>Esc</kbd>
           </button>
         </header>
@@ -273,11 +273,11 @@
         <div id="bench-results" class="bench-results"></div>
         <p id="bench-status" class="keys-subtitle bench-status" role="status"></p>
         <footer class="bench-actions">
-          <button id="btn-bench-run" class="ctrl-btn ctrl-btn-primary" type="button">START</button>
-          <button id="btn-bench-cancel" class="ctrl-btn hidden" type="button">CANCEL</button>
-          <button id="btn-bench-copy" class="ctrl-btn" type="button">COPY REPORT</button>
-          <button id="btn-bench-save" class="ctrl-btn" type="button">SAVE JSON</button>
-          <button id="btn-bench-compare" class="ctrl-btn" type="button" title="Load a report saved on another machine">COMPARE JSON</button>
+          <button id="btn-bench-run" class="ctrl-btn ctrl-btn-primary" type="button">Start</button>
+          <button id="btn-bench-cancel" class="ctrl-btn hidden" type="button">Cancel</button>
+          <button id="btn-bench-copy" class="ctrl-btn" type="button">Copy report</button>
+          <button id="btn-bench-save" class="ctrl-btn" type="button">Save JSON</button>
+          <button id="btn-bench-compare" class="ctrl-btn" type="button" title="Load a report saved on another machine">Compare JSON</button>
           <input id="input-bench-compare" type="file" accept=".json,application/json" class="hidden" />
         </footer>
       </div>
@@ -286,8 +286,8 @@
     <div id="error-banner" class="error-overlay hidden" role="alert">
       <div class="error-card">
         <div class="error-header">
-          <span class="error-tag">SYSTEM FAULT</span>
-          <h1 id="error-title">Initialization Failed</h1>
+          <span class="error-tag">Something went wrong</span>
+          <h1 id="error-title">Could not start</h1>
         </div>
         <p id="error-message" class="error-message"></p>
         <pre id="error-detail" class="error-detail hidden"></pre>

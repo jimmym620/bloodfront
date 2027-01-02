@@ -20,7 +20,7 @@ What costs, roughly in the order you meet it:
 | Lights | How much lights overlap. | Small radii. |
 
 In the running game, F3 opens the profiler: time per tick and per frame, what a slow frame was made
-of, the graphics preset (LOW, MEDIUM, HIGH), the render scale and a benchmark. `blood profile` profiles the
+of, the graphics preset (Low, Medium, High), the render scale and a benchmark. `blood profile` profiles the
 native build.
 
 Next: [15. Multiplayer](15-multiplayer.md)

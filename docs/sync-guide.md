@@ -147,14 +147,14 @@ missile.moveTo(nextX, nextY, nextZ); // every frame, then missile.stop()
 ```
 
 - **Effects set off by particles:** `onHit` is an effect that appears wherever a particle of the layer hits the ground (it needs `collide`), `onEnd` one where its life runs out. The GPU spawns both, so they cost the CPU nothing however many there are. They can hold each other up to 3 deep: a shell that bursts into stars that leave sparks. At most 64 particles of each layer appear per hit. They live in slots of their own, a quarter of the preset's particles on top, and are not in `getCounts()`. Their `trail` can only be a ribbon.
-- **Hot air:** `look: 'heat'` bends the view of what is behind it; `glow` is how strongly. Units in front of it stay sharp, and the LOW preset leaves it out.
+- **Hot air:** `look: 'heat'` bends the view of what is behind it; `glow` is how strongly. Units in front of it stay sharp, and the Low preset leaves it out.
 - **Your own pictures:** `await renderer.registerParticleTexture('leaf', blob)`, then `{ look: 'sprite', texture: 'leaf', ... }`. `frames` plays a flipbook, `blend: 'add'` adds light, `lit` takes light from the sun and explosions. Up to 32 pictures, each stretched to 512 x 512.
 - **FX editor:** the FX button in the web host edits any effect while it plays. EXPORT saves a JSON file; `effectFromJson(text)` reads it in your game and `parseParticleEffect(layers)` checks layers from elsewhere. To have it in a game with its own page, create `new ParticleEditor(panel, particles, hooks)` and copy the `.fx-*` and `.panel-fx` rules of `style.css`.
 - **Smoke in crowded fights:** explosions close together leave less smoke each, so that units stay in view. This applies to the built-in explosion; pass `smoke` to `emit` for your own.
 - `particles.spawnSmokePuff(...)` still spawns a single puff. `renderer.setWind(x, z)` sets the wind that carries smoke and embers, in m/s.
 - Particles are drawn into a layer of half the scene's resolution (a third or a quarter above about 1,350 pixels of height), from near to far, and those behind solid smoke are skipped. So the cost grows with how much of the screen they cover, far more than with their number. The simulation's flashes and shock rings lie under them, in the same layer; its tracers, beams and trails go on top.
 - A blast on an existing scorch mark renews that mark (`particles.spawnDecal`) in place of adding one.
-- The graphics preset sets how many can be alive at once, up to 131,072 on HIGH. Beyond that the oldest make way.
+- The graphics preset sets how many can be alive at once, up to 131,072 on High. Beyond that the oldest make way.
 - **Coming from ABI 5:** existing effects work as they are. The engine's explosions, heavy muzzle flashes and wreck fires now have hot air over them, and burning chunks a ribbon of smoke and a splash of dust and sparks. Code that reads the particle ring itself: word 14 was the style row and is now `packLink` in `particles.ts`.
 - **Coming from ABI 4:** in a layer, `kind: VFX_SMOKE` is now `look: 'smoke'` (and so on) and `bounces: true` is `collide: 'bounce'`. `emit` no longer takes `groundY`; the GPU knows the terrain.
 - Attach `new WreckManager()` to turn fallen infantry into fading corpses and destroyed vehicles/aircraft into charred burning wrecks (`wrecks.noteDeaths(frame.deaths)` per packet → `wrecks.ingestUnits(tick, units, count)` → `wrecks.step(dt, particles)` → `renderer.setWrecks(wrecks.instances)`).
@@ -314,7 +314,7 @@ game.ground.load(bytes);                                           // throws for
 - Pictures go through the engine's texture loader and are kept as 8-bit arrays of at most 1024 texels a side. Normal maps are glTF's (green up); roughness is read from green.
 - Paint is a byte per layer on a grid of 1 m texels, or coarser beyond 4096 texels a side: 8 MB of CPU and GPU memory for a 1 km x 1 km map. A new map of another size or place drops it, so load a map first and its paint after.
 - On steep ground (changed) the pictures are also drawn from the side, so that they do not stretch into streaks: they blend in from a slope of 37 degrees and take over at 53. A picture stands upright there, its top up. Flat ground looks and costs as before; steep painted ground takes one or two more reads of each layer's pictures. The weights themselves are still painted from above.
-- The LOW preset draws two layers a pixel in colour only (`groundPaintDetail`); the others draw three with normals, roughness and a second tiling that hides the repeat.
+- The Low preset draws two layers a pixel in colour only (`groundPaintDetail`); the others draw three with normals, roughness and a second tiling that hides the repeat.
 - Movement is not affected. A game that wants mud to slow units sets `Terrain.set_cost` in its own Blood code, normally in the scenario's setup, so that replays and lockstep peers agree. `game.ground.sample` at each cell's centre tells it what is painted there.
 
 ## 11. Feet That Grip the Ground (Skinned Units)

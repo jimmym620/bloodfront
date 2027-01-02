@@ -128,7 +128,7 @@ export class LockstepMatch {
     this.turnInFlight = null;
     this.needsInitialSubmit = false;
     this.setState('reconnecting');
-    this.hooks.onToast('LOCKSTEP DISCONNECTED — RECONNECTING', 4000);
+    this.hooks.onToast('Lockstep disconnected — reconnecting', 4000);
   }
 
   private async join(seed: number, inProgress: boolean): Promise<void> {
@@ -158,7 +158,7 @@ export class LockstepMatch {
     const snap = await this.sim.saveSnapshot();
     if (!snap) return;
     this.client.sendSnapshot(targetPlayer, turn, formatStateHash(snap.stateHash), bytesToBase64(snap.bytes));
-    this.hooks.onToast(`SENT SNAPSHOT TO P${targetPlayer}`);
+    this.hooks.onToast(`Sent snapshot to P${targetPlayer}`);
   }
 
   private async loadSnapshot(turn: number, stateHash: string, base64: string): Promise<void> {
@@ -184,7 +184,7 @@ export class LockstepMatch {
     this.setState('running');
     this.submit(turn);
     this.hooks.onResynced();
-    this.hooks.onToast('LOCKSTEP SYNCED');
+    this.hooks.onToast('Lockstep synced');
   }
 
   private desync(turn: number, hashes: Record<string, string>): void {
@@ -193,7 +193,7 @@ export class LockstepMatch {
     const host = Math.min(...Object.keys(hashes).map(Number));
     const mine = hashes[String(this.client.player)];
     if (mine === undefined || mine === hashes[String(host)]) {
-      this.hooks.onToast(`LOCKSTEP DESYNC AT TURN ${turn} — PEER IS RESYNCING`, 4000);
+      this.hooks.onToast(`Lockstep desync at turn ${turn} — peer is resyncing`, 4000);
       return;
     }
     if (this.resumedAt !== null && turn <= this.resumedAt + RESYNC_GRACE_TURNS) {
@@ -206,7 +206,7 @@ export class LockstepMatch {
     }
     this.turnInFlight = null;
     this.setState('resyncing');
-    this.hooks.onToast(`LOCKSTEP DESYNC AT TURN ${turn} — RESYNCING FROM HOST`, 4000);
+    this.hooks.onToast(`Lockstep desync at turn ${turn} — resyncing from host`, 4000);
     this.client.requestSnapshot();
   }
 }

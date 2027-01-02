@@ -29,7 +29,7 @@ function showUpdateBanner(version: string, notes: string | null, onInstall: () =
   banner.className = 'update-banner';
   banner.setAttribute('role', 'status');
   const label = document.createElement('span');
-  label.textContent = `UPDATE v${version} AVAILABLE`;
+  label.textContent = `Update v${version} available`;
   if (notes) label.title = notes;
   const button = (text: string, className: string, onClick: () => void): HTMLButtonElement => {
     const el = document.createElement('button');
@@ -39,16 +39,16 @@ function showUpdateBanner(version: string, notes: string | null, onInstall: () =
     el.addEventListener('click', onClick);
     return el;
   };
-  const installText = 'INSTALL & RESTART';
+  const installText = 'Install and restart';
   const install = button(installText, 'ctrl-btn ctrl-btn-primary', onInstall);
-  const dismiss = button('DISMISS', 'ctrl-btn', () => banner.remove());
+  const dismiss = button('Dismiss', 'ctrl-btn', () => banner.remove());
   banner.append(label, install, dismiss);
   document.querySelector('.top-banners')?.prepend(banner);
   return {
     setDownloading: (downloading) => {
       install.disabled = downloading;
       dismiss.disabled = downloading;
-      install.textContent = downloading ? 'DOWNLOADING...' : installText;
+      install.textContent = downloading ? 'Downloading...' : installText;
     },
     remove: () => banner.remove(),
   };
@@ -76,7 +76,7 @@ export async function startUpdater(options: UpdaterOptions): Promise<void> {
         await invoke('install_app_update');
         banner.remove();
       } catch (err) {
-        onToast(`UPDATE FAILED: ${err instanceof Error ? err.message : String(err)}`, 6000);
+        onToast(`Update failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
         installing = false;
         banner.setDownloading(false);
       }

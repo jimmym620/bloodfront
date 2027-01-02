@@ -34,9 +34,9 @@ import { startUpdater } from './updater';
 import { RENDER_UNIT_STRIDE_FLOATS, formatStateHash } from './wasm';
 
 const GRID_MODE_LABELS: Record<GridMode, string> = {
-  0: 'CONTOURS',
-  1: 'WIREFRAME',
-  2: 'CLEAN',
+  0: 'Contours',
+  1: 'Wireframe',
+  2: 'Clean',
 };
 
 function requireElement<T extends HTMLElement>(id: string): T {
@@ -83,7 +83,7 @@ function saveDownloadsNatively(onToast: (message: string, durationMs?: number) =
         try {
           const bytes = new Uint8Array(await (await fetch(link.href)).arrayBuffer());
           const path = await invoke('save_desktop_file', bytes, { headers: { 'x-filename': filename } });
-          onToast(`SAVED TO ${String(path)}`, 4000);
+          onToast(`Saved to ${String(path)}`, 4000);
         } catch (err) {
           onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, 4000);
         }
@@ -390,7 +390,7 @@ async function boot(): Promise<void> {
       await renderer.registerPbrAsset(rigMeshSlot, asset);
       renderer.setActiveClipForMesh(rigMeshSlot, activeRigClip, 1.0);
       focusRigSlotUnit(rigMeshSlot);
-      hud.showToast(`RIGGED ${preset.toUpperCase()} GLB LIVE ON SLOT ${rigMeshSlot}`);
+      hud.showToast(`Rigged ${preset} GLB live on slot ${rigMeshSlot}`);
     } catch (err) {
       hud.showToast(`Rig generate error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
@@ -400,7 +400,7 @@ async function boot(): Promise<void> {
     const preset = (rigPresetSelect.value as RigPreset) || 'humanoid';
     const current = renderer.getMeshAsset(rigMeshSlot) ?? lastDroppedGlbAsset;
     if (!current) {
-      hud.showToast('LOAD OR DROP A .GLB FIRST (OR CLICK GENERATE RIGGED GLB)');
+      hud.showToast('Load or drop a .glb first, or click Generate rigged GLB');
       return;
     }
     try {
@@ -409,7 +409,7 @@ async function boot(): Promise<void> {
       await renderer.registerPbrAsset(rigMeshSlot, rigged);
       renderer.setActiveClipForMesh(rigMeshSlot, activeRigClip, 1.0);
       focusRigSlotUnit(rigMeshSlot);
-      hud.showToast(`AUTO-RIGGED SLOT ${rigMeshSlot} AS ${preset.toUpperCase()}`);
+      hud.showToast(`Auto-rigged slot ${rigMeshSlot} as ${preset}`);
     } catch (err) {
       hud.showToast(`Auto-rig error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
@@ -424,7 +424,7 @@ async function boot(): Promise<void> {
         b.classList.toggle('active', b.dataset.rigClip === clip);
       });
       renderer.setActiveClipForMesh(rigMeshSlot, clip, 1.0);
-      hud.showToast(`SLOT ${rigMeshSlot} CLIP → ${clip.toUpperCase()}`);
+      hud.showToast(`Slot ${rigMeshSlot} clip: ${clip}`);
     });
   });
 
@@ -439,7 +439,7 @@ async function boot(): Promise<void> {
   btnRigExport.addEventListener('click', () => {
     const asset = renderer.getMeshAsset(rigMeshSlot) ?? lastDroppedGlbAsset;
     if (!asset) {
-      hud.showToast('NO RIGGED ASSET ON SELECTED SLOT');
+      hud.showToast('No rigged asset on selected slot');
       return;
     }
     try {
@@ -449,7 +449,7 @@ async function boot(): Promise<void> {
         'model/gltf-binary',
         `bloodfront_rigged_${rigPresetSelect.value || 'unit'}.glb`,
       );
-      hud.showToast(`EXPORTED RIGGED .GLB (${Math.max(1, Math.round(bytes.byteLength / 1024))} KB)`);
+      hud.showToast(`Exported rigged .glb (${Math.max(1, Math.round(bytes.byteLength / 1024))} KB)`);
     } catch (err) {
       hud.showToast(`Export GLB error: ${err instanceof Error ? err.message : String(err)}`, 4000);
     }
@@ -468,15 +468,19 @@ async function boot(): Promise<void> {
     statusPill.classList.toggle('status-live', !paused);
     statusPill.classList.toggle('status-paused', paused);
     statusLabel.textContent =
-      match && match.state !== 'running' ? match.state.toUpperCase() : paused ? 'PAUSED' : 'LIVE';
-    btnPlayLabel.textContent = paused ? 'PLAY' : 'PAUSE';
+      match && match.state !== 'running'
+        ? match.state.charAt(0).toUpperCase() + match.state.slice(1)
+        : paused
+          ? 'Paused'
+          : 'Live';
+    btnPlayLabel.textContent = paused ? 'Play' : 'Pause';
     btnSpeedLabel.textContent = `${game.speed}x`;
     btnGridLabel.textContent = GRID_MODE_LABELS[game.gridMode];
     btnLos.classList.toggle('active', game.losEnabled);
     btnOrders.classList.toggle('active', game.ordersEnabled);
     btnFow.classList.toggle('active', game.fogEnabled);
     btnPerf.classList.toggle('active', tactical.profilerVisible);
-    btnAudioLabel.textContent = audio.isMuted() ? 'MUTED' : 'AUDIO';
+    btnAudioLabel.textContent = audio.isMuted() ? 'Muted' : 'Audio';
     btnAudio.classList.toggle('active', !audio.isMuted());
   };
 
@@ -493,7 +497,7 @@ async function boot(): Promise<void> {
     }
     // The theatres step their own battles; the ground one only has to stand still.
     audio.unlock(sim);
-    if (!guard.allow('SINGLE STEP')) return;
+    if (!guard.allow('Single step')) return;
     game.setPaused(true);
     theater.stepOnce();
   };
@@ -518,13 +522,13 @@ async function boot(): Promise<void> {
   const saveBinarySnapshot = async (): Promise<void> => {
     const snap = await sim.saveSnapshot();
     if (!snap) {
-      hud.showToast('SNAPSHOT EXPORT UNAVAILABLE IN THIS WASM');
+      hud.showToast('Snapshot export unavailable in this WASM');
       return;
     }
     const { bytes, tick } = snap;
     downloadFile(bytes.buffer as ArrayBuffer, 'application/octet-stream', `bloodfront_tick_${tick}.bfsnap`);
     const kb = Math.max(1, Math.round(bytes.byteLength / 1024));
-    hud.showToast(`SAVED SNAPSHOT (${kb} KB)`);
+    hud.showToast(`Saved snapshot (${kb} KB)`);
   };
 
   btnPlay.addEventListener('click', () => game.setPaused(!game.paused));
