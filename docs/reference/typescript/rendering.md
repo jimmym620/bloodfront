@@ -106,7 +106,7 @@ interface GraphicsQualityProfile {
   bloomEnabled: boolean;
   /** Cap on device pixels per CSS pixel. */
   maxDpr: number;
-  /** Units farther than this many metres draw LOD1, and past `lod1Dist` LOD2. */
+  /** Units farther than this many metres draw LOD1, and past `lod1Dist` LOD2; further with few units (`lodStretch`). */
   lod0Dist: number;
   lod1Dist: number;
   maxParticles: number;
@@ -423,7 +423,7 @@ class WebGpuRenderer {
    * How far away units change to LOD1 and LOD2, in metres. The preset's distances suit a full-size scene.
    * In a scaled-down one units cover fewer pixels, so LOD1 starts sooner, at the same size in pixels:
    * lowering the resolution alone would not help a GPU that is short of vertex work. LOD2 stays where it
-   * is, as it is not animated, which shows at any resolution.
+   * is, as it is not animated, which shows at any resolution. With few units both reach further.
    */
   getLodDistances(): { lod0Dist: number; lod1Dist: number };
   /** The render scale in use, the size of the scene's textures in pixels, and whether MSAA is on. */

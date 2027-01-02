@@ -194,6 +194,13 @@ body {
   border-top: 1px solid rgba(118, 154, 184, 0.14);
 }
 
+/* Alone in its panel, as in a game: nothing above it to be set off from */
+.faction-switcher:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
 .faction-chip {
   flex: 1;
   display: inline-flex;
@@ -384,6 +391,12 @@ kbd {
 /* While the map editor plays, the panel above it is not there */
 .bfe-viewport .panel-rts {
   top: 12px;
+}
+
+/* Right under the faction switcher, where that is all there is above */
+.panel-telemetry:has(> .faction-switcher:first-child) ~ .panel-rts {
+  top: 64px;
+  max-height: calc(100vh - 298px);
 }
 
 .rts-header {
@@ -766,14 +779,17 @@ kbd {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 700;
-  letter-spacing: 0.09em;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
   color: #a6bfd4;
 }
 
 .subpanel-hint {
+  letter-spacing: 0;
   font-weight: 500;
   color: var(--text-muted);
   font-size: 8.5px;

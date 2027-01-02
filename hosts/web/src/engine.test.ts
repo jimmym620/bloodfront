@@ -36,6 +36,7 @@ import {
   formatKeyCode,
   formatResourceCosts,
   resolveBuildDefs,
+  factionHex,
   resolveHudStance,
   resolveStructureRecipes,
   stampUnitBlips,
@@ -118,6 +119,7 @@ import {
   formatRenderScale,
   loadGraphicsQuality,
   loadRenderScaleMode,
+  lodStretch,
   saveGraphicsQuality,
   saveRenderScaleMode,
   scaledSceneSize,
@@ -1486,6 +1488,12 @@ describe('9. HUD dynamic RTS structure_defs, recipes & live stance sync', () => 
     expect(resolveHudStance({ ...baseSnap, selection: { stance: 'HoldFire' } }, 0)).toBe(2);
     expect(resolveHudStance(baseSnap, 1)).toBe(1);
   });
+
+  test('shows a faction in the colour of its units, or in one of its own where that is not known', () => {
+    const factions = [{ index: 1, name: 'b', alive: 0, orbital_dominance: 0, color: '#123456' }, { index: 0, name: 'a', alive: 0, orbital_dominance: 0, color: '' }];
+    expect(factionHex(factions, 1)).toBe('#123456');
+    expect(factionHex(factions, 0)).toBe(factionHex(undefined, 6));
+  });
 });
 
 /** A tiny `WasmSim` stand-in that, like the real one, returns views of reused scratch buffers. */
@@ -2629,6 +2637,12 @@ describe('graphics quality', () => {
   afterEach(() => {
     if (original) Object.defineProperty(globalThis, 'localStorage', original);
     else Reflect.deleteProperty(globalThis, 'localStorage');
+  });
+
+  test('near models reach further with few units, and never cost more than with many', () => {
+    expect([0, 1, 40].map(lodStretch)).toEqual([3, 3, 3]);
+    expect([500, 501, 40000].map(lodStretch)).toEqual([1, 1, 1]);
+    for (const units of [60, 125, 300, 499]) expect(units * lodStretch(units) ** 2).toBeCloseTo(500, 6);
   });
 
   test('presets match the documented budgets', () => {

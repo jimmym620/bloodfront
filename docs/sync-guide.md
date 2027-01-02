@@ -207,6 +207,8 @@ Turning any of these on changes how battles go, so check your balance afterwards
 - **Muzzle speed of `Arcing` weapons:** they take the high arc, so more speed means a longer flight. Set `muzzle_speed` to 1.1 to 1.3 times `sqrt(9.81 * range)`. At 146 m/s, a shell aimed 85 m away stays up for 30 seconds and misses anything that moves.
 - **Snapshots are written as `BFS6`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going, the map's water, and its bridges and tunnels. `BFS2` to `BFS5` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
+- **The picture tells less about the enemy, and more about your game** (nothing to change): order lines show the player's own side and its allies only, and everyone's to a spectator. The engine's HUD shows each faction in the `primary` colour of its `FactionStyle`, which `hud.factions[i].color` carries as `#rrggbb` for a HUD of your own. It leaves out the orbital panel in a game without orbital support, and the order buttons for units the player does not command.
+- **Near models reach further in small battles** (nothing to change): with fewer than 500 units on the map, LOD1 and LOD2 begin up to three times further away, so that a few tanks no longer turn into plain boxes in plain sight. Battles with 500 units and more look and cost as before.
 
 ## 7. Your Game's Own Commands
 

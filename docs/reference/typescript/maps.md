@@ -37,7 +37,7 @@ type EditorGame = Pick<
   Game,
   'canvas' | 'camera' | 'sim' | 'ground' | 'guard' | 'on' | 'paused' | 'speed' | 'setPaused' | 'setSpeed' | 'step'
   | 'sampleHeight' | 'worldToClient'
-> & Partial<MapHost>;
+> & Partial<MapHost & Pick<Game, 'hud'>>;
 ```
 
 What the editor uses of `createGame`'s game.

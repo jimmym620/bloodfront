@@ -2,7 +2,6 @@
 // drawn for them. One press-drag-release is one undo step. No DOM: the page passes pointer events on.
 
 import { type GroundBrush } from '../ground_paint';
-import { FACTION_HEX } from '../hud';
 import { type ShapeColor, type ShapeList, type ShapePoint } from '../shapes';
 import { addObjects, type HeightRect, type NewObject, patchObjects, setCells, setHeights, setPaint } from './edits';
 import { cut } from './history';
@@ -604,7 +603,7 @@ export function createViewportTools(session: LiveSession, options: ViewportTools
   /** The circle of a capture point, in its owner's colour, or of a resource node. */
   const zone = (shapes: ShapeList, o: Extract<NewObject, { radius: number }>, alpha = 1): void => {
     const owner = o.kind === 'capture_point' ? doc().data.factions.findIndex((f) => f.name === o.owner) : -1;
-    const colour = o.kind === 'resource_node' ? NODE : owner < 0 ? UNOWNED : rgb(FACTION_HEX[owner % FACTION_HEX.length]!);
+    const colour = o.kind === 'resource_node' ? NODE : owner < 0 ? UNOWNED : rgb(session.factionColor(owner));
     ring(shapes, o.x, o.z, o.radius, alpha, 48, colour);
   };
 

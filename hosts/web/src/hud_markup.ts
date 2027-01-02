@@ -21,7 +21,7 @@ export const HUD_PANELS: ReadonlyArray<readonly [id: string, html: string]> = [
   [
     'minimap-canvas',
     `<section class="panel panel-minimap" aria-label="Tactical Radar Minimap">
-      <div class="subpanel-header"><span>TACTICAL RADAR</span><span class="subpanel-hint">LMB Pan · RMB Move</span></div>
+      <div class="subpanel-header"><span>TACTICAL RADAR</span><span class="subpanel-hint">LMB pan · RMB move</span></div>
       <canvas id="minimap-canvas" width="196" height="156"></canvas>
     </section>`,
   ],
