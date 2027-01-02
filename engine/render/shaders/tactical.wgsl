@@ -1092,7 +1092,11 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   // Sample all 4 glTF PBR maps & screen-space derivatives unconditionally in uniform control flow
   let albedoSample = textureSample(auxTexture, texSampler, input.uv);
   let texSample = albedoSample.rgb;
-  let normalSample = textureSample(normalTexture, texSampler, input.uv).rgb;
+  let normalTexel = textureSample(normalTexture, texSampler, input.uv).rgb;
+  // A two-channel map (BC5, EAC RG11) reads blue as 0, which no glTF normal map holds: Z is rebuilt
+  let flatXy = normalTexel.xy * 2.0 - vec2<f32>(1.0);
+  let rebuiltZ = sqrt(max(1.0 - dot(flatXy, flatXy), 0.0)) * 0.5 + 0.5;
+  let normalSample = select(normalTexel, vec3<f32>(normalTexel.xy, rebuiltZ), normalTexel.z == 0.0);
   let mrSample = textureSample(mrTexture, texSampler, input.uv);
   let emissiveSample = textureSample(emissiveTexture, texSampler, input.uv).rgb;
 

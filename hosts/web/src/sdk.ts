@@ -143,6 +143,7 @@ export {
 export {
   createSkinningScratch,
   evaluateSkinnedVertices,
+  loadGlbPbrAsset,
   parseGlbPbrAsset,
   sampleAnimationClip,
   type PbrMaterialData,

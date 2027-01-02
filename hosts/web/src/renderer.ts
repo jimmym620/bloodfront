@@ -1,5 +1,5 @@
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode } from './clips';
-import { barrelPartId, isGpuSkinnable, PART_BARREL } from './parts';
+import { barrelPartId, isGpuSkinnable, PART_BARREL, SKINNED_UNIT_VERTEX_FLOATS } from './parts';
 import {
   BUCKET_TABLE_BYTES,
   CULL_FLAG_SKIP_FAR,
@@ -26,6 +26,7 @@ import {
   evaluateSkinnedVertices,
   sampleAnimationClip,
 } from './gltf_pbr';
+import { TEXTURE_COMPRESSION_FEATURES } from './ktx2';
 import {
   type UnitLodSet,
   type UnitMeshGeometry,
@@ -324,7 +325,6 @@ const FAR_SHADOW_INTERVAL_SEC = 1 / 30;
 const OVERLAY_VERTEX_FLOATS = 7;
 /** Vertices `order_line_vs` makes of one order line: the line, and a ring of 10 sides at its end. */
 const ORDER_LINE_VERTICES = 2 + 10 * 2;
-const SKINNED_UNIT_VERTEX_FLOATS = 17;
 /** Older unit records: without the lean, and without turret yaw, recoil, veterancy and suppression too. */
 const OLDER_UNIT_STRIDES = [20, 16];
 const MAX_SKIN_JOINTS = 64;
@@ -1929,7 +1929,8 @@ export class WebGpuRenderer {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('Failed to acquire a WebGPU graphics adapter.');
     const device = await adapter.requestDevice({
-      requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : [],
+      // Compressed textures stay compressed on the GPU only with these
+      requiredFeatures: (['timestamp-query', ...TEXTURE_COMPRESSION_FEATURES] as const).filter((f) => adapter.features.has(f)),
     });
     device.addEventListener('uncapturederror', (event) => {
       const msg = event.error?.message ?? String(event.error);

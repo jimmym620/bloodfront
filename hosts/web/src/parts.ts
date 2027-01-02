@@ -32,6 +32,9 @@ export function partIdForName(nodeName: string | undefined, meshName: string | u
   return 0;
 }
 
+/** One vertex of a mesh the GPU skins: the 9 of `PbrMeshAsset.vertices`, 4 joints and 4 weights. */
+export const SKINNED_UNIT_VERTEX_FLOATS = 17;
+
 export function isGpuSkinnable(asset: PbrMeshAsset): boolean {
   return Boolean(asset.skins[0]?.joints.length && asset.skinning?.joints.length && asset.skinning.weights.length);
 }

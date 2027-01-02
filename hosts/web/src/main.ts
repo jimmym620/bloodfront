@@ -16,7 +16,7 @@ import { MatchGuard } from './match_guard';
 import { applyNetCommand } from './net_commands';
 import { TacticalCamera } from './camera';
 import { MapEditorController } from './editor';
-import { type PbrMeshAsset, parseGlbPbrAsset } from './gltf_pbr';
+import { type PbrMeshAsset, loadGlbPbrAsset } from './gltf_pbr';
 import { BenchmarkModal, TacticalHud } from './hud';
 import { type InputAction, InputActionMap } from './input';
 import {
@@ -731,7 +731,7 @@ async function boot(): Promise<void> {
         glbBytes.byteOffset,
         glbBytes.byteOffset + glbBytes.byteLength,
       ) as ArrayBuffer;
-      const asset = parseGlbPbrAsset(buffer);
+      const asset = await loadGlbPbrAsset(buffer);
       lastDroppedGlbAsset = asset;
       await renderer.registerPbrAsset(rigMeshSlot, asset);
       renderer.setActiveClipForMesh(rigMeshSlot, activeRigClip, 1.0);
@@ -1544,7 +1544,7 @@ async function boot(): Promise<void> {
     }
     try {
       const buf = await file.arrayBuffer();
-      const asset = parseGlbPbrAsset(buf);
+      const asset = await loadGlbPbrAsset(buf);
       lastDroppedGlbAsset = asset;
       await renderer.registerPbrAsset(rigMeshSlot, asset);
       const texNote = asset.material.albedoImageBytes ? ' + PBR texture' : '';
