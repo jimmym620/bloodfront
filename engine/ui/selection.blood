@@ -129,6 +129,21 @@ pub fn SelectionState.select_unit(
     }
 }
 
+/// Selects exactly these units, as a game names them from its own code: the live ones the player
+/// may command, without pulling in the rest of their squads. `additive` keeps what is selected.
+/// Returns how many are then selected.
+pub fn SelectionState.select_ids(mut s: SelectionState, world: bfsim.World, ids: [bfcore.EntityId], additive: bool) -> u64 {
+    if !additive { s.selected.clear() }
+    for id in ids {
+        if world.index_of(id) is .Some(slot) {
+            if s.can_command(world.faction[slot]) && !contains_id(s.selected, id) {
+                s.selected.push(id)
+            }
+        }
+    }
+    s.selected.len()
+}
+
 /// Selects all live units of the same archetype and faction as `id` (double-click behavior).
 pub fn SelectionState.select_same_archetype(mut s: SelectionState, world: bfsim.World, id: bfcore.EntityId) {
     let .Some(slot) = world.index_of(id) else { return }

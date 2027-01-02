@@ -72,6 +72,40 @@ describe.skipIf(!built)('createGame', () => {
     expect(game.sim.tick).toBe(0);
   });
 
+  test('selects units named by game code and reports them like a click', async () => {
+    await game.sim.selectBox(game.camera.viewProj, -1, -1, 1, 1, false);
+    const own = await game.sim.selectedIds();
+    expect(own.length).toBeGreaterThan(1);
+    expect(await game.select([own[0]!])).toBe(1);
+    expect(await game.select([own[1]!, 12345n], { additive: true })).toBe(2);
+    expect(await game.sim.selectedIds()).toEqual([own[0]!, own[1]!]);
+    await page.frames(1);
+    expect(seen).toContain('selected 2');
+    expect(await game.select([])).toBe(0);
+  });
+
+  test("calls a game's own exports, and refuses changing ones in a lockstep match", async () => {
+    // The engine's exports stand in for a game's: they take the battle handle in the same way.
+    expect(await game.sim.queryExport('bf_unit_count')).toBeGreaterThan(0);
+    const hud = await game.sim.queryExportJson('bf_write_hud_json');
+    expect(hud).toHaveProperty('selected_count');
+    await expect(game.sim.callExport('bf_rescue', 1)).rejects.toThrow('no export "bf_rescue"');
+    await expect(game.sim.callExport('bf_step')).rejects.toThrow('takes 2 WASM parameters');
+
+    const sim = game.sim.mainThreadSim!;
+    const tick = () => sim.stateHash();
+    const before = tick();
+    const guard = game.sim.guard!;
+    guard.locked = true;
+    expect(await game.sim.callExport('bf_step', 1)).toBe(0);
+    expect(tick()).toBe(before);
+    expect(await game.sim.queryExport('bf_unit_count')).toBeGreaterThan(0);
+    guard.locked = false;
+    await game.sim.callExport('bf_step', 1);
+    expect(tick()).not.toBe(before);
+    await game.reset();
+  });
+
   test('a hook that claims a key keeps it from the engine', async () => {
     const press = (code: string) => page.window.dispatchEvent(Object.assign(new Event('keydown'), { code, shiftKey: false }));
     game.setPaused(false);

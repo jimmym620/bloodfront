@@ -59,7 +59,7 @@ export class TouchControls {
     // Stops the page scrolling and zooming under the map.
     canvas.style.touchAction = 'none';
     // And stops the browser following a tap with made-up mouse events and a click.
-    canvas.addEventListener('touchend', (e) => e.preventDefault(), { passive: false, signal });
+    canvas.addEventListener('touchend', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false, signal });
 
     const take = (handle: (e: PointerEvent) => void) => (e: Event): void => {
       const event = e as PointerEvent;
