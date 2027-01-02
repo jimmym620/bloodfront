@@ -1,8 +1,15 @@
-"""Shared geometry, procedural shading, Cycles baking, and GLB export helpers
+"""Shared geometry, scanned CC0 PBR shading, Cycles baking (with glTF ORM), and GLB export helpers
 for Bloodfront showcase static props.
 
 Run via headless Blender:
-    blender -b --factory-startup -P examples/showcase/art/props_trees.py
+    blender -b --factory-startup -P examples/showcase/art/props_buildings.py -- --textures-dir /tmp/bloodfront-pbr-scans
+
+Expected layout inside --textures-dir (1K or 2K Poly Haven CC0 sets, JPG or PNG):
+    <slug>/<slug>_diff_1k.{jpg,png}
+    <slug>/<slug>_rough_1k.{jpg,png}
+    <slug>/<slug>_nor_gl_1k.{jpg,png}
+    <slug>/<slug>_ao_1k.{jpg,png}      (optional)
+    <slug>/<slug>_metal_1k.{jpg,png}   (optional)
 """
 
 from __future__ import annotations
@@ -15,12 +22,99 @@ from pathlib import Path
 
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Euler, Matrix, Vector
 
 
 ART_DIR = Path(__file__).resolve().parent
 SHOWCASE_DIR = ART_DIR.parent
 OUT_DIR = SHOWCASE_DIR / "page" / "public" / "assets" / "props"
+DEFAULT_TEXTURES_DIR = Path(os.environ.get("BLOODFRONT_TEXTURES_DIR", "/tmp/bloodfront-pbr-scans"))
+
+# Real-world tile dimensions (meters) for Poly Haven CC0 scans used by showcase props.
+# Values match Poly Haven asset metadata (bricks ~22x7 cm, roof tiles ~30 cm).
+SCAN_TILE_METERS: dict[str, float] = {
+    "red_brick": 1.4,
+    "painted_plaster_wall": 2.0,
+    "clay_roof_tiles_02": 2.5,
+    "roof_slates_02": 2.6,
+    "weathered_brown_planks": 1.8,
+    "bark_brown_02": 1.0,
+    "pine_bark": 2.0,
+    "rustic_stone_wall_02": 1.5,
+    "hessian_230": 0.40,
+    "green_metal_rust": 1.0,
+    "rusty_metal_02": 1.0,
+    "metal_plate": 0.5,
+    "rubber_tiles": 2.0,
+    "rough_linen": 0.35,
+    "brown_leather": 0.4,
+    "thatch_roof_angled": 0.65,
+}
+
+
+def resolve_textures_dir(args: dict[str, str]) -> Path:
+    """Resolve the --textures-dir CLI argument (or BLOODFRONT_TEXTURES_DIR env var)."""
+    raw = args.get("textures-dir") or args.get("textures_dir")
+    path = Path(raw) if raw else DEFAULT_TEXTURES_DIR
+    if not path.is_dir():
+        raise FileNotFoundError(
+            f"Scanned PBR textures directory not found: {path}\n"
+            "Pass --textures-dir <dir> pointing to downloaded Poly Haven CC0 1K/2K texture folders."
+        )
+    return path
+
+
+def _find_scan_map(textures_dir: Path, slug: str, map_suffix: str) -> Path | None:
+    """Locate a Poly Haven map file inside <textures_dir>/<slug>/ (1k or 2k, jpg or png)."""
+    folder = textures_dir / slug
+    if not folder.is_dir():
+        return None
+    for res in ("1k", "2k"):
+        for ext in ("jpg", "png", "jpeg"):
+            cand = folder / f"{slug}_{map_suffix}_{res}.{ext}"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _load_scan_image(path: Path, colorspace: str) -> bpy.types.Image:
+    """Load (or reuse) a scanned texture image with the requested colorspace."""
+    key = str(path.resolve())
+    for img in bpy.data.images:
+        if img.filepath == key:
+            img.colorspace_settings.name = colorspace
+            return img
+    img = bpy.data.images.load(key, check_existing=True)
+    img.colorspace_settings.name = colorspace
+    return img
+
+
+def add_world_pbr_uv(obj: bpy.types.Object, uv_name: str = "UV_PBR", rotate_90: bool = False) -> None:
+    """Create a 1:1 meter slope-aligned world-space UV layer for artifact-free PBR & normal baking.
+
+    On vertical walls +V points up (+Z) and +U runs horizontally.
+    On pitched roofs +V runs up the slope and +U runs along the ridge (zero pitch stretch).
+    """
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    uv_layer = bm.loops.layers.uv.get(uv_name) or bm.loops.layers.uv.new(uv_name)
+    for f in bm.faces:
+        n = f.normal
+        if abs(n.x) < 1e-4 and abs(n.y) < 1e-4:
+            u_axis = Vector((1.0, 0.0, 0.0))
+            v_axis = Vector((0.0, 1.0, 0.0)) if n.z >= 0.0 else Vector((0.0, -1.0, 0.0))
+        else:
+            u_axis = Vector((-n.y, n.x, 0.0)).normalized()
+            v_axis = n.cross(u_axis).normalized()
+        for loop in f.loops:
+            co = loop.vert.co
+            u = co.dot(u_axis)
+            v = co.dot(v_axis)
+            loop[uv_layer].uv = (v, -u) if rotate_90 else (u, v)
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
 
 
 def parse_cli_args() -> dict[str, str]:
@@ -309,6 +403,256 @@ def _srgb_to_linear(c: tuple[float, float, float]) -> tuple[float, float, float,
     return (conv(c[0]), conv(c[1]), conv(c[2]), 1.0)
 
 
+def _ensure_gltf_material_output_group() -> bpy.types.NodeTree:
+    """Create or return the 'glTF Material Output' node group recognized by Blender's glTF exporter
+    so the Red channel of our ORM texture is exported as material.occlusionTexture."""
+    ng = bpy.data.node_groups.get("glTF Material Output")
+    if ng is None:
+        ng = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+        ng.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+    return ng
+
+
+def make_scanned_material(
+    name: str,
+    textures_dir: Path,
+    slug: str,
+    tile_meters: float | None = None,
+    uv_layer_name: str = "UV_PBR",
+    uv_offset: tuple[float, float] = (0.0, 0.0),
+    uv_rotation_deg: float = 0.0,
+    tint_srgb: tuple[float, float, float] | None = None,
+    tint_strength: float = 0.0,
+    color_value: float = 1.0,
+    color_saturation: float = 1.0,
+    roughness_scale: float = 1.0,
+    roughness_bias: float = 0.0,
+    roughness_clamp: tuple[float, float] = (0.12, 0.98),
+    metallic: float = 0.0,
+    use_scan_metal: bool = True,
+    normal_strength: float = 0.9,
+    ground_dirt: float = 0.35,
+    dirt_height: float = 1.4,
+    dirt_srgb: tuple[float, float, float] = (0.18, 0.16, 0.12),
+    ao_strength: float = 0.55,
+    ao_distance: float = 1.2,
+    edge_wear: float = 0.15,
+    edge_srgb: tuple[float, float, float] | None = None,
+    emissive_srgb: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> bpy.types.Material:
+    """Create a Cycles material driven by a real scanned CC0 PBR set (Poly Haven 1K/2K).
+
+    Projects at real-world scale via `uv_layer_name` (default 1:1 meter UV_PBR), layers
+    edge wear, ground dirt, and per-building tinting, and keeps AO separate in BAKE_AO_OUT
+    for glTF ORM packing (R=AO, G=Roughness, B=Metallic).
+    """
+    diff_path = _find_scan_map(textures_dir, slug, "diff")
+    if diff_path is None:
+        raise FileNotFoundError(
+            f"Missing scanned diffuse map for '{slug}' in {textures_dir / slug} "
+            f"(expected {slug}_diff_1k.jpg or _2k.jpg)"
+        )
+    rough_path = _find_scan_map(textures_dir, slug, "rough")
+    nor_path = _find_scan_map(textures_dir, slug, "nor_gl")
+    ao_path = _find_scan_map(textures_dir, slug, "ao")
+    metal_path = _find_scan_map(textures_dir, slug, "metal") if use_scan_metal else None
+
+    tile_m = tile_meters if tile_meters is not None else SCAN_TILE_METERS.get(slug, 1.0)
+    scale = 1.0 / max(0.05, tile_m)
+
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    uv_node = nt.nodes.new("ShaderNodeUVMap")
+    uv_node.uv_map = uv_layer_name
+
+    mapping = nt.nodes.new("ShaderNodeMapping")
+    mapping.inputs["Location"].default_value = (uv_offset[0], uv_offset[1], 0.0)
+    mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(uv_rotation_deg))
+    mapping.inputs["Scale"].default_value = (scale, scale, 1.0)
+    nt.links.new(uv_node.outputs["UV"], mapping.inputs["Vector"])
+
+    tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+    geom = nt.nodes.new("ShaderNodeNewGeometry")
+
+    # 1. Scanned Base Color
+    tex_diff = nt.nodes.new("ShaderNodeTexImage")
+    tex_diff.image = _load_scan_image(diff_path, "sRGB")
+    nt.links.new(mapping.outputs["Vector"], tex_diff.inputs["Vector"])
+    color_sock = tex_diff.outputs["Color"]
+
+    if abs(color_value - 1.0) > 1e-3 or abs(color_saturation - 1.0) > 1e-3:
+        hsv = nt.nodes.new("ShaderNodeHueSaturation")
+        hsv.inputs["Saturation"].default_value = color_saturation
+        hsv.inputs["Value"].default_value = color_value
+        nt.links.new(color_sock, hsv.inputs["Color"])
+        color_sock = hsv.outputs["Color"]
+
+    if tint_srgb is not None and tint_strength > 0.0:
+        mix_tint = nt.nodes.new("ShaderNodeMix")
+        mix_tint.data_type = "RGBA"
+        mix_tint.blend_type = "MIX"
+        mix_tint.inputs["Factor"].default_value = tint_strength
+        nt.links.new(color_sock, mix_tint.inputs["A"])
+        mix_tint.inputs["B"].default_value = _srgb_to_linear(tint_srgb)
+        color_sock = mix_tint.outputs["Result"]
+
+    # Edge wear via Geometry Pointiness
+    if edge_wear > 0.0:
+        prange = nt.nodes.new("ShaderNodeMapRange")
+        prange.inputs["From Min"].default_value = 0.51
+        prange.inputs["From Max"].default_value = 0.62
+        prange.inputs["To Min"].default_value = 0.0
+        prange.inputs["To Max"].default_value = edge_wear
+        nt.links.new(geom.outputs["Pointiness"], prange.inputs["Value"])
+        mix_edge = nt.nodes.new("ShaderNodeMix")
+        mix_edge.data_type = "RGBA"
+        nt.links.new(prange.outputs["Result"], mix_edge.inputs["Factor"])
+        nt.links.new(color_sock, mix_edge.inputs["A"])
+        ec = edge_srgb if edge_srgb is not None else (0.62, 0.59, 0.54)
+        mix_edge.inputs["B"].default_value = _srgb_to_linear(ec)
+        color_sock = mix_edge.outputs["Result"]
+
+    # Ground dirt gradient along object Z
+    dirt_fac_sock = None
+    if ground_dirt > 0.0:
+        sep_z = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(tex_coord.outputs["Object"], sep_z.inputs["Vector"])
+        z_map = nt.nodes.new("ShaderNodeMapRange")
+        z_map.inputs["From Min"].default_value = 0.0
+        z_map.inputs["From Max"].default_value = max(0.2, dirt_height)
+        z_map.inputs["To Min"].default_value = ground_dirt
+        z_map.inputs["To Max"].default_value = 0.0
+        nt.links.new(sep_z.outputs["Z"], z_map.inputs["Value"])
+        dirt_fac_sock = z_map.outputs["Result"]
+        mix_dirt = nt.nodes.new("ShaderNodeMix")
+        mix_dirt.data_type = "RGBA"
+        nt.links.new(dirt_fac_sock, mix_dirt.inputs["Factor"])
+        nt.links.new(color_sock, mix_dirt.inputs["A"])
+        mix_dirt.inputs["B"].default_value = _srgb_to_linear(dirt_srgb)
+        color_sock = mix_dirt.outputs["Result"]
+
+    # 2. Scanned Roughness (+ subtle dirt lift)
+    if rough_path is not None:
+        tex_rough = nt.nodes.new("ShaderNodeTexImage")
+        tex_rough.image = _load_scan_image(rough_path, "Non-Color")
+        nt.links.new(mapping.outputs["Vector"], tex_rough.inputs["Vector"])
+        r_ma = nt.nodes.new("ShaderNodeMath")
+        r_ma.operation = "MULTIPLY_ADD"
+        r_ma.inputs[1].default_value = roughness_scale
+        r_ma.inputs[2].default_value = roughness_bias
+        nt.links.new(tex_rough.outputs["Color"], r_ma.inputs[0])
+        r_sock = r_ma.outputs["Value"]
+    else:
+        r_val = nt.nodes.new("ShaderNodeValue")
+        r_val.outputs[0].default_value = max(0.1, min(0.98, 0.80 * roughness_scale + roughness_bias))
+        r_sock = r_val.outputs[0]
+
+    if dirt_fac_sock is not None:
+        r_dirt = nt.nodes.new("ShaderNodeMath")
+        r_dirt.operation = "MULTIPLY_ADD"
+        r_dirt.inputs[1].default_value = 0.25
+        nt.links.new(dirt_fac_sock, r_dirt.inputs[0])
+        nt.links.new(r_sock, r_dirt.inputs[2])
+        r_sock = r_dirt.outputs["Value"]
+
+    r_clamp = nt.nodes.new("ShaderNodeClamp")
+    r_clamp.inputs["Min"].default_value = roughness_clamp[0]
+    r_clamp.inputs["Max"].default_value = roughness_clamp[1]
+    nt.links.new(r_sock, r_clamp.inputs["Value"])
+    rough_sock = r_clamp.outputs["Result"]
+
+    # 3. Scanned Metallic (or scalar)
+    if metal_path is not None and metallic > 0.0:
+        tex_metal = nt.nodes.new("ShaderNodeTexImage")
+        tex_metal.image = _load_scan_image(metal_path, "Non-Color")
+        nt.links.new(mapping.outputs["Vector"], tex_metal.inputs["Vector"])
+        m_mul = nt.nodes.new("ShaderNodeMath")
+        m_mul.operation = "MULTIPLY"
+        m_mul.use_clamp = True
+        m_mul.inputs[1].default_value = metallic
+        nt.links.new(tex_metal.outputs["Color"], m_mul.inputs[0])
+        metal_sock = m_mul.outputs["Value"]
+    else:
+        m_val = nt.nodes.new("ShaderNodeValue")
+        m_val.outputs[0].default_value = metallic
+        metal_sock = m_val.outputs[0]
+
+    # 4. Separate AO (Cycles geometry AO * scanned micro-AO, NEVER multiplied into Base Color)
+    if ao_strength > 0.0:
+        ao_node = nt.nodes.new("ShaderNodeAmbientOcclusion")
+        ao_node.samples = 8
+        ao_node.inputs["Distance"].default_value = ao_distance
+        ao_range = nt.nodes.new("ShaderNodeMapRange")
+        ao_range.inputs["From Min"].default_value = 0.0
+        ao_range.inputs["From Max"].default_value = 1.0
+        ao_range.inputs["To Min"].default_value = max(0.0, 1.0 - ao_strength)
+        ao_range.inputs["To Max"].default_value = 1.0
+        nt.links.new(ao_node.outputs["AO"], ao_range.inputs["Value"])
+        ao_sock = ao_range.outputs["Result"]
+    else:
+        ao_const = nt.nodes.new("ShaderNodeValue")
+        ao_const.outputs[0].default_value = 1.0
+        ao_sock = ao_const.outputs[0]
+
+    if ao_path is not None:
+        tex_ao = nt.nodes.new("ShaderNodeTexImage")
+        tex_ao.image = _load_scan_image(ao_path, "Non-Color")
+        nt.links.new(mapping.outputs["Vector"], tex_ao.inputs["Vector"])
+        ao_mul = nt.nodes.new("ShaderNodeMath")
+        ao_mul.operation = "MULTIPLY"
+        ao_mul.use_clamp = True
+        nt.links.new(ao_sock, ao_mul.inputs[0])
+        nt.links.new(tex_ao.outputs["Color"], ao_mul.inputs[1])
+        ao_sock = ao_mul.outputs["Value"]
+
+    # 5. Scanned Tangent-Space Normal Map (aligned with UV_PBR)
+    if nor_path is not None and normal_strength > 0.0:
+        tex_nor = nt.nodes.new("ShaderNodeTexImage")
+        tex_nor.image = _load_scan_image(nor_path, "Non-Color")
+        nt.links.new(mapping.outputs["Vector"], tex_nor.inputs["Vector"])
+        nmap = nt.nodes.new("ShaderNodeNormalMap")
+        nmap.space = "TANGENT"
+        nmap.uv_map = uv_layer_name
+        nmap.inputs["Strength"].default_value = normal_strength
+        nt.links.new(tex_nor.outputs["Color"], nmap.inputs["Color"])
+        nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+
+    # Reroutes for multi-pass ORM baker
+    rr_albedo = nt.nodes.new("NodeReroute")
+    rr_albedo.name = "BAKE_ALBEDO_OUT"
+    nt.links.new(color_sock, rr_albedo.inputs[0])
+
+    rr_ao = nt.nodes.new("NodeReroute")
+    rr_ao.name = "BAKE_AO_OUT"
+    nt.links.new(ao_sock, rr_ao.inputs[0])
+
+    rr_rough = nt.nodes.new("NodeReroute")
+    rr_rough.name = "BAKE_ROUGH_OUT"
+    nt.links.new(rough_sock, rr_rough.inputs[0])
+
+    rr_metal = nt.nodes.new("NodeReroute")
+    rr_metal.name = "BAKE_METAL_OUT"
+    nt.links.new(metal_sock, rr_metal.inputs[0])
+
+    emit_col = nt.nodes.new("ShaderNodeRGB")
+    emit_col.name = "BAKE_EMIT_OUT"
+    emit_col.outputs[0].default_value = _srgb_to_linear(emissive_srgb)
+
+    nt.links.new(rr_albedo.outputs[0], bsdf.inputs["Base Color"])
+    nt.links.new(rr_rough.outputs[0], bsdf.inputs["Roughness"])
+    nt.links.new(rr_metal.outputs[0], bsdf.inputs["Metallic"])
+    nt.links.new(emit_col.outputs[0], bsdf.inputs["Emission Color"])
+    bsdf.inputs["Emission Strength"].default_value = 1.0 if any(c > 0.001 for c in emissive_srgb) else 0.0
+    return mat
+
+
 def make_procedural_material(
     name: str,
     base_srgb: tuple[float, float, float],
@@ -516,18 +860,22 @@ def make_procedural_material(
         mix_dirt.inputs["B"].default_value = _srgb_to_linear(dirt_srgb)
         color_sock = mix_dirt.outputs["Result"]
 
-    # Multiply in Cycles Ambient Occlusion
+    # Separate Cycles Ambient Occlusion for glTF ORM (R channel); do NOT multiply into Base Color
     if ao_strength > 0.0:
         ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
         ao.samples = 8
         ao.inputs["Distance"].default_value = ao_distance
-        ao_mix = nt.nodes.new("ShaderNodeMix")
-        ao_mix.data_type = "RGBA"
-        ao_mix.blend_type = "MULTIPLY"
-        ao_mix.inputs["Factor"].default_value = ao_strength
-        nt.links.new(color_sock, ao_mix.inputs["A"])
-        nt.links.new(ao.outputs["Color"], ao_mix.inputs["B"])
-        color_sock = ao_mix.outputs["Result"]
+        ao_range = nt.nodes.new("ShaderNodeMapRange")
+        ao_range.inputs["From Min"].default_value = 0.0
+        ao_range.inputs["From Max"].default_value = 1.0
+        ao_range.inputs["To Min"].default_value = max(0.0, 1.0 - ao_strength)
+        ao_range.inputs["To Max"].default_value = 1.0
+        nt.links.new(ao.outputs["AO"], ao_range.inputs["Value"])
+        ao_sock = ao_range.outputs["Result"]
+    else:
+        ao_const = nt.nodes.new("ShaderNodeValue")
+        ao_const.outputs[0].default_value = 1.0
+        ao_sock = ao_const.outputs[0]
 
     # Roughness variation
     r_map = nt.nodes.new("ShaderNodeMapRange")
@@ -549,6 +897,10 @@ def make_procedural_material(
     rr_albedo = nt.nodes.new("NodeReroute")
     rr_albedo.name = "BAKE_ALBEDO_OUT"
     nt.links.new(color_sock, rr_albedo.inputs[0])
+
+    rr_ao = nt.nodes.new("NodeReroute")
+    rr_ao.name = "BAKE_AO_OUT"
+    nt.links.new(ao_sock, rr_ao.inputs[0])
 
     rr_rough = nt.nodes.new("NodeReroute")
     rr_rough.name = "BAKE_ROUGH_OUT"
@@ -640,13 +992,23 @@ def bake_to_single_pbr_material(
     bake_emissive: bool = False,
     samples: int = 16,
 ) -> dict[str, bpy.types.Image]:
-    """Bake a multi-material procedural object into ONE clean Principled BSDF PBR material.
+    """Bake a multi-material object into ONE clean Principled BSDF PBR material with glTF ORM.
 
     Returns dict of baked images {'albedo', 'normal', 'mr', 'emissive'}.
+    AO is NOT multiplied into albedo; it is baked into the Red channel of 'mr' (ORM).
     """
+    # Ensure a 1:1 meter UV_PBR layer exists for scanned materials while keeping UVMap active for baking
+    created_pbr_uv = False
+    if "UV_PBR" not in obj.data.uv_layers:
+        add_world_pbr_uv(obj, "UV_PBR")
+        created_pbr_uv = True
+    bake_uv = obj.data.uv_layers.get("UVMap") or obj.data.uv_layers[0]
+    obj.data.uv_layers.active = bake_uv
+    bake_uv.active_render = True
+
     images: dict[str, bpy.types.Image] = {}
 
-    # 1. Albedo (with Cycles AO baked in via Emission pass)
+    # 1. Albedo (pure base color, NO AO baked in)
     def wire_albedo(nt, out):
         rr = nt.nodes.get("BAKE_ALBEDO_OUT")
         if rr is None:
@@ -657,24 +1019,28 @@ def bake_to_single_pbr_material(
         return [em]
 
     images["albedo"] = _bake_pass_to_image(
-        obj, f"{name}_albedo", albedo_size, "sRGB", "EMIT", wire_albedo, samples=samples
+        obj, f"{name}_albedo", albedo_size, "sRGB", "EMIT", wire_albedo, samples=4
     )
 
-    # 2. Normal map (tangent space from Principled BSDF bump)
+    # 2. Normal map (tangent space on UVMap, converting UV_PBR scanned normal maps cleanly)
     if bake_normal:
         images["normal"] = _bake_pass_to_image(
             obj, f"{name}_normal", data_size, "Non-Color", "NORMAL", lambda nt, out: [], samples=4
         )
 
-    # 3. Metallic-Roughness (R=1, G=Roughness, B=Metallic)
+    # 3. ORM: R=Occlusion (Cycles AO * scan AO), G=Roughness, B=Metallic
     if bake_mr:
-        def wire_mr(nt, out):
+        def wire_orm(nt, out):
+            rr_ao = nt.nodes.get("BAKE_AO_OUT")
             rr_r = nt.nodes.get("BAKE_ROUGH_OUT")
             rr_m = nt.nodes.get("BAKE_METAL_OUT")
             if rr_r is None or rr_m is None:
                 return []
             comb = nt.nodes.new("ShaderNodeCombineColor")
-            comb.inputs["Red"].default_value = 1.0
+            if rr_ao is not None:
+                nt.links.new(rr_ao.outputs[0], comb.inputs["Red"])
+            else:
+                comb.inputs["Red"].default_value = 1.0
             nt.links.new(rr_r.outputs[0], comb.inputs["Green"])
             nt.links.new(rr_m.outputs[0], comb.inputs["Blue"])
             em = nt.nodes.new("ShaderNodeEmission")
@@ -683,7 +1049,7 @@ def bake_to_single_pbr_material(
             return [comb, em]
 
         images["mr"] = _bake_pass_to_image(
-            obj, f"{name}_mr", data_size, "Non-Color", "EMIT", wire_mr, samples=4
+            obj, f"{name}_orm", data_size, "Non-Color", "EMIT", wire_orm, samples=samples
         )
 
     # 4. Emissive map (optional, for windows / lamps)
@@ -701,6 +1067,10 @@ def bake_to_single_pbr_material(
             obj, f"{name}_emissive", data_size, "sRGB", "EMIT", wire_emit, samples=4
         )
 
+    # Remove temporary UV_PBR so exported GLB has only the single clean UVMap
+    if created_pbr_uv and "UV_PBR" in obj.data.uv_layers:
+        obj.data.uv_layers.remove(obj.data.uv_layers["UV_PBR"])
+
     apply_baked_pbr_material(obj, name, images)
     return images
 
@@ -712,7 +1082,11 @@ def apply_baked_pbr_material(
     default_roughness: float = 0.82,
     default_metallic: float = 0.0,
 ) -> bpy.types.Material:
-    """Replace all material slots on obj with one clean PBR material using baked images."""
+    """Replace all material slots on obj with one clean PBR material using baked images.
+
+    When 'mr' is present, wires R -> glTF Material Output.Occlusion, G -> Roughness, B -> Metallic
+    so glTF exports one shared ORM image for both metallicRoughnessTexture and occlusionTexture.
+    """
     mat = bpy.data.materials.new(name=f"{name}_mat")
     mat.use_nodes = True
     nt = mat.node_tree
@@ -736,6 +1110,10 @@ def apply_baked_pbr_material(
         nt.links.new(t.outputs["Color"], sep.inputs["Color"])
         nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
         nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
+
+        gltf_out = nt.nodes.new("ShaderNodeGroup")
+        gltf_out.node_tree = _ensure_gltf_material_output_group()
+        nt.links.new(sep.outputs["Red"], gltf_out.inputs["Occlusion"])
 
     if "normal" in images:
         t = nt.nodes.new("ShaderNodeTexImage")
@@ -763,7 +1141,7 @@ def export_glb(
     max_tris: int,
     already_triangulated: bool = False,
 ) -> tuple[int, int]:
-    """Export a single mesh object to GLB (JPEG 85 textures, +Y up) and validate triangle cap."""
+    """Export a single mesh object to GLB (AUTO/PNG for lossless ORM & normal before KTX2, +Y up)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not already_triangulated:
         triangulate_object(obj)
@@ -783,8 +1161,7 @@ def export_glb(
         export_texcoords=True,
         export_normals=True,
         export_materials="EXPORT",
-        export_image_format="JPEG",
-        export_jpeg_quality=85,
+        export_image_format="AUTO",
         export_animations=False,
     )
     size_bytes = out_path.stat().st_size

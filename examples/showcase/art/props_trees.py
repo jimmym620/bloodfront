@@ -6,8 +6,13 @@
   dead_tree.
 
 Run via headless Blender:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/props_trees.py
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/props_trees.py -- --textures-dir /tmp/bloodfront-pbr-scans [--out <dir>]
   Optional: -- --only broadleaf   (rebuilds only oak_a, oak_b, birch_a, bush_a)
+
+Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
+  pine_bark/              (pine_bark_{diff,rough,nor_gl,ao}_1k.jpg)
+  bark_brown_02/          (bark_brown_02_{diff,rough,nor_gl,ao}_1k.jpg)
+  weathered_brown_planks/ (weathered_brown_planks_{diff,rough,nor_gl,ao}_1k.jpg)
 """
 
 from __future__ import annotations
@@ -29,8 +34,8 @@ import props_common as pc
 # Conifers (pine_a, pine_b) — unchanged
 # ---------------------------------------------------------------------------
 
-def _bake_shared_pine_atlas(size: int = 512) -> dict[str, bpy.types.Image]:
-    """Bake a shared 2-region conifer atlas (left: bark, right: drooping spruce needles)."""
+def _bake_shared_pine_atlas(textures_dir: Path, size: int = 512) -> dict[str, bpy.types.Image]:
+    """Bake a shared 2-region conifer atlas (left: scanned pine bark, right: drooping spruce needles)."""
     bm = bmesh.new()
     v0 = bm.verts.new((0.0, 0.0, 0.0))
     v1 = bm.verts.new((0.5, 0.0, 0.0))
@@ -54,17 +59,16 @@ def _bake_shared_pine_atlas(size: int = 512) -> dict[str, bpy.types.Image]:
 
     card = pc.new_mesh_object("pine_atlas_card", bm)
 
-    mat_bark = pc.make_procedural_material(
+    mat_bark = pc.make_scanned_material(
         "pine_bark_src",
-        base_srgb=(0.24, 0.18, 0.13),
-        alt_srgb=(0.14, 0.11, 0.08),
-        roughness=0.90,
-        roughness_var=0.07,
-        pattern="wood",
-        wave_scale=18.0,
-        wave_axis="X",
-        bump_strength=0.45,
-        bump_distance=0.05,
+        textures_dir,
+        "pine_bark",
+        tile_meters=0.5,
+        uv_layer_name="UVMap",
+        color_value=0.85,
+        roughness_scale=1.05,
+        roughness_clamp=(0.72, 0.96),
+        normal_strength=1.0,
         ground_dirt=0.0,
         ao_strength=0.0,
         edge_wear=0.0,
@@ -255,6 +259,7 @@ def build_pine(name: str, height: float, seed: int, shared_atlas: dict[str, bpy.
 
 def _bake_broadleaf_atlas(
     name: str,
+    textures_dir: Path,
     bark_base: tuple[float, float, float],
     bark_alt: tuple[float, float, float],
     bark_pattern: str,
@@ -328,22 +333,39 @@ def _bake_broadleaf_atlas(
         mix_b.inputs["B"].default_value = pc._srgb_to_linear(bark_alt)
         nt.links.new(ramp.outputs["Result"], mix_b.inputs["Factor"])
         bark_col = mix_b.outputs["Result"]
-        bump_src = noise.outputs["Fac"]
+        # Use scanned bark normal for authentic tactile relief on birch trunk
+        nor_path = pc._find_scan_map(textures_dir, "bark_brown_02", "nor_gl")
+        if nor_path is not None:
+            bmap = nt.nodes.new("ShaderNodeMapping")
+            bmap.inputs["Scale"].default_value = (4.0, 2.0, 1.0)
+            nt.links.new(tc.outputs["UV"], bmap.inputs["Vector"])
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = pc._load_scan_image(nor_path, "Non-Color")
+            nt.links.new(bmap.outputs["Vector"], tn.inputs["Vector"])
+            nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.inputs["Strength"].default_value = 0.55
+            nt.links.new(tn.outputs["Color"], nmap.inputs["Color"])
+            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
     else:
-        wave = nt.nodes.new("ShaderNodeTexWave")
-        wave.wave_type = "BANDS"
-        wave.bands_direction = "X"
-        wave.inputs["Scale"].default_value = 24.0
-        wave.inputs["Distortion"].default_value = 5.5
-        wave.inputs["Detail"].default_value = 6.0
-        nt.links.new(tc.outputs["UV"], wave.inputs["Vector"])
-        mix_b = nt.nodes.new("ShaderNodeMix")
-        mix_b.data_type = "RGBA"
-        mix_b.inputs["A"].default_value = pc._srgb_to_linear(bark_base)
-        mix_b.inputs["B"].default_value = pc._srgb_to_linear(bark_alt)
-        nt.links.new(wave.outputs["Fac"], mix_b.inputs["Factor"])
-        bark_col = mix_b.outputs["Result"]
-        bump_src = wave.outputs["Fac"]
+        diff_path = pc._find_scan_map(textures_dir, "bark_brown_02", "diff")
+        nor_path = pc._find_scan_map(textures_dir, "bark_brown_02", "nor_gl")
+        if diff_path is None:
+            raise FileNotFoundError(f"Missing bark_brown_02 scan in {textures_dir}")
+        bmap = nt.nodes.new("ShaderNodeMapping")
+        bmap.inputs["Scale"].default_value = (4.0, 2.0, 1.0)
+        nt.links.new(tc.outputs["UV"], bmap.inputs["Vector"])
+        td = nt.nodes.new("ShaderNodeTexImage")
+        td.image = pc._load_scan_image(diff_path, "sRGB")
+        nt.links.new(bmap.outputs["Vector"], td.inputs["Vector"])
+        bark_col = td.outputs["Color"]
+        if nor_path is not None:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = pc._load_scan_image(nor_path, "Non-Color")
+            nt.links.new(bmap.outputs["Vector"], tn.inputs["Vector"])
+            nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.inputs["Strength"].default_value = 0.90
+            nt.links.new(tn.outputs["Color"], nmap.inputs["Color"])
+            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 
     # Ground dirt gradient near V=0
     sep_uv = nt.nodes.new("ShaderNodeSeparateXYZ")
@@ -359,12 +381,6 @@ def _bake_broadleaf_atlas(
     nt.links.new(dirt_map.outputs["Result"], mix_dirt.inputs["Factor"])
     nt.links.new(bark_col, mix_dirt.inputs["A"])
     mix_dirt.inputs["B"].default_value = pc._srgb_to_linear((0.16, 0.14, 0.11))
-
-    bump = nt.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.35
-    bump.inputs["Distance"].default_value = 0.03
-    nt.links.new(bump_src, bump.inputs["Height"])
-    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
     rr_a = nt.nodes.new("NodeReroute")
     rr_a.name = "BAKE_ALBEDO_OUT"
@@ -924,7 +940,7 @@ def build_bush(oak_atlas: dict[str, bpy.types.Image], out_dir: Path) -> None:
     )
 
 
-def build_dead_tree(out_dir: Path) -> None:
+def build_dead_tree(out_dir: Path, textures_dir: Path) -> None:
     """Build a 6 m shell-blasted splintered tree trunk with broken stubs (<= 250 tris)."""
     bm = bmesh.new()
     trunk_pts = [
@@ -962,37 +978,38 @@ def build_dead_tree(out_dir: Path) -> None:
     obj = pc.new_mesh_object("dead_tree", bm)
     pc.set_smooth_by_angle(obj, 36.0)
 
-    mat_char = pc.make_procedural_material(
+    mat_char = pc.make_scanned_material(
         "dead_bark",
-        base_srgb=(0.19, 0.16, 0.13),
-        alt_srgb=(0.10, 0.09, 0.08),
-        roughness=0.92,
-        pattern="wood",
-        wave_scale=15.0,
-        wave_axis="X",
-        bump_strength=0.50,
+        textures_dir,
+        "bark_brown_02",
+        tile_meters=1.0,
+        color_value=0.42,
+        color_saturation=0.50,
+        roughness_scale=1.1,
+        roughness_clamp=(0.76, 0.98),
+        normal_strength=1.05,
         ground_dirt=0.45,
         dirt_height=1.2,
-        ao_strength=0.50,
+        ao_strength=0.55,
     )
-    mat_splinter = pc.make_procedural_material(
+    mat_splinter = pc.make_scanned_material(
         "dead_splinter",
-        base_srgb=(0.42, 0.35, 0.25),
-        alt_srgb=(0.28, 0.22, 0.16),
-        roughness=0.86,
-        pattern="wood",
-        wave_scale=22.0,
-        wave_axis="X",
-        bump_strength=0.35,
+        textures_dir,
+        "weathered_brown_planks",
+        tile_meters=0.8,
+        color_value=0.92,
+        roughness_scale=1.05,
+        roughness_clamp=(0.68, 0.96),
+        normal_strength=0.85,
         ground_dirt=0.0,
-        ao_strength=0.35,
+        ao_strength=0.40,
     )
     obj.data.materials.append(mat_char)
     obj.data.materials.append(mat_splinter)
 
     pc.smart_uv_unwrap(obj, angle_limit_deg=55.0, island_margin=0.015)
     pc.bake_to_single_pbr_material(
-        obj, "dead_tree", albedo_size=512, data_size=256, bake_normal=True, bake_mr=False, samples=16
+        obj, "dead_tree", albedo_size=512, data_size=256, bake_normal=True, bake_mr=True, samples=16
     )
     pc.export_glb(obj, out_dir / "dead_tree.glb", max_tris=250)
     bpy.data.objects.remove(obj, do_unlink=True)
@@ -1001,11 +1018,12 @@ def build_dead_tree(out_dir: Path) -> None:
 def main() -> None:
     args = pc.parse_cli_args()
     out_dir = Path(args["out"]) if "out" in args else pc.OUT_DIR
+    textures_dir = pc.resolve_textures_dir(args)
     only = args.get("only")
 
     if only != "broadleaf":
         pc.clear_scene()
-        shared_pine_atlas = _bake_shared_pine_atlas(size=512)
+        shared_pine_atlas = _bake_shared_pine_atlas(textures_dir, size=512)
         build_pine("pine_a", height=11.0, seed=101, shared_atlas=shared_pine_atlas, out_dir=out_dir)
         build_pine("pine_b", height=8.0, seed=107, shared_atlas=shared_pine_atlas, out_dir=out_dir)
 
@@ -1013,6 +1031,7 @@ def main() -> None:
     pc.clear_scene()
     oak_atlas = _bake_broadleaf_atlas(
         "oak",
+        textures_dir,
         bark_base=(0.26, 0.21, 0.16),
         bark_alt=(0.15, 0.12, 0.09),
         bark_pattern="wood",
@@ -1029,6 +1048,7 @@ def main() -> None:
     pc.clear_scene()
     birch_atlas = _bake_broadleaf_atlas(
         "birch",
+        textures_dir,
         bark_base=(0.76, 0.74, 0.69),
         bark_alt=(0.15, 0.14, 0.13),
         bark_pattern="birch",
@@ -1041,7 +1061,7 @@ def main() -> None:
 
     if only != "broadleaf":
         pc.clear_scene()
-        build_dead_tree(out_dir)
+        build_dead_tree(out_dir, textures_dir)
 
 
 if __name__ == "__main__":

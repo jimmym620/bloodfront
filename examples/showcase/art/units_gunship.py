@@ -3,7 +3,11 @@
              looping `idle` and `walk` clips)
 
 Usage:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/units_gunship.py -- --out-dir <raw_glb_dir> [--sheets-dir <sheets_dir>]
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/units_gunship.py -- --textures-dir /tmp/bloodfront-pbr-scans --out-dir <raw_glb_dir> [--sheets-dir <sheets_dir>]
+
+Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
+  green_metal_rust/  (green_metal_rust_{diff,rough,nor_gl,ao}_1k.jpg)
+  metal_plate/       (metal_plate_{diff,rough,nor_gl,ao,metal}_1k.jpg)
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from units_common import (
     export_unit_glb,
     get_palette,
     render_contact_sheet,
+    set_textures_dir,
     unwrap_shared_atlas,
 )
 
@@ -240,8 +245,10 @@ def main() -> None:
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     parser = argparse.ArgumentParser(description="Build Bloodfront showcase attack gunship")
     parser.add_argument("--out-dir", required=True, help="Directory for raw exported GLB")
+    parser.add_argument("--textures-dir", default="", help="Directory of downloaded Poly Haven CC0 PBR scans")
     parser.add_argument("--sheets-dir", default="", help="Optional directory for JPEG contact sheet")
     args = parser.parse_args(argv)
+    set_textures_dir(args.textures_dir or None)
 
     clear_scene()
     arm_obj, mesh_obj, info = build_gunship()

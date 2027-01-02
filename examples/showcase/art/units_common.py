@@ -1,8 +1,15 @@
-"""Shared Blender 5.2 procedural modeling, Cycles baking, glTF export, and contact-sheet helpers
-for Bloodfront showcase unit assets.
+"""Shared Blender 5.2 procedural modeling, scanned CC0 PBR shading, Cycles ORM baking,
+glTF export, and contact-sheet helpers for Bloodfront showcase unit assets.
 
 Run via headless Blender only:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P <script>
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P <script> -- --textures-dir /tmp/bloodfront-pbr-scans --out-dir <raw_glb_dir>
+
+Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
+  green_metal_rust/  (green_metal_rust_{diff,rough,nor_gl,ao}_1k.jpg)  — painted & chipped armor
+  metal_plate/       (metal_plate_{diff,rough,nor_gl,ao,metal}_1k.jpg) — bare steel / gunmetal
+  rubber_tiles/      (rubber_tiles_{diff,rough,nor_gl,ao}_1k.jpg)      — rubber tracks, tires, boots
+  rough_linen/       (rough_linen_{diff,rough,nor_gl,ao}_1k.jpg)       — infantry uniform cloth
+  brown_leather/     (brown_leather_{diff,rough,nor_gl,ao}_1k.jpg)     — tactical gear, straps, pouches
 """
 
 from __future__ import annotations
@@ -11,12 +18,84 @@ import math
 import os
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterable, Sequence
 
 import bmesh
 import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Vector
+
+DEFAULT_TEXTURES_DIR = Path(os.environ.get("BLOODFRONT_TEXTURES_DIR", "/tmp/bloodfront-pbr-scans"))
+_ACTIVE_TEXTURES_DIR: Path = DEFAULT_TEXTURES_DIR
+
+
+def set_textures_dir(path: str | Path | None) -> Path:
+    """Set and validate the directory containing downloaded Poly Haven CC0 PBR texture sets."""
+    global _ACTIVE_TEXTURES_DIR
+    p = Path(path) if path else DEFAULT_TEXTURES_DIR
+    if not p.is_dir():
+        raise FileNotFoundError(
+            f"Scanned PBR textures directory not found: {p}\n"
+            "Pass --textures-dir <dir> pointing to downloaded Poly Haven CC0 1K/2K texture folders."
+        )
+    _ACTIVE_TEXTURES_DIR = p
+    return p
+
+
+def _find_scan_map(slug: str, map_suffix: str) -> Path | None:
+    folder = _ACTIVE_TEXTURES_DIR / slug
+    if not folder.is_dir():
+        return None
+    for res in ("1k", "2k"):
+        for ext in ("jpg", "png", "jpeg"):
+            cand = folder / f"{slug}_{map_suffix}_{res}.{ext}"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _load_scan_image(path: Path, colorspace: str) -> bpy.types.Image:
+    key = str(path.resolve())
+    for img in bpy.data.images:
+        if img.filepath == key:
+            img.colorspace_settings.name = colorspace
+            return img
+    img = bpy.data.images.load(key, check_existing=True)
+    img.colorspace_settings.name = colorspace
+    return img
+
+
+def _ensure_gltf_material_output_group() -> bpy.types.NodeTree:
+    ng = bpy.data.node_groups.get("glTF Material Output")
+    if ng is None:
+        ng = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+        ng.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+    return ng
+
+
+def add_world_pbr_uv(objs: Sequence[bpy.types.Object], uv_name: str = "UV_PBR") -> None:
+    """Create a 1:1 meter slope-aligned world-space UV layer on each mesh for scanned PBR baking."""
+    for obj in objs:
+        if obj.type != "MESH":
+            continue
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        uv_layer = bm.loops.layers.uv.get(uv_name) or bm.loops.layers.uv.new(uv_name)
+        for f in bm.faces:
+            n = f.normal
+            if abs(n.x) < 1e-4 and abs(n.y) < 1e-4:
+                u_axis = Vector((1.0, 0.0, 0.0))
+                v_axis = Vector((0.0, 1.0, 0.0)) if n.z >= 0.0 else Vector((0.0, -1.0, 0.0))
+            else:
+                u_axis = Vector((-n.y, n.x, 0.0)).normalized()
+                v_axis = n.cross(u_axis).normalized()
+            for loop in f.loops:
+                co = loop.vert.co
+                loop[uv_layer].uv = (co.dot(u_axis), co.dot(v_axis))
+        bm.to_mesh(obj.data)
+        bm.free()
+        obj.data.update()
 
 
 # ---------------------------------------------------------------------------
@@ -61,25 +140,29 @@ def ensure_collection(name: str) -> bpy.types.Collection:
 
 
 # ---------------------------------------------------------------------------
-# Procedural source materials (used before baking to a single atlas material)
+# Scanned CC0 PBR source materials (used before baking to a single atlas material)
 # ---------------------------------------------------------------------------
 
 def _make_source_material(
     name: str,
     base_rgb: tuple[float, float, float],
+    scan_slug: str | None = None,
+    tile_meters: float = 1.0,
+    scan_mix: float = 0.65,
+    scan_desat: float = 0.75,
     roughness: float = 0.62,
+    roughness_scan_weight: float = 0.45,
     metallic: float = 0.15,
     edge_wear: float = 0.18,
+    edge_chip_metallic: float = 0.55,
     dirt_strength: float = 0.45,
     dirt_height: float = 0.9,
-    panel_scale: float = 4.5,
-    panel_bump: float = 0.12,
-    noise_scale: float = 14.0,
-    noise_variation: float = 0.08,
+    normal_strength: float = 0.75,
     team_mask: float = 0.0,
 ) -> bpy.types.Material:
-    """Create a rich procedural Cycles material with edge wear, ground dirt, panel micro-detail,
-    and a custom 'TeamMask' value node (0 to 1) for baking the team-color alpha channel.
+    """Create a Cycles source material driven by a real scanned CC0 PBR set (or clean smooth
+    shader for glass/visor), with chipped edge wear, low-hull ground dust, scanned normal/rough/AO,
+    and custom TeamMask / ScanAO nodes for ORM + team-alpha baking.
     """
     existing = bpy.data.materials.get(name)
     if existing is not None:
@@ -97,96 +180,115 @@ def _make_source_material(
     bsdf.location = (600, 0)
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
-    tex_coord = nt.nodes.new("ShaderNodeTexCoord")
-    tex_coord.location = (-900, 0)
-
     geom = nt.nodes.new("ShaderNodeNewGeometry")
     geom.location = (-900, -260)
 
-    # Micro surface variation (noise)
-    noise = nt.nodes.new("ShaderNodeTexNoise")
-    noise.location = (-600, 220)
-    noise.inputs["Scale"].default_value = noise_scale
-    noise.inputs["Detail"].default_value = 6.0
-    noise.inputs["Roughness"].default_value = 0.65
-    nt.links.new(tex_coord.outputs["Object"], noise.inputs["Vector"])
+    base_col_rgba = (base_rgb[0], base_rgb[1], base_rgb[2], 1.0)
+    scan_rough_sock = None
+    scan_ao_sock = None
 
-    # Panel / brick-like subtle seam lines in object space
-    brick = nt.nodes.new("ShaderNodeTexBrick")
-    brick.location = (-600, -40)
-    brick.offset = 0.5
-    brick.inputs["Scale"].default_value = panel_scale
-    brick.inputs["Mortar Size"].default_value = 0.014
-    brick.inputs["Mortar Smooth"].default_value = 0.25
-    brick.inputs["Color1"].default_value = (1.0, 1.0, 1.0, 1.0)
-    brick.inputs["Color2"].default_value = (0.93, 0.93, 0.93, 1.0)
-    brick.inputs["Mortar"].default_value = (0.35, 0.35, 0.35, 1.0)
-    nt.links.new(tex_coord.outputs["Object"], brick.inputs["Vector"])
+    if scan_slug is not None:
+        diff_path = _find_scan_map(scan_slug, "diff")
+        if diff_path is None:
+            raise FileNotFoundError(
+                f"Missing scanned diffuse map for '{scan_slug}' in {_ACTIVE_TEXTURES_DIR / scan_slug}"
+            )
+        rough_path = _find_scan_map(scan_slug, "rough")
+        nor_path = _find_scan_map(scan_slug, "nor_gl")
+        ao_path = _find_scan_map(scan_slug, "ao")
 
-    # Base color + subtle noise modulation
-    col_a = (
-        max(0.0, base_rgb[0] * (1.0 - noise_variation)),
-        max(0.0, base_rgb[1] * (1.0 - noise_variation)),
-        max(0.0, base_rgb[2] * (1.0 - noise_variation)),
-        1.0,
-    )
-    col_b = (
-        min(1.0, base_rgb[0] * (1.0 + noise_variation)),
-        min(1.0, base_rgb[1] * (1.0 + noise_variation)),
-        min(1.0, base_rgb[2] * (1.0 + noise_variation)),
-        1.0,
-    )
-    mix_noise = nt.nodes.new("ShaderNodeMix")
-    mix_noise.data_type = "RGBA"
-    mix_noise.location = (-320, 220)
-    mix_noise.inputs["A"].default_value = col_a
-    mix_noise.inputs["B"].default_value = col_b
-    nt.links.new(noise.outputs["Fac"], mix_noise.inputs["Factor"])
+        uv_node = nt.nodes.new("ShaderNodeUVMap")
+        uv_node.uv_map = "UV_PBR"
+        mapping = nt.nodes.new("ShaderNodeMapping")
+        s = 1.0 / max(0.05, tile_meters)
+        mapping.inputs["Scale"].default_value = (s, s, 1.0)
+        nt.links.new(uv_node.outputs["UV"], mapping.inputs["Vector"])
 
-    # Multiply subtle panel seam darkening
-    mix_panel = nt.nodes.new("ShaderNodeMix")
-    mix_panel.data_type = "RGBA"
-    mix_panel.blend_type = "MULTIPLY"
-    mix_panel.location = (-100, 220)
-    mix_panel.inputs["Factor"].default_value = 0.22 if panel_bump > 0.0 else 0.0
-    nt.links.new(mix_noise.outputs["Result"], mix_panel.inputs["A"])
-    nt.links.new(brick.outputs["Color"], mix_panel.inputs["B"])
+        tex_diff = nt.nodes.new("ShaderNodeTexImage")
+        tex_diff.image = _load_scan_image(diff_path, "sRGB")
+        nt.links.new(mapping.outputs["Vector"], tex_diff.inputs["Vector"])
 
-    # Edge wear via Pointiness (brighter desaturated metallic edge)
+        # Preserve scanned paint/metal/cloth grain with punchy contrast so it reads at RTS distance
+        hsv = nt.nodes.new("ShaderNodeHueSaturation")
+        hsv.inputs["Saturation"].default_value = max(0.0, 1.0 - scan_desat)
+        hsv.inputs["Value"].default_value = 1.05
+        nt.links.new(tex_diff.outputs["Color"], hsv.inputs["Color"])
+
+        bc = nt.nodes.new("ShaderNodeBrightContrast")
+        bc.inputs["Bright"].default_value = 0.04
+        bc.inputs["Contrast"].default_value = 0.28
+        nt.links.new(hsv.outputs["Color"], bc.inputs["Color"])
+
+        # Multiply scanned surface detail onto target military base_rgb
+        mul_scan = nt.nodes.new("ShaderNodeMix")
+        mul_scan.data_type = "RGBA"
+        mul_scan.blend_type = "MULTIPLY"
+        mul_scan.inputs["Factor"].default_value = scan_mix
+        mul_scan.inputs["A"].default_value = base_col_rgba
+        nt.links.new(bc.outputs["Color"], mul_scan.inputs["B"])
+        # Compensate average multiply darkening while keeping dark pits/chips crisp
+        lift = nt.nodes.new("ShaderNodeHueSaturation")
+        lift.inputs["Value"].default_value = 1.0 + 0.42 * scan_mix
+        nt.links.new(mul_scan.outputs["Result"], lift.inputs["Color"])
+        col_sock = lift.outputs["Color"]
+
+        if rough_path is not None:
+            tex_r = nt.nodes.new("ShaderNodeTexImage")
+            tex_r.image = _load_scan_image(rough_path, "Non-Color")
+            nt.links.new(mapping.outputs["Vector"], tex_r.inputs["Vector"])
+            scan_rough_sock = tex_r.outputs["Color"]
+
+        if ao_path is not None:
+            tex_ao = nt.nodes.new("ShaderNodeTexImage")
+            tex_ao.image = _load_scan_image(ao_path, "Non-Color")
+            nt.links.new(mapping.outputs["Vector"], tex_ao.inputs["Vector"])
+            scan_ao_sock = tex_ao.outputs["Color"]
+
+        if nor_path is not None and normal_strength > 0.0:
+            tex_n = nt.nodes.new("ShaderNodeTexImage")
+            tex_n.image = _load_scan_image(nor_path, "Non-Color")
+            nt.links.new(mapping.outputs["Vector"], tex_n.inputs["Vector"])
+            nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.space = "TANGENT"
+            nmap.uv_map = "UV_PBR"
+            nmap.inputs["Strength"].default_value = normal_strength
+            nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+    else:
+        col_node = nt.nodes.new("ShaderNodeRGB")
+        col_node.outputs[0].default_value = base_col_rgba
+        col_sock = col_node.outputs[0]
+
+    # Chipped edge wear via Pointiness (brighter bare-steel edge)
     ramp_edge = nt.nodes.new("ShaderNodeValToRGB")
-    ramp_edge.location = (-320, -260)
     ramp_edge.color_ramp.elements[0].position = 0.515
     ramp_edge.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-    ramp_edge.color_ramp.elements[1].position = 0.58
+    ramp_edge.color_ramp.elements[1].position = 0.575
     ramp_edge.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
     nt.links.new(geom.outputs["Pointiness"], ramp_edge.inputs["Fac"])
 
     edge_scale = nt.nodes.new("ShaderNodeMath")
     edge_scale.operation = "MULTIPLY"
-    edge_scale.location = (-60, -260)
     edge_scale.inputs[1].default_value = edge_wear
     nt.links.new(ramp_edge.outputs["Color"], edge_scale.inputs[0])
 
     mix_edge = nt.nodes.new("ShaderNodeMix")
     mix_edge.data_type = "RGBA"
-    mix_edge.location = (120, 220)
     wear_rgb = (
-        min(1.0, base_rgb[0] * 1.45 + 0.14),
-        min(1.0, base_rgb[1] * 1.45 + 0.14),
-        min(1.0, base_rgb[2] * 1.45 + 0.14),
+        min(1.0, base_rgb[0] * 1.45 + 0.16),
+        min(1.0, base_rgb[1] * 1.45 + 0.16),
+        min(1.0, base_rgb[2] * 1.45 + 0.16),
         1.0,
     )
     mix_edge.inputs["B"].default_value = wear_rgb
     nt.links.new(edge_scale.outputs["Value"], mix_edge.inputs["Factor"])
-    nt.links.new(mix_panel.outputs["Result"], mix_edge.inputs["A"])
+    nt.links.new(col_sock, mix_edge.inputs["A"])
 
-    # Ground dirt gradient (stronger near Z = 0)
+    # Ground dust gradient (stronger low on hull near Z = 0, modulated by scan roughness/AO if present)
     sep_xyz = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep_xyz.location = (-600, -440)
     nt.links.new(geom.outputs["Position"], sep_xyz.inputs["Vector"])
 
     map_dirt = nt.nodes.new("ShaderNodeMapRange")
-    map_dirt.location = (-360, -440)
     map_dirt.clamp = True
     map_dirt.inputs["From Min"].default_value = 0.0
     map_dirt.inputs["From Max"].default_value = max(0.05, dirt_height)
@@ -194,136 +296,163 @@ def _make_source_material(
     map_dirt.inputs["To Max"].default_value = 0.0
     nt.links.new(sep_xyz.outputs["Z"], map_dirt.inputs["Value"])
 
-    dirt_mod = nt.nodes.new("ShaderNodeMath")
-    dirt_mod.operation = "MULTIPLY"
-    dirt_mod.location = (-120, -440)
-    nt.links.new(map_dirt.outputs["Result"], dirt_mod.inputs[0])
-    nt.links.new(noise.outputs["Fac"], dirt_mod.inputs[1])
+    if scan_rough_sock is not None:
+        dirt_mod = nt.nodes.new("ShaderNodeMath")
+        dirt_mod.operation = "MULTIPLY"
+        nt.links.new(map_dirt.outputs["Result"], dirt_mod.inputs[0])
+        nt.links.new(scan_rough_sock, dirt_mod.inputs[1])
+        dirt_fac = dirt_mod.outputs["Value"]
+    else:
+        dirt_fac = map_dirt.outputs["Result"]
 
     mix_dirt = nt.nodes.new("ShaderNodeMix")
     mix_dirt.data_type = "RGBA"
-    mix_dirt.location = (340, 220)
-    mix_dirt.inputs["B"].default_value = (0.12, 0.10, 0.07, 1.0)
-    nt.links.new(dirt_mod.outputs["Value"], mix_dirt.inputs["Factor"])
+    mix_dirt.inputs["B"].default_value = (0.14, 0.12, 0.08, 1.0)
+    nt.links.new(dirt_fac, mix_dirt.inputs["Factor"])
     nt.links.new(mix_edge.outputs["Result"], mix_dirt.inputs["A"])
     nt.links.new(mix_dirt.outputs["Result"], bsdf.inputs["Base Color"])
 
-    # Roughness: base + dirt raises roughness, edge wear lowers roughness
-    rough_base = nt.nodes.new("ShaderNodeMath")
-    rough_base.operation = "ADD"
-    rough_base.use_clamp = True
-    rough_base.location = (120, -40)
-    rough_base.inputs[0].default_value = roughness
-    nt.links.new(dirt_mod.outputs["Value"], rough_base.inputs[1])
+    # Roughness: blend target roughness with scanned roughness, + dust raises roughness, chipped edges lower it
+    if scan_rough_sock is not None and roughness_scan_weight > 0.0:
+        r_mix = nt.nodes.new("ShaderNodeMix")
+        r_mix.data_type = "FLOAT"
+        r_mix.inputs["Factor"].default_value = roughness_scan_weight
+        r_mix.inputs["A"].default_value = roughness
+        nt.links.new(scan_rough_sock, r_mix.inputs["B"])
+        r_sock = r_mix.outputs["Result"]
+    else:
+        r_val = nt.nodes.new("ShaderNodeValue")
+        r_val.outputs[0].default_value = roughness
+        r_sock = r_val.outputs[0]
 
-    rough_noise = nt.nodes.new("ShaderNodeMapRange")
-    rough_noise.location = (-120, 40)
-    rough_noise.inputs["From Min"].default_value = 0.0
-    rough_noise.inputs["From Max"].default_value = 1.0
-    rough_noise.inputs["To Min"].default_value = -0.07
-    rough_noise.inputs["To Max"].default_value = 0.07
-    nt.links.new(noise.outputs["Fac"], rough_noise.inputs["Value"])
+    r_add_dirt = nt.nodes.new("ShaderNodeMath")
+    r_add_dirt.operation = "ADD"
+    r_add_dirt.use_clamp = True
+    nt.links.new(r_sock, r_add_dirt.inputs[0])
+    nt.links.new(dirt_fac, r_add_dirt.inputs[1])
 
-    rough_final = nt.nodes.new("ShaderNodeMath")
-    rough_final.operation = "ADD"
-    rough_final.use_clamp = True
-    rough_final.location = (340, -40)
-    nt.links.new(rough_base.outputs["Value"], rough_final.inputs[0])
-    nt.links.new(rough_noise.outputs["Result"], rough_final.inputs[1])
-    nt.links.new(rough_final.outputs["Value"], bsdf.inputs["Roughness"])
+    r_sub_edge = nt.nodes.new("ShaderNodeMath")
+    r_sub_edge.operation = "SUBTRACT"
+    r_sub_edge.use_clamp = True
+    nt.links.new(r_add_dirt.outputs["Value"], r_sub_edge.inputs[0])
+    nt.links.new(edge_scale.outputs["Value"], r_sub_edge.inputs[1])
+    nt.links.new(r_sub_edge.outputs["Value"], bsdf.inputs["Roughness"])
 
-    # Metallic: base + slight increase on worn edges
+    # Metallic: base + bare steel exposed on chipped edges
+    edge_metal = nt.nodes.new("ShaderNodeMath")
+    edge_metal.operation = "MULTIPLY"
+    edge_metal.inputs[1].default_value = edge_chip_metallic
+    nt.links.new(edge_scale.outputs["Value"], edge_metal.inputs[0])
+
     metal_val = nt.nodes.new("ShaderNodeMath")
     metal_val.operation = "ADD"
     metal_val.use_clamp = True
-    metal_val.location = (340, -220)
     metal_val.inputs[0].default_value = metallic
-    nt.links.new(edge_scale.outputs["Value"], metal_val.inputs[1])
+    nt.links.new(edge_metal.outputs["Value"], metal_val.inputs[1])
     nt.links.new(metal_val.outputs["Value"], bsdf.inputs["Metallic"])
 
-    # Bump: subtle panel mortar + fine surface grain
-    if panel_bump > 0.0:
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.location = (340, -380)
-        bump.inputs["Strength"].default_value = panel_bump
-        bump.inputs["Distance"].default_value = 0.015
-        nt.links.new(brick.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-
-    # Store custom nodes for baking passes
+    # Store custom nodes for baking passes (TeamMask, Metallic, ScanAO)
     tm_node = nt.nodes.new("ShaderNodeValue")
     tm_node.name = "TeamMaskValue"
     tm_node.outputs[0].default_value = team_mask
-    tm_node.location = (340, -540)
 
     mt_node = nt.nodes.new("ShaderNodeValue")
     mt_node.name = "MetallicBakeSource"
     mt_node.outputs[0].default_value = metallic
-    mt_node.location = (340, -640)
+
+    rr_scan_ao = nt.nodes.new("NodeReroute")
+    rr_scan_ao.name = "ScanAOValue"
+    if scan_ao_sock is not None:
+        nt.links.new(scan_ao_sock, rr_scan_ao.inputs[0])
+    else:
+        ao_one = nt.nodes.new("ShaderNodeValue")
+        ao_one.outputs[0].default_value = 1.0
+        nt.links.new(ao_one.outputs[0], rr_scan_ao.inputs[0])
 
     mat["is_team_mask"] = float(team_mask)
     return mat
 
 
 def get_palette() -> dict[str, bpy.types.Material]:
-    """Return the shared near-future worn military source material palette."""
+    """Return the shared worn military scanned CC0 PBR material palette."""
     return {
-        # Muted olive-grey military armor (vehicles & heavy gear)
+        # Painted & chipped olive-grey military armor (vehicles & heavy gear)
         "armor": _make_source_material(
-            "src_armor", (0.46, 0.48, 0.42), roughness=0.58, metallic=0.14,
-            edge_wear=0.22, dirt_strength=0.40, dirt_height=1.0, panel_scale=3.8, panel_bump=0.14,
-            team_mask=0.6,
+            "src_armor", (0.46, 0.48, 0.42),
+            scan_slug="green_metal_rust", tile_meters=1.15, scan_mix=0.82, scan_desat=0.52,
+            roughness=0.56, roughness_scan_weight=0.65, metallic=0.20,
+            edge_wear=0.38, edge_chip_metallic=0.72, dirt_strength=0.48, dirt_height=1.10,
+            normal_strength=1.10, team_mask=0.6,
         ),
-        # Secondary darker slate armor plates / stowage / trim
+        # Darker slate painted armor plates / stowage / trim
         "armor_dark": _make_source_material(
-            "src_armor_dark", (0.20, 0.21, 0.20), roughness=0.64, metallic=0.20,
-            edge_wear=0.20, dirt_strength=0.45, dirt_height=0.9, panel_scale=5.0, panel_bump=0.12,
-            team_mask=0.35,
+            "src_armor_dark", (0.20, 0.21, 0.20),
+            scan_slug="green_metal_rust", tile_meters=1.0, scan_mix=0.85, scan_desat=0.65,
+            roughness=0.62, roughness_scan_weight=0.65, metallic=0.26,
+            edge_wear=0.36, edge_chip_metallic=0.72, dirt_strength=0.52, dirt_height=1.00,
+            normal_strength=1.10, team_mask=0.35,
         ),
-        # Team-colored marking panels: light grey/white + team_mask=1.0 so engine tints cleanly
+        # Team-colored marking panels: light neutral painted metal + team_mask=1.0 so blue/orange pop cleanly
         "team": _make_source_material(
-            "src_team", (0.82, 0.82, 0.82), roughness=0.52, metallic=0.10,
-            edge_wear=0.10, dirt_strength=0.18, dirt_height=0.6, panel_scale=4.0, panel_bump=0.08,
-            noise_variation=0.05, team_mask=1.0,
+            "src_team", (0.84, 0.84, 0.84),
+            scan_slug="metal_plate", tile_meters=0.85, scan_mix=0.42, scan_desat=0.92,
+            roughness=0.48, roughness_scan_weight=0.50, metallic=0.14,
+            edge_wear=0.18, edge_chip_metallic=0.45, dirt_strength=0.20, dirt_height=0.65,
+            normal_strength=0.70, team_mask=1.0,
         ),
-        # Gunmetal barrels, mounts, exhausts, machinery
+        # Bare industrial steel: gun barrels, mounts, exhausts, drive sprockets
         "gunmetal": _make_source_material(
-            "src_gunmetal", (0.16, 0.17, 0.19), roughness=0.42, metallic=0.68,
-            edge_wear=0.26, dirt_strength=0.22, dirt_height=0.7, panel_scale=6.0, panel_bump=0.06,
+            "src_gunmetal", (0.21, 0.22, 0.24),
+            scan_slug="metal_plate", tile_meters=0.60, scan_mix=0.80, scan_desat=0.88,
+            roughness=0.38, roughness_scan_weight=0.60, metallic=0.80,
+            edge_wear=0.34, edge_chip_metallic=0.20, dirt_strength=0.26, dirt_height=0.75,
+            normal_strength=0.95, team_mask=0.0,
         ),
-        # Rubber tracks, tires, mudflaps, boots
+        # Scanned rubber: tracks, tires, mudflaps, boots
         "rubber": _make_source_material(
-            "src_rubber", (0.06, 0.06, 0.06), roughness=0.86, metallic=0.02,
-            edge_wear=0.08, dirt_strength=0.65, dirt_height=0.55, panel_scale=8.0, panel_bump=0.16,
+            "src_rubber", (0.08, 0.08, 0.08),
+            scan_slug="rubber_tiles", tile_meters=0.85, scan_mix=0.75, scan_desat=0.95,
+            roughness=0.86, roughness_scan_weight=0.45, metallic=0.02,
+            edge_wear=0.12, edge_chip_metallic=0.0, dirt_strength=0.72, dirt_height=0.65,
+            normal_strength=1.10, team_mask=0.0,
         ),
         # Dark tinted cockpit / optics / visor glass
         "glass": _make_source_material(
-            "src_glass", (0.04, 0.07, 0.10), roughness=0.14, metallic=0.45,
-            edge_wear=0.02, dirt_strength=0.05, dirt_height=0.3, panel_scale=2.0, panel_bump=0.0,
-            noise_variation=0.02,
+            "src_glass", (0.04, 0.07, 0.10),
+            scan_slug=None, roughness=0.14, roughness_scan_weight=0.0, metallic=0.45,
+            edge_wear=0.02, edge_chip_metallic=0.0, dirt_strength=0.05, dirt_height=0.3,
+            normal_strength=0.0, team_mask=0.0,
         ),
-        # Infantry combat fatigues (muted olive-grey cloth)
+        # Infantry combat fatigues (scanned woven linen/uniform cloth)
         "cloth": _make_source_material(
-            "src_cloth", (0.48, 0.49, 0.45), roughness=0.84, metallic=0.0,
-            edge_wear=0.06, dirt_strength=0.40, dirt_height=0.8, panel_scale=12.0, panel_bump=0.06,
-            team_mask=0.75,
+            "src_cloth", (0.48, 0.49, 0.44),
+            scan_slug="rough_linen", tile_meters=0.55, scan_mix=0.80, scan_desat=0.68,
+            roughness=0.86, roughness_scan_weight=0.50, metallic=0.0,
+            edge_wear=0.08, edge_chip_metallic=0.0, dirt_strength=0.46, dirt_height=0.85,
+            normal_strength=1.05, team_mask=0.75,
         ),
-        # Infantry tactical vest / pouch / helmet shell
+        # Infantry tactical vest / pouch / leather gear
         "gear": _make_source_material(
-            "src_gear", (0.14, 0.15, 0.13), roughness=0.72, metallic=0.08,
-            edge_wear=0.14, dirt_strength=0.35, dirt_height=0.8, panel_scale=8.0, panel_bump=0.08,
+            "src_gear", (0.20, 0.17, 0.13),
+            scan_slug="brown_leather", tile_meters=0.45, scan_mix=0.85, scan_desat=0.40,
+            roughness=0.64, roughness_scan_weight=0.55, metallic=0.04,
+            edge_wear=0.22, edge_chip_metallic=0.0, dirt_strength=0.36, dirt_height=0.80,
+            normal_strength=1.00, team_mask=0.0,
         ),
-        # Infantry visor / brass / warm accent
+        # Infantry visor / warm metallic accent
         "visor": _make_source_material(
-            "src_visor", (0.18, 0.13, 0.05), roughness=0.18, metallic=0.75,
-            edge_wear=0.04, dirt_strength=0.0, dirt_height=0.2, panel_scale=2.0, panel_bump=0.0,
-            noise_variation=0.02,
+            "src_visor", (0.18, 0.13, 0.05),
+            scan_slug=None, roughness=0.18, roughness_scan_weight=0.0, metallic=0.75,
+            edge_wear=0.04, edge_chip_metallic=0.0, dirt_strength=0.0, dirt_height=0.2,
+            normal_strength=0.0, team_mask=0.0,
         ),
-        # Rotor blades
+        # Rotor blades (dark steel/composite)
         "rotor_blade": _make_source_material(
-            "src_rotor_blade", (0.14, 0.15, 0.16), roughness=0.48, metallic=0.35,
-            edge_wear=0.04, dirt_strength=0.0, dirt_height=0.1, panel_scale=1.0, panel_bump=0.0,
-            noise_variation=0.06,
+            "src_rotor_blade", (0.15, 0.16, 0.17),
+            scan_slug="metal_plate", tile_meters=1.1, scan_mix=0.65, scan_desat=0.90,
+            roughness=0.44, roughness_scan_weight=0.45, metallic=0.40,
+            edge_wear=0.12, edge_chip_metallic=0.35, dirt_strength=0.0, dirt_height=0.1,
+            normal_strength=0.55, team_mask=0.0,
         ),
     }
 
@@ -681,7 +810,7 @@ def _run_bake(objs: Sequence[bpy.types.Object], bake_type: str, margin: int = 6)
 
 
 def _wire_emit_for_value(mats: Iterable[bpy.types.Material], mode: str) -> None:
-    """Temporarily connect TeamMask or Metallic to an Emission shader for exact baking."""
+    """Temporarily connect TeamMask, Metallic, or ScanAO to an Emission shader for exact baking."""
     for mat in mats:
         nt = mat.node_tree
         out = next(n for n in nt.nodes if n.type == "OUTPUT_MATERIAL")
@@ -694,6 +823,10 @@ def _wire_emit_for_value(mats: Iterable[bpy.types.Material], mode: str) -> None:
             nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
         elif mode == "team":
             val = nt.nodes["TeamMaskValue"].outputs[0]
+            nt.links.new(val, emit.inputs["Color"])
+            nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
+        elif mode == "scan_ao":
+            val = nt.nodes["ScanAOValue"].outputs[0]
             nt.links.new(val, emit.inputs["Color"])
             nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
         elif mode == "metallic":
@@ -714,14 +847,23 @@ def bake_to_single_material(
     ao_strength: float = 0.58,
     scratch_dir: str | None = None,
 ) -> bpy.types.Material:
-    """Bake Albedo+AO+TeamAlpha, MetallicRoughness, and Normal maps in Cycles for all objects,
-    assign a single glTF-ready PBR material with teamColor="alpha", and return it.
+    """Bake Albedo+TeamAlpha (NO AO baked into base color), glTF ORM (R=AO, G=Roughness, B=Metallic),
+    and Normal maps in Cycles for all objects, assign a single glTF-ready PBR material with
+    teamColor="alpha" and occlusionTexture sharing the ORM image, and return it.
     """
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     scene.cycles.samples = 8
     scene.cycles.use_denoising = False
+
+    # Add 1:1 meter UV_PBR layer for scanned PBR projection while keeping UVMap active for baking
+    add_world_pbr_uv(objs, "UV_PBR")
+    for o in objs:
+        if o.type == "MESH":
+            bake_uv = o.data.uv_layers.get("UVMap") or o.data.uv_layers[0]
+            o.data.uv_layers.active = bake_uv
+            bake_uv.active_render = True
 
     # Collect unique source materials
     src_mats = []
@@ -730,17 +872,23 @@ def bake_to_single_material(
             if m and m not in src_mats:
                 src_mats.append(m)
 
-    # 1. Diffuse albedo
+    # 1. Diffuse albedo (pure base color, NO AO)
     img_albedo = _create_image(f"{model_name}_albedo", tex_size, colorspace="sRGB", alpha=True)
     _set_bake_target_on_materials(src_mats, img_albedo)
     _run_bake(objs, "DIFFUSE", margin=8)
 
-    # 2. Ambient Occlusion
+    # 2. Ambient Occlusion (Cycles geometry AO)
     scene.cycles.samples = ao_samples
     img_ao = _create_image(f"{model_name}_ao", tex_size, colorspace="Non-Color", alpha=False)
     _set_bake_target_on_materials(src_mats, img_ao)
     _run_bake(objs, "AO", margin=8)
     scene.cycles.samples = 8
+
+    # 2b. Scanned micro-AO (via Emission)
+    img_scan_ao = _create_image(f"{model_name}_scan_ao", tex_size, colorspace="Non-Color", alpha=False)
+    _set_bake_target_on_materials(src_mats, img_scan_ao)
+    _wire_emit_for_value(src_mats, "scan_ao")
+    _run_bake(objs, "EMIT", margin=8)
 
     # 3. Team mask (via Emission)
     img_team = _create_image(f"{model_name}_team", tex_size, colorspace="Non-Color", alpha=False)
@@ -760,46 +908,50 @@ def bake_to_single_material(
     _set_bake_target_on_materials(src_mats, img_rough)
     _run_bake(objs, "ROUGHNESS", margin=8)
 
-    # 6. Normal map (tangent space)
+    # 6. Normal map (tangent space on UVMap, converting UV_PBR scanned normal maps cleanly)
     norm_size = max(256, tex_size // 2)
     img_normal = _create_image(f"{model_name}_normal", norm_size, colorspace="Non-Color", alpha=False)
     _set_bake_target_on_materials(src_mats, img_normal)
     _run_bake(objs, "NORMAL", margin=8)
 
-    # Combine Albedo * (1 - ao_strength + ao_strength * AO) and pack TeamMask into Alpha
+    # Remove temporary UV_PBR now that all passes are baked onto UVMap
+    for o in objs:
+        if o.type == "MESH" and "UV_PBR" in o.data.uv_layers:
+            o.data.uv_layers.remove(o.data.uv_layers["UV_PBR"])
+
+    # Pack TeamMask into Albedo Alpha (DO NOT multiply AO into RGB!)
     n_px = tex_size * tex_size
     alb_arr = np.empty(n_px * 4, dtype=np.float32)
     ao_arr = np.empty(n_px * 4, dtype=np.float32)
+    scan_ao_arr = np.empty(n_px * 4, dtype=np.float32)
     team_arr = np.empty(n_px * 4, dtype=np.float32)
     rough_arr = np.empty(n_px * 4, dtype=np.float32)
     metal_arr = np.empty(n_px * 4, dtype=np.float32)
 
     img_albedo.pixels.foreach_get(alb_arr)
     img_ao.pixels.foreach_get(ao_arr)
+    img_scan_ao.pixels.foreach_get(scan_ao_arr)
     img_team.pixels.foreach_get(team_arr)
     img_rough.pixels.foreach_get(rough_arr)
     img_metal.pixels.foreach_get(metal_arr)
 
     alb = alb_arr.reshape((n_px, 4))
     ao = ao_arr.reshape((n_px, 4))[:, 0]
+    scan_ao = scan_ao_arr.reshape((n_px, 4))[:, 0]
     team = team_arr.reshape((n_px, 4))[:, 0]
     rough = rough_arr.reshape((n_px, 4))[:, 0]
     metal = metal_arr.reshape((n_px, 4))[:, 0]
 
-    # Multiply AO into RGB (slightly softer on team areas so team color stays readable)
-    ao_factor = (1.0 - ao_strength) + ao_strength * np.clip(ao, 0.0, 1.0)
-    alb[:, 0] = np.clip(alb[:, 0] * ao_factor, 0.0, 1.0)
-    alb[:, 1] = np.clip(alb[:, 1] * ao_factor, 0.0, 1.0)
-    alb[:, 2] = np.clip(alb[:, 2] * ao_factor, 0.0, 1.0)
     # How much of the team's colour each part takes: all on its panels, some on paint and cloth
     alb[:, 3] = np.clip(team, 0.0, 1.0)
     img_albedo.pixels.foreach_set(alb.ravel())
 
-    # Pack Metallic-Roughness: glTF reads G=Roughness, B=Metallic
+    # Pack glTF ORM: R=Occlusion (Cycles AO * scanned micro-AO), G=Roughness, B=Metallic
+    combined_ao = np.clip(((1.0 - ao_strength) + ao_strength * np.clip(ao, 0.0, 1.0)) * np.clip(scan_ao, 0.0, 1.0), 0.0, 1.0)
     mr_size = norm_size
-    img_mr = _create_image(f"{model_name}_mr", tex_size, colorspace="Non-Color", alpha=False)
+    img_mr = _create_image(f"{model_name}_orm", tex_size, colorspace="Non-Color", alpha=False)
     mr = np.zeros((n_px, 4), dtype=np.float32)
-    mr[:, 0] = np.clip(ao, 0.0, 1.0)
+    mr[:, 0] = combined_ao
     mr[:, 1] = np.clip(rough, 0.04, 1.0)
     mr[:, 2] = np.clip(metal, 0.0, 1.0)
     mr[:, 3] = 1.0
@@ -810,7 +962,7 @@ def bake_to_single_material(
     # Pack images into .blend (or save to scratch if provided) so glTF exporter embeds PNGs cleanly
     if scratch_dir:
         os.makedirs(scratch_dir, exist_ok=True)
-        for img, suffix in ((img_albedo, "albedo"), (img_mr, "mr"), (img_normal, "normal")):
+        for img, suffix in ((img_albedo, "albedo"), (img_mr, "orm"), (img_normal, "normal")):
             img.filepath_raw = os.path.join(scratch_dir, f"{model_name}_{suffix}.png")
             img.file_format = "PNG"
             img.save()
@@ -819,7 +971,7 @@ def bake_to_single_material(
             img.pack()
 
     # Remove temporary bake images
-    for tmp in (img_ao, img_team, img_metal, img_rough):
+    for tmp in (img_ao, img_scan_ao, img_team, img_metal, img_rough):
         bpy.data.images.remove(tmp)
 
     # Build final single glTF PBR material
@@ -850,6 +1002,11 @@ def bake_to_single_material(
     nt.links.new(tex_mr.outputs["Color"], sep_mr.inputs["Color"])
     nt.links.new(sep_mr.outputs["Green"], bsdf.inputs["Roughness"])
     nt.links.new(sep_mr.outputs["Blue"], bsdf.inputs["Metallic"])
+
+    gltf_out = nt.nodes.new("ShaderNodeGroup")
+    gltf_out.node_tree = _ensure_gltf_material_output_group()
+    gltf_out.location = (180, -320)
+    nt.links.new(sep_mr.outputs["Red"], gltf_out.inputs["Occlusion"])
 
     tex_nrm = nt.nodes.new("ShaderNodeTexImage")
     tex_nrm.image = img_normal

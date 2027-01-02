@@ -2,7 +2,16 @@
   stone_wall, sandbags, lamp_post, hay_bale, cart, crates, tank_trap.
 
 Run via headless Blender:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/props_dressing.py
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/props_dressing.py -- --textures-dir /tmp/bloodfront-pbr-scans [--out <dir>]
+
+Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
+  rustic_stone_wall_02/   (rustic_stone_wall_02_{diff,rough,nor_gl,ao}_1k.jpg)
+  hessian_230/            (hessian_230_{diff,rough,nor_gl,ao}_1k.jpg)
+  metal_plate/            (metal_plate_{diff,rough,nor_gl,ao,metal}_1k.jpg)
+  thatch_roof_angled/     (thatch_roof_angled_{diff,rough,nor_gl,ao}_1k.jpg)
+  weathered_brown_planks/ (weathered_brown_planks_{diff,rough,nor_gl,ao}_1k.jpg)
+  green_metal_rust/       (green_metal_rust_{diff,rough,nor_gl,ao}_1k.jpg)
+  rusty_metal_02/         (rusty_metal_02_{diff,rough,nor_gl,ao}_1k.jpg)
 """
 
 from __future__ import annotations
@@ -20,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import props_common as pc
 
 
-def build_stone_wall(out_dir: Path) -> None:
+def build_stone_wall(out_dir: Path, textures_dir: Path) -> None:
     """6 m dry stone wall along X (-3..+3 m), tiles end-to-end, 1 m foundation (<= 200 tris)."""
     pc.clear_scene()
     rng = random.Random(701)
@@ -69,31 +78,34 @@ def build_stone_wall(out_dir: Path) -> None:
     obj = pc.new_mesh_object("stone_wall", bm)
     pc.set_smooth_by_angle(obj, 34.0)
 
-    mat_wall = pc.make_procedural_material(
+    mat_wall = pc.make_scanned_material(
         "dry_stone_wall",
-        base_srgb=(0.48, 0.46, 0.42),
-        alt_srgb=(0.33, 0.32, 0.29),
-        roughness=0.90,
-        pattern="brick",
-        brick_scale=2.8,
-        brick_mortar_srgb=(0.20, 0.19, 0.16),
-        bump_strength=0.60,
+        textures_dir,
+        "rustic_stone_wall_02",
+        tile_meters=1.35,
+        color_value=0.90,
+        color_saturation=0.86,
+        roughness_scale=1.05,
+        roughness_clamp=(0.62, 0.96),
+        normal_strength=1.1,
         ground_dirt=0.55,
         dirt_height=0.55,
-        ao_strength=0.52,
+        ao_strength=0.55,
         edge_wear=0.14,
     )
-    mat_coping = pc.make_procedural_material(
+    mat_coping = pc.make_scanned_material(
         "dry_stone_coping",
-        base_srgb=(0.52, 0.50, 0.45),
-        alt_srgb=(0.38, 0.37, 0.33),
-        roughness=0.86,
-        pattern="brick",
-        brick_scale=2.0,
-        brick_mortar_srgb=(0.24, 0.23, 0.20),
-        bump_strength=0.45,
+        textures_dir,
+        "rustic_stone_wall_02",
+        tile_meters=1.6,
+        uv_offset=(0.35, 0.20),
+        color_value=0.98,
+        color_saturation=0.82,
+        roughness_scale=1.0,
+        roughness_clamp=(0.58, 0.94),
+        normal_strength=0.95,
         ground_dirt=0.0,
-        ao_strength=0.40,
+        ao_strength=0.45,
         edge_wear=0.18,
     )
     obj.data.materials.append(mat_wall)
@@ -143,7 +155,7 @@ def _add_sandbag(
         f.material_index = mat_index
 
 
-def build_sandbags(out_dir: Path) -> None:
+def build_sandbags(out_dir: Path, textures_dir: Path) -> None:
     """Curved 6 m sandbag breastwork with staggered burlap courses and earth base (<= 400 tris)."""
     pc.clear_scene()
     rng = random.Random(709)
@@ -200,28 +212,36 @@ def build_sandbags(out_dir: Path) -> None:
     obj = pc.new_mesh_object("sandbags", bm)
     pc.set_smooth_by_angle(obj, 70.0)
 
-    mat_burlap = pc.make_procedural_material(
+    mat_burlap = pc.make_scanned_material(
         "sandbag_burlap",
-        base_srgb=(0.51, 0.45, 0.34),
-        alt_srgb=(0.38, 0.33, 0.25),
-        roughness=0.92,
-        noise_scale=16.0,
-        bump_strength=0.42,
-        ground_dirt=0.45,
+        textures_dir,
+        "hessian_230",
+        tile_meters=0.45,
+        tint_srgb=(0.52, 0.46, 0.34),
+        tint_strength=0.30,
+        color_value=0.92,
+        roughness_scale=1.05,
+        roughness_clamp=(0.74, 0.98),
+        normal_strength=1.0,
+        ground_dirt=0.48,
         dirt_height=0.50,
-        ao_strength=0.58,
+        ao_strength=0.60,
         ao_distance=0.75,
-        edge_wear=0.12,
+        edge_wear=0.10,
     )
-    mat_dirt = pc.make_procedural_material(
+    mat_dirt = pc.make_scanned_material(
         "sandbag_earth",
-        base_srgb=(0.24, 0.20, 0.14),
-        alt_srgb=(0.16, 0.13, 0.09),
-        roughness=0.95,
-        noise_scale=8.0,
-        bump_strength=0.45,
+        textures_dir,
+        "rustic_stone_wall_02",
+        tile_meters=1.0,
+        tint_srgb=(0.22, 0.18, 0.12),
+        tint_strength=0.65,
+        color_value=0.65,
+        roughness_scale=1.15,
+        roughness_clamp=(0.82, 0.98),
+        normal_strength=0.85,
         ground_dirt=0.0,
-        ao_strength=0.50,
+        ao_strength=0.55,
     )
     obj.data.materials.append(mat_burlap)
     obj.data.materials.append(mat_dirt)
@@ -233,7 +253,7 @@ def build_sandbags(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "sandbags.glb", max_tris=400)
 
 
-def build_lamp_post(out_dir: Path) -> None:
+def build_lamp_post(out_dir: Path, textures_dir: Path) -> None:
     """6 m European cast-iron street lamp with warm emissive lantern glass (<= 200 tris)."""
     pc.clear_scene()
     bm = bmesh.new()
@@ -276,20 +296,23 @@ def build_lamp_post(out_dir: Path) -> None:
     obj = pc.new_mesh_object("lamp_post", bm)
     pc.set_smooth_by_angle(obj, 38.0)
 
-    mat_iron = pc.make_procedural_material(
+    mat_iron = pc.make_scanned_material(
         "lamp_iron",
-        base_srgb=(0.16, 0.17, 0.18),
-        alt_srgb=(0.11, 0.12, 0.13),
-        roughness=0.52,
-        roughness_var=0.14,
-        metallic=0.72,
-        noise_scale=12.0,
-        bump_strength=0.18,
+        textures_dir,
+        "metal_plate",
+        tile_meters=0.6,
+        tint_srgb=(0.15, 0.16, 0.17),
+        tint_strength=0.65,
+        color_value=0.55,
+        roughness_scale=0.95,
+        roughness_clamp=(0.36, 0.72),
+        metallic=0.74,
+        normal_strength=0.65,
         ground_dirt=0.45,
         dirt_height=0.80,
-        ao_strength=0.45,
-        edge_wear=0.20,
-        edge_srgb=(0.30, 0.31, 0.32),
+        ao_strength=0.48,
+        edge_wear=0.22,
+        edge_srgb=(0.32, 0.33, 0.34),
     )
     mat_glass = pc.make_procedural_material(
         "lamp_glass",
@@ -313,7 +336,7 @@ def build_lamp_post(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "lamp_post.glb", max_tris=200)
 
 
-def build_hay_bale(out_dir: Path) -> None:
+def build_hay_bale(out_dir: Path, textures_dir: Path) -> None:
     """Rustic pair of cylindrical rolled hay bales with twine bindings (<= 300 tris)."""
     pc.clear_scene()
     rng = random.Random(715)
@@ -359,24 +382,33 @@ def build_hay_bale(out_dir: Path) -> None:
     obj = pc.new_mesh_object("hay_bale", bm)
     pc.set_smooth_by_angle(obj, 42.0)
 
-    mat_hay = pc.make_procedural_material(
+    mat_hay = pc.make_scanned_material(
         "hay_straw",
-        base_srgb=(0.58, 0.49, 0.27),
-        alt_srgb=(0.40, 0.33, 0.18),
-        roughness=0.94,
-        pattern="wood",
-        wave_scale=22.0,
-        wave_axis="Y",
-        bump_strength=0.58,
-        ground_dirt=0.45,
+        textures_dir,
+        "thatch_roof_angled",
+        tile_meters=0.65,
+        tint_srgb=(0.62, 0.52, 0.28),
+        tint_strength=0.28,
+        color_value=1.05,
+        color_saturation=1.10,
+        roughness_scale=1.1,
+        roughness_clamp=(0.76, 0.98),
+        normal_strength=1.1,
+        ground_dirt=0.42,
         dirt_height=0.35,
-        ao_strength=0.50,
+        ao_strength=0.52,
     )
-    mat_twine = pc.make_procedural_material(
+    mat_twine = pc.make_scanned_material(
         "hay_twine",
-        base_srgb=(0.24, 0.18, 0.12),
-        alt_srgb=(0.16, 0.12, 0.08),
-        roughness=0.90,
+        textures_dir,
+        "hessian_230",
+        tile_meters=0.3,
+        tint_srgb=(0.24, 0.18, 0.12),
+        tint_strength=0.65,
+        color_value=0.55,
+        roughness_clamp=(0.78, 0.98),
+        normal_strength=0.7,
+        ground_dirt=0.0,
         ao_strength=0.40,
     )
     obj.data.materials.append(mat_hay)
@@ -384,12 +416,12 @@ def build_hay_bale(out_dir: Path) -> None:
 
     pc.smart_uv_unwrap(obj, angle_limit_deg=60.0, island_margin=0.015)
     pc.bake_to_single_pbr_material(
-        obj, "hay_bale", albedo_size=512, data_size=256, bake_normal=True, bake_mr=False, samples=16
+        obj, "hay_bale", albedo_size=512, data_size=256, bake_normal=True, bake_mr=True, samples=16
     )
     pc.export_glb(obj, out_dir / "hay_bale.glb", max_tris=300)
 
 
-def build_cart(out_dir: Path) -> None:
+def build_cart(out_dir: Path, textures_dir: Path) -> None:
     """Wooden European farm cart (~2.8 m long) with spoked wheels, rails, and shafts (<= 300 tris)."""
     pc.clear_scene()
     bm = bmesh.new()
@@ -425,31 +457,35 @@ def build_cart(out_dir: Path) -> None:
     obj = pc.new_mesh_object("cart", bm)
     pc.set_smooth_by_angle(obj, 34.0)
 
-    mat_wood = pc.make_procedural_material(
+    mat_wood = pc.make_scanned_material(
         "cart_wood",
-        base_srgb=(0.38, 0.29, 0.20),
-        alt_srgb=(0.24, 0.18, 0.12),
-        roughness=0.86,
-        pattern="wood",
-        wave_scale=12.0,
-        wave_axis="Y",
-        bump_strength=0.40,
+        textures_dir,
+        "weathered_brown_planks",
+        tile_meters=1.2,
+        color_value=0.88,
+        color_saturation=1.05,
+        roughness_scale=1.05,
+        roughness_clamp=(0.62, 0.96),
+        normal_strength=0.95,
         ground_dirt=0.50,
         dirt_height=0.55,
-        ao_strength=0.50,
+        ao_strength=0.52,
         edge_wear=0.16,
     )
-    mat_iron = pc.make_procedural_material(
+    mat_iron = pc.make_scanned_material(
         "cart_iron",
-        base_srgb=(0.22, 0.20, 0.18),
-        alt_srgb=(0.15, 0.13, 0.12),
-        roughness=0.68,
-        metallic=0.55,
-        noise_scale=10.0,
-        bump_strength=0.30,
+        textures_dir,
+        "rusty_metal_02",
+        tile_meters=0.8,
+        color_value=0.58,
+        color_saturation=0.70,
+        roughness_scale=1.0,
+        roughness_clamp=(0.45, 0.88),
+        metallic=0.58,
+        normal_strength=0.80,
         ground_dirt=0.55,
         dirt_height=0.45,
-        ao_strength=0.48,
+        ao_strength=0.50,
     )
     obj.data.materials.append(mat_wood)
     obj.data.materials.append(mat_iron)
@@ -461,7 +497,7 @@ def build_cart(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "cart.glb", max_tris=300)
 
 
-def build_crates(out_dir: Path) -> None:
+def build_crates(out_dir: Path, textures_dir: Path) -> None:
     """Cluster of wooden supply crates, military ammo box, and steel fuel drum (<= 300 tris)."""
     pc.clear_scene()
     bm = bmesh.new()
@@ -497,44 +533,54 @@ def build_crates(out_dir: Path) -> None:
     obj = pc.new_mesh_object("crates", bm)
     pc.set_smooth_by_angle(obj, 34.0)
 
-    mat_wood = pc.make_procedural_material(
+    mat_wood = pc.make_scanned_material(
         "crate_wood",
-        base_srgb=(0.44, 0.35, 0.23),
-        alt_srgb=(0.30, 0.23, 0.15),
-        roughness=0.84,
-        pattern="wood",
-        wave_scale=14.0,
-        wave_axis="Z",
-        bump_strength=0.38,
+        textures_dir,
+        "weathered_brown_planks",
+        tile_meters=1.1,
+        tint_srgb=(0.48, 0.38, 0.24),
+        tint_strength=0.22,
+        color_value=1.02,
+        roughness_scale=1.02,
+        roughness_clamp=(0.60, 0.95),
+        normal_strength=0.95,
         ground_dirt=0.45,
         dirt_height=0.45,
-        ao_strength=0.52,
+        ao_strength=0.55,
         edge_wear=0.16,
     )
-    mat_olive = pc.make_procedural_material(
+    mat_olive = pc.make_scanned_material(
         "crate_olive",
-        base_srgb=(0.26, 0.30, 0.20),
-        alt_srgb=(0.19, 0.22, 0.15),
-        roughness=0.72,
-        metallic=0.15,
-        noise_scale=9.0,
-        bump_strength=0.25,
+        textures_dir,
+        "green_metal_rust",
+        tile_meters=0.8,
+        tint_srgb=(0.26, 0.30, 0.20),
+        tint_strength=0.45,
+        color_value=0.82,
+        roughness_scale=0.95,
+        roughness_clamp=(0.45, 0.88),
+        metallic=0.18,
+        normal_strength=0.75,
         ground_dirt=0.25,
-        ao_strength=0.48,
-        edge_wear=0.22,
-        edge_srgb=(0.42, 0.40, 0.34),
+        ao_strength=0.50,
+        edge_wear=0.24,
+        edge_srgb=(0.44, 0.42, 0.36),
     )
-    mat_drum = pc.make_procedural_material(
+    mat_drum = pc.make_scanned_material(
         "crate_drum",
-        base_srgb=(0.34, 0.22, 0.17),
-        alt_srgb=(0.22, 0.16, 0.13),
-        roughness=0.58,
+        textures_dir,
+        "rusty_metal_02",
+        tile_meters=0.9,
+        tint_srgb=(0.36, 0.22, 0.16),
+        tint_strength=0.28,
+        color_value=0.82,
+        roughness_scale=0.95,
+        roughness_clamp=(0.40, 0.85),
         metallic=0.58,
-        noise_scale=8.0,
-        bump_strength=0.28,
+        normal_strength=0.85,
         ground_dirt=0.45,
         dirt_height=0.45,
-        ao_strength=0.48,
+        ao_strength=0.50,
         edge_wear=0.22,
     )
     obj.data.materials.append(mat_wood)
@@ -548,7 +594,7 @@ def build_crates(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "crates.glb", max_tris=300)
 
 
-def build_tank_trap(out_dir: Path) -> None:
+def build_tank_trap(out_dir: Path, textures_dir: Path) -> None:
     """1.8 m rusty steel Czech hedgehog anti-tank obstacle (<= 120 tris)."""
     pc.clear_scene()
     bm = bmesh.new()
@@ -588,40 +634,42 @@ def build_tank_trap(out_dir: Path) -> None:
     obj = pc.new_mesh_object("tank_trap", bm)
     pc.set_smooth_by_angle(obj, 30.0)
 
-    mat_rust = pc.make_procedural_material(
+    mat_rust = pc.make_scanned_material(
         "trap_rust",
-        base_srgb=(0.35, 0.21, 0.14),
-        alt_srgb=(0.20, 0.16, 0.15),
-        roughness=0.68,
-        roughness_var=0.18,
+        textures_dir,
+        "rusty_metal_02",
+        tile_meters=0.85,
+        color_value=0.82,
+        roughness_scale=0.95,
+        roughness_clamp=(0.42, 0.88),
         metallic=0.62,
-        noise_scale=10.0,
-        bump_strength=0.35,
+        normal_strength=0.90,
         ground_dirt=0.45,
         dirt_height=0.45,
-        ao_strength=0.52,
-        edge_wear=0.25,
-        edge_srgb=(0.45, 0.43, 0.41),
+        ao_strength=0.55,
+        edge_wear=0.26,
+        edge_srgb=(0.48, 0.46, 0.44),
     )
-    mat_steel = pc.make_procedural_material(
+    mat_steel = pc.make_scanned_material(
         "trap_steel",
-        base_srgb=(0.22, 0.20, 0.19),
-        alt_srgb=(0.32, 0.20, 0.14),
-        roughness=0.54,
-        roughness_var=0.16,
+        textures_dir,
+        "metal_plate",
+        tile_meters=0.65,
+        color_value=0.65,
+        roughness_scale=0.90,
+        roughness_clamp=(0.34, 0.72),
         metallic=0.78,
-        noise_scale=12.0,
-        bump_strength=0.25,
+        normal_strength=0.75,
         ground_dirt=0.35,
         dirt_height=0.40,
-        ao_strength=0.50,
+        ao_strength=0.52,
     )
     obj.data.materials.append(mat_rust)
     obj.data.materials.append(mat_steel)
 
     pc.smart_uv_unwrap(obj, angle_limit_deg=60.0, island_margin=0.015)
     pc.bake_to_single_pbr_material(
-        obj, "tank_trap", albedo_size=512, data_size=256, bake_normal=False, bake_mr=True, samples=16
+        obj, "tank_trap", albedo_size=512, data_size=256, bake_normal=True, bake_mr=True, samples=16
     )
     pc.export_glb(obj, out_dir / "tank_trap.glb", max_tris=120)
 
@@ -629,13 +677,14 @@ def build_tank_trap(out_dir: Path) -> None:
 def main() -> None:
     args = pc.parse_cli_args()
     out_dir = Path(args["out"]) if "out" in args else pc.OUT_DIR
-    build_stone_wall(out_dir)
-    build_sandbags(out_dir)
-    build_lamp_post(out_dir)
-    build_hay_bale(out_dir)
-    build_cart(out_dir)
-    build_crates(out_dir)
-    build_tank_trap(out_dir)
+    textures_dir = pc.resolve_textures_dir(args)
+    build_stone_wall(out_dir, textures_dir)
+    build_sandbags(out_dir, textures_dir)
+    build_lamp_post(out_dir, textures_dir)
+    build_hay_bale(out_dir, textures_dir)
+    build_cart(out_dir, textures_dir)
+    build_crates(out_dir, textures_dir)
+    build_tank_trap(out_dir, textures_dir)
 
 
 if __name__ == "__main__":

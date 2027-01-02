@@ -2,7 +2,15 @@
   farmhouse_a, farmhouse_b, barn, chapel, ruin_a, ruin_b.
 
 Run via headless Blender:
-  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/props_buildings.py
+  /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P examples/showcase/art/props_buildings.py -- --textures-dir /tmp/bloodfront-pbr-scans [--out <dir>]
+
+Expected Poly Haven CC0 1K/2K folders inside --textures-dir:
+  red_brick/             (red_brick_{diff,rough,nor_gl,ao}_1k.jpg)
+  painted_plaster_wall/  (painted_plaster_wall_{diff,rough,nor_gl,ao}_1k.jpg)
+  clay_roof_tiles_02/    (clay_roof_tiles_02_{diff,rough,nor_gl,ao}_1k.jpg)
+  roof_slates_02/        (roof_slates_02_{diff,rough,nor_gl,ao}_1k.jpg)
+  weathered_brown_planks/(weathered_brown_planks_{diff,rough,nor_gl,ao}_1k.jpg)
+  rustic_stone_wall_02/  (rustic_stone_wall_02_{diff,rough,nor_gl,ao}_1k.jpg)
 """
 
 from __future__ import annotations
@@ -200,117 +208,150 @@ def _add_chimney(
     pc.add_tapered_cylinder(bm, Vector((x + 0.20, y, z_top + 0.14)), Vector((x + 0.20, y, z_top + 0.52)), 0.13, 0.10, 6, mat_brick)
 
 
-def _common_building_materials() -> dict[str, bpy.types.Material]:
-    """Create shared palette of European village building materials."""
+def _common_building_materials(
+    textures_dir: Path,
+    variant_seed: int = 0,
+    plaster_tint: tuple[float, float, float] | None = None,
+    roof_value: float = 1.0,
+) -> dict[str, bpy.types.Material]:
+    """Create shared palette of European village building materials from scanned CC0 PBR sets."""
+    rng = random.Random(1000 + variant_seed)
+    off = lambda: (rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0))
+
     return {
-        "stone": pc.make_procedural_material(
+        "stone": pc.make_scanned_material(
             "bld_stone",
-            base_srgb=(0.48, 0.46, 0.41),
-            alt_srgb=(0.35, 0.34, 0.30),
-            roughness=0.88,
-            pattern="brick",
-            brick_scale=2.2,
-            brick_mortar_srgb=(0.28, 0.27, 0.24),
-            bump_strength=0.45,
+            textures_dir,
+            "rustic_stone_wall_02",
+            tile_meters=1.5,
+            uv_offset=off(),
+            color_value=0.92,
+            color_saturation=0.88,
+            roughness_scale=1.05,
+            roughness_clamp=(0.55, 0.96),
+            normal_strength=1.0,
             ground_dirt=0.45,
             dirt_height=1.1,
-            ao_strength=0.50,
+            ao_strength=0.55,
             edge_wear=0.14,
         ),
-        "plaster": pc.make_procedural_material(
+        "plaster": pc.make_scanned_material(
             "bld_plaster",
-            base_srgb=(0.64, 0.59, 0.50),
-            alt_srgb=(0.52, 0.47, 0.39),
-            roughness=0.86,
-            noise_scale=2.6,
-            bump_strength=0.22,
+            textures_dir,
+            "painted_plaster_wall",
+            tile_meters=2.0,
+            uv_offset=off(),
+            tint_srgb=plaster_tint or (0.68, 0.63, 0.54),
+            tint_strength=0.22,
+            color_value=0.94,
+            roughness_scale=1.05,
+            roughness_clamp=(0.62, 0.96),
+            normal_strength=0.85,
             ground_dirt=0.48,
             dirt_height=1.8,
+            ao_strength=0.55,
+            edge_wear=0.12,
+        ),
+        "brick": pc.make_scanned_material(
+            "bld_brick",
+            textures_dir,
+            "red_brick",
+            tile_meters=1.4,  # ~22 x 7 cm real-world brick courses
+            uv_offset=off(),
+            color_value=0.90,
+            color_saturation=0.94,
+            roughness_scale=1.05,
+            roughness_clamp=(0.60, 0.96),
+            normal_strength=1.05,
+            ground_dirt=0.45,
+            dirt_height=1.5,
+            ao_strength=0.55,
+            edge_wear=0.12,
+        ),
+        "terracotta": pc.make_scanned_material(
+            "bld_terracotta",
+            textures_dir,
+            "clay_roof_tiles_02",
+            tile_meters=2.2,  # ~30 cm real-world roof tiles
+            uv_offset=off(),
+            color_value=0.92 * roof_value,
+            color_saturation=0.92,
+            roughness_scale=1.0,
+            roughness_clamp=(0.52, 0.94),
+            normal_strength=1.0,
+            ground_dirt=0.0,
             ao_strength=0.50,
             edge_wear=0.12,
         ),
-        "brick": pc.make_procedural_material(
-            "bld_brick",
-            base_srgb=(0.45, 0.24, 0.18),
-            alt_srgb=(0.34, 0.19, 0.15),
-            roughness=0.86,
-            pattern="brick",
-            brick_scale=4.2,
-            brick_mortar_srgb=(0.46, 0.43, 0.38),
-            bump_strength=0.38,
-            ground_dirt=0.45,
-            dirt_height=1.5,
-            ao_strength=0.50,
-        ),
-        "terracotta": pc.make_procedural_material(
-            "bld_terracotta",
-            base_srgb=(0.48, 0.25, 0.16),
-            alt_srgb=(0.36, 0.19, 0.13),
-            roughness=0.78,
-            pattern="tiles",
-            brick_scale=4.6,
-            brick_mortar_srgb=(0.22, 0.13, 0.10),
-            bump_strength=0.45,
+        "slate": pc.make_scanned_material(
+            "bld_slate",
+            textures_dir,
+            "roof_slates_02",
+            tile_meters=2.4,  # ~30 cm real-world roof slates
+            uv_offset=off(),
+            tint_srgb=(0.20, 0.24, 0.29),
+            tint_strength=0.22,
+            color_value=0.80 * roof_value,
+            roughness_scale=0.95,
+            roughness_clamp=(0.48, 0.92),
+            normal_strength=1.0,
             ground_dirt=0.0,
-            ao_strength=0.48,
+            ao_strength=0.50,
             edge_wear=0.14,
         ),
-        "slate": pc.make_procedural_material(
-            "bld_slate",
-            base_srgb=(0.26, 0.29, 0.32),
-            alt_srgb=(0.19, 0.21, 0.24),
-            roughness=0.72,
-            pattern="tiles",
-            brick_scale=4.8,
-            brick_mortar_srgb=(0.13, 0.15, 0.17),
-            bump_strength=0.40,
-            ground_dirt=0.0,
-            ao_strength=0.48,
-            edge_wear=0.15,
-        ),
-        "timber": pc.make_procedural_material(
+        "timber": pc.make_scanned_material(
             "bld_timber",
-            base_srgb=(0.28, 0.21, 0.15),
-            alt_srgb=(0.18, 0.14, 0.10),
-            roughness=0.86,
-            pattern="wood",
-            wave_scale=10.0,
-            wave_axis="Z",
-            bump_strength=0.38,
+            textures_dir,
+            "weathered_brown_planks",
+            tile_meters=1.8,
+            uv_offset=off(),
+            uv_rotation_deg=90.0 if variant_seed == 3 else 0.0,
+            color_value=0.72,
+            color_saturation=1.10,
+            roughness_scale=1.05,
+            roughness_clamp=(0.60, 0.96),
+            normal_strength=0.95,
             ground_dirt=0.40,
             dirt_height=1.5,
-            ao_strength=0.52,
+            ao_strength=0.55,
+            edge_wear=0.14,
         ),
-        "shutter_green": pc.make_procedural_material(
+        "shutter_green": pc.make_scanned_material(
             "bld_shutter_green",
-            base_srgb=(0.20, 0.28, 0.22),
-            alt_srgb=(0.15, 0.21, 0.17),
-            roughness=0.76,
-            pattern="wood",
-            wave_scale=14.0,
-            wave_axis="Z",
-            bump_strength=0.25,
+            textures_dir,
+            "weathered_brown_planks",
+            tile_meters=1.2,
+            uv_offset=off(),
+            tint_srgb=(0.18, 0.27, 0.20),
+            tint_strength=0.68,
+            color_value=0.85,
+            roughness_scale=0.95,
+            roughness_clamp=(0.55, 0.92),
+            normal_strength=0.75,
             ground_dirt=0.0,
-            ao_strength=0.42,
+            ao_strength=0.45,
         ),
-        "shutter_blue": pc.make_procedural_material(
+        "shutter_blue": pc.make_scanned_material(
             "bld_shutter_blue",
-            base_srgb=(0.22, 0.27, 0.33),
-            alt_srgb=(0.16, 0.20, 0.25),
-            roughness=0.76,
-            pattern="wood",
-            wave_scale=14.0,
-            wave_axis="Z",
-            bump_strength=0.25,
+            textures_dir,
+            "weathered_brown_planks",
+            tile_meters=1.2,
+            uv_offset=off(),
+            tint_srgb=(0.20, 0.26, 0.34),
+            tint_strength=0.68,
+            color_value=0.85,
+            roughness_scale=0.95,
+            roughness_clamp=(0.55, 0.92),
+            normal_strength=0.75,
             ground_dirt=0.0,
-            ao_strength=0.42,
+            ao_strength=0.45,
         ),
         "glass_dark": pc.make_procedural_material(
             "bld_glass_dark",
             base_srgb=(0.10, 0.13, 0.16),
             alt_srgb=(0.06, 0.08, 0.11),
             roughness=0.22,
-            roughness_var=0.05,
+            roughness_var=0.04,
             metallic=0.10,
             bump_strength=0.0,
             ground_dirt=0.0,
@@ -321,42 +362,49 @@ def _common_building_materials() -> dict[str, bpy.types.Material]:
             base_srgb=(0.24, 0.19, 0.12),
             alt_srgb=(0.18, 0.14, 0.09),
             roughness=0.26,
-            roughness_var=0.05,
+            roughness_var=0.04,
             bump_strength=0.0,
             ground_dirt=0.0,
             ao_strength=0.10,
             emissive_srgb=(0.56, 0.36, 0.14),
         ),
-        "charred": pc.make_procedural_material(
+        "charred": pc.make_scanned_material(
             "bld_charred",
-            base_srgb=(0.14, 0.12, 0.10),
-            alt_srgb=(0.08, 0.07, 0.06),
-            roughness=0.94,
-            pattern="wood",
-            wave_scale=14.0,
-            wave_axis="X",
-            bump_strength=0.45,
+            textures_dir,
+            "weathered_brown_planks",
+            tile_meters=1.4,
+            uv_offset=off(),
+            color_value=0.22,
+            color_saturation=0.28,
+            roughness_scale=1.15,
+            roughness_clamp=(0.78, 0.98),
+            normal_strength=1.0,
             ground_dirt=0.25,
-            ao_strength=0.55,
+            ao_strength=0.60,
         ),
-        "rubble": pc.make_procedural_material(
+        "rubble": pc.make_scanned_material(
             "bld_rubble",
-            base_srgb=(0.42, 0.36, 0.30),
-            alt_srgb=(0.28, 0.22, 0.18),
-            roughness=0.92,
-            noise_scale=6.5,
-            bump_strength=0.55,
+            textures_dir,
+            "rustic_stone_wall_02",
+            tile_meters=1.2,
+            uv_offset=off(),
+            tint_srgb=(0.36, 0.31, 0.26),
+            tint_strength=0.30,
+            color_value=0.78,
+            roughness_scale=1.1,
+            roughness_clamp=(0.70, 0.98),
+            normal_strength=1.0,
             ground_dirt=0.50,
             dirt_height=1.2,
-            ao_strength=0.55,
+            ao_strength=0.60,
         ),
     }
 
 
-def build_farmhouse_a(out_dir: Path) -> None:
+def build_farmhouse_a(out_dir: Path, textures_dir: Path) -> None:
     """10 x 8 m plaster European farmhouse with terracotta roof, chimney, shutters, dim lit windows (<= 1,500 tris)."""
     pc.clear_scene()
-    mats = _common_building_materials()
+    mats = _common_building_materials(textures_dir, variant_seed=1, plaster_tint=(0.72, 0.66, 0.56), roof_value=1.0)
     mat_list = [
         mats["stone"],         # 0
         mats["plaster"],       # 1
@@ -415,10 +463,10 @@ def build_farmhouse_a(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "farmhouse_a.glb", max_tris=1500)
 
 
-def build_farmhouse_b(out_dir: Path) -> None:
+def build_farmhouse_b(out_dir: Path, textures_dir: Path) -> None:
     """10 x 8 m brick European house with slate roof, roof dormer, side annex, chimney, shutters (<= 1,500 tris)."""
     pc.clear_scene()
-    mats = _common_building_materials()
+    mats = _common_building_materials(textures_dir, variant_seed=2, plaster_tint=(0.64, 0.60, 0.54), roof_value=0.96)
     mat_list = [
         mats["stone"],        # 0
         mats["brick"],        # 1
@@ -473,10 +521,10 @@ def build_farmhouse_b(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "farmhouse_b.glb", max_tris=1500)
 
 
-def build_barn(out_dir: Path) -> None:
+def build_barn(out_dir: Path, textures_dir: Path) -> None:
     """16 x 10 m timber barn with stone base, double doors, hayloft, ventilator cupola (<= 1,500 tris)."""
     pc.clear_scene()
-    mats = _common_building_materials()
+    mats = _common_building_materials(textures_dir, variant_seed=3, roof_value=0.90)
     mat_list = [
         mats["stone"],      # 0
         mats["timber"],     # 1
@@ -541,10 +589,10 @@ def build_barn(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "barn.glb", max_tris=1500)
 
 
-def build_chapel(out_dir: Path) -> None:
+def build_chapel(out_dir: Path, textures_dir: Path) -> None:
     """20 m tall European stone village chapel with nave, apse, buttresses, bell tower & spire (<= 3,000 tris)."""
     pc.clear_scene()
-    mats = _common_building_materials()
+    mats = _common_building_materials(textures_dir, variant_seed=4, plaster_tint=(0.66, 0.64, 0.59), roof_value=0.92)
     mat_list = [
         mats["stone"],      # 0
         mats["slate"],      # 1
@@ -741,11 +789,11 @@ def _add_rubble_pile(
         pc.add_box(bm, (px, py, pz), (sx, sy, sz), rot, mat_index=mat_brick if k % 3 == 0 else mat_rubble)
 
 
-def build_ruin_a(out_dir: Path) -> None:
+def build_ruin_a(out_dir: Path, textures_dir: Path) -> None:
     """Shelled plaster/brick house: jagged broken walls, open roof with charred rafters, rubble (<= 2,000 tris)."""
     pc.clear_scene()
     rng = random.Random(601)
-    mats = _common_building_materials()
+    mats = _common_building_materials(textures_dir, variant_seed=5, plaster_tint=(0.56, 0.52, 0.46), roof_value=0.88)
     mat_list = [
         mats["stone"],      # 0
         mats["plaster"],    # 1
@@ -799,11 +847,11 @@ def build_ruin_a(out_dir: Path) -> None:
     pc.export_glb(obj, out_dir / "ruin_a.glb", max_tris=2000)
 
 
-def build_ruin_b(out_dir: Path) -> None:
+def build_ruin_b(out_dir: Path, textures_dir: Path) -> None:
     """Shelled brick house: surviving chimney stack + ragged gable, blown wall, tilted beams, rubble (<= 2,000 tris)."""
     pc.clear_scene()
     rng = random.Random(607)
-    mats = _common_building_materials()
+    mats = _common_building_materials(textures_dir, variant_seed=6, plaster_tint=(0.54, 0.51, 0.46), roof_value=0.86)
     mat_list = [
         mats["stone"],   # 0
         mats["brick"],   # 1
@@ -856,12 +904,13 @@ def build_ruin_b(out_dir: Path) -> None:
 def main() -> None:
     args = pc.parse_cli_args()
     out_dir = Path(args["out"]) if "out" in args else pc.OUT_DIR
-    build_farmhouse_a(out_dir)
-    build_farmhouse_b(out_dir)
-    build_barn(out_dir)
-    build_chapel(out_dir)
-    build_ruin_a(out_dir)
-    build_ruin_b(out_dir)
+    textures_dir = pc.resolve_textures_dir(args)
+    build_farmhouse_a(out_dir, textures_dir)
+    build_farmhouse_b(out_dir, textures_dir)
+    build_barn(out_dir, textures_dir)
+    build_chapel(out_dir, textures_dir)
+    build_ruin_a(out_dir, textures_dir)
+    build_ruin_b(out_dir, textures_dir)
 
 
 if __name__ == "__main__":
