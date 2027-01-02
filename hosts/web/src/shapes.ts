@@ -47,6 +47,7 @@ export class ShapeVertices {
   }
 }
 
+/** Lines, rings and domes to draw for one frame, filled in `onDraw`. */
 export class ShapeList {
   public readonly lines = new ShapeVertices();
   public readonly triangles = new ShapeVertices();

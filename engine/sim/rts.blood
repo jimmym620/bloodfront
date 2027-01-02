@@ -19,6 +19,7 @@ pub struct ResourceDef {
     pub max_storage: f32
 }
 
+/// An amount of one resource, by the index `add_resource` gave it.
 @derive(Copy)
 pub struct ResourceCost {
     pub resource: u32
@@ -172,6 +173,7 @@ pub struct RtsState {
     pub base_supply_cap: u32
 }
 
+/// An economy with nothing in it. `faction_count` must be the number of factions in the registry.
 pub fn RtsState.new(faction_count: u64) -> RtsState {
     let economies: Vec<FactionEconomy> = Vec.with_capacity(faction_count)
     for _ in 0..faction_count {
@@ -198,6 +200,7 @@ pub fn RtsState.new(faction_count: u64) -> RtsState {
     }
 }
 
+/// Adds a resource. Every faction starts with `starting` of it; `max_storage` of 0 means no limit.
 pub fn RtsState.add_resource(mut r: RtsState, name: str, starting: f32, max_storage: f32) -> ResourceId {
     r.resource_defs.push(ResourceDef { name: name.clone(), starting, max_storage })
     for i in 0..r.economies.len() {
@@ -206,11 +209,13 @@ pub fn RtsState.add_resource(mut r: RtsState, name: str, starting: f32, max_stor
     ResourceId { index: (r.resource_defs.len() - 1).to_u32() }
 }
 
+/// Adds a kind of building, with what it trains.
 pub fn RtsState.add_structure_def(mut r: RtsState, move def: StructureDef) -> StructureDefId {
     r.structure_defs.push(move def)
     StructureDefId { index: (r.structure_defs.len() - 1).to_u32() }
 }
 
+/// Adds a technology a faction can research.
 pub fn RtsState.add_tech(mut r: RtsState, move def: TechDef) -> TechId {
     r.tech_defs.push(move def)
     for i in 0..r.economies.len() {
@@ -219,16 +224,19 @@ pub fn RtsState.add_tech(mut r: RtsState, move def: TechDef) -> TechId {
     TechId { index: (r.tech_defs.len() - 1).to_u32() }
 }
 
+/// Adds a zone that a faction takes by standing in it alone. Returns its index.
 pub fn RtsState.add_capture_point(mut r: RtsState, cp: CapturePoint) -> u32 {
     r.capture_points.push(cp)
     (r.capture_points.len() - 1).to_u32()
 }
 
+/// Adds a deposit that units standing by it harvest until it is empty. Returns its index.
 pub fn RtsState.add_resource_node(mut r: RtsState, node: ResourceNode) -> u32 {
     r.resource_nodes.push(node)
     (r.resource_nodes.len() - 1).to_u32()
 }
 
+/// How much of `resource` the faction has; 0 for one that does not exist.
 pub fn RtsState.balance(r: RtsState, faction: u32, resource: u32) -> f32 {
     let fi = faction.to_u64()
     let ri = resource.to_u64()
@@ -239,6 +247,7 @@ pub fn RtsState.balance(r: RtsState, faction: u32, resource: u32) -> f32 {
     }
 }
 
+/// Gives the faction some of a resource, up to its storage limit.
 pub fn RtsState.grant(mut r: RtsState, faction: u32, resource: u32, amount: f32) {
     let fi = faction.to_u64()
     let ri = resource.to_u64()
@@ -250,6 +259,7 @@ pub fn RtsState.grant(mut r: RtsState, faction: u32, resource: u32, amount: f32)
     r.economies[fi].resources[ri] = if cap > 0.0 { std.f32.min(next, cap) } else { next }
 }
 
+/// Whether the faction has every amount in `costs`.
 pub fn RtsState.can_afford(r: RtsState, faction: u32, costs: [ResourceCost]) -> bool {
     let fi = faction.to_u64()
     if fi >= r.economies.len() { return false }

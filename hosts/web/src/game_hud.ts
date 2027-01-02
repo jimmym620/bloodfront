@@ -16,6 +16,7 @@ export interface TacticalHudOptions {
   onProfilerToggled?: (visible: boolean) => void;
 }
 
+/** Puts the engine's HUD on a game. It needs `bloodfront/style.css`. */
 export function attachTacticalHud(game: Game, options: TacticalHudOptions = {}) {
   const unlock = (): void => game.audio.unlock(game.sim);
   let profilerVisible = false;

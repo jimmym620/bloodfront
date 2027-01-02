@@ -25,6 +25,9 @@ Run these from the repository root:
 - `./bloodfront sim examples/defilade_fixture --ticks 1200 --metrics json` reports no `problems`.
 - After an intended change to the simulation, run `./scripts/check-golden.sh --update` and explain in the pull request why the hashes moved.
 - For `hosts/web` or ABI changes, `./scripts/build-wasm.sh` succeeds and `bun run build` in `hosts/web` compiles cleanly.
+- After changing a public item or its comment, run `bun scripts/gen-reference.ts` (with `hosts/web` installed) and commit `docs/reference/`.
+- After changing something the guide uses, `bun scripts/check-guide.ts` still passes.
+- After changing any Markdown, `bun scripts/check-links.ts` finds no broken links.
 
 ## Sending Changes
 

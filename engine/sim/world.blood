@@ -113,9 +113,12 @@ pub fn World.new(seed: u64, dt: f32) -> World {
     }
 }
 
+/// Number of unit slots. Loop `0..capacity()` and skip those that are not `is_live_at`.
 pub fn World.capacity(w: World) -> u64 { w.slots.capacity() }
 pub fn World.live_count(w: World) -> u64 { w.slots.live_count() }
+/// Whether the slot holds a living unit.
 pub fn World.is_live_at(w: World, index: u64) -> bool { w.slots.is_live_at(index) }
+/// The id of the unit in a slot. Keep this, not the slot: slots are used again.
 pub fn World.id_at(w: World, index: u64) -> bfcore.EntityId { w.slots.id_at(index) }
 
 /// Slot index of a live entity, or `.None` for a stale or empty handle.
@@ -127,10 +130,12 @@ pub fn World.position(w: World, index: u64) -> bfcore.Vec3 {
     bfcore.Vec3 { x: w.pos_x[index], y: w.pos_y[index], z: w.pos_z[index] }
 }
 
+/// Where the unit in a slot is on the map, without its height.
 pub fn World.ground_position(w: World, index: u64) -> bfcore.Vec2 {
     bfcore.Vec2 { x: w.pos_x[index], y: w.pos_z[index] }
 }
 
+/// A new squad number. Units of one squad move together in formation.
 pub fn World.new_squad(mut w: World) -> u32 {
     w.next_squad += 1
     w.next_squad - 1

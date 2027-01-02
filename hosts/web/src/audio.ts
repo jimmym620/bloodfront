@@ -48,6 +48,7 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
+/** Battle sounds, ambience and music: `game.audio`. Silent until `unlock` is called from a click or key. */
 export class WebAudioRuntime {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;

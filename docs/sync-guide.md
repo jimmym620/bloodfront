@@ -261,7 +261,7 @@ pub fn bf_my_supplies_json(handle: u64, faction: u32, mut out: [u8]) -> u32 {
 ```
 
 ```ts
-const { supplies } = await game.sim.queryExportJson<{ supplies: number }>('bf_my_supplies_json', 0);
+const { supplies } = (await game.sim.queryExportJson('bf_my_supplies_json', 0)) as { supplies: number };
 const count = await game.sim.queryExport('bf_my_convoy_count');
 await game.sim.callExport('bf_my_reinforce', 2, 100n); // changes the battle
 ```
