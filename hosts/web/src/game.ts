@@ -534,7 +534,10 @@ export async function createGame(options: GameOptions) {
   // are drawn from `sim.latestFrame` by the render loop.
   const applyFrameUpdates = (frame: FramePacket): void => {
     unitPacketSeq++;
-    if (frame.deaths) wrecks.noteDeaths(frame.deaths);
+    if (frame.deaths) {
+      wrecks.noteDeaths(frame.deaths);
+      renderer.text.noteDeaths(frame.deaths);
+    }
     if (frame.audioCueCount > 0) {
       audio.playCues(frame.audioCues, frame.audioCueCount, camera.eye, camera.getRightAxis());
       cuesSinceFrame += frame.audioCueCount;
@@ -625,6 +628,7 @@ export async function createGame(options: GameOptions) {
     collapses.clear();
     solids.clear();
     renderer.setDebris([]);
+    renderer.text.clear();
     syncTerrainFull(reframeOnWorld);
     call('onWorld', world);
   };
@@ -1337,6 +1341,8 @@ export async function createGame(options: GameOptions) {
   const game = {
     canvas,
     renderer,
+    /** Names over units, damage numbers and labels on the map: `text.label` and `text.popup`. */
+    text: renderer.text,
     sim,
     camera,
     inputMap,

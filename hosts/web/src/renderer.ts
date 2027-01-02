@@ -1,3 +1,4 @@
+import { WorldText } from './world_text';
 import { analyzeGait, footReach, type Gait, groundWeight, legShare, STRIDE_POSES } from './gait';
 import { ANIM_PHASES, POSE_BANKS, resolveCanonicalClipIndices, resolveTurretMode } from './clips';
 import { barrelPartId, isGpuSkinnable, PART_BARREL } from './parts';
@@ -1068,6 +1069,9 @@ export class WebGpuRenderer {
 
   // Units, culled and sorted into LOD buckets on the GPU. The buffers grow with the battle.
   private readonly unitPacker = new UnitPacker();
+  private unitStride = RENDER_UNIT_STRIDE_FLOATS;
+  /** Names over units, damage numbers and labels on the map, drawn over the finished picture. */
+  public readonly text: WorldText;
   private readonly unitPlan = new UnitDrawPlan();
   private readonly hasMesh = new Uint8Array(MAX_MESH_SLOTS);
   private unitCount = 0;
@@ -1284,6 +1288,7 @@ export class WebGpuRenderer {
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
     this.skinBindGroupLayout = skinBindGroupLayout;
+    this.text = new WorldText(device, navigator.gpu.getPreferredCanvasFormat());
     this.unitBindGroupLayout = unitBindGroupLayout;
     this.emptyBindGroup = emptyBindGroup;
     this.postBindGroupLayout = postBindGroupLayout;
@@ -3711,6 +3716,7 @@ export class WebGpuRenderer {
           ?? 16;
         for (let code = 0; code < MAX_MESH_SLOTS; code++) this.hasMesh[code] = this.meshes.has(code) ? 1 : 0;
         this.unitPacker.packTick(unitData, unitCount, stride, this.hasMesh, interp);
+        this.unitStride = stride;
 
         const unitBytes = unitCount * PACKED_UNIT_BYTES;
         const prevBytes = unitCount * PACKED_PREV_BYTES;
@@ -3738,7 +3744,9 @@ export class WebGpuRenderer {
         this.unitBufferUploads++;
       }
       this.pushUnitRings(alpha);
+      this.text.trackUnits(unitData, this.unitCount, this.unitStride, !sameTick);
     } else {
+      this.text.trackUnits(unitData, 0, this.unitStride, true);
       this.uploadedUnitsRef = null;
       this.uploadedUnitsCount = 0;
       this.uploadedUnitsKey = -1;
@@ -4640,8 +4648,25 @@ export class WebGpuRenderer {
     compPass.setPipeline(this.compositePipeline);
     compPass.setBindGroup(0, this.particleGpu.bendsView && this.profile.heatShimmer ? this.bgCompositeHeat! : this.bgComposite);
     compPass.draw(3);
-    compPass.end();
     drawCalls++;
+
+    // Text goes over the finished picture in the same pass, at the canvas's own resolution
+    if (this.text.active) {
+      drawCalls += this.text.draw(compPass, {
+        viewProj,
+        eye: this.lastCameraEye,
+        width: this.canvas.width,
+        height: this.canvas.height,
+        pixelRatio: this.canvas.clientWidth > 0 ? this.canvas.width / this.canvas.clientWidth : window.devicePixelRatio || 1,
+        time: timeSec,
+        projection: this.ssaoUniformData,
+        interpAlpha: this.unitInterpAlpha,
+        depth: this.depthTexture,
+        units: this.unitBuffer,
+        prevUnits: this.prevUnitBuffer,
+      });
+    }
+    compPass.end();
 
     this.frameStats.drawCalls = drawCalls;
     this.frameStats.visibleChunks = visibleChunks;
@@ -4653,6 +4678,7 @@ export class WebGpuRenderer {
 
   public destroy(): void {
     this.destroyed = true;
+    this.text.destroy();
     for (const chunk of this.terrainChunks) {
       chunk.vertexBuffer.destroy();
       chunk.indexBuffer.destroy();

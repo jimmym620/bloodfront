@@ -57,6 +57,36 @@ describe.skipIf(!built)('createGame', () => {
     expect(game.renderer.getGraphicsProfile().maxParticles).toBe(123);
   });
 
+  test('draws text over the battle, on units too, and drops it with the battle', async () => {
+    // The page has no canvas to draw letters on
+    const context = {
+      measureText: (text: string) => ({
+        width: 10 * text.length, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 10 * text.length,
+        actualBoundingBoxAscent: 20, actualBoundingBoxDescent: 0,
+      }),
+      fillText: () => {},
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(255) }),
+    };
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, value: class { getContext = () => context; } });
+    await game.sim.selectBox(game.camera.viewProj, -1, -1, 1, 1, false);
+    await page.frames(2);
+    const draw = game.text.draw.bind(game.text);
+    let calls = 0;
+    game.text.draw = (...args) => {
+      const made = draw(...args);
+      calls += made;
+      return made;
+    };
+    const [unit] = await game.sim.selectedIds();
+    expect(unit).toBeDefined();
+    game.text.label('Alpha', { unit });
+    await page.frames(2);
+    expect(calls).toBeGreaterThan(0);
+    await game.reset();
+    expect(game.text.count).toBe(0);
+    delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+  });
+
   test('gives orders, pauses, steps and resets', async () => {
     await game.sim.selectBox(game.camera.viewProj, -1, -1, 1, 1, false);
     game.dispatch({ kind: 'Stop' });

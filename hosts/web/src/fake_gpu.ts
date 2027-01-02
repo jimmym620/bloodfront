@@ -142,11 +142,13 @@ export class FakeGpu {
     }),
     addEventListener: () => {},
     createBuffer: (desc: GPUBufferDescriptor) => this.make(desc.label ?? 'buffer', desc.size),
-    createTexture: (desc: GPUTextureDescriptor) => this.make(desc.label ?? 'texture'),
+    createTexture: (desc: GPUTextureDescriptor) =>
+      Object.assign(this.make(desc.label ?? 'texture'), { height: (desc.size as GPUExtent3DDict).height }),
     createSampler: () => ({}),
     createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
     createBindGroupLayout: () => ({}),
     createPipelineLayout: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
     createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createBindGroup: (desc: GPUBindGroupDescriptor): FakeBindGroup => {

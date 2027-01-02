@@ -29,7 +29,7 @@ What used to need an edit, and what replaces it:
 | Camera pitch, distance, shake, trauma, start pose | `camera`, `cameraShake`, `camera.addTrauma` |
 | WASM somewhere else, own seed | `wasmUrl`, `seed` |
 | Own 3D marks (rings, lines, translucent triangles, domes) | `onDraw` with `shapes` |
-| Labels and icons over the world | `worldToClient` in `onFrame` |
+| Labels and damage numbers over the world | `game.text` (section 10); icons: `worldToClient` in `onFrame` |
 | Own effects or sounds from battle events | `onVfx`, `onPacket`, `particles`, `audio` |
 | Own HUD, menus, end screens | your HTML, filled in `onHud`; `setPaused` |
 | HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })` |
@@ -63,6 +63,7 @@ import { SHADER_ABI_VERSION } from './sdk'; // currently 12
 - `particles_bake.wgsl` (new in 4) bakes the smoke and fire shapes once at startup; `particles_compute.wgsl` moves, collides and sorts the particles, spawns those set off on the GPU and lays the ribbons. Both belong to `hosts/web/src/particle_gpu.ts` alone.
 - `postfx.wgsl`:
   - `@group(0)`: `params` (`vec4` × 2, `p1.w = renderScale`), `texSampler`, `hdrTex`, `bloomTex`, `aoTex` (binding 4), `heatTex` (binding 5, new in 6; black without hot air).
+- `world_text.wgsl` (new file, used by `hosts/web/src/world_text.ts` alone): drawn into the composite pass after `postfx.wgsl`, with its own bind group.
 
 ## 2. Customizing Biomes Without Forking Shaders
 
@@ -234,3 +235,26 @@ What follows for a game's models:
 - `setActiveClipForMesh` still plays a pinned clip by the clock, at its `speed`.
 - A host that drives `WebGpuRenderer` itself calls `renderer.setUnitTime(seconds)` with the battle time before `uploadUnitsAndOverlays`; without it units never blend to a run.
 - Idle, fire and die still play from the 16 shared pose banks. Units that walk share the 32 fixed poses but each is at its own place in them.
+
+## 10. Text in the World
+
+`game.text` (`WorldText`, `hosts/web/src/world_text.ts`) draws names over units, damage numbers and labels on the map in one draw call over the finished picture, so colours are the ones asked for on every preset and render scale.
+
+```ts
+const name = game.text.label('Alpha', { unit: id, color: [1, 1, 1] }); // follows the unit
+name.set('Alpha (pinned)');
+name.remove();
+game.text.label('Hill 204', { at: [x, y, z], size: 2, sizeIn: 'metres', maxDistance: 400, occluded: 'fade' });
+game.text.popup('-37', { at: [x, y + 2, z], color: [1, 0.3, 0.3], rise: 1.5, seconds: 1.2, scale: [0.6, 1.4, 1, 1] });
+```
+
+- `size` is the font's height: CSS pixels (14 by default), or metres with `sizeIn: 'metres'`.
+- `offset` is metres from `at` or from the unit. A unit label without one stands just over the unit.
+- `outline` is a colour or `false`. `font` and `weight` are CSS; load web fonts before using them, as each glyph is drawn once and kept.
+- `occluded` says what terrain, buildings and units in front of the anchor do: `'hide'`, `'fade'` (default for a label at a place) or `'show'` (default for unit labels and popups).
+- A unit's label is hidden while the fog hides the unit, and is removed when the unit is seen to die. A unit that dies out of sight leaves a hidden label, and a new unit that reuses its slot would take it over: remove labels of units your game knows are gone.
+- A host that drives `WebGpuRenderer` itself gets the same on `renderer.text`.
+
+Glyphs are made at run time from the browser's fonts, so there are no font files, and accents, Greek, Cyrillic, CJK and so on work. Scripts whose letters join or reorder (Arabic, Hebrew, Indic, Thai) are drawn a whole line at a time: right, but each different line takes its own atlas space, and one wider than about 1,000 atlas pixels (some 20 characters) is not drawn. Colour emoji come out as one-colour shapes. There is no kerning and no line breaking. The atlas holds a few thousand characters; past that, new ones are left out.
+
+Cost of 2,000 labels and 2,000 popups at 1920 x 1080, on an Apple GPU: about 0.15 ms of CPU and 0.4 ms of GPU a frame. Nothing when there is no text.

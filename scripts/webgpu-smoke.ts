@@ -40,6 +40,22 @@ Object.assign(globalThis, globals);
 Object.defineProperty(globalThis, 'navigator', { value: { gpu: create([]) }, configurable: true });
 Object.assign(globalThis, { window: { devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} } });
 
+// Text is drawn on a 2D canvas, which Bun has none of. `bun add @napi-rs/canvas` next to `webgpu` gives
+// real letters; without it every character is a box, which proves the same passes.
+const napi = await import(resolve(dawnPath, '../@napi-rs/canvas/index.js')).catch(() => null);
+const boxContext = {
+  measureText: (text: string) => ({ width: 30 * text.length, actualBoundingBoxLeft: 0, actualBoundingBoxRight: 28 * text.length, actualBoundingBoxAscent: 34, actualBoundingBoxDescent: 0 }),
+  fillText() {},
+  getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(255) }),
+};
+Object.assign(globalThis, {
+  OffscreenCanvas: class {
+    constructor(width: number, height: number) {
+      return napi ? napi.createCanvas(width, height) : ({ width, height, getContext: () => boxContext } as never);
+    }
+  },
+});
+
 const { WebGpuRenderer } = await import(join(web, 'src/renderer.ts'));
 const { TacticalCamera } = await import(join(web, 'src/camera.ts'));
 const { VisualParticleSystem } = await import(join(web, 'src/particles.ts'));
@@ -1088,6 +1104,130 @@ await check('every particle look');
     await draw(mesh, uphill, MOVING | (1 << 8), 1);
     await check(`a walker climbing seen from the side ${name} foot fitting`);
   }
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  renderer.setEnvironmentPropsEnabled(true);
+  camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Text in the world: the colours asked for on any preset and render scale, hidden behind the ground,
+// popups that end, and labels that follow units
+// ---------------------------------------------------------------------------------------------------
+{
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setGraphicsQuality('high');
+  renderer.setRenderScale(1, true);
+  renderer.setEnvironmentPropsEnabled(false);
+  const heights = sim.readHeights();
+  const ground = (x: number, z: number): number =>
+    heights[Math.round((z - sim.originZ) / sim.cellSize) * sim.gridWidth + Math.round((x - sim.originX) / sim.cellSize)]!;
+  // The flattest dry place, so that nothing but what a check puts there is in front of anything
+  let [X, Z, flattest] = [stats.centerX, stats.centerZ, Infinity];
+  for (let x = stats.centerX - 50; x <= stats.centerX + 50; x += 10) {
+    for (let z = stats.centerZ - 50; z <= stats.centerZ + 50; z += 10) {
+      const near = [-30, -15, 0, 15, 30].flatMap((dx) => [-30, -15, 0, 15, 30, 45].map((dz) => ground(x + dx, z + dz)));
+      const rough = Math.max(...near) - Math.min(...near);
+      if (rough < flattest) [X, Z, flattest] = [x, z, rough];
+    }
+  }
+  const y = ground(X, Z);
+  const look = (distance: number, pitch = 0.4): void => {
+    camera.focusWorld(X, y + 2, Z, distance);
+    (camera as unknown as { desired: { pitch: number } }).desired.pitch = pitch;
+    for (let i = 0; i < 90; i++) camera.update(1 / 30, renderer.resize().aspect);
+  };
+  const frame = async (): Promise<Uint8Array> => {
+    renderFramesQuietly(1);
+    await device.queue.onSubmittedWorkDone();
+    return (await readPixels()).rgb;
+  };
+  /** Pixels of exactly this colour, as bytes. */
+  const count = (rgb: Uint8Array, [r, g, b]: readonly number[]): number => {
+    let n = 0;
+    for (let i = 0; i < rgb.length; i += 3) {
+      if (Math.abs(rgb[i]! - r!) <= 2 && Math.abs(rgb[i + 1]! - g!) <= 2 && Math.abs(rgb[i + 2]! - b!) <= 2) n++;
+    }
+    return n;
+  };
+  const TEAL = [0, 255, 128] as const;
+  const teal = [0, 1, 128 / 255] as const;
+  const { text } = renderer;
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  look(30);
+
+  const title = text.label('Hill 204', { at: [X, y + 2, Z], size: 48, color: teal, occluded: 'show' });
+  const seen: number[] = [];
+  for (const [quality, scale] of [['high', 1], ['high', 0.5], ['low', 1]] as const) {
+    renderer.setGraphicsQuality(quality);
+    renderer.setRenderScale(scale, true);
+    seen.push(count(await frame(), TEAL));
+    await check(`text on ${quality} at render scale ${scale}`);
+  }
+  assert(seen[0]! > 100 && seen.every((n) => n === seen[0]), `text keeps its colour and edges on every preset and render scale: ${seen.join(', ')} pixels`);
+  renderer.setGraphicsQuality('high');
+  renderer.setRenderScale(1, true);
+
+  title.set('Hill 204', { at: [X, y + 12, Z], occluded: 'hide' });
+  const open = count(await frame(), TEAL);
+  title.set('Hill 204', { at: [X, y - 6, Z], occluded: 'show' });
+  const shown = count(await frame(), TEAL);
+  title.set('Hill 204', { occluded: 'hide' });
+  const hidden = count(await frame(), TEAL);
+  assert(open > 100 && shown > 100 && hidden === 0,
+    `terrain hides a label that asks for it: ${hidden} pixels under the ground, ${shown} through it, ${open} above it`);
+  title.remove();
+
+  text.popup('128', { at: [X, y + 2, Z], size: 48, color: teal, seconds: 1 });
+  const begun = count(await frame(), TEAL);
+  time += 2;
+  const over = count(await frame(), TEAL);
+  assert(begun > 50 && over === 0 && text.count === 0, `a popup is drawn and ends: ${begun} then ${over} pixels`);
+
+  // A unit's label follows it. Slot 0's tag is 1.
+  const at = (x: number): Float32Array => new Float32Array([x, ground(x, Z), Z, 0, 2, 2, 2, 1, 0.2, 0.2, 0.2, 0, 0.3, 0.3, 0.3, 1 << 8, 0, 0, 0, 0, 0, 0]);
+  const name = text.label('Unit', { unit: 0n, size: 40, color: teal });
+  const middle = async (x: number): Promise<number> => {
+    renderer.uploadUnitsAndOverlays(at(x), 1, new Float32Array(0), 0);
+    const rgb = await frame();
+    let [sum, n] = [0, 0];
+    for (let i = 0; i < rgb.length; i += 3) {
+      if (rgb[i]! <= 2 && rgb[i + 1]! >= 253 && Math.abs(rgb[i + 2]! - 128) <= 2) {
+        sum += (i / 3) % size.width;
+        n++;
+      }
+    }
+    return n > 0 ? sum / n : Number.NaN;
+  };
+  const [left, right] = [await middle(X - 4), await middle(X + 4)];
+  assert(Math.abs(right - left) > 100, `a label follows its unit: ${left.toFixed(0)} then ${right.toFixed(0)} pixels across`);
+  name.remove();
+
+  // For the eye: names over walkers, damage numbers and places, near and far
+  const names = ['Élodie Ünal', 'Δέλτα 2', 'Отряд «Ясень»', '第三小隊', 'فريق ألفا', 'gjpqy WAVE 0123'];
+  const squad = new Float32Array(names.length * RENDER_UNIT_STRIDE_FLOATS);
+  names.forEach((word, i) => {
+    const [x, z] = [X - 10 + i * 4, Z + (i % 2) * 5 - 2];
+    squad.set([x, ground(x, z), z, 0, 4, 4, 4, 1, 0.75, 0.2, 0.15, 34, 0.9, 0.7, 0.2, (i + 1) << 8, 0, 0, 0, 0, 0, 0], i * RENDER_UNIT_STRIDE_FLOATS);
+    text.label(word, { unit: BigInt(i), size: 16 });
+  });
+  text.label('RIDGE LINE', { at: [X, y + 10, Z - 12], size: 2.5, sizeIn: 'metres', color: [1, 0.92, 0.6], occluded: 'show' });
+  for (const [distance, label] of [[24, 'names and damage numbers near'], [90, 'names and damage numbers far']] as const) {
+    look(distance, 0.9);
+    for (let i = 0; i < 6; i++) {
+      const crit = i % 3 === 0;
+      text.popup(crit ? '-480!' : '-37', {
+        at: [X - 10 + i * 4, ground(X - 10 + i * 4, Z) + 4, Z + 1], seconds: 2, rise: 1.5,
+        size: crit ? 30 : 20, color: crit ? [1, 0.75, 0.1] : [1, 0.35, 0.3], scale: [0.5, 1.4, 1, 1],
+      });
+    }
+    renderer.uploadUnitsAndOverlays(squad, names.length, new Float32Array(0), 0);
+    renderFramesQuietly(1);
+    time += 0.7;
+    await frame();
+    await check(label);
+    time += 3;
+  }
+  text.clear();
   renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
   renderer.setEnvironmentPropsEnabled(true);
   camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
