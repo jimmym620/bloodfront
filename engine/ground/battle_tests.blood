@@ -604,3 +604,52 @@ test "Config.formation_width_bias spreads AttackMove squads into a wide tactical
     // Marching East (+X): lateral line spans Z much wider than depth along X.
     assert (max_z - min_z) > (max_x - min_x) * 1.8
 }
+
+test "a player learns only of what they see in the fog, and of what their own side does" {
+    let b = battle_on(field(), 3)
+    b.registry.archetypes[RUNNER.index.to_u64()].sight_range = 10.0
+    let _ = place(mut b, RUNNER, US, -24.0, 0.0, 0.0)
+    b.vision.refresh(b.terrain, b.registry, b.world, b.rts)
+    let near = v3(-24.0, 0.0, 2.0)
+    let far = v3(b.terrain.origin.x + b.terrain.width.to_f32() * b.terrain.cell - 2.0, 0.0, 2.0)
+    let up = v3(0.0, 1.0, 0.0)
+    let events: Vec<Event> = []
+    for at in [near, far] {
+        for faction in [US.index, THEM.index] {
+            events.push(.Fired { from: at, dir: up, faction, arcing: false, heavy: true })
+            events.push(.Impact { at, normal: up, faction, blast_radius: 3.0, hit_unit: true, deflected: true })
+            events.push(.Killed { at, faction, vehicle: true })
+            events.push(.OrbitalStrike { at, faction, altitude: 90.0 })
+            events.push(.DropPod { at, faction, altitude: 90.0 })
+            events.push(.PodLanded { at, faction, count: 2 })
+            events.push(.OrbitFire { from: at, faction, hit: true })
+        }
+        events.push(.Crater { at, radius: 2.0, depth: 1.0 })
+    }
+    // Without fog, and for a spectator, nothing is held back.
+    b.config.fog_of_war = false
+    assert b.events_seen_by(US.index, events).len() == 30
+    b.config.fog_of_war = true
+    assert b.events_seen_by(std.u32.MAX, events).len() == 30
+
+    // All 15 in sight, and our own 7 out of it.
+    let seen = b.events_seen_by(US.index, events)
+    assert seen.len() == 22
+    let blind_hits: u64 = 0
+    for k in 0u64..22 {
+        match seen[k] {
+            .Impact { at, faction, hit_unit, deflected, blast_radius, .. } => {
+                let sighted = at.x == near.x
+                assert blast_radius == 3.0 && hit_unit == sighted && deflected == sighted
+                if !sighted {
+                    assert faction == US.index
+                    blind_hits += 1
+                }
+            },
+            .Crater { at, .. } => { assert at.x == near.x },
+            .Killed { at, faction, .. } => { assert at.x == near.x || faction == US.index },
+            _ => (),
+        }
+    }
+    assert blind_hits == 1
+}

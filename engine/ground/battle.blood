@@ -527,6 +527,34 @@ pub fn Battle.sees(b: Battle, viewer: u32, owner: u32, at: bfcore.Vec2) -> bool 
     b.vision.is_visible(b.terrain, b.registry.factions[viewer.to_u64()].alliance, at)
 }
 
+/// What `viewer` gets to know of each of `events`, for its effects and sounds: what they see of
+/// the other side, and everything their own side does. Where their own shells land out of sight
+/// they learn no more than that: not whether something was hit.
+pub fn Battle.events_seen_by(b: Battle, viewer: u32, events: [Event]) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for event in events {
+        let (owner, at) = match event {
+            .Fired { from, faction, .. } => (faction, from),
+            .Impact { at, faction, .. } => (faction, at),
+            // Anyone's shell can dig one, so only those who see the place know of it.
+            .Crater { at, .. } => (std.u32.MAX, at),
+            .Killed { at, faction, .. } => (faction, at),
+            .OrbitalStrike { at, faction, .. } => (faction, at),
+            .DropPod { at, faction, .. } => (faction, at),
+            .PodLanded { at, faction, .. } => (faction, at),
+            .OrbitFire { from, faction, .. } => (faction, from),
+        }
+        if b.sees(viewer, owner, at.ground()) {
+            out.push(match event {
+                .Impact { at, normal, faction, blast_radius, .. } if !b.sees(viewer, std.u32.MAX, at.ground()) =>
+                    Event.Impact { at, normal, faction, blast_radius, hit_unit: false, deflected: false },
+                _ => event,
+            })
+        }
+    }
+    out
+}
+
 /// Recomputes Fog of War now instead of at the next `VISION_INTERVAL` tick.
 pub fn Battle.refresh_vision(mut b: Battle) {
     b.vision.refresh(b.terrain, b.registry, b.world, b.rts)

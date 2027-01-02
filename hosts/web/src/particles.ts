@@ -232,6 +232,27 @@ function packRgba8(r: number, g: number, b: number): number {
 // [11]:   active (0 or 1)
 const D_STRIDE = 12;
 
+/** Camera trauma per second while a heavy explosion, or the beam of an orbital strike, is fresh. */
+const BLAST_SHAKE_PER_SEC = 21;
+const BEAM_SHAKE_PER_SEC = 33;
+
+/**
+ * Camera trauma per second that the effects in `vfxData` cause now. Give
+ * `TacticalCamera.addTrauma` this times the length of the frame, so that the same blast shakes the
+ * view as much at any frame rate.
+ */
+export function blastShake(vfxData: Float32Array, vfxCount: number): number {
+  let shake = 0;
+  for (let i = 0; i < vfxCount; i++) {
+    const b = i * VFX_STRIDE_FLOATS;
+    const kind = Math.round(vfxData[b + 11]!);
+    const alpha = vfxData[b + 9]!;
+    if (kind === VFX_SKY_BEAM && alpha > 0.82) return BEAM_SHAKE_PER_SEC;
+    if (kind === VFX_EXPLOSION && alpha > 0.85 && vfxData[b + 10]! >= 1.8) shake = BLAST_SHAKE_PER_SEC;
+  }
+  return shake;
+}
+
 export class VisualParticleSystem {
   private readonly ring = new Float32Array(GPU_MAX_PARTICLES * GPU_PARTICLE_FLOATS);
   private readonly ringU32 = new Uint32Array(this.ring.buffer);

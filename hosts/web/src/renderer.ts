@@ -484,6 +484,15 @@ export function structuresToStaticProps(
   return out;
 }
 
+/** Terrain cells along one side of a scorch mark at most. Keep in sync with `DECAL_MAX_SIDE` in tactical.wgsl. */
+const DECAL_MAX_SIDE = 32;
+
+/** Vertices that cover the terrain cells under a scorch mark of `radius`, wherever in a cell its middle is. */
+export function decalVertexCount(radius: number, cellSize: number): number {
+  const side = Math.min(DECAL_MAX_SIDE, Math.ceil((2.2 * radius) / cellSize) + 1);
+  return 6 * side * side;
+}
+
 function buildChunkIndices(widthSamples: number, depthSamples: number): Uint32Array {
   const qx = widthSamples - 1;
   const qz = depthSamples - 1;
@@ -901,6 +910,7 @@ export class WebGpuRenderer {
   private readonly shadowFrameBindGroup: GPUBindGroup;
   private readonly shadowFarBindGroup: GPUBindGroup;
   private readonly frameBgl: GPUBindGroupLayout;
+  private readonly decalBgl: GPUBindGroupLayout;
   private frameBindGroup: GPUBindGroup;
 
   private readonly auxBindGroupLayout: GPUBindGroupLayout;
@@ -1085,6 +1095,10 @@ export class WebGpuRenderer {
   private decalCap = 256;
   private decalScratch = new Float32Array(256 * VFX_STRIDE_FLOATS);
   private decalCount = 0;
+  /** Of the largest live mark: every mark is drawn with as many. */
+  private decalVertices = 0;
+  private decalTerrain: GPUTexture | null = null;
+  private decalBindGroup: GPUBindGroup | null = null;
 
   private readonly particleGpu: ParticleGpu;
 
@@ -1163,6 +1177,7 @@ export class WebGpuRenderer {
     shadowFrameBindGroup: GPUBindGroup,
     shadowFarBindGroup: GPUBindGroup,
     frameBgl: GPUBindGroupLayout,
+    decalBgl: GPUBindGroupLayout,
     auxBindGroupLayout: GPUBindGroupLayout,
     unitMatBindGroupLayout: GPUBindGroupLayout,
     skinBindGroupLayout: GPUBindGroupLayout,
@@ -1205,6 +1220,7 @@ export class WebGpuRenderer {
     this.shadowFrameBindGroup = shadowFrameBindGroup;
     this.shadowFarBindGroup = shadowFarBindGroup;
     this.frameBgl = frameBgl;
+    this.decalBgl = decalBgl;
     this.auxBindGroupLayout = auxBindGroupLayout;
     this.unitMatBindGroupLayout = unitMatBindGroupLayout;
     this.skinBindGroupLayout = skinBindGroupLayout;
@@ -1951,6 +1967,11 @@ export class WebGpuRenderer {
       ],
     });
 
+    const decalBgl = device.createBindGroupLayout({
+      label: 'Decal BGL (Terrain Heights)',
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'unfilterable-float' } }],
+    });
+
     const emptyBgl = device.createBindGroupLayout({
       label: 'Empty Placeholder BGL (groups a unit pipeline does not use)',
       entries: [],
@@ -1988,6 +2009,7 @@ export class WebGpuRenderer {
     const shadowUnitLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, emptyBgl, unitBgl] });
     const shadowSkinnedLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowFrameBgl, emptyBgl, skinBgl, unitBgl] });
     const sharedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl] });
+    const decalLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, decalBgl] });
     const texturedLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, auxBgl] });
     const staticPropLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl] });
     const unitLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBgl, unitMatBgl, emptyBgl, unitBgl] });
@@ -2089,17 +2111,18 @@ export class WebGpuRenderer {
         { shaderLocation: 7, offset: 48, format: 'float32x4' },
       ],
     };
+    const vfxInstanceVbLayout: GPUVertexBufferLayout = {
+      arrayStride: VFX_STRIDE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 1, offset: 0, format: 'float32x4' },
+        { shaderLocation: 2, offset: 16, format: 'float32x4' },
+        { shaderLocation: 3, offset: 32, format: 'float32x4' },
+      ],
+    };
     const vfxBuffers: GPUVertexBufferLayout[] = [
       { arrayStride: 8, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
-      {
-        arrayStride: VFX_STRIDE_FLOATS * 4,
-        stepMode: 'instance',
-        attributes: [
-          { shaderLocation: 1, offset: 0, format: 'float32x4' },
-          { shaderLocation: 2, offset: 16, format: 'float32x4' },
-          { shaderLocation: 3, offset: 32, format: 'float32x4' },
-        ],
-      },
+      vfxInstanceVbLayout,
     ];
 
     const orderLineVbLayout: GPUVertexBufferLayout = {
@@ -2173,8 +2196,8 @@ export class WebGpuRenderer {
         }),
         make({
           label: 'Persistent Ground Decal Pipeline',
-          layout: sharedLayout,
-          vertex: { module: shaderModule, entryPoint: 'decal_vs', buffers: vfxBuffers },
+          layout: decalLayout,
+          vertex: { module: shaderModule, entryPoint: 'decal_vs', buffers: [vfxInstanceVbLayout] },
           fragment: { module: shaderModule, entryPoint: 'decal_fs', targets: [{ format: hdrFormat, blend: alphaBlend }] },
           primitive: { topology: 'triangle-list', cullMode: 'none' },
           depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal', depthBias: -2, depthBiasSlopeScale: -1.0 },
@@ -2411,6 +2434,7 @@ export class WebGpuRenderer {
       shadowFrameBindGroup,
       shadowFarBindGroup,
       frameBgl,
+      decalBgl,
       auxBgl,
       unitMatBgl,
       skinBgl,
@@ -3323,6 +3347,14 @@ export class WebGpuRenderer {
     if (!this.propField) return;
     const { heights, gridWidth, gridDepth, cellSize, originX, originZ } = this.propField;
     this.particleGpu.setTerrain(heights, gridWidth, gridDepth, cellSize, originX, originZ);
+    const terrain = this.particleGpu.getTerrain();
+    if (terrain === this.decalTerrain) return;
+    this.decalTerrain = terrain;
+    this.decalBindGroup = this.device.createBindGroup({
+      label: 'Decal BG',
+      layout: this.decalBgl,
+      entries: [{ binding: 0, resource: terrain.createView() }],
+    });
   }
 
   public uploadLosOverlay(bytes: Uint8Array, width: number, height: number): void {
@@ -3576,6 +3608,7 @@ export class WebGpuRenderer {
     let vCount = 0;
     let underCount = 0;
     let dCount = 0;
+    let largestDecal = 0;
     let lCount = 0;
 
     if (count > 0) {
@@ -3618,6 +3651,7 @@ export class WebGpuRenderer {
           for (let k = 0; k < VFX_STRIDE_FLOATS; k++) {
             this.decalScratch[dstOff + k] = data[srcOff + k]!;
           }
+          largestDecal = Math.max(largestDecal, data[srcOff + 10]!);
           dCount++;
         } else {
           const dstOff = (isUnderParticles(kRound) ? under++ : over++) * VFX_STRIDE_FLOATS;
@@ -3654,6 +3688,7 @@ export class WebGpuRenderer {
     this.vfxCount = vCount;
     this.vfxUnderCount = underCount;
     this.decalCount = dCount;
+    this.decalVertices = decalVertexCount(largestDecal, this.cellSize);
     this.pointLightCount = lCount;
     this.frameStats.vfx = vCount;
     this.frameStats.decals = dCount;
@@ -4158,12 +4193,12 @@ export class WebGpuRenderer {
       }
     }
 
-    if (this.decalCount > 0) {
+    if (this.decalCount > 0 && this.decalBindGroup) {
       scenePass.setPipeline(this.scenePipelines.decal);
       scenePass.setBindGroup(0, this.frameBindGroup);
-      scenePass.setVertexBuffer(0, this.vfxQuadBuffer);
-      scenePass.setVertexBuffer(1, this.decalInstanceBuffer);
-      scenePass.draw(6, this.decalCount);
+      scenePass.setBindGroup(1, this.decalBindGroup);
+      scenePass.setVertexBuffer(0, this.decalInstanceBuffer);
+      scenePass.draw(this.decalVertices, this.decalCount);
       drawCalls++;
     }
 

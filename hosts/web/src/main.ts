@@ -25,7 +25,7 @@ import {
 } from './net';
 import { ParticleEditor } from './particle_editor';
 import { topAt } from './props';
-import { VFX_EXPLOSION, VFX_SKY_BEAM, VisualParticleSystem } from './particles';
+import { blastShake, VisualParticleSystem } from './particles';
 import { RuntimeProfiler } from './profiler';
 import {
   DynamicScaleController,
@@ -56,7 +56,6 @@ import {
   type AbilitySlotHud,
   type HudSnapshot,
   RENDER_UNIT_STRIDE_FLOATS,
-  VFX_STRIDE_FLOATS,
   formatStateHash,
 } from './wasm';
 
@@ -69,6 +68,8 @@ const LOS_REFRESH_INTERVAL_TICKS = 6;
 const VISION_REFRESH_INTERVAL_TICKS = 3;
 const HUD_REFRESH_INTERVAL_MS = 66;
 const MINIMAP_CRATER_BAKE_INTERVAL_MS = 250;
+/** Share of a change in the fighting that the music has yet to follow after one second. */
+const COMBAT_INTENSITY_KEPT_PER_SEC = 0.0244;
 const SPEED_OPTIONS = [0.5, 1.0, 2.0] as const;
 /** The seed every mode boots with (`WasmSim.load`); RESET returns to it after a benchmark. */
 const BOOT_SEED = 0x51a7_c0de_2026n;
@@ -1941,27 +1942,13 @@ async function boot(): Promise<void> {
       }
     }
 
-    // Trigger camera trauma on heavy explosions (kind 2) & orbital sky beams (kind 6), and drive dynamic audio tension.
-    let traumaImpulse = 0;
-    for (let i = 0; i < vfxCount; i++) {
-      const b = i * VFX_STRIDE_FLOATS;
-      const alpha = vfx[b + 9] ?? 0;
-      const rad = vfx[b + 10] ?? 1;
-      const kind = Math.round(vfx[b + 11] ?? 0);
-      if (kind === VFX_SKY_BEAM && alpha > 0.82) {
-        traumaImpulse = Math.max(traumaImpulse, 0.55);
-      } else if (kind === VFX_EXPLOSION && alpha > 0.85 && rad >= 1.8) {
-        traumaImpulse = Math.max(traumaImpulse, 0.35);
-      }
-    }
+    // Heavy explosions & orbital sky beams shake the camera, and drive dynamic audio tension.
     // No shake during a benchmark: every machine must draw the same view.
-    if (traumaImpulse > 0 && !benchRunner) {
-      camera.addTrauma(traumaImpulse);
-    }
+    if (!benchRunner) camera.addTrauma(blastShake(vfx, vfxCount) * dt);
 
     const targetIntensity = Math.min(1, vfxCount / 18 + cuesSinceFrame / 10);
     cuesSinceFrame = 0;
-    combatIntensitySmooth = combatIntensitySmooth * 0.94 + targetIntensity * 0.06;
+    combatIntensitySmooth = targetIntensity + (combatIntensitySmooth - targetIntensity) * COMBAT_INTENSITY_KEPT_PER_SEC ** dt;
     audio.setCombatIntensity(combatIntensitySmooth);
 
     fxEditor.step(dt);

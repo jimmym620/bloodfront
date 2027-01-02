@@ -392,6 +392,11 @@ export class ParticleGpu {
     this.device.queue.writeTexture({ texture: this.terrain }, heights as unknown as BufferSource, { bytesPerRow: width * 4, rowsPerImage: depth }, { width, height: depth });
   }
 
+  /** Heights given to `setTerrain`, one texel for each. A terrain of another size makes a new texture. */
+  public getTerrain(): GPUTexture {
+    return this.terrain;
+  }
+
   private createPictures(layers: number): GPUTexture {
     const { TEXTURE_BINDING, STORAGE_BINDING, COPY_DST, COPY_SRC, RENDER_ATTACHMENT } = GPUTextureUsage;
     return this.device.createTexture({

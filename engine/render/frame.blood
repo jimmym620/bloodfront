@@ -597,18 +597,27 @@ pub fn write_vision_overlay(battle: bfground.Battle, player_faction: u32, mut ou
     count
 }
 
-/// Total VFX primitives that `write_vfx` will emit (active shots + persistent emitters).
+/// The most VFX primitives `write_vfx` can emit (active shots + persistent emitters).
 pub fn RenderState.vfx_count(r: RenderState, battle: bfground.Battle) -> u64 {
     battle.shots.len() + r.emitters.len()
 }
 
-/// Writes `VFX_FLOATS` per active shot tracer/trail and VFX emitter into `out`.
+/// `write_vfx_for_faction` for a viewer that sees everything.
 pub fn RenderState.write_vfx(r: RenderState, battle: bfground.Battle, mut out: [f32]) -> u64 {
+    r.write_vfx_for_faction(battle, ALL_SEEING, mut out)
+}
+
+/// Writes `VFX_FLOATS` per VFX emitter and per shot in flight that `player_faction` can see
+/// through the Fog of War into `out`. Returns primitives written, or 0 if `out` has no room for
+/// `vfx_count`. Emitters come from the events given to `advance`: pass it those of
+/// `Battle.events_seen_by`, or they give away what the fog hides.
+pub fn RenderState.write_vfx_for_faction(r: RenderState, battle: bfground.Battle, player_faction: u32, mut out: [f32]) -> u64 {
     let total = r.vfx_count(battle)
     if out.len() < total * VFX_FLOATS { return 0 }
     let written: u64 = 0
     // Live projectiles as glowing tracers / drop-pod reentry trails.
     for s in battle.shots {
+        if !battle.sees(player_faction, s.faction, s.pos.ground()) { continue }
         let f_col = r.visuals.faction_style(s.faction).accent
         let is_pod = match s.cargo {
             .Pod { .. } => true,

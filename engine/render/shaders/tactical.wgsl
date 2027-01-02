@@ -1381,8 +1381,14 @@ fn foliage_fs(input: PropVsOut) -> @location(0) vec4<f32> {
 // 5. Persistent Ground Scorch Decal Pipeline (Alpha-Blended Crater & Blast Marks)
 // ============================================================================
 
+// Height of the terrain at each corner of its cells
+@group(1) @binding(0) var decalHeights: texture_2d<f32>;
+
+// Cells along one side of a mark at most; a mark that spans more takes larger steps. Keep in sync
+// with renderer.ts.
+const DECAL_MAX_SIDE: i32 = 32;
+
 struct DecalVsIn {
-  @location(0) corner: vec2<f32>,
   @location(1) v0: vec4<f32>,
   @location(2) v1: vec4<f32>,
   @location(3) v2: vec4<f32>,
@@ -1396,8 +1402,10 @@ struct DecalVsOut {
   @location(3) heatAndSeed: vec2<f32>,
 }
 
+// A mark is made of the terrain's own triangles under it, so it lies on the ground on any slope.
+// Every mark draws as many cells as the largest needs; those beyond its own collapse to nothing.
 @vertex
-fn decal_vs(input: DecalVsIn) -> DecalVsOut {
+fn decal_vs(input: DecalVsIn, @builtin(vertex_index) vertexIndex: u32) -> DecalVsOut {
   let center = input.v0.xyz;
   let emberHeat = input.v0.w;
   let rotSeed = input.v1.x;
@@ -1405,14 +1413,34 @@ fn decal_vs(input: DecalVsIn) -> DecalVsOut {
   let alpha = input.v2.y;
   let radius = input.v2.z;
 
-  let c = cos(rotSeed);
-  let s = sin(rotSeed);
-  let rc = vec2<f32>(input.corner.x * c - input.corner.y * s, input.corner.x * s + input.corner.y * c);
-  let worldPos = center + vec3<f32>(rc.x * radius, 0.0, rc.y * radius);
+  let cells = vec2<i32>(textureDimensions(decalHeights)) - 1;
+  let cellSize = frame.terrainParams.y;
+  let middle = (center.xz - frame.fieldBounds.xy) / cellSize;
+  // The fragment shader draws up to 1.1 times the radius
+  let reach = 1.1 * radius / cellSize;
+  let first = clamp(vec2<i32>(floor(middle - reach)), vec2<i32>(0), cells);
+  let last = clamp(vec2<i32>(ceil(middle + reach)), vec2<i32>(0), cells);
+  let span = last - first;
+  let stride = max(1, (max(span.x, span.y) + DECAL_MAX_SIDE - 1) / DECAL_MAX_SIDE);
+  let side = (span + stride - 1) / stride;
 
   var out: DecalVsOut;
+  let quad = i32(vertexIndex / 6u);
+  if (quad >= side.x * side.y) {
+    out.clipPos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    return out;
+  }
+  // The same two triangles the terrain splits a cell into
+  var corners = array<vec2<i32>, 6>(vec2<i32>(0, 0), vec2<i32>(0, 1), vec2<i32>(1, 0), vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1));
+  let at = min(first + (vec2<i32>(quad % side.x, quad / side.x) + corners[vertexIndex % 6u]) * stride, last);
+  let ground = frame.fieldBounds.xy + vec2<f32>(at) * cellSize;
+  let worldPos = vec3<f32>(ground.x, textureLoad(decalHeights, at, 0).x, ground.y);
+
+  let c = cos(rotSeed);
+  let s = sin(rotSeed);
+  let offset = (ground - center.xz) / max(radius, 1e-3);
   out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
-  out.uv = input.corner;
+  out.uv = vec2<f32>(offset.x * c + offset.y * s, offset.y * c - offset.x * s);
   out.worldPos = worldPos;
   out.colorAlpha = vec4<f32>(col, alpha);
   out.heatAndSeed = vec2<f32>(emberHeat, rotSeed);
