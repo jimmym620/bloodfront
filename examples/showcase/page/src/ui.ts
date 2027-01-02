@@ -1,7 +1,9 @@
 // Overlay controls, opening title, captions, army strength, timeline and curtain for the showcase page.
 
 import type { Game } from '../../../../hosts/web/src/sdk';
+import { need } from './dom';
 import { BRIDGE_SECONDS, SHOW_SECONDS, type Show, type WeatherName } from './show';
+import { BLOW_BRIDGE, wireTools } from './tools';
 
 const OPENING_SECONDS = 6;
 const IDLE_HIDE_MS = 3000;
@@ -16,12 +18,6 @@ const CAPTIONS: readonly (readonly [number, string])[] = [
   [134, 'The storm'],
   [181, 'Night'],
 ];
-
-export function need<T extends HTMLElement>(id: string): T {
-  const el = document.getElementById(id);
-  if (!el) throw new Error(`#${id} is missing`);
-  return el as T;
-}
 
 const curtain = need('curtain');
 const curtainText = need('curtain-text');
@@ -66,14 +62,14 @@ function formatShowTime(seconds: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void {
+export function wireUi(game: Game, show: Show): void {
   const title = need('title');
   const play = need<HTMLButtonElement>('play');
   const playLabel = need('play-label');
   const camera = need<HTMLButtonElement>('camera');
   const cameraLabel = need('camera-label');
   const more = need<HTMLButtonElement>('more');
-  const bar = need('bar');
+  const dock = need('dock');
   const hour = need<HTMLInputElement>('hour');
   const weather = need('weather');
   const weatherButtons = Array.from(weather.querySelectorAll<HTMLButtonElement>('[data-weather]'));
@@ -102,15 +98,15 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
 
   // Auto-fade controls after 3 s without input while the show runs.
   let idleTimer = 0;
-  const barHasFocus = (): boolean => bar.contains(document.activeElement);
+  const dockHasFocus = (): boolean => dock.contains(document.activeElement);
   const scheduleIdleFade = (): void => {
     window.clearTimeout(idleTimer);
-    if (game.paused || barHasFocus() || bar.matches(':hover')) {
+    if (game.paused || dockHasFocus() || dock.matches(':hover')) {
       document.body.classList.remove('controls-idle');
       return;
     }
     idleTimer = window.setTimeout(() => {
-      if (!game.paused && !barHasFocus() && !bar.matches(':hover')) {
+      if (!game.paused && !dockHasFocus() && !dock.matches(':hover')) {
         document.body.classList.add('controls-idle');
       }
     }, IDLE_HIDE_MS);
@@ -124,10 +120,10 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
   window.addEventListener('pointerdown', wakeControls, { passive: true });
   window.addEventListener('keydown', wakeControls);
   window.addEventListener('wheel', wakeControls, { passive: true });
-  bar.addEventListener('focusin', wakeControls);
-  bar.addEventListener('focusout', () => window.setTimeout(scheduleIdleFade, 0));
-  bar.addEventListener('pointerenter', wakeControls);
-  bar.addEventListener('pointerleave', scheduleIdleFade);
+  dock.addEventListener('focusin', wakeControls);
+  dock.addEventListener('focusout', () => window.setTimeout(scheduleIdleFade, 0));
+  dock.addEventListener('pointerenter', wakeControls);
+  dock.addEventListener('pointerleave', scheduleIdleFade);
 
   const setDirected = (on: boolean): void => {
     show.directed = on;
@@ -157,6 +153,7 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
 
   const restart = async (): Promise<void> => {
     showCurtain('');
+    tools.stopFollowing();
     await show.restart();
     setDirected(true);
     setPlaying(true);
@@ -167,9 +164,12 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
   };
 
   play.addEventListener('click', () => setPlaying(game.paused));
-  camera.addEventListener('click', () => setDirected(!show.directed));
+  camera.addEventListener('click', () => {
+    tools.stopFollowing();
+    setDirected(!show.directed);
+  });
   more.addEventListener('click', () => {
-    const open = bar.classList.toggle('extra-open');
+    const open = dock.classList.toggle('extra-open');
     more.setAttribute('aria-expanded', String(open));
   });
   hour.addEventListener('input', () => (show.hour = Number(hour.value)));
@@ -181,7 +181,7 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
   }
   need('restart').addEventListener('click', () => void restart());
   bridge.addEventListener('click', () => {
-    game.sim.gameCommandFor(0, [], blowBridgeCommand, 0n, 0, 0);
+    game.sim.gameCommandFor(0, [], BLOW_BRIDGE, 0n, 0, 0);
   });
 
   let seconds = show.seconds;
@@ -191,11 +191,9 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
   // Skip the opening title card if the page jumped straight into the battle (`?at=...`).
   title.classList.toggle('opening', seconds < OPENING_SECONDS);
 
+  // Moving the view by hand takes over from the show.
+  const tools = wireTools(game, () => setDirected(false));
   game.on({
-    // Moving the view by hand takes over from the show.
-    onPointerDown: () => {
-      setDirected(false);
-    },
     onKeyDown: (event) => {
       if (event.code === 'KeyH') {
         document.body.classList.toggle('bare');
@@ -207,6 +205,7 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
         setPlaying(game.paused);
       } else if (/^(Key[WASDQE]|Arrow)/.test(event.code)) {
         setDirected(false);
+        tools.stopFollowing();
         return false;
       } else {
         return false;
@@ -219,6 +218,7 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
       if (!game.paused) seconds += dt * game.speed;
       if (Math.abs(seconds - show.seconds) > 0.25) seconds = show.seconds;
       show.update(seconds);
+      tools.update(dt);
 
       title.classList.toggle('opening', seconds < OPENING_SECONDS);
 
@@ -247,7 +247,6 @@ export function wireUi(game: Game, show: Show, blowBridgeCommand: number): void 
       }
     },
   });
-  game.canvas.addEventListener('wheel', () => setDirected(false), { passive: true });
 
   const refreshStats = (): void => {
     const { fps, simMs, gpuMs } = game.stats;

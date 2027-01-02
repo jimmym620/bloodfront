@@ -393,6 +393,45 @@ body.controls-idle #dock #help {
   pointer-events: none;
 }
 
+/* What the pointer does and how the battle is shown, above the bar on the right. */
+#tools {
+  width: min(1120px, 100%);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#tools > * {
+  pointer-events: auto;
+}
+
+#tools .field {
+  padding-left: 12px;
+  background: var(--surface-0);
+  color: var(--ink-secondary);
+  border-radius: var(--radius);
+}
+
+#tools button {
+  min-height: 36px;
+}
+
+#fingerprint {
+  margin: 0;
+  padding: 0 12px;
+  font: 400 11px/36px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+  background: var(--surface-0);
+  border-radius: var(--radius);
+}
+
+body.controls-idle #tools > * {
+  pointer-events: none;
+}
+
 #bar {
   width: min(1120px, 100%);
   padding: 0;
@@ -796,8 +835,25 @@ button[aria-pressed="true"] .icon {
     gap: 8px;
   }
 
-  #bar.extra-open .controls-extra {
+  #dock.extra-open .controls-extra {
     display: flex;
+  }
+
+  #tools {
+    display: none;
+  }
+
+  #dock.extra-open #tools {
+    display: flex;
+  }
+
+  #tools .field {
+    flex: 1;
+  }
+
+  #fingerprint {
+    order: 1;
+    width: 100%;
   }
 
   .field-time {

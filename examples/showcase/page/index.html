@@ -63,6 +63,19 @@
     <p id="caption" aria-live="polite"></p>
 
     <div id="dock">
+      <div id="tools" role="group" aria-label="What a click does, and the view">
+        <p id="fingerprint" hidden></p>
+        <div class="field">
+          <span id="click-label">Click to</span>
+          <div id="click-mode" class="seg-group" role="group" aria-labelledby="click-label">
+            <button type="button" data-click="strike" aria-pressed="true">Strike</button>
+            <button type="button" data-click="follow" aria-pressed="false">Follow a unit</button>
+          </div>
+        </div>
+        <button id="xray" type="button" aria-pressed="false">Line of sight</button>
+        <button id="sound" type="button" aria-pressed="false">Sound</button>
+      </div>
+
       <section id="bar" aria-label="Show controls">
         <div class="timeline-row">
           <div
@@ -167,7 +180,7 @@
         </div>
       </section>
 
-      <p id="help"><span>Drag to move, right-drag to turn, wheel to zoom. Press <kbd>H</kbd> to hide. </span><a href="https://github.com/jimmym620/bloodfront">About the engine</a></p>
+      <p id="help"><span><span id="help-click"></span> Drag to move, right-drag to turn, wheel to zoom. Press <kbd>H</kbd> to hide. </span><a href="https://github.com/jimmym620/bloodfront">About the engine</a></p>
     </div>
 
     <script type="module" src="./src/main.ts"></script>

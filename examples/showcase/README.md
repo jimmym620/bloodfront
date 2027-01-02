@@ -13,7 +13,10 @@ other examples it is not a game; unlike them it is made to be looked at.
 
 It needs what [the setup guide](../../docs/SETUP.md) lists, and a browser with WebGPU. The camera follows
 the show until you drag; the bar at the bottom changes the hour and the weather, blows the bridge early
-and starts again. `H` hides the controls, and `?at=110` in the address starts at that second.
+and starts again. A click on the ground calls shells down on it, or follows the unit clicked. "Line of sight"
+shows what a unit sees, where everyone is going, and the battle's fingerprint, which is the same on every
+computer that ran the same battle. Sound is off until you turn it on. `H` hides the controls, and `?at=110` in
+the address starts at that second.
 
 ## What is where
 
@@ -23,6 +26,7 @@ and starts again. `H` hides the controls, and `?at=110` in the address starts at
 | `rules.blood` | Who stands where, the assaults, reinforcements, where the gunships fly, the bridge: the game's side of `GameRules` |
 | `visuals.blood` | Models and colours |
 | `page/src/show.ts` | Hours, weather and camera over the four minutes |
+| `page/src/tools.ts` | The viewer's pointer, strikes, following a unit, the sight view and sound |
 | `page/src/ground.ts` | Paints the ground from the shape of the land |
 | `page/src/scenery.ts` | Trees, buildings, walls and lamps |
 | `art/` | Blender scripts that make every model |
@@ -81,3 +85,13 @@ material sets:
 | `tank`, `carrier`, `howitzer`, `soldier`, `rocketeer` (rubber) | <https://polyhaven.com/a/rubber_tiles> |
 | `soldier`, `rocketeer` (uniform cloth) | <https://polyhaven.com/a/rough_linen> |
 | `soldier`, `rocketeer` (tactical leather gear) | <https://polyhaven.com/a/brown_leather> |
+
+## Sounds
+
+The clips in `page/public/assets/sounds` are cut from recordings; the big guns are the same rifle and shotgun
+shots played slower and filtered.
+
+| Files | Source |
+| --- | --- |
+| `rifle`, `cannon`, `howitzer`, `blast` | [Gunshot sounds](https://opengameart.org/content/gunshot-sounds) by Vincent Sevedge, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), changed as above |
+| `deflect`, `impact` | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) by rubberduck, [CC0](https://creativecommons.org/publicdomain/zero/1.0/) |

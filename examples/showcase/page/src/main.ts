@@ -2,11 +2,12 @@
 // engine as a game would, through `sdk.ts`.
 
 import { BIOME_THEMES, type BiomeTheme, GameStartError, createGame } from '../../../../hosts/web/src/sdk';
+import { need } from './dom';
 import { paintGround } from './ground';
 import { drawRotors } from './rotors';
 import { buildScenery } from './scenery';
 import { Show, TICKS_PER_SECOND } from './show';
-import { need, openCurtain, showError, wireUi } from './ui';
+import { openCurtain, showError, wireUi } from './ui';
 
 /** The engine's temperate valley under a clearer, brighter sky. */
 const THEME = {
@@ -28,9 +29,6 @@ const THEME = {
   waterShallow: [0.06, 0.1, 0.082],
   waterDeep: [0.018, 0.036, 0.038],
 } satisfies BiomeTheme;
-
-/** The showcase's one command, see `rules.blood`. */
-const BLOW_BRIDGE = 1;
 
 const WEBGPU_HINT = 'Open this page in a recent Chrome, Edge, Safari or Firefox with hardware acceleration turned on.';
 
@@ -60,7 +58,7 @@ try {
   for (let i = 0; i < start; i++) game.step();
   while (game.sim.tick < start) await new Promise((done) => setTimeout(done, 50));
   game.setPaused(false);
-  wireUi(game, show, BLOW_BRIDGE);
+  wireUi(game, show);
   openCurtain();
 } catch (err) {
   const text = err instanceof Error ? err.message : String(err);
