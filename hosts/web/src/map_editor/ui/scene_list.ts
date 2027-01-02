@@ -2,7 +2,7 @@
 
 import { type MapObject } from '../map_document';
 import { type EditorSession, type SessionChange } from '../session';
-import { clear, el, factionDotColor, formatShortcut } from './dom';
+import { clear, el, factionColor, formatShortcut } from './dom';
 import {
   computeVisibleRange,
   matchesSceneFilter,
@@ -88,9 +88,7 @@ export function createSceneList(session: EditorSession): SceneListHandle {
 
   const emptyEl = el('div', 'bfe-empty-state bfe-hidden');
   const emptyTitle = el('strong');
-  emptyTitle.textContent = 'No matching objects';
   const emptyHint = el('span');
-  emptyHint.textContent = 'Clear the filter or place a new object.';
   emptyEl.append(emptyTitle, emptyHint);
 
   body.append(search, chipRow, emptyEl, viewport);
@@ -127,6 +125,9 @@ export function createSceneList(session: EditorSession): SceneListHandle {
     emptyEl.classList.toggle('bfe-hidden', !empty);
     viewport.classList.toggle('bfe-hidden', empty);
     if (empty) {
+      const none = !session.document.objects.length;
+      emptyTitle.textContent = none ? 'Nothing placed yet' : 'No matching objects';
+      emptyHint.textContent = none ? 'Choose Place, then click the map.' : 'Clear the filter to see every object.';
       clear(spacer);
       return;
     }
@@ -136,6 +137,7 @@ export function createSceneList(session: EditorSession): SceneListHandle {
     spacer.style.height = `${range.totalHeight}px`;
     clear(spacer);
 
+    const factions = session.document.data.factions.map((f) => f.name);
     const frag = document.createDocumentFragment();
     for (let i = range.start; i < range.end; i++) {
       const obj = filtered[i];
@@ -149,7 +151,7 @@ export function createSceneList(session: EditorSession): SceneListHandle {
 
       const dot = el('span', 'bfe-faction-dot');
       const faction = objectFaction(obj);
-      dot.style.background = factionDotColor(faction);
+      dot.style.background = factionColor(faction ? factions.indexOf(faction) : -1);
       if (faction) dot.title = faction;
 
       const name = el('span', 'bfe-object-row-name');

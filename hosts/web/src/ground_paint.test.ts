@@ -31,6 +31,7 @@ describe('painting', () => {
     expect(ground.sample(0, 0)).toEqual([{ layer: 'road', weight: 1 }]);
     expect(ground.sample(6, 0)).toEqual([]);
     expect(ground.sample(500, 0)).toEqual([]);
+    expect(['road', 'dirt', 'nothing'].map((layer) => ground.isUsed(layer))).toEqual([true, false, false]);
   });
 
   test('strength and falloff blend, and weights never pass 1', () => {

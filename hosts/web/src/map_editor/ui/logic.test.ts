@@ -1,5 +1,6 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, it } from 'bun:test';
+import type { MapObject } from '../map_document';
 import { type Problem } from '../session';
 import { createFakeSession } from './fake_session';
 import {
@@ -175,6 +176,13 @@ describe('conversions and filtering', () => {
     expect(objectLabel(unit)).toBe('mbt_vanguard');
     expect(matchesSceneFilter(unit, 'unit', 'vanguard')).toBe(true);
     expect(matchesSceneFilter(unit, 'prop', 'vanguard')).toBe(false);
+  });
+
+  it('names what has no name of its own by its size', () => {
+    const deck = { id: 'x8k2', from: [0, 5, 0], to: [30, 9, 40], width: 8, thickness: 1, maxHealth: 1 } as const;
+    expect(objectLabel({ ...deck, kind: 'bridge', headroom: 0, model: null } as unknown as MapObject)).toBe('Bridge 50 m');
+    expect(objectLabel({ ...deck, kind: 'tunnel', headroom: 4, model: 'metro' } as unknown as MapObject)).toBe('metro 50 m');
+    expect(objectLabel({ kind: 'obstacle', id: 'q1', x: 0, z: 0, yaw: 0, size: [8, 4, 2.5] } as unknown as MapObject)).toBe('Obstacle 8 × 2.5 m');
   });
 });
 

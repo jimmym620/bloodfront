@@ -113,13 +113,13 @@ describe('Play and Stop', () => {
     expect(unit(session.document).x).toBe(-4);
   });
 
-  test('a battle that was only looked at is loaded before it is played', async () => {
+  test('the running battle is loaded as a map at once, and not again before it is played', async () => {
     const host = standInHost();
     const controls = { tick: 500, setPaused: () => {}, setSpeed: () => {}, step: () => {} };
     const view = (await standInEditor()).view;
     const session = createLiveSession(host, view, memoryFiles(), { controls });
     await session.openBattle('Running');
-    expect(host.calls).toEqual(['save']);
+    expect(host.calls).toEqual(['save', 'load']);
     expect(session.document.name).toBe('Running');
     await session.start();
     expect(host.calls).toEqual(['save', 'load']);
@@ -251,6 +251,23 @@ describe('assets', () => {
     expect(session.tool).toBe('paint');
     expect(session.settings.paintLayer).toBe('sand');
     expect(session.groundLayers.map((l) => l.name)).toEqual(['road', 'moss', 'sand']);
+  });
+
+  test('a texture for a full list of layers takes the place of one nothing is painted with', async () => {
+    const { session, ground } = await standInEditor();
+    const drop = async (name: string): Promise<void> => {
+      await session.importAssets([new File([bytes], `${name}.png`)]);
+      session.dropAsset(name, 0, 0);
+    };
+    for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) await drop(name);
+    const used = new Set(['road', 'b', 'f']);
+    ground.isUsed = (layer) => used.has(layer);
+    await drop('g');
+    expect(session.groundLayers.map((l) => l.name)).toEqual(['road', 'moss', 'a', 'b', 'c', 'd', 'g', 'f']);
+    ground.isUsed = () => true;
+    await drop('h');
+    expect(session.groundLayers.map((l) => l.name)).not.toContain('h');
+    expect(session.problems.map((p) => p.message).join()).toContain('All 8 ground layers');
   });
 });
 

@@ -204,6 +204,15 @@ export class GroundPaint {
     this.markDirty({ x0: 0, z0: 0, x1: this.width, z1: this.depth });
   }
 
+  /** Whether any of the ground is painted with this layer. */
+  public isUsed(layer: string): boolean {
+    const i = this.layers.findIndex((l) => l.name === layer);
+    if (i < 0) return false;
+    const plane = this.planes[i >> 2]!;
+    for (let at = i & 3; at < plane.length; at += 4) if (plane[at] !== 0) return true;
+    return false;
+  }
+
   /** What is painted at a world point, strongest first; the weights add up to 1 at most. Empty on natural ground. */
   public sample(x: number, z: number): Array<{ layer: string; weight: number }> {
     const map = this.map;

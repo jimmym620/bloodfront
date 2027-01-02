@@ -47,7 +47,7 @@ export const TOOL_HINTS: Readonly<Record<ToolId, readonly [title: string, hint: 
   flatten: ['Flatten ground', 'Hold left button to flatten to target height'],
   smooth: ['Smooth ground', 'Hold left button to smooth slopes'],
   paint: ['Paint ground', 'Hold left button to paint active texture layer'],
-  water: ['Water level', 'Adjust water height in the inspector'],
+  water: ['Water level', 'Drag up or down, or set the height in the inspector'],
   bridge: ['Place bridge', 'Drag start to end on the map'],
   tunnel: ['Place tunnel', 'Drag start to end on the map'],
   sky: ['Sky and weather', 'Adjust time of day and weather in the inspector'],

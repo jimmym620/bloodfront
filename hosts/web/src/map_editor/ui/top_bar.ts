@@ -425,7 +425,7 @@ export function createTopBar(
     // Document name & dirty state
     docNameBtn.textContent = session.document.name;
     unsavedDot.classList.toggle('bfe-hidden', !session.save.dirty);
-    saveStateEl.textContent = session.save.dirty ? 'Unsaved changes' : 'Saved';
+    saveStateEl.textContent = session.save.dirty ? 'Unsaved changes' : session.save.savedAt === null ? '' : 'Saved';
     saveStateEl.classList.toggle('bfe-unsaved', session.save.dirty);
 
     // History

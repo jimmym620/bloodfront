@@ -16,7 +16,8 @@ export function createStatusBar(session: EditorSession): StatusBarHandle {
   const left = el('div', 'bfe-status-group');
   const coordsEl = el('span', 'bfe-mono');
   const selEl = el('span', 'bfe-status-highlight');
-  left.append(coordsEl, selEl);
+  const problemEl = el('span', 'bfe-status-problem');
+  left.append(coordsEl, selEl, problemEl);
 
   const right = el('div', 'bfe-status-group');
   const snapWrap = el('span');
@@ -61,6 +62,12 @@ export function createStatusBar(session: EditorSession): StatusBarHandle {
     selEl.textContent = `${ids.size} objects selected`;
   };
 
+  const syncProblems = () => {
+    const [first, ...more] = session.problems;
+    problemEl.textContent = first ? first.message + (more.length ? ` (+${more.length} more)` : '') : '';
+    problemEl.title = session.problems.map((p) => p.message).join('\n');
+  };
+
   const syncSnapAndSize = () => {
     const snap = session.settings.snap;
     snapVal.textContent = snap > 0 ? `${snap} m` : 'Off';
@@ -76,6 +83,7 @@ export function createStatusBar(session: EditorSession): StatusBarHandle {
 
   syncCoords();
   syncSelection();
+  syncProblems();
   syncSnapAndSize();
   syncAutosave();
 
@@ -88,6 +96,7 @@ export function createStatusBar(session: EditorSession): StatusBarHandle {
       if (changes.has('selection') || changes.has('play') || changes.has('document')) {
         syncSelection();
       }
+      if (changes.has('problems')) syncProblems();
       if (changes.has('tool') || changes.has('document')) {
         syncSnapAndSize();
       }

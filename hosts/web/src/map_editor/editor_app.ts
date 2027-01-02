@@ -28,6 +28,8 @@ function borrow(element: HTMLElement, into: HTMLElement): () => void {
 const isTyping = (target: EventTarget | null): boolean =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
+const isLetter = (e: KeyboardEvent): boolean => /^Key[A-Z]$/.test(e.code) && !isTyping(e.target);
+
 export function createEditorApp(game: EditorGame, options: EditorOptions) {
   if (!game.loadMap || !game.updateMap || !game.saveMap || !game.setMapHeights) {
     throw new Error('This build of the engine cannot load maps, so it cannot edit them.');
@@ -51,7 +53,11 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
       }
     },
     focus: (x, y, z) => game.camera.focusWorld(x, y, z, 45),
-    reset: () => game.camera.reset(),
+    reset: () => {
+      const { width, depth, cellSize, originX, originZ } = session.document.terrain;
+      const [w, d] = [(width - 1) * cellSize, (depth - 1) * cellSize];
+      game.camera.showArea(originX + w / 2, 0, originZ + d / 2, w, d);
+    },
   };
 
   const drafts = options.drafts === undefined
@@ -75,6 +81,8 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
   let mounted: (() => void) | null = null;
   let busy = false;
   let offeredDrafts = false;
+  /** The battle the editor was opened on, to go on with if nothing was done to it. */
+  let interrupted: { battle: Uint8Array; document: MapDocument } | null = null;
 
   /** `paused` and `speed` are how the game was before, to be put back. */
   const mount = (paused: boolean, speed: number): void => {
@@ -82,6 +90,21 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
     overlay.style.cssText = 'position:fixed;inset:0;z-index:1000';
     document.body.append(overlay, marquee);
     const returns: (() => void)[] = [];
+
+    /** Lets the camera see all of the map at once, which a game's own limits may not. */
+    let sized: MapDocument['terrain'] | null = null;
+    const ownLimits = game.camera.setLimits({});
+    const reach = (): void => {
+      const { terrain } = session.document;
+      if (sized && sized.width === terrain.width && sized.depth === terrain.depth && sized.cellSize === terrain.cellSize) return;
+      sized = terrain;
+      const span = Math.hypot(terrain.width, terrain.depth) * terrain.cellSize;
+      const limits = { maxDistance: Math.max(310, span * 1.6), far: Math.max(950, span * 3), pickDistance: Math.max(600, span * 3), minDistance: 6 };
+      const before = game.camera.setLimits(limits);
+      Object.assign(ownLimits, { ...before, ...ownLimits });
+    };
+    reach();
+    returns.push(() => game.camera.setLimits(ownLimits));
 
     // The slots leave the page for the inspector, and go back before the shell is taken down
     const slot = (element: HTMLElement | undefined): HTMLElement | undefined => {
@@ -115,7 +138,9 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
     };
     follow();
     const unsubscribe = session.subscribe((changes) => {
+      if (session.play !== 'editing' || session.document !== interrupted?.document) interrupted = null;
       if (changes.has('play') || changes.has('workspace')) follow();
+      if (changes.has('document')) reach();
     });
 
     const editing = (): boolean => session.play === 'editing';
@@ -126,6 +151,8 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
       e.preventDefault();
       // Taking the press away also takes away the focus change, which is what commits a field
       (document.activeElement as HTMLElement | null)?.blur?.();
+      // A right drag turns the camera, for hands without a middle button
+      if (e.button === 2) return game.camera.startDrag(e.shiftKey ? 'pan' : 'orbit', e);
       if (e.button !== 0) return;
       viewport.setPointerCapture(e.pointerId);
       tools.pointerDown(e);
@@ -134,7 +161,7 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
       if (editing() && session.workspace === 'map') tools.pointerMove(e);
     };
     const onPointerUp = (e: PointerEvent): void => {
-      if (!editing() || e.button === 1) return;
+      if (!editing() || e.button === 1 || e.button === 2) return;
       e.stopPropagation();
       tools.pointerUp(e);
     };
@@ -172,9 +199,17 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
-      // macOS sends no key-up while Cmd is held, which would leave the camera panning after Cmd+D
-      if (e.metaKey || e.ctrlKey) setTimeout(() => game.camera.onKeyUp(e), 0);
+      // While the camera is held, letters fly it as in the game and choose no tool
+      if (isLetter(e) && editing() && game.camera.isDragging()) {
+        e.stopImmediatePropagation();
+        game.camera.onKeyDown(e);
+      }
     };
+    // Letters choose tools, and the arrows pan. macOS sends no key-up while Cmd is held, which would
+    // leave the camera panning after Cmd+D
+    const { ignoreKey } = game.camera;
+    game.camera.ignoreKey = (e) => e.metaKey || e.ctrlKey || (isLetter(e) && editing() && !game.camera.isDragging());
+    returns.push(() => (game.camera.ignoreKey = ignoreKey));
     const onHidden = (): void => void session.flushDraft();
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('blur', onLost);
@@ -269,7 +304,11 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
         if (map !== undefined) await session.openMap(map);
         // Work that was not saved stays, and is shown in the battle again
         else if (session.save.dirty) await session.reload();
-        else await session.openBattle();
+        else {
+          const battle = await game.sim.saveSnapshot();
+          await session.openBattle();
+          interrupted = battle && { battle: battle.bytes, document: session.document };
+        }
         mount(paused, speed);
       } catch (error) {
         game.setPaused(paused);
@@ -284,7 +323,9 @@ export function createEditorApp(game: EditorGame, options: EditorOptions) {
       try {
         if (session.play !== 'editing') await session.stop();
         await session.flushDraft();
+        if (interrupted) await game.sim.loadSnapshot(interrupted.battle);
       } finally {
+        interrupted = null;
         const unmount = mounted;
         mounted = null;
         busy = false;

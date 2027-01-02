@@ -93,6 +93,18 @@ const fileName = (name: string): string => `${name.replace(/[^\p{L}\p{N}._ -]+/g
 
 export type LiveSession = ReturnType<typeof createLiveSession>;
 
+const pictureUrls = new WeakMap<Uint8Array, string | null>();
+
+/** A URL to show a picture file by; `null` for KTX2, which a page cannot show. */
+function pictureUrl(bytes: Uint8Array): string | null {
+  let url = pictureUrls.get(bytes);
+  if (url === undefined) {
+    url = bytes[0] === 0xab ? null : URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>]));
+    pictureUrls.set(bytes, url);
+  }
+  return url;
+}
+
 export function createLiveSession(host: MapHost, view: EditorView, files: EditorFiles, options: LiveSessionOptions) {
   const { controls, ground } = options;
   const first = options.document ?? createMap({ name: 'Untitled', width: 129, depth: 129, cellSize: 2 });
@@ -363,6 +375,7 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
   const replaceWith = async (document: MapDocument, file?: FileRef): Promise<void> => {
     const old = draftKey;
     await switchTo(document, file);
+    view.reset();
     void autosave?.discard(old);
   };
 
@@ -370,16 +383,19 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
 
   const assetKeys = (): Set<string> => new Set([...host.mapAssets, ...(history.document.assets ?? [])].map((a) => a.key));
 
-  /** Paints with the texture, adding a layer for it if the map has none of that name. */
+  /** Paints with the texture, on a layer of its own. In a full list that is the last layer nothing is painted with. */
   const paintWith = (name: string, albedo: string | Uint8Array): void => {
     const layers = groundLayers();
     if (!layers.some((l) => l.name === name)) {
-      if (layers.length >= MAX_GROUND_LAYERS) {
-        rejected = { path: 'map.ground_layers', message: `A map has at most ${MAX_GROUND_LAYERS} ground layers.` };
+      const spare = layers.length < MAX_GROUND_LAYERS ? layers.length : layers.map((l) => ground?.isUsed(l.name) ?? false).lastIndexOf(false);
+      if (spare < 0) {
+        rejected = { path: 'map.ground_layers', message: `All ${MAX_GROUND_LAYERS} ground layers are painted on this map. Paint over one of them first.` };
         emit('problems');
         return;
       }
-      commit(`Add layer ${name}`, { ...history.document, groundLayers: [...layers, { name, albedo }] });
+      const next = [...layers];
+      next[spare] = { name, albedo };
+      commit(`Add layer ${name}`, { ...history.document, groundLayers: next });
     }
     closeGroups();
     tool = 'paint';
@@ -554,7 +570,7 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
       return [
         ...host.mapAssets.map(({ key, name, kind, url }) => ({ key, name, kind, detail: 'Game', preview: kind === 'texture' ? url : null })),
         ...(history.document.assets ?? []).map(({ key, name, kind, bytes }) =>
-          ({ key, name, kind, detail: `${Math.max(1, Math.round(bytes.length / 1024)).toLocaleString('en')} KB`, preview: null })),
+          ({ key, name, kind, detail: `${Math.max(1, Math.round(bytes.length / 1024)).toLocaleString('en')} KB`, preview: kind === 'texture' ? pictureUrl(bytes) : null })),
       ];
     },
     /** Takes what it can, and then rejects with what it could not. */
@@ -703,14 +719,11 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
     /** Takes a map the caller gives; rejects and changes nothing if it is refused. */
     async openMap(map: MapDocument | string): Promise<void> {
       await switchTo(typeof map === 'string' ? decodeMap(map) : map);
+      view.reset();
     },
-    /** Edits the battle as it runs now. It is not loaded again until an edit or Play. */
+    /** Edits the battle as it stands now, without its orders, shells and damage. */
     async openBattle(name = 'Untitled'): Promise<void> {
-      const document = await exclusive(() => host.saveMap(name));
-      shown = document;
-      battleHeights = null;
-      fresh = false;
-      adopt(document);
+      await switchTo(await exclusive(() => host.saveMap(name)));
     },
     /** Shows the document in the battle again, after something else ran there. */
     async reload(): Promise<void> {
@@ -724,6 +737,7 @@ export function createLiveSession(host: MapHost, view: EditorView, files: Editor
       const document = autosave!.recover(draft);
       if (!findProblems(document).length) await load(document);
       adopt(document, { key: draft.key, saved: false });
+      view.reset();
     },
     discardDraft(draft: Draft): Promise<void> {
       return autosave?.discard(draft.key) ?? Promise.resolve();

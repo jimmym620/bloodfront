@@ -8,6 +8,7 @@ import { changedParts } from './map_editor/history';
 import { type MapDocument, type MapObject, type MapTerrain } from './map_editor/map_document';
 import { decodeMap, encodeMap, MapError } from './map_editor/map_file';
 import type { MapAsset, MapHost } from './map_editor/map_host';
+import { heightAt } from './map_editor/picking';
 import type { StaticPropInstance, WebGpuRenderer } from './renderer';
 import type { SimClient } from './sim_client';
 import type { Weather } from './weather';
@@ -54,16 +55,6 @@ function touchesDeck(doc: MapDocument, { x0, z0, x1, z1 }: HeightRect): boolean 
     return gx > x0 - 2 && gx < x1 + 1 && gz > z0 - 2 && gz < z1 + 1;
   };
   return doc.objects.some((o) => 'from' in o && (inside(o.from) || inside(o.to)));
-}
-
-function heightAt({ width, depth, cellSize, originX, originZ, heights }: MapTerrain, x: number, z: number): number {
-  const gx = Math.min(width - 1, Math.max(0, (x - originX) / cellSize));
-  const gz = Math.min(depth - 1, Math.max(0, (z - originZ) / cellSize));
-  const [ix, iz] = [Math.min(width - 2, Math.floor(gx)), Math.min(depth - 2, Math.floor(gz))];
-  const [fx, fz, at] = [gx - ix, gz - iz, iz * width + ix];
-  const near = heights[at]! + (heights[at + 1]! - heights[at]!) * fx;
-  const far = heights[at + width]! + (heights[at + width + 1]! - heights[at + width]!) * fx;
-  return near + (far - near) * fz;
 }
 
 function cut({ width, heights }: MapTerrain, { x0, z0, x1, z1 }: HeightRect): Float32Array {

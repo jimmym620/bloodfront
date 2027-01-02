@@ -1,5 +1,7 @@
 // Minimal DOM creation and focus helpers for the editor panels.
 
+import { FACTION_HEX } from '../../hud';
+
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
@@ -43,16 +45,8 @@ export function formatShortcut(shortcut: string, mac = detectMac()): string {
   return shortcut.replace(/\bCtrl\b/g, 'Cmd').replace(/\bAlt\b/g, 'Option').replace(/\bDel\b/g, 'Backspace');
 }
 
-/** Deterministic colour for a faction name or neutral objects. */
-export function factionDotColor(faction: string | null): string {
-  if (!faction) return '#7f93a8';
-  const palette = ['#4cc9f0', '#e06c5a', '#6bc484', '#e5b55c', '#a98be8', '#52b8a8'];
-  let hash = 0;
-  for (let i = 0; i < faction.length; i++) {
-    hash = (hash * 31 + faction.charCodeAt(i)) | 0;
-  }
-  return palette[Math.abs(hash) % palette.length];
-}
+/** The colour the engine's HUD gives the faction at `index` of the map's factions; grey for none. */
+export const factionColor = (index: number): string => (index < 0 ? '#7f93a8' : FACTION_HEX[index % FACTION_HEX.length]!);
 
 export function rgbCss(rgb: readonly [number, number, number] | null, fallback = '#4c5c6e'): string {
   if (!rgb) return fallback;

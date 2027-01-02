@@ -1485,6 +1485,12 @@
   text-overflow: ellipsis;
 }
 
+.bfe-status-problem {
+  color: var(--bfe-danger-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Play mode: hide editing chrome so the map fills the window */
 .bfe-root.bfe-playing .bfe-tool-rail,
 .bfe-root.bfe-playing .bfe-left-panel,

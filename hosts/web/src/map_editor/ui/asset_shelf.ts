@@ -1,7 +1,7 @@
 // Bottom project assets shelf: Models & Textures, search, import, drag-to-viewport.
 
 import { type AssetCard, type EditorSession, type SessionChange } from '../session';
-import { clear, el, factionDotColor } from './dom';
+import { clear, el } from './dom';
 import { createAssetPlaceholder, createIcon } from './icons';
 
 export const ASSET_DRAG_MIME = 'application/x-bloodfront-asset';
@@ -127,7 +127,7 @@ export function createAssetShelf(
       const img = el('img', undefined, { src: asset.preview, alt: '' });
       thumb.appendChild(img);
     } else {
-      thumb.appendChild(createAssetPlaceholder(asset.kind, factionDotColor(asset.key)));
+      thumb.appendChild(createAssetPlaceholder(asset.kind, '#4cc9f0'));
     }
 
     const name = el('div', 'bfe-asset-name');
@@ -173,9 +173,10 @@ export function createAssetShelf(
       const empty = el('div', 'bfe-empty-state');
       empty.style.flex = '1';
       const strong = el('strong');
-      strong.textContent = 'No assets found';
+      const none = session.assets.length === 0;
+      strong.textContent = none ? 'No assets yet' : 'No assets found';
       const span = el('span');
-      span.textContent = 'Try another search term or import new files.';
+      span.textContent = none ? 'Import models (.glb) and textures, then drag them onto the map.' : 'Try another search term or import new files.';
       empty.append(strong, span);
       grid.appendChild(empty);
       return;

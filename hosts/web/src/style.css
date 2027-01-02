@@ -381,6 +381,11 @@ kbd {
   gap: 7px;
 }
 
+/* While the map editor plays, the panel above it is not there */
+.bfe-viewport .panel-rts {
+  top: 12px;
+}
+
 .rts-header {
   display: flex;
   justify-content: space-between;

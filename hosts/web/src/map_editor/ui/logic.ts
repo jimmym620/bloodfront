@@ -234,6 +234,9 @@ export function computeVisibleRange(
 
 export type SceneTypeFilter = 'all' | 'unit' | 'structure' | 'prop' | 'obstacle' | 'deck';
 
+const metres = (n: number): number => Math.round(n * 10) / 10;
+const span = ({ from, to }: { from: readonly number[]; to: readonly number[] }): number => Math.round(Math.hypot(to[0]! - from[0]!, to[2]! - from[2]!));
+
 export function objectLabel(obj: MapObject): string {
   switch (obj.kind) {
     case 'unit':
@@ -243,11 +246,11 @@ export function objectLabel(obj: MapObject): string {
     case 'prop':
       return obj.model;
     case 'obstacle':
-      return `Obstacle ${obj.id}`;
+      return `Obstacle ${metres(obj.size[0])} × ${metres(obj.size[2])} m`;
     case 'bridge':
-      return obj.model ? `Bridge (${obj.model})` : `Bridge ${obj.id}`;
+      return `${obj.model ?? 'Bridge'} ${metres(span(obj))} m`;
     case 'tunnel':
-      return obj.model ? `Tunnel (${obj.model})` : `Tunnel ${obj.id}`;
+      return `${obj.model ?? 'Tunnel'} ${metres(span(obj))} m`;
   }
 }
 
