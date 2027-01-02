@@ -288,24 +288,31 @@ test "a big battle restored from a snapshot goes on exactly as the original, tur
 }
 
 /// The bits of what `Marks.push` and a plain loop over `shove` make of the first `count` of
-/// `marks`, for the unit of `radius` in slot 0 at `here`. `from` entries of junk come first.
-priv fn sc_push_both(marks: Vec<Mark>, from: u64, count: u64, here: bfcore.Vec2, radius: f32) -> ((u32, u32), (u32, u32)) {
+/// `marks`, for the unit of `radius` in slot 0 at `here`. `from` entries of junk come first. With
+/// `mixed` the marks differ in mass, and every third one flies.
+priv fn sc_push_both(marks: Vec<Mark>, from: u64, count: u64, here: bfcore.Vec2, radius: f32, mixed: bool = false) -> ((u32, u32), (u32, u32)) {
     let packed = Marks.default()
     // Left over from a fuller tick: all on the same spot, so that reading any of it shows.
+    packed.weighed = mixed
+    packed.layered = mixed
     packed.make_room(from + count + 9)
     for k in 0..packed.slot.len() {
-        packed.put(k, Mark { x: here.x + 0.25, z: here.y, radius: 1.0, slot: 77 })
+        packed.put(k, Mark { x: here.x + 0.25, z: here.y, radius: 1.0, slot: 77 }, 1.0, 0.0)
     }
     let start = sc_v2(0.125, -0.5)
     let plain = start
     for k in 0..count {
         let m = marks[k]
-        packed.put(from + k, m)
-        if m.slot != 0 {
-            plain = plain.add(shove(0, m.slot.to_u64(), here.sub(sc_v2(m.x, m.z)), radius + m.radius))
+        let mass: f32 = if mixed { 0.5 + (k % 7).to_f32() * 3.1 } else { 1.0 }
+        let flies = mixed && k % 3 == 2
+        packed.put(from + k, m, mass, if flies { 1.0 } else { 0.0 })
+        if m.slot != 0 && !flies {
+            let yields = if mixed { 2.0 * mass / (2.7 + mass) } else { 1.0 }
+            plain = plain.add(shove(0, m.slot.to_u64(), here.sub(sc_v2(m.x, m.z)), radius + m.radius, yields))
         }
     }
-    let wide = packed.push(from, from + count, 0, here, radius, start)
+    let unit = Pushed { slot: 0, at: here, radius, mass: if mixed { 2.7 } else { 1.0 }, layer: 0.0 }
+    let wide = packed.push(from, from + count, unit, start)
     ((wide.x.to_bits(), wide.y.to_bits()), (plain.x.to_bits(), plain.y.to_bits()))
 }
 
@@ -325,8 +332,10 @@ test "separation four at a time has the same bits as one at a time" {
             if count > 0 && round % 2 == 0 {
                 marks[round % count] = Mark { x: here.x, z: here.y, radius: 0.8, slot: 0 }
             }
-            let both = sc_push_both(marks, round % 5, count, here, 0.8)
-            assert both.0 == both.1
+            for mixed in [false, true] {
+                let both = sc_push_both(marks, round % 5, count, here, 0.8, mixed)
+                assert both.0 == both.1
+            }
         }
     }
 }
@@ -347,8 +356,8 @@ test "four at a time keeps to the edge cases: just touching, out of reach, one o
         assert close.0 == close.1 && close.0 != still
     }
     // Two units on one spot part in opposite directions.
-    let low = shove(3, 8, here, 2.0)
-    let high = shove(8, 3, here, 2.0)
+    let low = shove(3, 8, here, 2.0, 1.0)
+    let high = shove(8, 3, here, 2.0, 1.0)
     assert low.len() > 0.49 && low.x == 0.0 - high.x && low.y == 0.0 - high.y
 }
 

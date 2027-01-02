@@ -179,6 +179,7 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
     check_entry(n, path, [
         "name", "locomotion", "max_health", "speed", "reverse_speed", "turn_rate", "radius", "hull_height"
         "eye_height", "size", "sight_range", "armor", "weapon", "cruise_altitude"
+        "acceleration", "mass", "slope_slowdown"
     ])?
     let .Some(armor) = reference(n, "armor", path, r.armor_names)? else {
         fail LoadError { path: "$path.armor", reason: "missing" }
@@ -204,6 +205,9 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         armor: ArmorId { index: armor }
         weapon
         cruise_altitude: number_or(n, "cruise_altitude", path, 0.0)?
+        acceleration: number_or(n, "acceleration", path, 0.0)?
+        mass: number_or(n, "mass", path, 1.0)?
+        slope_slowdown: number_or(n, "slope_slowdown", path, 0.0)?
     }
 }
 

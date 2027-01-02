@@ -120,12 +120,22 @@ missile.moveTo(nextX, nextY, nextZ); // every frame, then missile.stop()
 - Define flyers directly in Blood or JSON with `locomotion: Locomotion.Air` (`"air"`) and `cruise_altitude: 16.0`: they fly over ground obstacles at altitude without building flow fields or pushing ground units, and separate cleanly from other aircraft.
 - Set `config.formation_width_bias = 2.5` (or issue `AttackMove` with 6+ selected units) to spread infantry waves into wide staggered battle lines across ridges and cover.
 
+### Weight and momentum
+
+Three optional fields of `ArchetypeDef` (also in the registry JSON, and as `archetype.<name>.<field>` tuning parameters). Left out, units move as they always did, and the state hashes stay the same.
+
+- `acceleration` (m/s², default 0 = instant): the unit works up to its speed and brakes twice as hard, so it stops at its goal, and rolls to a halt when it is told to stop or stops to fight. About 2 to 3 suits a tank, 6 a light vehicle, 10 a soldier.
+- `mass` (any unit of your choice, default 1): in a crowd the heavier of two units gives less way. Only the ratio counts, so either give every archetype a mass or none.
+- `slope_slowdown` (default 0): uphill the unit keeps `1 / (1 + slope_slowdown * rise over run)` of its speed. At 2, a slope of 1 in 4 costs a third.
+
+Turning any of these on changes how battles go, so check your balance afterwards.
+
 ## 6. Simulation Changes That Affect Existing Games
 
 - **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
 - **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
 - **Muzzle speed of `Arcing` weapons:** they take the high arc, so more speed means a longer flight. Set `muzzle_speed` to 1.1 to 1.3 times `sqrt(9.81 * range)`. At 146 m/s, a shell aimed 85 m away stays up for 30 seconds and misses anything that moves.
-- **Snapshots are written as `BFS4`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget` and the game's own words (section 7). `BFS2` and `BFS3` saves still load, with defaults for what they lack.
+- **Snapshots are written as `BFS5`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7) and how fast each unit is going. `BFS2` to `BFS4` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
 
 ## 7. Your Game's Own Commands

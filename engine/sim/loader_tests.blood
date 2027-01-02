@@ -318,3 +318,39 @@ test "registry JSON accepts air locomotion with cruise_altitude and rejects nega
     """)
     assert bad.is_err()
 }
+
+test "registry JSON reads weight and momentum, which are off by default and must make sense" {
+    let plain = load_registry_json("""
+    {
+        "armors": [{ "name": "alloy", "front": 20, "side": 15, "rear": 10, "top": 10 }],
+        "archetypes": [{
+            "name": "tank", "locomotion": "vehicle", "max_health": 180, "speed": 8,
+            "turn_rate": 2.4, "radius": 2.0, "hull_height": 1.0, "eye_height": 2.0,
+            "size": [4, 2, 5], "sight_range": 90, "armor": "alloy"
+        }]
+    }
+    """)?
+    assert plain.archetypes[0].acceleration == 0.0 && plain.archetypes[0].mass == 1.0 && plain.archetypes[0].slope_slowdown == 0.0
+    let heavy = load_registry_json("""
+    {
+        "armors": [{ "name": "alloy", "front": 20, "side": 15, "rear": 10, "top": 10 }],
+        "archetypes": [{
+            "name": "tank", "locomotion": "vehicle", "max_health": 180, "speed": 8,
+            "turn_rate": 2.4, "radius": 2.0, "hull_height": 1.0, "eye_height": 2.0,
+            "size": [4, 2, 5], "sight_range": 90, "armor": "alloy", "acceleration": 2.5, "mass": 50, "slope_slowdown": 2
+        }]
+    }
+    """)?
+    assert heavy.archetypes[0].acceleration == 2.5 && heavy.archetypes[0].mass == 50.0 && heavy.archetypes[0].slope_slowdown == 2.0
+    let weightless = try load_registry_json("""
+    {
+        "armors": [{ "name": "alloy", "front": 20, "side": 15, "rear": 10, "top": 10 }],
+        "archetypes": [{
+            "name": "tank", "locomotion": "vehicle", "max_health": 180, "speed": 8,
+            "turn_rate": 2.4, "radius": 2.0, "hull_height": 1.0, "eye_height": 2.0,
+            "size": [4, 2, 5], "sight_range": 90, "armor": "alloy", "mass": 0
+        }]
+    }
+    """)
+    assert weightless.is_err()
+}

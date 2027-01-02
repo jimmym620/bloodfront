@@ -77,6 +77,15 @@ pub struct ArchetypeDef {
     pub weapon: Option<WeaponId>
     /// Hover / cruise altitude above terrain in metres (used by `Locomotion.Air`; 0 for ground).
     pub cruise_altitude: f32 = 0.0
+    /// Metres per second gained each second; it brakes twice as hard. 0 reaches full speed, and
+    /// stops, at once.
+    pub acceleration: f32 = 0.0
+    /// How hard it is to push aside, compared with the others. Only the proportions matter: of two
+    /// units in each other's way, one that is ten times as heavy gives a tenth of the ground.
+    pub mass: f32 = 1.0
+    /// How much slower it drives uphill: 1 halves its speed where the ground rises a metre per metre
+    /// and takes a sixth where it rises 20 centimetres. 0 drives up at full speed.
+    pub slope_slowdown: f32 = 0.0
 }
 
 @derive(Copy)
@@ -182,6 +191,10 @@ pub fn Registry.problems(r: Registry) -> Vec<str> {
         }
         if !non_negative(a.sight_range) { out.push("archetype $name: sight_range must not be negative") }
         if !non_negative(a.cruise_altitude) { out.push("archetype $name: cruise_altitude must not be negative") }
+        if !(non_negative(a.acceleration) && non_negative(a.slope_slowdown)) {
+            out.push("archetype $name: acceleration and slope_slowdown must not be negative")
+        }
+        if !positive(a.mass) { out.push("archetype $name: mass must be positive") }
         if a.armor.index.to_u64() >= r.armors.len() { out.push("archetype $name: unknown armor") }
         if a.weapon is .Some(w) {
             if w.index.to_u64() >= r.weapons.len() { out.push("archetype $name: unknown weapon") }

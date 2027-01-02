@@ -32,28 +32,74 @@ pub fn wide_formation_offset(slot: u32, count: u32, spacing: f32, width_bias: f3
     }
 }
 
-/// Air/flyer steering: turns smoothly along `turn_rate` while maintaining forward airspeed
-/// through banks (at least 35% cruise speed during tight turns, never reversing).
-pub fn step_air(pos: bfcore.Vec2, yaw: f32, dir: bfcore.Vec2, def: bfsim.ArchetypeDef, dt: f32) -> Motion {
-    let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
-    let align = std.f32.max(0.0, bfcore.wrap_angle(bfcore.yaw_of(dir) - new_yaw).cos())
-    let travel = def.speed * (0.35 + 0.65 * align) * dt
-    Motion { pos: pos.add(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
-}
-
-/// Where a unit ends a tick.
+/// Where a unit ends a tick, and how fast it is going then (`World.speed`).
 @derive(Copy, Show)
 pub struct Motion {
     pub pos: bfcore.Vec2
     pub yaw: f32
+    pub speed: f32 = 0.0
+}
+
+/// How much harder units brake than they speed up.
+const BRAKING: f32 = 2.0
+
+/// `speed` a tick later on its way to `want`. Without an `acceleration` it is there at once.
+pub fn gain_speed(speed: f32, want: f32, acceleration: f32, dt: f32) -> f32 {
+    if acceleration <= 0.0 { return want }
+    let slowing = want.abs() < speed.abs() || want * speed < 0.0
+    let most = acceleration * dt * (if slowing { BRAKING } else { 1.0 })
+    speed + std.f32.clamp(want - speed, 0.0 - most, most)
+}
+
+/// The fastest a unit may go `distance` short of its goal and still stop there.
+priv fn approach_speed(distance: f32, acceleration: f32) -> f32 {
+    if acceleration <= 0.0 { std.f32.MAX } else { (2.0 * BRAKING * acceleration * distance).sqrt() }
+}
+
+/// Moves a unit by a tick along `along`, working up from `speed` to `want`.
+priv fn drive(
+    pos: bfcore.Vec2,
+    yaw: f32,
+    along: bfcore.Vec2,
+    goal_distance: f32,
+    speed: f32,
+    want: f32,
+    acceleration: f32,
+    dt: f32,
+) -> Motion {
+    let most = approach_speed(goal_distance, acceleration)
+    let now = gain_speed(speed, std.f32.clamp(want, 0.0 - most, most), acceleration, dt)
+    Motion { pos: pos.add(along.scale(now * dt)), yaw, speed: if acceleration > 0.0 { now } else { 0.0 } }
+}
+
+/// Air/flyer steering: turns smoothly along `turn_rate` while maintaining forward airspeed
+/// through banks (at least 35% cruise speed during tight turns, never reversing).
+pub fn step_air(
+    pos: bfcore.Vec2,
+    yaw: f32,
+    dir: bfcore.Vec2,
+    goal_distance: f32,
+    speed: f32,
+    def: bfsim.ArchetypeDef,
+    dt: f32,
+) -> Motion {
+    let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
+    let align = std.f32.max(0.0, bfcore.wrap_angle(bfcore.yaw_of(dir) - new_yaw).cos())
+    drive(pos, new_yaw, bfcore.forward(new_yaw), goal_distance, speed, def.speed * (0.35 + 0.65 * align), def.acceleration, dt)
 }
 
 /// Foot steering: walks straight along `dir` at full speed while turning to face it.
-pub fn step_foot(pos: bfcore.Vec2, yaw: f32, dir: bfcore.Vec2, def: bfsim.ArchetypeDef, dt: f32) -> Motion {
-    Motion {
-        pos: pos.add(dir.scale(def.speed * dt))
-        yaw: bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
-    }
+pub fn step_foot(
+    pos: bfcore.Vec2,
+    yaw: f32,
+    dir: bfcore.Vec2,
+    goal_distance: f32,
+    speed: f32,
+    def: bfsim.ArchetypeDef,
+    dt: f32,
+) -> Motion {
+    let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
+    drive(pos, new_yaw, dir, goal_distance, speed, def.speed, def.acceleration, dt)
 }
 
 /// Goal bearings further than this off the nose count as "behind" for reversing.
@@ -62,13 +108,15 @@ const REVERSE_ARC: f32 = 2.2
 /// Vehicle steering: the hull turns at `turn_rate` and only drives along its own axis, so
 /// it follows a turn radius of about `speed / turn_rate`. It slows to pivot while the goal
 /// is off the nose. A goal close behind (within `reverse_range`) is reached in reverse,
-/// keeping the front armor where it was pointing.
+/// keeping the front armor where it was pointing. `speed` is `World.speed`, for an archetype
+/// with an `acceleration`.
 pub fn step_vehicle(
     pos: bfcore.Vec2,
     yaw: f32,
     dir: bfcore.Vec2,
     goal_distance: f32,
     reverse_range: f32,
+    speed: f32,
     def: bfsim.ArchetypeDef,
     dt: f32,
 ) -> Motion {
@@ -76,12 +124,11 @@ pub fn step_vehicle(
     if bearing.abs() > REVERSE_ARC && goal_distance <= reverse_range && def.reverse_speed > 0.0 {
         let new_yaw = bfcore.turn_toward(yaw, bfcore.wrap_angle(bfcore.yaw_of(dir) + std.f32.PI), def.turn_rate * dt)
         let off = bfcore.wrap_angle(bfcore.yaw_of(dir) + std.f32.PI - new_yaw)
-        let travel = def.reverse_speed * std.f32.max(0.0, off.cos()) * dt
-        Motion { pos: pos.sub(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
+        let want = 0.0 - def.reverse_speed * std.f32.max(0.0, off.cos())
+        drive(pos, new_yaw, bfcore.forward(new_yaw), goal_distance, speed, want, def.acceleration, dt)
     } else {
         let new_yaw = bfcore.turn_toward(yaw, bfcore.yaw_of(dir), def.turn_rate * dt)
         let facing = std.f32.max(0.0, bfcore.wrap_angle(bfcore.yaw_of(dir) - new_yaw).cos())
-        let travel = def.speed * facing * facing * dt
-        Motion { pos: pos.add(bfcore.forward(new_yaw).scale(travel)), yaw: new_yaw }
+        drive(pos, new_yaw, bfcore.forward(new_yaw), goal_distance, speed, def.speed * facing * facing, def.acceleration, dt)
     }
 }

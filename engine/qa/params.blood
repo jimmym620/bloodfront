@@ -72,7 +72,7 @@ priv fn find_named(names: [str], target: str) -> Option<u64> {
 /// - `sim.gravity`, `sim.formation_spacing`, `sim.acquire_ticks`, `sim.reverse_range`,
 ///   `sim.direct_range`, `sim.max_shot_ticks`, `sim.flow_cache`, `terrain.max_climb`
 /// - `weapon.<name>.<damage|penetration|range|min_range|muzzle_speed|cooldown_ticks|blast_radius|crater_radius|crater_depth|dispersion|orbit_damage>`
-/// - `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height>`
+/// - `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height|acceleration|mass|slope_slowdown>`
 /// - `armor.<name>.<front|side|rear|top>`
 pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError } {
     let k = ov.key
@@ -137,6 +137,9 @@ pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError
         else if field == "sight_range" { b.registry.archetypes[idx].sight_range = parse_f32(k, v)? }
         else if field == "hull_height" { b.registry.archetypes[idx].hull_height = parse_f32(k, v)? }
         else if field == "eye_height" { b.registry.archetypes[idx].eye_height = parse_f32(k, v)? }
+        else if field == "acceleration" { b.registry.archetypes[idx].acceleration = parse_f32(k, v)? }
+        else if field == "mass" { b.registry.archetypes[idx].mass = parse_f32(k, v)? }
+        else if field == "slope_slowdown" { b.registry.archetypes[idx].slope_slowdown = parse_f32(k, v)? }
         else { fail ParamError { key: k.clone(), reason: "unknown archetype field '$field'" } }
     } else if k.starts_with("armor.") {
         let parts = k.split(".")

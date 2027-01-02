@@ -1,0 +1,162 @@
+namespace bfground
+
+// Weight and momentum: units work up to speed and brake, weigh on each other in a crowd, and climb
+// slower than they drive on the flat. All of it is off unless an archetype asks for it.
+
+/// `sc_registry` with a tank, a walker and a flyer (the last archetype) that take time to get going.
+priv fn mo_battle(points: u64) -> Battle {
+    let b = sc_battle(points, 7)
+    b.registry.archetypes[SC_TANK.index].acceleration = 3.0
+    b.registry.archetypes[SC_RIFLE.index].acceleration = 8.0
+    b.registry.archetypes[SC_WALKER.index].acceleration = 8.0
+    b.registry.archetypes.push(bfsim.ArchetypeDef {
+        locomotion: .Air, cruise_altitude: 20.0, speed: 12.0, acceleration: 6.0, ..b.registry.archetype(SC_WALKER.index)
+    })
+    b.registry.archetype_names.push("flyer")
+    b
+}
+
+test "units with an acceleration work up to speed, and brake to stop at their goal" {
+    for kind in [SC_TANK, SC_WALKER, bfsim.ArchetypeId { index: 5 }] {
+        let b = mo_battle(97)
+        let u = sc_place(mut b, kind, SC_US, 0.0, -40.0)
+        let goal = sc_v2(0.0, 30.0)
+        b.command(0, .Move { unit: u, to: goal })
+        let def = b.registry.archetype(kind.index)
+        let fastest: f32 = 0.0
+        let before: f32 = 0.0
+        let at = b.world.ground_position(0)
+        for _ in 0..900 {
+            b.step()
+            let now = b.world.ground_position(0)
+            let pace = now.dist(at) * 30.0
+            // Never faster or slower by more than it can speed up or brake, as measured on the ground.
+            assert pace - before < def.acceleration / 30.0 + 0.02
+            assert before - pace < BRAKING * def.acceleration / 30.0 + 0.02
+            fastest = std.f32.max(fastest, pace)
+            before = pace
+            at = now
+        }
+        assert (fastest - def.speed).abs() < 0.05
+        // It came to rest at the goal: not short of it, past it, or still going round it.
+        assert at.dist(goal) < 2.5 && b.world.speed[0] == 0.0 && before < 0.001
+        assert b.world.order[0] == bfsim.Order.Idle
+    }
+}
+
+test "a unit told to stop rolls to a halt, and never through a wall" {
+    let b = mo_battle(97)
+    let u = sc_place(mut b, SC_TANK, SC_US, 0.0, -40.0)
+    b.command(0, .Move { unit: u, to: sc_v2(0.0, 60.0) })
+    b.run(120)
+    let braked = b.world.ground_position(0)
+    b.command(120, .Stop { unit: u })
+    b.run(60)
+    // From 6 m/s at 6 m/s^2 that takes 3 m.
+    assert (b.world.ground_position(0).dist(braked) - 3.0).abs() < 0.4 && b.world.speed[0] == 0.0
+    // The same with a wall 1 m ahead: it stands still in front of it.
+    b.command(180, .Move { unit: u, to: sc_v2(0.0, 60.0) })
+    b.run(90)
+    let here = b.world.ground_position(0)
+    b.terrain.add_obstacle(bfcore.Aabb {
+        min: bfcore.Vec3 { x: -6.0, y: 0.0, z: here.y + 1.0 }, max: bfcore.Vec3 { x: 6.0, y: 3.0, z: here.y + 6.0 }
+    })
+    b.command(270, .Stop { unit: u })
+    b.run(60)
+    let end = b.world.ground_position(0)
+    assert b.terrain.cost[b.terrain.index_at(end)] != 0 && end.y < here.y + 1.5 && b.world.speed[0] == 0.0
+}
+
+test "units without an acceleration keep no speed, and start and stop at once" {
+    let b = sc_battle(65, 3)
+    let u = sc_place(mut b, SC_WALKER, SC_US, 0.0, -20.0)
+    b.command(0, .Move { unit: u, to: sc_v2(0.0, 20.0) })
+    let start = b.world.ground_position(0)
+    b.step()
+    assert (b.world.ground_position(0).dist(start) - 4.0 / 30.0).abs() < 0.001 && b.world.speed[0] == 0.0
+    b.command(1, .Stop { unit: u })
+    b.step()
+    let at = b.world.ground_position(0)
+    b.run(10)
+    assert b.world.ground_position(0) == at
+}
+
+test "in a crowd the heavy unit holds its ground and the light one gives way" {
+    let apart: Vec<(f32, f32)> = []
+    for mass in [1.0f32, 30.0] {
+        let b = sc_battle(33, 3)
+        b.registry.archetypes[SC_TANK.index].mass = mass
+        let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+        let _ = sc_place(mut b, SC_WALKER, SC_US, 0.8, 0.0)
+        b.run(60)
+        let tank = b.world.ground_position(0)
+        let walker = b.world.ground_position(1)
+        // Apart either way: only who moved differs.
+        assert tank.dist(walker) > 1.8
+        apart.push((tank.len(), walker.dist(sc_v2(0.8, 0.0))))
+    }
+    let (equal_tank, equal_walker) = apart[0]
+    let (heavy_tank, light_walker) = apart[1]
+    assert (equal_tank - equal_walker).abs() < 0.05
+    assert heavy_tank < 0.1 * equal_tank && light_walker > 1.6 * equal_walker
+}
+
+test "climbing slows a unit that minds slopes, going down or along them does not" {
+    let covered: Vec<f32> = []
+    for to in [sc_v2(0.0, 50.0), sc_v2(0.0, -50.0), sc_v2(50.0, 0.0)] {
+        for slowdown in [0.0f32, 4.0] {
+            let b = sc_battle(65, 3)
+            b.registry.archetypes[SC_WALKER.index].slope_slowdown = slowdown
+            // Straight there, so that only the pace tells the runs apart.
+            b.config.direct_range = 60.0
+            // Rises by 1 m in every 4 m of z.
+            for iz in 0u64..65 { for ix in 0u64..65 { b.terrain.set_height(ix, iz, iz.to_f32() * 0.5) } }
+            let u = sc_place(mut b, SC_WALKER, SC_US, 0.0, 0.0)
+            b.command(0, .Move { unit: u, to })
+            b.run(150)
+            covered.push(b.world.ground_position(0).len())
+        }
+    }
+    // A slope of 1 in 4 at a slowdown of 4 halves the pace.
+    assert (covered[1] / covered[0] - 0.5).abs() < 0.03
+    assert (covered[3] - covered[2]).abs() < 0.01 && (covered[5] - covered[4]).abs() < 0.01
+}
+
+/// `sc_armies` with everything on.
+priv fn mo_armies(seed: u64) -> Battle {
+    let b = sc_armies(seed)
+    for k in [SC_TANK.index, SC_RIFLE.index] {
+        b.registry.archetypes[k].acceleration = if k == SC_TANK.index { 3.0 } else { 8.0 }
+        b.registry.archetypes[k].mass = if k == SC_TANK.index { 40.0 } else { 1.0 }
+        b.registry.archetypes[k].slope_slowdown = 2.0
+    }
+    b
+}
+
+priv fn mo_parallel_matches(seed: u64) needs { std.tasks.Tasks } {
+    let serial = mo_armies(seed)
+    let parallel = mo_armies(seed)
+    for _ in 0..120 {
+        serial.step()
+        parallel.step_parallel()
+        assert serial.state_hash() == parallel.state_hash()
+    }
+    assert serial.stats == parallel.stats && serial.stats.kills > 10
+}
+
+test "a battle with momentum matches the serial one on every core" {
+    provide { std.tasks.PoolTasks } { mo_parallel_matches(23) }
+}
+
+test "a battle saved while its units speed up goes on the same" {
+    let a = mo_armies(24)
+    a.run(12)
+    let moving: u64 = 0
+    for v in a.world.speed { if v != 0.0 { moving += 1 } }
+    assert moving > 900
+    let b = Battle.load_snapshot(a.save_snapshot(), a.registry.clone(), a.theater.clone())?
+    assert a.state_hash() == b.state_hash()
+    a.run(60)
+    b.run(60)
+    assert a.state_hash() == b.state_hash() && a.stats == b.stats
+}

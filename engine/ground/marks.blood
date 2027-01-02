@@ -17,8 +17,13 @@ struct Marks {
     z: Vec<f32>
     radius: Vec<f32>
     slot: Vec<u32>
-    /// Locomotion layer (`0` = ground, `1` = air); consulted only when air units are present.
-    layer: Vec<u8>
+    mass: Vec<f32>
+    /// 0 on the ground, 1 in the air. Units only push those of their own layer.
+    layer: Vec<f32>
+    /// Whether any two units may differ in `mass`, or in `layer`. Without them their columns are
+    /// left alone, which makes a crowd a tenth faster.
+    weighed: bool
+    layered: bool
 }
 
 /// Makes room for `count` units, all still to be `put`. Keeps the buffers, and whatever older
@@ -29,50 +34,58 @@ fn Marks.make_room(mut m: Marks, count: u64) {
         m.z.push(0.0)
         m.radius.push(0.0)
         m.slot.push(0)
-        m.layer.push(0u8)
+        m.mass.push(1.0)
+        m.layer.push(0.0)
     }
 }
 
-fn Marks.put(mut m: Marks, at: u64, mark: Mark) {
+fn Marks.put(mut m: Marks, at: u64, mark: Mark, mass: f32, layer: f32) {
     m.x[at] = mark.x
     m.z[at] = mark.z
     m.radius[at] = mark.radius
     m.slot[at] = mark.slot
-    m.layer[at] = 0u8
-}
-
-fn Marks.put_layered(mut m: Marks, at: u64, mark: Mark, layer: u8) {
-    m.x[at] = mark.x
-    m.z[at] = mark.z
-    m.radius[at] = mark.radius
-    m.slot[at] = mark.slot
+    m.mass[at] = mass
     m.layer[at] = layer
 }
 
+/// What the searching unit is like.
+@derive(Copy)
+struct Pushed {
+    slot: u64
+    at: bfcore.Vec2
+    radius: f32
+    mass: f32
+    layer: f32
+}
+
 /// The push on unit `i` from unit `j`, which is `apart` away from it while the two need `room`.
-fn shove(i: u64, j: u64, apart: bfcore.Vec2, room: f32) -> bfcore.Vec2 {
+/// `yields` is 1 for two of the same mass, and nears 2 or 0 when one is much the heavier.
+fn shove(i: u64, j: u64, apart: bfcore.Vec2, room: f32, yields: f32) -> bfcore.Vec2 {
     let gap = apart.len()
     if gap >= room { return bfcore.Vec2 { x: 0.0, y: 0.0 } }
-    if gap > TOUCHING { return apart.scale((room - gap) * 0.25 / gap) }
+    if gap > TOUCHING { return apart.scale((room - gap) * 0.25 * yields / gap) }
     // Both units derive the same direction; the lower slot goes against it.
     let lo = std.num.min(i, j)
     let hi = std.num.max(i, j)
     let angle = (((lo * 7 + hi * 13) % 16).to_f32()) * (2.0 * std.f32.PI / 16.0)
-    let by = if i == lo { room * -0.25 } else { room * 0.25 }
+    let by = (if i == lo { room * -0.25 } else { room * 0.25 }) * yields
     bfcore.Vec2 { x: angle.cos() * by, y: angle.sin() * by }
 }
 
-/// Adds to `total` the pushes of the units `from..end` on unit `i`, which has `radius` and stands
-/// at `here`. Lane for lane this is `shove`, added up in the same order, so the sum has the very
+/// Adds to `total` the pushes of the units `from..end` on unit `u`. Lane for lane this is `shove`, added up in the same order, so the sum has the very
 /// bits a unit-by-unit loop would give it.
-fn Marks.push(m: Marks, from: u64, end: u64, i: u64, here: bfcore.Vec2, radius: f32, total: bfcore.Vec2) -> bfcore.Vec2 {
+fn Marks.push(m: Marks, from: u64, end: u64, u: Pushed, total: bfcore.Vec2) -> bfcore.Vec2 {
     let xs: [f32] = m.x
     let zs: [f32] = m.z
     let radii: [f32] = m.radius
-    let here_x = std.simd.f32x4.splat(here.x)
-    let here_z = std.simd.f32x4.splat(here.y)
-    let own = std.simd.f32x4.splat(radius)
+    let layers: [f32] = m.layer
+    let here_x = std.simd.f32x4.splat(u.at.x)
+    let here_z = std.simd.f32x4.splat(u.at.y)
+    let own = std.simd.f32x4.splat(u.radius)
+    let layer = std.simd.f32x4.splat(u.layer)
+    let layered = m.layered
     let slack = std.simd.f32x4.splat(1.001)
+    let never = std.simd.f32x4.splat(-1.0)
     let sum = total
     let at = from
     // In a crowd it is a coin toss whether any of four units touches, so a batch of fours is
@@ -87,60 +100,57 @@ fn Marks.push(m: Marks, from: u64, end: u64, i: u64, here: bfcore.Vec2, radius: 
             let room = std.simd.f32x4.add(own, std.simd.f32x4.load_slice(radii, at))
             let apart = std.simd.f32x4.add(std.simd.f32x4.mul(dx, dx), std.simd.f32x4.mul(dz, dz))
             // Generous, so that rounding never rules out what the exact test below would keep.
-            let near = apart <= std.simd.f32x4.mul(std.simd.f32x4.mul(room, room), slack)
+            let reach = std.simd.f32x4.mul(std.simd.f32x4.mul(room, room), slack)
+            let near = if layered {
+                apart <= std.simd.f32x4.select(std.simd.f32x4.load_slice(layers, at) == layer, reach, never)
+            } else {
+                apart <= reach
+            }
             listed[count % listed.len()] = at
             count += if std.simd.boolx4.any(near) { 1u64 } else { 0u64 }
             at += MARK_LANES
         }
         for k in 0..count {
-            sum = m.push_four(listed[k], end, i, here, radius, sum)
+            sum = m.push_four(listed[k], end, u, sum)
         }
     }
     sum
 }
 
 /// `push` for the units `at..at + 4` short of `end`.
-@inline(always) fn Marks.push_four(m: Marks, at: u64, end: u64, i: u64, here: bfcore.Vec2, radius: f32, total: bfcore.Vec2) -> bfcore.Vec2 {
-    let dx = std.simd.f32x4.sub(std.simd.f32x4.splat(here.x), std.simd.f32x4.load_slice(m.x, at))
-    let dz = std.simd.f32x4.sub(std.simd.f32x4.splat(here.y), std.simd.f32x4.load_slice(m.z, at))
-    let room = std.simd.f32x4.add(std.simd.f32x4.splat(radius), std.simd.f32x4.load_slice(m.radius, at))
+@inline(always) fn Marks.push_four(m: Marks, at: u64, end: u64, u: Pushed, total: bfcore.Vec2) -> bfcore.Vec2 {
+    let dx = std.simd.f32x4.sub(std.simd.f32x4.splat(u.at.x), std.simd.f32x4.load_slice(m.x, at))
+    let dz = std.simd.f32x4.sub(std.simd.f32x4.splat(u.at.y), std.simd.f32x4.load_slice(m.z, at))
+    let room = std.simd.f32x4.add(std.simd.f32x4.splat(u.radius), std.simd.f32x4.load_slice(m.radius, at))
     let gap = std.simd.f32x4.sqrt(std.simd.f32x4.add(std.simd.f32x4.mul(dx, dx), std.simd.f32x4.mul(dz, dz)))
     let sum = total
     if end - at < MARK_LANES || std.simd.boolx4.any(gap <= std.simd.f32x4.splat(TOUCHING)) {
         // The end of the run, the unit itself, or one on the very same spot.
         for q in at..std.num.min(at + MARK_LANES, end) {
             let j = m.slot[q].to_u64()
-            if j != i { sum = sum.add(shove(i, j, here.sub(bfcore.Vec2 { x: m.x[q], y: m.z[q] }), radius + m.radius[q])) }
+            if j != u.slot && m.layer[q] == u.layer {
+                let yields = 2.0 * m.mass[q] / (u.mass + m.mass[q])
+                sum = sum.add(shove(u.slot, j, u.at.sub(bfcore.Vec2 { x: m.x[q], y: m.z[q] }), u.radius + m.radius[q], yields))
+            }
         }
         return sum
     }
-    let scale = std.simd.f32x4.div(std.simd.f32x4.mul(std.simd.f32x4.sub(room, gap), std.simd.f32x4.splat(0.25)), gap)
-    // Adding zero for a unit that does not touch leaves the sum as it is.
-    let none = std.simd.f32x4.splat(0.0)
-    let px = std.simd.f32x4.to_array(std.simd.f32x4.select(gap < room, std.simd.f32x4.mul(dx, scale), none))
-    let pz = std.simd.f32x4.to_array(std.simd.f32x4.select(gap < room, std.simd.f32x4.mul(dz, scale), none))
-    bfcore.Vec2 { x: sum.x + px[0] + px[1] + px[2] + px[3], y: sum.y + pz[0] + pz[1] + pz[2] + pz[3] }
-}
-
-/// Layer-aware variant of `Marks.push`: separates ground units only from ground units and air
-/// units only from air units. Used only when a battle has at least one `Locomotion.Air` archetype.
-fn Marks.push_layer(
-    m: Marks,
-    from: u64,
-    end: u64,
-    i: u64,
-    here: bfcore.Vec2,
-    radius: f32,
-    layer: u8,
-    total: bfcore.Vec2,
-) -> bfcore.Vec2 {
-    let sum = total
-    for q in from..end {
-        if m.layer[q] != layer { continue }
-        let j = m.slot[q].to_u64()
-        if j != i {
-            sum = sum.add(shove(i, j, here.sub(bfcore.Vec2 { x: m.x[q], y: m.z[q] }), radius + m.radius[q]))
-        }
+    let overlap = std.simd.f32x4.mul(std.simd.f32x4.sub(room, gap), std.simd.f32x4.splat(0.25))
+    if m.weighed {
+        let mass = std.simd.f32x4.load_slice(m.mass, at)
+        // Exactly 1 for two of the same mass
+        let yields = std.simd.f32x4.div(std.simd.f32x4.mul(std.simd.f32x4.splat(2.0), mass), std.simd.f32x4.add(std.simd.f32x4.splat(u.mass), mass))
+        overlap = std.simd.f32x4.mul(overlap, yields)
     }
-    sum
+    let scale = std.simd.f32x4.div(overlap, gap)
+    // Adding zero for a unit that does not touch, or flies over this one, leaves the sum as it is.
+    let none = std.simd.f32x4.splat(0.0)
+    let pushes = if m.layered {
+        gap < std.simd.f32x4.select(std.simd.f32x4.load_slice(m.layer, at) == std.simd.f32x4.splat(u.layer), room, none)
+    } else {
+        gap < room
+    }
+    let px = std.simd.f32x4.to_array(std.simd.f32x4.select(pushes, std.simd.f32x4.mul(dx, scale), none))
+    let pz = std.simd.f32x4.to_array(std.simd.f32x4.select(pushes, std.simd.f32x4.mul(dz, scale), none))
+    bfcore.Vec2 { x: sum.x + px[0] + px[1] + px[2] + px[3], y: sum.y + pz[0] + pz[1] + pz[2] + pz[3] }
 }
