@@ -68,3 +68,7 @@ Create a standalone external game repo:
 ## Status
 
 **Phases 0–8 Complete** — General-purpose 3D RTS & 4X Bloodfront engine: pure deterministic ground/RTS core (economy, buildings, capture points, tech trees, Fog of War, spatial grid, independent turrets, built-in skirmish AI, binary save/load), Godot-class WebGPU PBR/shadows/skybox/bloom/glTF 2.0 graphics & Audio v2 runtime, 4X grand-strategy layer (diplomacy, empire tech, upkeep, strategic AI), space/orbital theater, deterministic lockstep multiplayer relay, and hardened agent-native CLI/AOV/MCP tooling. See [PLAN.md](PLAN.md).
+
+## Licence
+
+Bloodfront is free to use under the [MIT licence](LICENSE), in games you sell too. To report a problem or send a change, see [CONTRIBUTING.md](CONTRIBUTING.md).
