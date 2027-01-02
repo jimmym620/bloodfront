@@ -22,6 +22,8 @@ pub const RIVER_BED: f32 = -5.0
 /// `BANK_WIDTH`. The water is about 27 m wide.
 pub const RIVER_REACH: f32 = 17.0
 pub const BANK_WIDTH: f32 = 8.0
+/// How far the river turns aside on its way out through the rim.
+pub const RIVER_BEND: f32 = 90.0
 
 /// The two fords: `z` of their middle, half their width, and the height of their bed.
 pub const FORD_NORTH_Z: f32 = -117.0
@@ -146,9 +148,9 @@ priv fn smooth(t: f32) -> f32 {
 }
 
 /// The middle of the river at `z`. It runs straight through the middle of the field, where the
-/// bridge is.
+/// bridge is, and turns away at both ends, so that the valley's wall closes the view.
 pub fn river_x(z: f32) -> f32 {
-    16.0 * (z / 75.0).sin() * smooth((z.abs() - 35.0) / 35.0)
+    16.0 * (z / 75.0).sin() * smooth((z.abs() - 35.0) / 35.0) + RIVER_BEND * smooth((z.abs() - 165.0) / 75.0)
 }
 
 /// The road's corners, west to east.

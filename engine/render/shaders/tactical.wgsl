@@ -756,7 +756,7 @@ fn ground_offset(unit: UnitState, worldPos: vec3<f32>, height: f32, follow: f32)
 
 // The patch reaches this much past the unit's own width and length: a share of them, and metres.
 const CONTACT_REACH = vec2<f32>(0.4, 0.35);
-const CONTACT_DARKNESS: f32 = 0.72;
+const CONTACT_DARKNESS: f32 = 0.55;
 
 struct ContactOut {
   @builtin(position) clipPos: vec4<f32>,

@@ -39,7 +39,8 @@ export const TRACKS: readonly (readonly (readonly [number, number])[])[] = [
 
 export function riverX(z: number): number {
   const ease = Math.min(1, Math.max(0, (Math.abs(z) - 35) / 35));
-  return 16 * Math.sin(z / 75) * ease * ease * (3 - 2 * ease);
+  const bend = Math.min(1, Math.max(0, (Math.abs(z) - 165) / 75));
+  return 16 * Math.sin(z / 75) * ease * ease * (3 - 2 * ease) + 90 * bend * bend * (3 - 2 * bend);
 }
 
 export function distanceToPath(path: readonly (readonly [number, number])[], x: number, z: number): number {

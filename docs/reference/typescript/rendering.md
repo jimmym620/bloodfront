@@ -578,11 +578,13 @@ class WebGpuRenderer {
    * How many are drawn at once is `maxLights` of the quality preset, shared with battle effects.
    */
   addLight(light: LightSpec): LightHandle;
+  /** `focus` is the point the camera looks at, which gets the sharpest shadows; without it, one is worked out. */
   render(
     viewProj: Float32Array,
     invViewProj: Float32Array,
     cameraEye: Float32Array,
     timeSec: number,
+    focus?: readonly [number, number, number],
   ): void;
   destroy(): void;
 }
