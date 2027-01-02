@@ -145,6 +145,17 @@ describe.skipIf(!built)('createGame', () => {
     off();
     press('Space');
     expect(game.paused).toBe(true);
+
+    const seen: string[] = [];
+    const removals = [
+      game.on({ onKeyDown: () => void seen.push('game') }),
+      game.on({ onKeyDown: (e) => { seen.push('tool'); return e.code === 'KeyT'; } }, { first: true }),
+    ];
+    press('KeyT');
+    expect(seen).toEqual(['tool']);
+    press('KeyY');
+    expect(seen).toEqual(['tool', 'tool', 'game']);
+    for (const remove of removals) remove();
   });
 
   test('destroy stops the loop and the GPU', async () => {

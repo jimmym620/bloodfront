@@ -778,8 +778,6 @@ async function boot(): Promise<void> {
     },
     onKeyDown: (e) => {
       const noMods = !e.metaKey && !e.ctrlKey && !e.altKey;
-      // The editor's keys are its own: Ctrl+S saves the map there, not a snapshot
-      if (mapEditor.isOpen) return false;
       // Ctrl+S / Cmd+S or bound saveSnapshot key (F5)
       if (((e.ctrlKey || e.metaKey) && e.code === 'KeyS') || (noMods && inputMap.matches('saveSnapshot', e))) {
         e.preventDefault();
