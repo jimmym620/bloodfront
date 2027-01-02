@@ -54,6 +54,7 @@ export {
   VFX_SMOKE,
   VFX_TRACER,
   VisualParticleSystem,
+  blastShake,
   type GpuParticleFrame,
 } from './particles';
 

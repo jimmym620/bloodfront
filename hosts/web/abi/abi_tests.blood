@@ -674,3 +674,30 @@ test "a stress wave stands both sides in their bands and plays the same through 
     assert audio_cue_count(twin) == audio_cue_count(serial) && vfx_count(twin) == vfx_count(serial)
     assert destroy(serial) == 1 && destroy(twin) == 1
 }
+
+/// A shell of faction 1 going off at `x`, played for `player`: effects and sounds that follow.
+priv fn shell_at(x: f32, player: u32) -> (u32, u32) {
+    let b = foggy(4)
+    b.run(1)
+    b.shots.push(bfground.Shot {
+        pos: bfcore.Vec3 { x, y: 0.3, z: 0.0 }, vel: bfcore.Vec3 { x: 0.0, y: -20.0, z: 0.0 }, faction: 1u32
+        damage: 1.0, penetration: 1.0, blast_radius: 2.0, crater_radius: 0.0, crater_depth: 0.0
+        cargo: .Shell, age: 1u16
+    })
+    let handle = adopt_styled(move b, bfrender.VisualRegistry.new(), [], player)
+    assert step_fast(handle, 1) == 2
+    let out: Vec<f32> = Vec.filled(vfx_count(handle).to_u64() * bfrender.VFX_FLOATS, 0.0f32)
+    let seen = write_vfx(handle, mut out)
+    let heard = audio_cue_count(handle)
+    assert destroy(handle) == 1
+    (seen, heard)
+}
+
+test "explosions in the fog are neither seen nor heard" {
+    // Out of everyone's sight; the player's own side and a spectator still get it.
+    assert shell_at(8.0, 0) == (0, 0)
+    assert shell_at(8.0, 1) == (2, 1)
+    assert shell_at(8.0, bfui.SPECTATOR) == (2, 1)
+    // Beside the player's own units.
+    assert shell_at(-28.0, 0) == (2, 1)
+}

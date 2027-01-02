@@ -68,3 +68,26 @@ test "a spectator sees every death, a restored world reports none, and a reused 
     advanced(mut rs, mut b)
     assert rs.death_count() == 0
 }
+
+test "shots the fog hides are left out of the effects, except one's own" {
+    let b = fogged()
+    for x in [-48.0f32, 48.0f32] {
+        for faction in [0u32, 1u32] {
+            b.shots.push(bfground.Shot {
+                pos: bfcore.Vec3 { x, y: 3.0, z: 0.0 }, vel: bfcore.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, faction
+                damage: 1.0, penetration: 1.0, blast_radius: 0.0, crater_radius: 0.0, crater_depth: 0.0
+                cargo: .Shell, age: 1u16
+            })
+        }
+    }
+    let visuals = VisualRegistry.default_for(b.registry)
+    let rs = RenderState.new(b, move visuals)
+    let out: Vec<f32> = Vec.filled(rs.vfx_count(b) * VFX_FLOATS, 0.0f32)
+    assert rs.write_vfx(b, mut out) == 4
+    assert rs.write_vfx_for_faction(b, 0, mut out) == 3
+    assert out[3] == -48.0 && out[VFX_FLOATS + 3] == -48.0 && out[2 * VFX_FLOATS + 3] == 48.0
+    // Faction 1 has a unit at each end.
+    assert rs.write_vfx_for_faction(b, 1, mut out) == 4
+    b.config.fog_of_war = false
+    assert rs.write_vfx_for_faction(b, 0, mut out) == 4
+}

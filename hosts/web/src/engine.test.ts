@@ -55,10 +55,12 @@ import {
 } from './net';
 import {
   MAX_DECALS,
+  blastShake,
   GPU_MAX_PARTICLES,
   MAX_EVENT_SPAWNS_PER_FRAME,
   MAX_PARTICLES,
   VFX_DROP_TRAIL,
+  VFX_EXPLOSION,
   VFX_FIRE,
   VFX_KIND_DECAL,
   VFX_MUZZLE,
@@ -122,6 +124,7 @@ import {
   STATIC_PROP_INSTANCE_FLOATS,
   alignLodToBase,
   bakeMaterialTexels,
+  decalVertexCount,
   evaluatePoseBanks,
   matchSubmeshes,
   packStaticPropInstances,
@@ -1083,6 +1086,42 @@ describe('5. TacticalCamera: InputActionMap integration & trauma decay', () => {
     expect(cam.getTrauma()).toBe(0);
 
     cam.destroy();
+  });
+
+  test('a blast shakes the camera as much at any frame rate', () => {
+    const vfx = (kind: number, alpha: number, radius: number): number[] => [0, 0, 0, 0, 1, 0, 1, 1, 1, alpha, radius, kind];
+    const shake = (...effects: number[][]): number => blastShake(new Float32Array(effects.flat()), effects.length);
+    expect(shake()).toBe(0);
+    // Too small, faded, and not a blast at all
+    expect(shake(vfx(VFX_EXPLOSION, 0.9, 1.5), vfx(VFX_EXPLOSION, 0.8, 4), vfx(VFX_SKY_BEAM, 0.8, 1), vfx(VFX_TRACER, 1, 4))).toBe(0);
+    expect(shake(vfx(VFX_EXPLOSION, 0.9, 2))).toBeGreaterThan(0);
+    expect(shake(vfx(VFX_EXPLOSION, 0.9, 2), vfx(VFX_EXPLOSION, 0.9, 9))).toBe(shake(vfx(VFX_EXPLOSION, 0.9, 2)));
+    expect(shake(vfx(VFX_EXPLOSION, 0.9, 2), vfx(VFX_SKY_BEAM, 0.9, 1))).toBeGreaterThan(shake(vfx(VFX_EXPLOSION, 0.9, 2)));
+
+    const after = (fps: number): number => {
+      const cam = new TacticalCamera(makeMockCanvas());
+      for (let i = 0; i < fps / 30; i++) {
+        cam.addTrauma(shake(vfx(VFX_EXPLOSION, 0.9, 2)) / fps);
+        cam.update(1 / fps, 16 / 9);
+      }
+      const trauma = cam.getTrauma();
+      cam.destroy();
+      return trauma;
+    };
+    expect(after(30)).toBeGreaterThan(0.5);
+    expect(after(60)).toBeCloseTo(after(30), 5);
+    expect(after(240)).toBeCloseTo(after(30), 5);
+  });
+
+  test('a scorch mark has room for every terrain cell it can touch', () => {
+    for (const cell of [0.5, 2, 3]) {
+      for (const radius of [0.1, 1.8, 2.7, 7]) {
+        for (let at = 0; at < cell; at += cell / 7) {
+          const side = Math.ceil((at + 1.1 * radius) / cell) - Math.floor((at - 1.1 * radius) / cell);
+          expect(decalVertexCount(radius, cell)).toBeGreaterThanOrEqual(6 * Math.min(32, side) ** 2);
+        }
+      }
+    }
   });
 });
 
@@ -3196,7 +3235,7 @@ describe('live lag-spike telemetry and RuntimeProfiler', () => {
 
 describe('Wave 2: biome themes, alpha-blended smoke & static 3D props', () => {
   test('resolves built-in biome themes, merges custom overrides, and packs 16 vec4 theme uniforms', () => {
-    expect(SHADER_ABI_VERSION).toBe(7);
+    expect(SHADER_ABI_VERSION).toBe(8);
     expect(isBiomeThemeName('temperate')).toBe(true);
     expect(isBiomeThemeName('arid')).toBe(true);
     expect(isBiomeThemeName('arctic')).toBe(true);
@@ -3403,7 +3442,7 @@ describe('Wave 3: fading corpses, burning wrecks & web SDK barrel', () => {
   });
 
   test('sdk.ts exports the canonical engine web-host boundary and ABI version', () => {
-    expect(sdk.SHADER_ABI_VERSION).toBe(7);
+    expect(sdk.SHADER_ABI_VERSION).toBe(8);
     expect(typeof sdk.WebGpuRenderer).toBe('function');
     expect(typeof sdk.WreckManager).toBe('function');
     expect(typeof sdk.UnitInterpolator).toBe('function');

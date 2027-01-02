@@ -151,9 +151,10 @@ priv fn HostSession.play(mut s: HostSession, steps: u32, rules: bfground.GameRul
     s.after_steps(count)
 }
 
-/// Feeds what the last `count` ticks did to VFX, audio and selection.
+/// Feeds what the player saw of the last `count` ticks to VFX and audio, and updates selection.
 priv fn HostSession.after_steps(mut s: HostSession, count: u64) {
-    let evs = s.battle.take_events()
+    let all = s.battle.take_events()
+    let evs = s.battle.events_seen_by(s.selection.player_faction, all)
     s.render.advance(mut s.battle, evs, s.battle.world.dt * count.to_f32())
     s.audio.ingest_events(evs)
     s.selection.prune(s.battle.world)
@@ -462,6 +463,7 @@ pub fn write_render_units(handle: u64, mut out: [f32]) -> u32 {
     } ?? 0
 }
 
+/// The most effects `write_vfx` can write: it leaves out shots the fog hides from the player.
 pub fn vfx_count(handle: u64) -> u32 {
     std.hot.try_with_box<HostSession, u32>(handle) { s => s.render.vfx_count(s.battle).to_u32() } ?? 0
 }
@@ -471,7 +473,7 @@ pub fn write_vfx(handle: u64, mut out: [f32]) -> u32 {
         let need = s.render.vfx_count(s.battle) * bfrender.VFX_FLOATS
         if out.len() < need { return 0u32 }
         ensure_f32(mut s.scratch_f32, need)
-        let count = s.render.write_vfx(s.battle, mut s.scratch_f32)
+        let count = s.render.write_vfx_for_faction(s.battle, s.selection.player_faction, mut s.scratch_f32)
         for k in 0..(count * bfrender.VFX_FLOATS) {
             out[k] = s.scratch_f32[k]
         }

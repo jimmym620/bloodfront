@@ -216,6 +216,58 @@ function assert(ok: boolean, label: string): void {
 }
 
 // ---------------------------------------------------------------------------------------------------
+// Scorch marks on uneven ground
+// ---------------------------------------------------------------------------------------------------
+{
+  const [X, Z] = [stats.centerX - 24, stats.centerZ + 20];
+  Object.assign(size, { width: 1280, height: 720 });
+  renderer.setWaterEnabled(false, 0);
+  sim.sculptTerrain(X, Z, 12, 9, 0);
+  renderer.syncDirtyTerrainChunks(sim);
+  const heights = sim.readHeights();
+  const columns = Math.round(sim.worldWidth / sim.cellSize) + 1;
+  const height = (x: number, z: number): number => {
+    const [gx, gz] = [(x - sim.originX) / sim.cellSize, (z - sim.originZ) / sim.cellSize];
+    const [ix, iz] = [Math.floor(gx), Math.floor(gz)];
+    const [fx, fz] = [gx - ix, gz - iz];
+    const at = (dx: number, dz: number): number => heights[(iz + dz) * columns + ix + dx]!;
+    return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
+  };
+  for (const [name, x, z] of [['the side of a hill', X + 6, Z + 3], ['the top of a hill', X, Z]] as const) {
+    const radius = 6;
+    camera.focusWorld(x, height(x, z), z, 30);
+    for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
+    const draw = async (marks: number[]): Promise<Uint8Array> => {
+      for (let i = 0; i < 4; i++) {
+        renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+        renderer.uploadVfx(new Float32Array(marks), marks.length / 12);
+        renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+      }
+      return (await readPixels()).rgb;
+    };
+    const bare = await draw([]);
+    const marked = await draw([x, height(x, z) + 0.06, z, 0, 0.7, 0, 9, 0, 9, 1, radius, 7]);
+    await check(`scorch mark on ${name}`);
+    let inside = 0;
+    let painted = 0;
+    for (let py = 0; py < size.height; py += 3) {
+      for (let px = 0; px < size.width; px += 3) {
+        const { origin, dir } = camera.ndcToRay((px + 0.5) / size.width * 2 - 1, 1 - (py + 0.5) / size.height * 2);
+        let t = 0;
+        while (t < 200 && origin[1] + dir[1] * t > height(origin[0] + dir[0] * t, origin[2] + dir[2] * t)) t += 0.05;
+        if (Math.hypot(origin[0] + dir[0] * t - x, origin[2] + dir[2] * t - z) > radius * 0.45) continue;
+        inside++;
+        const at = (py * size.width + px) * 3;
+        if (Math.abs(marked[at]! - bare[at]!) + Math.abs(marked[at + 1]! - bare[at + 1]!) + Math.abs(marked[at + 2]! - bare[at + 2]!) > 30) painted++;
+      }
+    }
+    assert(inside > 500 && painted > inside * 0.98, `scorch mark on ${name}: ${painted} of ${inside} sampled pixels painted`);
+  }
+  renderer.setWaterEnabled(true, stats.minHeight + (stats.maxHeight - stats.minHeight) * 0.3);
+  camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Render scale
 // ---------------------------------------------------------------------------------------------------
 for (const [width, height] of [[1280, 720], [801, 455], [1, 1]] as const) {
