@@ -301,7 +301,7 @@ function referenceCull(data: Float32Array): { buckets: Map<number, number>; visi
     const length = Math.hypot(p[0]!, p[1]!, p[2]!);
     return p.map((v) => v / length);
   });
-  const { lod0Dist, lod1Dist } = renderer.getGraphicsProfile();
+  const { lod0Dist, lod1Dist } = renderer.getLodDistances();
   const buckets = new Map<number, number>();
   let visible = 0;
   let unsure = 0;

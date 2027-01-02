@@ -81,6 +81,7 @@ import {
   writeThemeUniforms,
 } from './theme';
 import type { UnitInterpView } from './unit_interp';
+import { orderForVertexReuse, type IndexRange } from './vertex_order';
 
 export type { GraphicsQuality, GraphicsQualityProfile } from './quality';
 export { BIOME_THEMES, SHADER_ABI_VERSION, type BiomeTheme, type BiomeThemeName } from './theme';
@@ -1552,18 +1553,21 @@ export class WebGpuRenderer {
     return buf;
   }
 
-  private uploadLodMesh(label: string, geometry: UnitMeshGeometry): GpuLodMesh {
+  /** `ranges` are the runs of triangles that get drawn on their own, such as an asset's submeshes. */
+  private uploadLodMesh(label: string, geometry: UnitMeshGeometry, ranges?: readonly IndexRange[]): GpuLodMesh {
+    const indices = orderForVertexReuse(geometry.indices, geometry.vertices.length / UNIT_VERTEX_FLOATS, ranges);
     return {
       vertexBuffer: this.createVertexBuffer(`${label} VB`, geometry.vertices),
-      indexBuffer: this.createIndexBuffer32(`${label} IB`, geometry.indices),
+      indexBuffer: this.createIndexBuffer32(`${label} IB`, indices),
       indexCount: geometry.indices.length,
     };
   }
 
   private uploadSkinnedMesh(label: string, asset: PbrMeshAsset): GpuLodMesh {
+    const indices = orderForVertexReuse(asset.indices, asset.vertices.length / UNIT_VERTEX_FLOATS, asset.submeshes);
     return {
       vertexBuffer: this.createVertexBuffer(`${label} VB`, packSkinnedVertices(asset)),
-      indexBuffer: this.createIndexBuffer32(`${label} IB`, asset.indices),
+      indexBuffer: this.createIndexBuffer32(`${label} IB`, indices),
       indexCount: asset.indices.length,
       isSkinned: true,
     };
@@ -1638,10 +1642,10 @@ export class WebGpuRenderer {
         : withSubmeshes(
             sharesSkeleton
               ? this.uploadSkinnedMesh(`Unit Mesh ${meshCode} Skinned LOD1`, extraLods.lod1)
-              : this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1),
+              : this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1, extraLods.lod1.submeshes),
             extraLods.lod1,
           );
-      const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2), extraLods.lod2);
+      const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2, extraLods.lod2?.submeshes), extraLods.lod2);
 
       const jointBuffer = this.device.createBuffer({
         label: `Unit Mesh ${meshCode} Skin Joint Matrices`,
@@ -1683,9 +1687,9 @@ export class WebGpuRenderer {
       return;
     }
 
-    const lod0 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0), pbrAsset);
-    const lod1 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1), extraLods.lod1 ?? pbrAsset);
-    const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2), extraLods.lod2);
+    const lod0 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD0`, lodSet.lod0, pbrAsset?.submeshes), pbrAsset);
+    const lod1 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD1`, lodSet.lod1, (extraLods.lod1 ?? pbrAsset)?.submeshes), extraLods.lod1 ?? pbrAsset);
+    const lod2 = withSubmeshes(this.uploadLodMesh(`Unit Mesh ${meshCode} LOD2`, lodSet.lod2, extraLods.lod2?.submeshes), extraLods.lod2);
 
     const hasAnim = Boolean(pbrAsset && pbrAsset.animations.length > 0);
     this.meshes.set(meshCode, {
@@ -2586,6 +2590,17 @@ export class WebGpuRenderer {
     this.resize();
   }
 
+  /**
+   * How far away units change to LOD1 and LOD2, in metres. The preset's distances suit a full-size scene.
+   * In a scaled-down one units cover fewer pixels, so LOD1 starts sooner, at the same size in pixels:
+   * lowering the resolution alone would not help a GPU that is short of vertex work. LOD2 stays where it
+   * is, as it is not animated, which shows at any resolution.
+   */
+  public getLodDistances(): { lod0Dist: number; lod1Dist: number } {
+    const { lod0Dist, lod1Dist } = this.profile;
+    return { lod0Dist: lod0Dist * this.renderScale, lod1Dist };
+  }
+
   /** The render scale in use and the size of the scene's textures, in pixels. */
   public getRenderResolution(): { scale: number; width: number; height: number } {
     return { scale: this.renderScale, width: this.sceneWidth, height: this.sceneHeight };
@@ -2750,7 +2765,7 @@ export class WebGpuRenderer {
   /** Uploads a static prop's mesh and textures without touching the one registered. */
   private async loadStaticPropPbr(meshId: number, asset: PbrMeshAsset): Promise<StaticPropMeshEntry> {
     const baseGeom: UnitMeshGeometry = { vertices: asset.vertices, indices: asset.indices };
-    const mesh = this.uploadLodMesh(`Static Prop PBR ${meshId}`, baseGeom);
+    const mesh = this.uploadLodMesh(`Static Prop PBR ${meshId}`, baseGeom, asset.submeshes);
     const textures: TextureCache = new Map();
     try {
       const materials = await this.uploadAuthoredMaterials(asset, textures);
@@ -3838,8 +3853,9 @@ export class WebGpuRenderer {
     params.set(this.shadowNearFrustumPlanes, 24);
     params.set(this.shadowFarFrustumPlanes, 48);
     params.set(this.lastCameraEye, 72);
-    params[75] = this.profile.lod0Dist ** 2;
-    params[76] = this.profile.lod1Dist ** 2;
+    const { lod0Dist, lod1Dist } = this.getLodDistances();
+    params[75] = lod0Dist ** 2;
+    params[76] = lod1Dist ** 2;
     this.cullParamsU32[77] = this.unitCount;
     params[78] = this.unitInterpAlpha;
     this.cullParamsU32[79] = updateFarShadow ? 0 : CULL_FLAG_SKIP_FAR;
