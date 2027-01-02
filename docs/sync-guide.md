@@ -407,3 +407,21 @@ let tube = t.add_deck(bfground.Deck.tunnel(v3(34.0, 0.6, 44.0), v3(58.0, 0.6, 44
 - **Your own `match` on `Event`** needs an arm for `.DeckChanged`.
 - Generate `abi_exports.blood` again (`bloodfront exports`): the three move orders take a last `level` parameter. An older WASM still works, and sends every order to the ground.
 - **Weather** treats a bridge's roadway like the ground: snow settles on it and rain wets it. Nothing settles on water or on the bed under it. Units with fitted feet stand on the roadway.
+
+## 15. The map editor
+
+`attachEditor` puts the engine's map editor on your game, next to `attachTacticalHud`:
+
+```ts
+const editor = attachEditor(game, { playHud: [myHudElement] });
+await editor.open();          // edits the running battle, which is paused
+await editor.open(mapText);   // or a map of yours
+await editor.close();         // the page is as before
+```
+
+- The editor's code is fetched on the first `open`; a game that never calls it does not load it.
+- It edits a `MapDocument` and shows it through the game's `loadMap`, `updateMap`, `setMapHeights` and `saveMap`. A build without them makes `open` reject.
+- `options.slots` takes your elements for the FX and Rigging workspaces, `onWorkspace` tells you which one shows, and `playHud` lists the parts of your HUD to keep over the map during Play. `files` and `drafts` replace where maps and autosaves go.
+- While it is open the editor claims the pointer and the engine's shortcuts. Your own `onKeyDown` hooks run before it: return early there while `editor.isOpen`.
+- W, Q and E are tools of the editor and also move the camera, as in the game.
+- The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open.

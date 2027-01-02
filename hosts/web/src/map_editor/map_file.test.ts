@@ -1,7 +1,6 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
-import { MapEditorController } from '../editor';
-import { GroundPaint } from '../ground_paint';
+import firstExport from './first_editor_export.json';
 import { findProblems } from './checks';
 import { DEFAULT_TERRAIN, decodeMap, encodeMap, MapError } from './map_file';
 import { testMap } from './test_map';
@@ -73,10 +72,8 @@ describe('the map file', () => {
   });
 
   test('reads what the first editor exports', () => {
-    const panel = { querySelector: () => null, querySelectorAll: () => [] } as unknown as HTMLElement;
-    const sim = { gridWidth: 3, gridDepth: 2, cellSize: 2, originX: -2, originZ: -1 } as never;
-    const editor = new MapEditorController(sim, panel, { onWorldChanged: () => {}, onToast: () => {} }, new GroundPaint());
-    const scenario = editor.buildScenarioJson(new Float32Array([0, 1.25, 2, 3, 4, 5])) as any;
+    // What `MapEditorController.exportScenarioJson` wrote, kept since that editor is gone
+    const scenario = structuredClone(firstExport) as any;
     scenario.editor_map.placed_obstacles = [{ cx: 0, cz: 0, sx: 4, sy: 2.5, sz: 4 }];
     scenario.editor_map.spawned_units = [{ archetype: 1, faction: 1, x: 1, z: 0, yaw: Math.PI }];
     const back = decodeMap(JSON.stringify(scenario, null, 2));
