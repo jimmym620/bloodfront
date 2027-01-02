@@ -3,6 +3,7 @@
 // metric scale (+Y up, +Z forward), and partId convention as `meshes.ts` and `parts.ts`.
 
 import { UNIT_VERTEX_FLOATS, type UnitMeshGeometry } from './meshes';
+import type { MapPiers } from './layers';
 import { PART_BARREL, PART_TURRET } from './parts';
 
 export interface BridgeGeometryOptions {
@@ -12,6 +13,8 @@ export interface BridgeGeometryOptions {
   startHeight: number;
   endHeight: number;
   clearance: number;
+  /** Where the simulation has them, so that what is drawn is what is solid. */
+  piers: MapPiers;
 }
 
 export interface TunnelPortalGeometryOptions {
@@ -141,10 +144,10 @@ function pushFrustumY(
  * Generates a military engineering bridge running along +Z, centred on X = 0, Z = 0,
  * sloping evenly from `startHeight` (at z = -length/2) to `endHeight` (at z = +length/2)
  * along the top of the roadway. Includes raised chamfered kerbs, longitudinal steel girders
- * underneath, and concrete pier bents spaced 15-25 m apart reaching `clearance` metres down.
+ * underneath, and concrete pier bents where `piers` has them, reaching `clearance` metres down.
  */
 export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeometry {
-  const { length, width, thickness, startHeight, endHeight, clearance } = opts;
+  const { length, width, thickness, startHeight, endHeight, clearance, piers } = opts;
   const v: number[] = [];
   const idx: number[] = [];
 
@@ -264,20 +267,18 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
     pushFace(v, idx, [[gx1, bot0, gz0], [gx0, bot0, gz0], [gx0, top0, gz0], [gx1, top0, gz0]], PART_DARK);
   }
 
-  // Pier bents: 15-25 m spacing for long bridges, no middle pier when length < 25 m
-  const pierD = clamp(width * 0.1, 0.7, 1.35);
-  const endInset = Math.min(pierD * 0.5 + 0.15, length * 0.12);
-  const spanTotal = Math.max(length - 2 * endInset, 0.5);
-  const numSpans = length < 25 ? 1 : Math.max(1, Math.round(spanTotal / 20));
+  // Pier bents
+  const numSpans = piers.rows - 1;
+  const pierD = piers.depth / 0.78;
   const capH = clamp(girderH * 0.85, 0.35, Math.min(0.85, clearance * 0.25));
   const capHalfW = Math.max(halfW - sideChamfer * 0.5, width * 0.35);
-  const colCount = width < 5 ? 1 : width <= 11 ? 2 : 3;
-  const colW = clamp(width * 0.11, 0.65, 1.25);
-  const colD = pierD * 0.78;
+  const colCount = piers.columns;
+  const colW = piers.width;
+  const colD = piers.depth;
   const footPad = clamp(colW * 0.18, 0.12, 0.28);
 
   for (let p = 0; p <= numSpans; p++) {
-    const pz = -spanTotal * 0.5 + (p / numSpans) * spanTotal;
+    const pz = -halfL + piers.first + p * piers.spacing;
     const pz0 = pz - pierD * 0.5;
     const pz1 = pz + pierD * 0.5;
     // Anchor pier cap below the lower soffit edge across pierD so it never pierces a sloped deck
@@ -291,14 +292,13 @@ export function createBridgeGeometry(opts: BridgeGeometryOptions): UnitMeshGeome
     pushBox(v, idx, -capHalfW, capBotY, pz0, capHalfW, capTopY, pz1, PART_DARK);
 
     // Pier columns and flared footing plinths reaching down to `soffitY(pz) - clearance`
-    const colSpan = Math.max(capHalfW - colW * 0.85, 0);
     const colAvailH = capBotY - pierBottomY;
     const footH = colAvailH > 0.6 ? clamp(colAvailH * 0.14, 0.25, 0.65) : 0;
     const colStartY = pierBottomY + footH;
 
     for (let c = 0; c < colCount; c++) {
       const frac = colCount === 1 ? 0 : (c / (colCount - 1)) * 2 - 1;
-      const cx = frac * colSpan;
+      const cx = frac * piers.reach;
       if (footH > 0) {
         pushBox(
           v,

@@ -2,6 +2,20 @@
 
 type Vec3 = readonly [number, number, number];
 
+/** Where the columns under a bridge stand, as `Piers` of `engine/ground/deck.blood` lays them out. */
+export interface MapPiers {
+  /** Rows along the bridge: the first `first` metres from `from`, each next one `spacing` further. */
+  rows: number;
+  first: number;
+  spacing: number;
+  /** Columns in a row, the outer two `reach` metres to either side of the middle. */
+  columns: number;
+  reach: number;
+  /** A column's size across the bridge, and along it. */
+  width: number;
+  depth: number;
+}
+
 /** A bridge or tunnel, as `Deck` of `engine/ground/deck.blood`. */
 export interface MapDeck {
   from: Vec3;
@@ -16,6 +30,8 @@ export interface MapDeck {
   standing: boolean;
   /** Whether `from` and `to` meet the ground, rather than another deck. */
   open: readonly [boolean, boolean];
+  /** No rows for a tunnel. */
+  piers: MapPiers;
 }
 
 export interface MapLayers {
@@ -28,7 +44,7 @@ export interface MapLayers {
 export const NO_LAYERS: MapLayers = { water: null, decks: [] };
 
 const HEAD_FLOATS = 3;
-const DECK_FLOATS = 12;
+const DECK_FLOATS = 19;
 
 /** Reads what `write_layers` of `engine/render/layers.blood` wrote. */
 export function decodeLayers(floats: Float32Array): MapLayers {
@@ -45,6 +61,7 @@ export function decodeLayers(floats: Float32Array): MapLayers {
       mesh: f[9]!,
       standing: f[10] === 1,
       open: [(f[11]! & 1) !== 0, (f[11]! & 2) !== 0],
+      piers: { rows: f[12]!, first: f[13]!, spacing: f[14]!, columns: f[15]!, reach: f[16]!, width: f[17]!, depth: f[18]! },
     });
   }
   return { water: floats[0] === 1 ? floats[1]! : null, decks };

@@ -431,3 +431,111 @@ test "a damaged save with water, decks and routes is refused or loads, and never
     }
     assert refused > 0
 }
+
+/// A lake 6 m deep with one level bridge `length` long and 8 m wide over it, 5 m up, turned `angle` from
+/// the x axis.
+priv fn dk_lake(cell: f32, length: f32, angle: f32, max_health: f32) -> Battle {
+    let half = (64.0f32 / cell).ceil()
+    let samples = half.to_u64() * 2 + 1
+    let t = Terrain.flat(samples, samples, cell, sc_v2((0.0 - half) * cell, (0.0 - half) * cell), -6.0)
+    t.set_water(.Some(-0.5))
+    let end = sc_v2(angle.cos(), angle.sin()).scale(length * 0.5)
+    let _ = t.add_deck(Deck.bridge(dk_v3(0.0 - end.x, 5.0, 0.0 - end.y), dk_v3(end.x, 5.0, end.y), 8.0, max_health))
+    dk_battle(move t)
+}
+
+priv fn dk_open(b: Battle, archetype: bfsim.ArchetypeId, x: f32, z: f32) -> bool {
+    b.terrain.costs(b.move_class(archetype))[b.terrain.index_at(sc_v2(x, z))] != 0
+}
+
+/// Whether `at` is in the cell nearest the middle of one of the first deck's columns, worked out anew
+/// from `Deck.piers`.
+priv fn dk_in_column(t: Terrain, at: bfcore.Vec2) -> bool {
+    let d = t.decks[0]
+    let piers = d.piers()
+    for row in 0..piers.rows {
+        for k in 0..piers.columns {
+            let along = piers.first + row.to_f32() * piers.spacing
+            let q = d.place(DeckSpot { along, across: piers.across(k) })
+            if t.index_at(q) == t.index_at(at) { return true }
+        }
+    }
+    false
+}
+
+/// Sends `boat` to `to` and checks that it gets there without ever being in a pier.
+priv fn dk_sail(mut b: Battle, boat: bfcore.EntityId, to: bfcore.Vec2, ticks: u32) {
+    b.command(b.world.tick, .Move { unit: boat, to })
+    for _ in 0..ticks {
+        b.step()
+        assert !dk_in_column(b.terrain, dk_at(b, boat).ground())
+    }
+    assert dk_at(b, boat).ground().dist(to) < 3.0
+}
+
+test "piers stand at a bridge's ends, and in rows along a long one" {
+    let short = Deck.bridge(dk_v3(0.0, 5.0, 0.0), dk_v3(20.0, 5.0, 0.0), 4.0).piers()
+    assert short.rows == 2 && short.columns == 1 && short.reach == 0.0
+    let long = Deck.bridge(dk_v3(0.0, 5.0, 0.0), dk_v3(0.0, 5.0, 80.0), 8.0).piers()
+    assert long.rows == 5 && long.columns == 2 && (long.reach - 3.12).abs() < 0.001
+    assert (long.first * 2.0 + long.spacing * 4.0 - 80.0).abs() < 0.001
+    assert Deck.bridge(dk_v3(0.0, 5.0, 0.0), dk_v3(0.0, 5.0, 200.0), 14.0).piers().columns == 3
+    assert Deck.tunnel(dk_v3(0.0, 0.0, 0.0), dk_v3(20.0, 0.0, 0.0), 6.0, 4.0).piers().rows == 0
+}
+
+test "piers close the cells they fill to whoever goes under, and a bridge that falls opens them" {
+    let b = dk_lake(2.0, 80.0, 0.0, 500.0)
+    for x in [-40.0f32, -20.0, 0.0, 20.0, 40.0] {
+        for z in [-4.0f32, 4.0] { assert !dk_open(b, DK_SHIP, x, z) }
+        // Between the two columns of a row, and between two rows.
+        assert dk_open(b, DK_SHIP, x, 0.0)
+    }
+    assert dk_open(b, DK_SHIP, 10.0, 4.0) && dk_open(b, DK_SHIP, 10.0, -4.0)
+    // The ground itself is no more closed than before.
+    assert b.terrain.cost[b.terrain.index_at(sc_v2(0.0, 4.0))] != 0
+    assert b.damage_deck(1, 500.0)
+    assert dk_open(b, DK_SHIP, 0.0, 4.0) && dk_open(b, DK_SHIP, 20.0, -4.0)
+    // A boat over where a pier stood is moved out of the one built again.
+    let boat = b.spawn(DK_SHIP, SC_US, sc_v2(0.0, 4.0), 0.0, bfsim.NO_SQUAD)
+    b.restore_deck(1)
+    assert !dk_open(b, DK_SHIP, 0.0, 4.0) && dk_open(b, DK_SHIP, dk_at(b, boat).x, dk_at(b, boat).z)
+}
+
+test "ships go around piers" {
+    let b = dk_lake(2.0, 80.0, 0.0, 0.0)
+    // Straight at the columns of the row at x = 20.
+    let boat = b.spawn(DK_SHIP, SC_US, sc_v2(20.0, -30.0), 0.0, bfsim.NO_SQUAD)
+    dk_sail(mut b, boat, sc_v2(20.0, 30.0), 900)
+}
+
+test "a ship gets under a bridge at a slant" {
+    let b = dk_lake(2.0, 80.0, 0.7, 0.0)
+    let boat = b.spawn(DK_SHIP, SC_US, sc_v2(20.0, -30.0), 0.0, bfsim.NO_SQUAD)
+    dk_sail(mut b, boat, sc_v2(-20.0, 30.0), 900)
+}
+
+test "the middle of the way between two piers stays open on any grid" {
+    for cell in [1.0f32, 2.0, 4.0, 7.0, 12.0] {
+        for length in [12.0f32, 40.0, 80.0] {
+            let b = dk_lake(cell, length, 0.0, 0.0)
+            let d = b.terrain.decks[0]
+            let piers = d.piers()
+            for row in 0..(piers.rows - 1) {
+                let middle = d.from.x + piers.first + (row.to_f32() + 0.5) * piers.spacing
+                // The nearest line of samples to the middle, from one side of the bridge to the other.
+                for z in [-4.0f32, 0.0, 4.0] { assert dk_open(b, DK_SHIP, middle, z) }
+            }
+        }
+    }
+}
+
+test "a unit a bridge is put up around makes its way out of the pier" {
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), -6.0)
+    t.set_water(.Some(-0.5))
+    let b = dk_battle(move t)
+    let boat = b.spawn(DK_SHIP, SC_US, sc_v2(0.0, 4.0), 0.0, bfsim.NO_SQUAD)
+    let _ = b.terrain.add_deck(Deck.bridge(dk_v3(-40.0, 5.0, 0.0), dk_v3(40.0, 5.0, 0.0), 8.0))
+    b.command(1, .Move { unit: boat, to: sc_v2(50.0, 55.0) })
+    b.run(900)
+    assert dk_at(b, boat).ground().dist(sc_v2(50.0, 55.0)) < 3.0
+}

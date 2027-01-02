@@ -62,6 +62,73 @@ pub fn Deck.standing(d: Deck) -> bool { d.max_health <= 0.0 || d.health > 0.0 }
 /// Length on the map.
 pub fn Deck.length(d: Deck) -> f32 { d.to.ground().dist(d.from.ground()) }
 
+/// Where the piers of a bridge stand: rows of columns across it, which ships, swimmers and whoever else
+/// goes under it go around, and which the host draws in the same places.
+@derive(Copy, Eq, Show)
+pub struct Piers {
+    /// Rows along the bridge, 0 for a tunnel. The first stands `first` metres from `from`, and each next
+    /// one `spacing` further.
+    pub rows: u32
+    pub first: f32
+    pub spacing: f32
+    /// Columns in a row, the outer two `reach` metres to either side of the middle.
+    pub columns: u32
+    pub reach: f32
+    /// A column's size across the bridge, and along it.
+    pub width: f32
+    pub depth: f32
+}
+
+/// The piers of `d`: a pair of rows at its ends, and from 25 m on more between them, 15 to 30 m apart.
+pub fn Deck.piers(d: Deck) -> Piers {
+    if d.is_tunnel() { return Piers { rows: 0, first: 0.0, spacing: 0.0, columns: 0, reach: 0.0, width: 0.0, depth: 0.0 } }
+    let length = d.length()
+    let depth = std.f32.clamp(d.width * 0.1, 0.7, 1.35)
+    let inset = std.f32.min(depth * 0.5 + 0.15, length * 0.12)
+    let total = std.f32.max(length - inset * 2.0, 0.5)
+    let spans: u32 = if length < 25.0 { 1 } else { std.num.max(1u32, (total / 20.0).round().to_u32()) }
+    let width = std.f32.clamp(d.width * 0.11, 0.65, 1.25)
+    let columns: u32 = if d.width < 5.0 { 1 } else if d.width <= 11.0 { 2 } else { 3 }
+    Piers {
+        rows: spans + 1
+        first: (length - total) * 0.5
+        spacing: total / spans.to_f32()
+        columns
+        reach: if columns == 1 { 0.0 } else { std.f32.max(0.0, d.width * 0.5 - width) }
+        width
+        depth: depth * 0.78
+    }
+}
+
+/// How far to the side of the middle column `k` of a row stands.
+fn Piers.across(p: Piers, k: u32) -> f32 {
+    if p.columns == 1 { 0.0 } else { (k.to_f32() * 2.0 / (p.columns - 1).to_f32() - 1.0) * p.reach }
+}
+
+/// Whether a column of `d` fills `cell` for whoever would stand there at `feet`: the cell nearest its
+/// middle, and on a fine grid every cell inside it. A cell is often far wider than a column, so the middle
+/// of the way between two rows stays open however coarse the grid is.
+fn Terrain.pier_closes(t: Terrain, d: Deck, cell: u64, feet: f32) -> bool {
+    if d.is_tunnel() { return false }
+    let p = t.cell_center(cell)
+    let s = d.spot(p)
+    if s.along < 0.0 - t.cell || s.along > d.length() + t.cell || s.across.abs() > d.width * 0.5 + t.cell { return false }
+    // Above the slab, or on ground that has risen to it, there is no column.
+    if feet >= d.height_at(p) - d.thickness { return false }
+    let piers = d.piers()
+    let last = (piers.rows - 1).to_f32()
+    let rows_in = (s.along - piers.first) / piers.spacing
+    let gap = rows_in.floor()
+    if gap >= 0.0 && gap < last && (rows_in - gap - 0.5).abs() * piers.spacing < t.cell { return false }
+    let along = piers.first + std.f32.clamp((rows_in + 0.5).floor(), 0.0, last) * piers.spacing
+    for k in 0..piers.columns {
+        let across = piers.across(k)
+        if (s.along - along).abs() <= piers.depth * 0.5 && (s.across - across).abs() <= piers.width * 0.5 { return true }
+        if t.index_at(d.place(DeckSpot { along, across })) == cell { return true }
+    }
+    false
+}
+
 /// Metres along the deck from `from`, and to one side of its middle.
 @derive(Copy)
 struct DeckSpot { along: f32, across: f32 }
@@ -230,11 +297,12 @@ priv fn Terrain.joins_any(t: Terrain, k: u64, end: u64) -> bool {
 }
 
 /// Whether the ground in `cell`, where a unit stands at `feet`, is closed to one `height` tall by a deck:
-/// too low a bridge over it, the roadway itself, or a tunnel too near under it.
+/// too low a bridge over it, the roadway itself, one of its piers, or a tunnel too near under it.
 fn Terrain.deck_closes(t: Terrain, cell: u64, feet: f32, height: f32) -> bool {
     let p = t.cell_center(cell)
     for d in t.decks {
         if !d.standing() { continue }
+        if t.pier_closes(d, cell, feet) { return true }
         let s = d.spot(p)
         if s.across.abs() > d.width * 0.5 || s.along < 0.0 || s.along > d.length() { continue }
         let floor = d.height_at(p)
@@ -683,7 +751,10 @@ pub fn Battle.restore_deck(mut b: Battle, level: u32) {
         if !b.world.is_live_at(i) || b.world.level[i] != 0 || b.flies(i) { continue }
         let at = b.world.ground_position(i)
         let class = b.class_at(i)
-        if b.terrain.decks[k - 1].clamp(at, 0.0).dist(at) > 0.01 || b.terrain.costs(class)[b.terrain.index_at(at)] != 0 { continue }
+        let cell = b.terrain.index_at(at)
+        if b.terrain.costs(class)[cell] != 0 { continue }
+        let d = b.terrain.decks[k - 1]
+        if d.clamp(at, 0.0).dist(at) > 0.01 && !b.terrain.pier_closes(d, cell, b.world.pos_y[i]) { continue }
         b.settle_at(i, b.terrain.nearest_open(at, class) ?? at)
     }
 }

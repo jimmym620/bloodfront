@@ -201,6 +201,7 @@ export function buildDeckScene(decks: readonly MapDeck[], height: GroundHeight):
         createBridgeGeometry({
           length: way.length, width: d.width, thickness: d.thickness,
           startHeight: d.from[1] - middle[1], endHeight: d.to[1] - middle[1], clearance: clearance + FOOTING,
+          piers: d.piers,
         }),
         ...middle, yaw,
       );

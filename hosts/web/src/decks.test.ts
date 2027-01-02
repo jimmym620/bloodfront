@@ -9,7 +9,8 @@ import { ShapeList } from './shapes';
 import { Solids } from './solids';
 
 const deck = (from: MapDeck['from'], to: MapDeck['to'], more: Partial<MapDeck> = {}): MapDeck => ({
-  from, to, width: 6, thickness: 0.6, headroom: 0, mesh: 0, standing: true, open: [true, true], ...more,
+  from, to, width: 6, thickness: 0.6, headroom: 0, mesh: 0, standing: true, open: [true, true],
+  piers: { rows: 2, first: 0.5, spacing: Math.hypot(to[0] - from[0], to[2] - from[2]) - 1, columns: 2, reach: 2, width: 0.65, depth: 0.55 }, ...more,
 });
 /** A ramp up to 5 m, and a level span on from it. */
 const RAMP = deck([-20, 0, 0], [0, 5, 0], { open: [true, false] });
