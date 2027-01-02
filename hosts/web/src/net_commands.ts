@@ -41,9 +41,9 @@ export function applyNetCommand(sim: CommandSim, cmd: NetCommand | CommittedNetC
 
   if ((cmd.kind === 'Move' || cmd.kind === 'AttackMove') && cmd.x !== undefined && cmd.z !== undefined) {
     const attack = cmd.kind === 'AttackMove';
-    if (ids === null) void sim.orderMove(cmd.x, cmd.z, attack, cmd.yaw);
-    else if (faction !== undefined) void sim.orderMoveUnitsFor(faction, ids, cmd.x, cmd.z, attack, cmd.yaw);
-    else void sim.orderMoveUnits(ids, cmd.x, cmd.z, attack, cmd.yaw);
+    if (ids === null) void sim.orderMove(cmd.x, cmd.z, attack, cmd.yaw, cmd.level);
+    else if (faction !== undefined) void sim.orderMoveUnitsFor(faction, ids, cmd.x, cmd.z, attack, cmd.yaw, cmd.level);
+    else void sim.orderMoveUnits(ids, cmd.x, cmd.z, attack, cmd.yaw, cmd.level);
   } else if (cmd.kind === 'Stop') {
     if (ids === null) void sim.orderStop();
     else if (faction !== undefined) void sim.orderStopUnitsFor(faction, ids);

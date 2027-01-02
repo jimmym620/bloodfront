@@ -1,0 +1,433 @@
+namespace bfground
+
+// Bridges and tunnels: who is on which level, routes over them, what they hide and stop, and what
+// happens when one comes down.
+
+priv const DK_SHIP: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 5 }
+/// The middle one of `dk_bridge`'s three decks, and `dk_hill`'s tunnel.
+priv const DK_SPAN: u32 = 2
+priv const DK_TUNNEL: u32 = 1
+
+priv fn dk_v3(x: f32, y: f32, z: f32) -> bfcore.Vec3 { bfcore.Vec3 { x, y, z } }
+
+priv fn dk_battle(move t: Terrain) -> Battle {
+    let r = sc_registry()
+    let tank = r.archetype(SC_TANK.index)
+    let _ = r.add_archetype("ship", bfsim.ArchetypeDef { locomotion: .Ship, draught: 2.0, weapon: .None, ..tank })
+    Battle.new(move r, move t, bforbital.OrbitalTheater.new(), 11, 1.0 / 30.0, Config.default())
+}
+
+/// A bridge along z = 0, 8 m wide: a ramp up to 5 m at either end and a level span between them.
+priv fn dk_bridge(mut t: Terrain, max_health: f32) {
+    let _ = t.add_deck(Deck.bridge(dk_v3(-30.0, 0.0, 0.0), dk_v3(-15.0, 5.0, 0.0), 8.0))
+    let _ = t.add_deck(Deck.bridge(dk_v3(-15.0, 5.0, 0.0), dk_v3(15.0, 5.0, 0.0), 8.0, max_health))
+    let _ = t.add_deck(Deck.bridge(dk_v3(15.0, 5.0, 0.0), dk_v3(30.0, 0.0, 0.0), 8.0))
+}
+
+/// `dk_bridge` over dry, flat land.
+priv fn dk_flyover(max_health: f32) -> Battle {
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), 0.0)
+    dk_bridge(mut t, max_health)
+    dk_battle(move t)
+}
+
+/// Flat land at 0 split by a deep river from north to south, 28 m wide, with `dk_bridge` over it.
+priv fn dk_river(max_health: f32) -> Battle {
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), 0.0)
+    for iz in 0u64..65 {
+        for ix in 26u64..39 { t.set_height(ix, iz, -6.0) }
+    }
+    t.set_water(.Some(-0.5))
+    dk_bridge(mut t, max_health)
+    dk_battle(move t)
+}
+
+/// A ridge 12 m high and too steep to climb, along x = 0, with a tunnel through it at z = 0.
+priv fn dk_hill() -> Battle {
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), 0.0)
+    t.max_climb = 1.5
+    for iz in 0u64..65 {
+        for ix in 27u64..38 { t.set_height(ix, iz, 12.0) }
+    }
+    let _ = t.add_deck(Deck.tunnel(dk_v3(-12.0, 0.0, 0.0), dk_v3(12.0, 0.0, 0.0), 8.0, 5.0))
+    dk_battle(move t)
+}
+
+priv fn dk_at(b: Battle, unit: bfcore.EntityId) -> bfcore.Vec3 { b.world.position(unit.index.to_u64()) }
+priv fn dk_level(b: Battle, unit: bfcore.EntityId) -> u32 { b.world.level[unit.index.to_u64()] }
+
+test "a unit crosses by the bridge at its height while a ship passes below" {
+    let b = dk_river(0.0)
+    assert b.terrain.decks[0].open_from && !b.terrain.decks[0].open_to && !b.terrain.decks[1].open_from && b.terrain.decks[2].open_to
+    let tank = sc_place(mut b, SC_TANK, SC_US, -50.0, 6.0)
+    let ship = sc_place(mut b, DK_SHIP, SC_US, 0.0, -50.0)
+    b.command(0, .Move { unit: tank, to: sc_v2(50.0, -6.0) })
+    b.command(200, .Move { unit: ship, to: sc_v2(0.0, 50.0) })
+    let crossed = false
+    let under = false
+    for _ in 0..900 {
+        b.step()
+        let p = dk_at(b, tank)
+        if p.x.abs() < 14.0 {
+            assert dk_level(b, tank) == DK_SPAN && p.y == 5.0 && p.z.abs() <= 2.5
+            crossed = true
+        }
+        if dk_level(b, tank) == 0 { assert p.y == 0.0 && p.x.abs() > 28.0 }
+        if dk_at(b, ship).z.abs() < 3.0 {
+            assert dk_level(b, ship) == 0 && dk_at(b, ship).y == -0.5
+            under = true
+        }
+    }
+    assert crossed && under
+    assert dk_at(b, tank).ground().dist(sc_v2(50.0, -6.0)) < 1.0 && dk_at(b, ship).ground().dist(sc_v2(0.0, 50.0)) < 1.0
+    // Without the bridge there is no way across.
+    let bare = dk_river(0.0)
+    bare.terrain.decks.clear()
+    bare.terrain.decks_changed()
+    let stuck = sc_place(mut bare, SC_TANK, SC_US, -50.0, 6.0)
+    bare.command(0, .Move { unit: stuck, to: sc_v2(50.0, -6.0) })
+    bare.run(900)
+    assert dk_at(bare, stuck).x < -13.0
+}
+
+test "an order names the bridge or the ground below it, and units there do not push each other" {
+    let b = dk_flyover(0.0)
+    let above = sc_place(mut b, SC_TANK, SC_US, -40.0, 0.0)
+    let below = sc_place(mut b, SC_TANK, SC_US, 0.0, -30.0)
+    b.command(0, .Move { unit: above, to: sc_v2(0.0, 0.0), level: DK_SPAN })
+    b.command(0, .Move { unit: below, to: sc_v2(0.0, 0.0) })
+    b.run(600)
+    assert dk_level(b, above) == DK_SPAN && dk_at(b, above).y == 5.0 && dk_at(b, above).ground().len() < 1.0
+    assert dk_level(b, below) == 0 && dk_at(b, below).y == 0.0 && dk_at(b, below).ground().len() < 1.0
+    let (p, q) = (dk_at(b, above), dk_at(b, below))
+    b.run(60)
+    assert dk_at(b, above) == p && dk_at(b, below) == q
+    // A bridge that is not there refuses the order.
+    b.command(b.world.tick, .Move { unit: above, to: sc_v2(0.0, 0.0), level: 9 })
+    b.step()
+    assert b.stats.rejected == 1
+    // And down again.
+    b.command(b.world.tick, .Move { unit: above, to: sc_v2(0.0, 8.0) })
+    b.run(900)
+    assert dk_level(b, above) == 0 && dk_at(b, above).ground().dist(sc_v2(0.0, 8.0)) < 1.0
+}
+
+test "a low bridge closes the way under it to what is too tall" {
+    let t = Terrain.flat(33, 33, 2.0, sc_v2(-32.0, -32.0), 0.0)
+    let _ = t.add_deck(Deck.bridge(dk_v3(-20.0, 2.6, 0.0), dk_v3(20.0, 2.6, 0.0), 6.0))
+    let b = dk_battle(move t)
+    assert b.terrain.costs(b.move_class(SC_RIFLE))[b.terrain.index_at(sc_v2(0.0, 0.0))] != 0
+    assert b.terrain.costs(b.move_class(SC_TANK))[b.terrain.index_at(sc_v2(0.0, 0.0))] == 0
+    // Its ends hang in the air.
+    assert !b.terrain.decks[0].open_from && !b.terrain.decks[0].open_to
+}
+
+test "units drive through a hill by the tunnel, under those on top" {
+    let b = dk_hill()
+    let tank = sc_place(mut b, SC_TANK, SC_US, -30.0, 10.0)
+    let on_top = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    assert dk_at(b, on_top).y == 12.0
+    b.command(0, .Move { unit: tank, to: sc_v2(30.0, 10.0) })
+    let inside = false
+    for _ in 0..700 {
+        b.step()
+        if dk_at(b, tank).x.abs() < 10.0 {
+            assert dk_level(b, tank) == DK_TUNNEL && dk_at(b, tank).y == 0.0
+            inside = true
+        }
+        assert dk_at(b, on_top).ground() == sc_v2(0.0, 0.0)
+    }
+    assert inside && dk_at(b, tank).ground().dist(sc_v2(30.0, 10.0)) < 1.0
+}
+
+test "squads get through, round bends too" {
+    // A corner: two decks at right angles on pillars, over ground nobody can cross.
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), 0.0)
+    for iz in 0u64..65 {
+        for ix in 0u64..65 {
+            let p = t.cell_center(t.index(ix, iz))
+            if p.x > -30.0 && p.y < 30.0 { t.set_cost(ix, iz, 0) }
+        }
+    }
+    let _ = t.add_deck(Deck.bridge(dk_v3(-32.0, 0.0, 0.0), dk_v3(0.0, 6.0, 0.0), 7.0))
+    let _ = t.add_deck(Deck.bridge(dk_v3(0.0, 6.0, 0.0), dk_v3(0.0, 0.0, 32.0), 7.0))
+    // The other way from here to there is walled off.
+    for ix in 0u64..65 { t.set_cost(ix, 52, if t.world_x(ix) < -20.0 { 0u8 } else { t.cost[t.index(ix, 52)] }) }
+    for iz in 0u64..65 { if t.world_z(iz) >= 30.0 { t.set_cost(20, iz, 0) } }
+    let b = dk_battle(move t)
+    let squad = b.world.new_squad()
+    let units: Vec<bfcore.EntityId> = []
+    for k in 0u32..12 {
+        units.push(b.spawn(if k % 3 == 0 { SC_TANK } else { SC_WALKER }, SC_US, sc_v2(-50.0 + (k / 4).to_f32() * 4.0, -8.0 + (k % 4).to_f32() * 4.0), 0.0, squad))
+    }
+    b.command(0, .Move { unit: units[0], to: sc_v2(10.0, 46.0) })
+    b.run(1500)
+    for u in units {
+        assert dk_level(b, u) == 0 && dk_at(b, u).ground().dist(sc_v2(10.0, 46.0)) < 14.0
+    }
+}
+
+test "two streams of traffic get past each other over one bridge" {
+    let b = dk_river(0.0)
+    let units: Vec<(bfcore.EntityId, f32)> = []
+    for k in 0u32..24 {
+        let side: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+        let z = -6.0 + (k / 2 % 4).to_f32() * 4.0
+        let u = b.spawn(if k % 6 < 2 { SC_TANK } else { SC_WALKER }, SC_US, sc_v2(side * (40.0 + (k / 8).to_f32() * 4.0), z), 0.0, bfsim.NO_SQUAD)
+        b.command(0, .Move { unit: u, to: sc_v2(side * -46.0, z) })
+        units.push((u, side * -46.0))
+    }
+    b.run(2400)
+    for u in units {
+        assert dk_level(b, u.0) == 0 && (dk_at(b, u.0).x - u.1).abs() < 6.0
+    }
+}
+
+test "a bridge blocks sight and shells like a slab" {
+    let t = dk_flyover(0.0).terrain
+    // Through the span from above and from below, past its edge, under it and over it.
+    assert !t.sight_clear(dk_v3(0.0, 9.0, 0.0), dk_v3(0.0, 1.0, 0.0)) && !t.sight_clear(dk_v3(0.0, 1.0, 0.0), dk_v3(0.0, 9.0, 0.0))
+    assert t.sight_clear(dk_v3(0.0, 9.0, 4.2), dk_v3(0.0, 1.0, 4.2))
+    assert t.sight_clear(dk_v3(0.0, 1.0, -20.0), dk_v3(0.0, 1.0, 20.0)) && t.sight_clear(dk_v3(0.0, 6.0, -20.0), dk_v3(0.0, 6.0, 20.0))
+    let top = t.first_contact(dk_v3(0.0, 9.0, 0.0), dk_v3(0.0, 1.0, 0.0)) ?? Contact { at: 9.0, level: 0 }
+    assert top.level == DK_SPAN && (top.at - 0.5).abs() < 0.001
+    // The ramp is as steep as it looks: 2.5 m up halfway.
+    assert t.sight_clear(dk_v3(-22.5, 2.6, -10.0), dk_v3(-22.5, 2.6, 10.0)) && !t.sight_clear(dk_v3(-22.5, 2.4, -10.0), dk_v3(-22.5, 2.4, 10.0))
+
+    // Two enemies, one over the other, cannot shoot each other; from the side both can be hit.
+    let b = dk_flyover(0.0)
+    let above = b.spawn(SC_TANK, SC_US, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_SPAN)
+    let below = sc_place(mut b, SC_TANK, SC_THEM, 0.0, 0.0)
+    b.run(60)
+    assert b.stats.shots == 0 && b.exposure(above, below) == Option.Some(Exposure.Hidden)
+    let gunner = sc_place(mut b, SC_TANK, SC_THEM, 30.0, 30.0)
+    b.run(60)
+    assert b.stats.hits > 0 && b.world.health[0] < 200.0 && b.world.health[gunner.index.to_u64()] < 200.0
+}
+
+test "earth over a tunnel stops sight, shells and blasts, and only its ends let them in" {
+    let b = dk_hill()
+    let t = b.terrain
+    let middle = dk_v3(0.0, 1.0, 0.0)
+    assert !t.sight_clear(middle, dk_v3(0.0, 30.0, 0.0)) && !t.sight_clear(dk_v3(0.0, 30.0, 0.0), middle)
+    assert !t.sight_clear(middle, dk_v3(0.0, 1.0, 20.0)) && !t.sight_clear(dk_v3(-30.0, 1.0, 20.0), middle)
+    // In by one end, and right through.
+    assert t.sight_clear(middle, dk_v3(-40.0, 1.0, 0.0)) && t.sight_clear(dk_v3(-40.0, 1.0, 0.0), middle)
+    assert t.sight_clear(dk_v3(-40.0, 1.0, 0.0), dk_v3(40.0, 1.0, 0.0)) && !t.sight_clear(dk_v3(-40.0, 1.0, 20.0), dk_v3(40.0, 1.0, 20.0))
+    // Down onto the floor.
+    assert ((t.first_hit(middle, dk_v3(4.0, -1.0, 0.0)) ?? 9.0) - 0.5).abs() < 0.03
+    assert t.tunnel_at(middle) == DK_TUNNEL && t.tunnel_at(dk_v3(0.0, 12.0, 0.0)) == 0
+
+    let inside = b.spawn(SC_DUMMY, SC_US, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_TUNNEL)
+    let on_top = sc_place(mut b, SC_DUMMY, SC_US, 0.0, 0.0)
+    b.shots.push(Shot {
+        pos: dk_v3(2.0, 40.0, 0.0), vel: dk_v3(0.0, -50.0, 0.0), faction: 1, damage: 400.0, penetration: 400.0, blast_radius: 20.0
+        crater_radius: 0.0, crater_depth: 0.0, cargo: .Shell, age: 0
+    })
+    b.run(60)
+    assert b.world.health[inside.index.to_u64()] == 1000.0 && b.world.health[on_top.index.to_u64()] < 1000.0
+    // Mortars cannot reach it either, and guns fire in through the end.
+    let mortar = sc_place(mut b, SC_MORTAR, SC_THEM, -30.0, -20.0)
+    b.command(b.world.tick, .FocusTarget { unit: mortar, target: inside })
+    b.run(30)
+    assert b.stats.shots == 0
+    let gun = sc_place(mut b, SC_TANK, SC_THEM, -35.0, 0.0)
+    b.command(b.world.tick, .FocusTarget { unit: gun, target: inside })
+    b.run(60)
+    assert b.world.health[inside.index.to_u64()] < 1000.0
+}
+
+test "nobody sees into a tunnel but those with someone in it" {
+    let b = dk_hill()
+    let inside = b.spawn(SC_DUMMY, SC_THEM, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_TUNNEL)
+    let _ = sc_place(mut b, SC_WALKER, SC_US, 0.0, 4.0)
+    b.step()
+    let slot = inside.index.to_u64()
+    for fog in [false, true] {
+        b.config.fog_of_war = fog
+        b.refresh_vision()
+        assert !b.sees_unit(0, slot) && b.sees_unit(1, slot) && b.sees_unit(99, slot)
+        assert b.events_seen_by(0, [Event.Killed { at: dk_at(b, inside), faction: 1, vehicle: true }]).len() == 0
+        // What is inside sees nothing of the hill it is under.
+        assert !fog || !b.sees(1, 0, sc_v2(0.0, 4.0))
+    }
+    let _ = b.spawn(SC_DUMMY, SC_US, sc_v2(-8.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_TUNNEL)
+    b.step()
+    assert b.sees_unit(0, slot)
+}
+
+test "a destroyed bridge drops what is on it, and routes change at once" {
+    let b = dk_flyover(300.0)
+    let sturdy = b.spawn(SC_TANK, SC_US, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_SPAN)
+    let hurt = b.spawn(SC_TANK, SC_US, sc_v2(8.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_SPAN)
+    let elsewhere = b.spawn(SC_TANK, SC_US, sc_v2(-20.0, 0.0), 0.0, bfsim.NO_SQUAD, 1)
+    b.world.health[hurt.index.to_u64()] = 90.0
+    b.record_events = true
+    assert !b.damage_deck(DK_SPAN, 299.0) && !b.damage_deck(1, 1000.0) && b.terrain.deck(DK_SPAN).is_some()
+    assert b.damage_deck(DK_SPAN, 1.0) && !b.damage_deck(DK_SPAN, 1.0)
+    // Five metres at a tenth each: half of its 200.
+    assert dk_level(b, sturdy) == 0 && dk_at(b, sturdy).y == 0.0 && b.world.health[0] == 100.0
+    assert b.world.index_of(hurt).is_none() && dk_level(b, elsewhere) == 1
+    let told = false
+    for e in b.take_events() {
+        if e is .DeckChanged { level, standing, .. } { told = told || (level == DK_SPAN && !standing) }
+    }
+    assert told
+
+    // Over the river it is the only way across, and there is only deep water under it.
+    let r = dk_river(300.0)
+    let lost = r.spawn(SC_TANK, SC_US, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_SPAN)
+    let unit = sc_place(mut r, SC_TANK, SC_US, -50.0, 0.0)
+    r.command(0, .Move { unit, to: sc_v2(50.0, 0.0) })
+    r.run(60)
+    let _ = r.damage_deck(DK_SPAN, 300.0)
+    assert r.world.index_of(lost).is_none()
+    r.run(300)
+    assert dk_at(r, unit).x < -14.0
+    r.restore_deck(DK_SPAN)
+    r.command(r.world.tick, .Move { unit, to: sc_v2(50.0, 0.0) })
+    r.run(900)
+    assert dk_at(r, unit).ground().dist(sc_v2(50.0, 0.0)) < 1.0
+
+    // With no harm in it, they are set down where they can stand.
+    let kind = dk_river(300.0)
+    kind.config.fall_damage = 0.0
+    let wet = kind.spawn(SC_TANK, SC_US, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_SPAN)
+    let _ = kind.damage_deck(DK_SPAN, 300.0)
+    assert kind.world.health[wet.index.to_u64()] == 200.0 && kind.terrain.water_depth(dk_at(kind, wet).ground()) == 0.0
+}
+
+test "a tunnel that comes down buries those inside, and one restored moves those in its way" {
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), 0.0)
+    let _ = t.add_deck(Deck { max_health: 10.0, health: 10.0, ..Deck.tunnel(dk_v3(-12.0, 0.0, 0.0), dk_v3(12.0, 0.0, 0.0), 8.0, 5.0) })
+    let b = dk_battle(move t)
+    let inside = b.spawn(SC_TANK, SC_US, sc_v2(0.0, 0.0), 0.0, bfsim.NO_SQUAD, 1)
+    assert b.damage_deck(1, 10.0) && b.world.index_of(inside).is_none()
+    let unit = sc_place(mut b, SC_TANK, SC_US, 0.0, 3.0)
+    b.step()
+    assert dk_at(b, unit).ground() == sc_v2(0.0, 3.0)
+    b.restore_deck(1)
+    assert dk_level(b, unit) == 0 && dk_at(b, unit).z.abs() > 4.0
+}
+
+test "shells bring a bridge down, and what is over it or under it is out of their blast" {
+    let b = dk_flyover(300.0)
+    let over = b.spawn(SC_DUMMY, SC_US, sc_v2(3.0, 0.0), 0.0, bfsim.NO_SQUAD, DK_SPAN)
+    let under = sc_place(mut b, SC_DUMMY, SC_US, 3.0, 0.0)
+    let bomb = Shot {
+        pos: dk_v3(0.0, 20.0, 0.0), vel: dk_v3(0.0, -50.0, 0.0), faction: 1, damage: 200.0, penetration: 400.0, blast_radius: 12.0
+        crater_radius: 4.0, crater_depth: 1.0, cargo: .Shell, age: 0
+    }
+    b.shots.push(bomb)
+    b.run(30)
+    assert b.terrain.decks[1].health == 100.0 && b.world.health[0] < 1000.0 && b.world.health[1] == 1000.0
+    // It burst on the roadway, so it dug no hole.
+    assert b.stats.craters == 0 && b.terrain.height_at(0.0, 0.0) == 0.0
+    b.shots.push(Shot { pos: dk_v3(0.0, 3.0, 0.0), ..bomb })
+    b.run(30)
+    assert b.world.health[1] < 1000.0 && !b.terrain.decks[1].standing() && dk_level(b, over) == 0
+    assert b.world.index_of(under).is_some()
+}
+
+test "a pod that comes down on a bridge lands its units there" {
+    let b = dk_river(0.0)
+    b.shots.push(Shot {
+        pos: dk_v3(0.0, 30.0, 0.0), vel: dk_v3(0.0, -50.0, 0.0), faction: 0, damage: 0.0, penetration: 0.0, blast_radius: 0.0
+        crater_radius: 0.0, crater_depth: 0.0, cargo: .Pod { archetype: SC_WALKER.index.to_u16(), count: 4 }, age: 0
+    })
+    b.run(40)
+    assert b.alive(0) == 4
+    for i in 0u64..4 { assert b.world.level[i] == DK_SPAN && b.world.pos_y[i] == 5.0 }
+}
+
+test "routes over decks are repaired to what they are when made anew" (seed: u64) {
+    let b = dk_river(50.0)
+    let rng = bfcore.Rng.new(seed)
+    let fields: Vec<FlowField> = []
+    for a in [SC_TANK, SC_RIFLE, DK_SHIP] {
+        fields.push(FlowField.build(b.terrain, if a == DK_SHIP { sc_v2(0.0, -40.0) } else { sc_v2(50.0, 0.0) }, b.move_class(a)))
+    }
+    fields.push(FlowField.build_to(b.terrain, b.terrain.deck_goal(DK_SPAN, sc_v2(4.0, 0.0)), b.move_class(SC_TANK)))
+    for _ in 0..40 {
+        for _ in 0..(rng.next_u64() % 4) {
+            let (x, z) = ((rng.next_u64() % 65), (rng.next_u64() % 65))
+            b.terrain.set_cost(x, z, (rng.next_u64() % 3).to_u8())
+            b.terrain.set_height(z, x, rng.range_f32(-2.0, 1.0))
+        }
+        // By the ends of the bridge, where it matters most.
+        b.terrain.set_cost(15 + rng.next_u64() % 3, 30 + rng.next_u64() % 5, (rng.next_u64() % 2).to_u8())
+        for k in 0..fields.len() {
+            fields[k].refresh(b.terrain)
+            assert fields[k].cost == FlowField.build_to(b.terrain, fields[k].goal, fields[k].class).cost
+        }
+    }
+}
+
+/// Two armies fighting for a bridge, sent to it, onto it and over it.
+priv fn dk_busy(seed: u64, count: u32) -> Battle {
+    let b = dk_river(400.0)
+    let rng = bfcore.Rng.new(seed)
+    b.config.fog_of_war = true
+    for k in 0u32..count {
+        let ours = k % 2 == 0
+        let x = if ours { -40.0 } else { 40.0 }
+        let kind = [SC_TANK, SC_RIFLE, SC_MORTAR, SC_WALKER][(k / 2 % 4).to_u64()]
+        let u = b.spawn(kind, if ours { SC_US } else { SC_THEM }, sc_v2(x + rng.range_f32(-8.0, 8.0), rng.range_f32(-20.0, 20.0)), 0.0, bfsim.NO_SQUAD)
+        let to = sc_v2(rng.range_f32(-50.0, 50.0), rng.range_f32(-20.0, 20.0))
+        b.command(k.to_u64(), .AttackMove { unit: u, to, level: (k % 4) })
+    }
+    b
+}
+
+test "a save made with units all over a bridge loads and plays on the same" (seed: u64) {
+    let b = dk_busy(seed, 40)
+    for _ in 0..4 {
+        b.run(70)
+        let back = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+        assert back.state_hash() == b.state_hash() && back.terrain.decks == b.terrain.decks
+        for i in 0..b.world.capacity() { assert !b.world.is_live_at(i) || back.world.level[i] == b.world.level[i] }
+        for _ in 0..40 {
+            b.step()
+            back.step()
+            assert back.state_hash() == b.state_hash()
+        }
+    }
+}
+
+test "a bridge full of units steps the same on every thread" {
+    let serial = dk_busy(5, 300)
+    let parallel = dk_busy(5, 300)
+    for _ in 0..300 {
+        serial.step()
+        provide { std.tasks.PoolTasks } { parallel.step_parallel() }
+        assert parallel.state_hash() == serial.state_hash()
+    }
+    assert serial.world.live_count() > 0
+}
+
+test "a damaged save with water, decks and routes is refused or loads, and never stops the program" {
+    let t = Terrain.flat(21, 21, 2.0, sc_v2(-20.0, -20.0), 0.0)
+    for iz in 0u64..21 {
+        for ix in 8u64..13 { t.set_height(ix, iz, -6.0) }
+    }
+    t.set_water(.Some(-0.5))
+    let span = t.add_deck(Deck.bridge(dk_v3(-8.0, 0.0, 0.0), dk_v3(8.0, 0.0, 0.0), 6.0, 500.0))
+    let b = dk_battle(move t)
+    let tank = b.spawn(SC_TANK, SC_US, sc_v2(-16.0, 0.0), 0.0, bfsim.NO_SQUAD)
+    b.command(1, .Move { unit: tank, to: sc_v2(3.0, 0.0), level: span })
+    b.run(5)
+    let bytes = b.save_snapshot()
+    // The heights and costs of the cells are all alike, so a few of them do.
+    let cells_end = 60 + b.terrain.cost.len() * 6
+    let refused: u64 = 0
+    let k: u64 = 0
+    while k < bytes.len() {
+        for bad in [0xffu8, 0x80u8, 0x01u8] {
+            let broken = bytes.clone()
+            for n in k..std.num.min(k + 8, bytes.len()) { broken[n] = bad }
+            if (try Battle.load_snapshot(broken, b.registry.clone(), b.theater.clone())).is_err() { refused += 1 }
+        }
+        k += if k >= 60 && k + 97 < cells_end { 97 } else { 1 }
+    }
+    assert refused > 0
+}

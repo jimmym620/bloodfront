@@ -24,6 +24,8 @@ export interface NetCommand {
   x?: number;
   z?: number;
   yaw?: number;
+  /** For `Move` and `AttackMove`: the bridge or tunnel meant (see `MapLayers.decks`), or the ground if left out. */
+  level?: number;
   asset?: number;
   slot?: number;
   target?: string;

@@ -3,6 +3,7 @@
 // leaves this out and reads `game.hud` in `onHud`. Styled by `style.css`.
 
 import { type Game, SIM_HZ } from './game';
+import { pickBridge } from './decks';
 import { type MinimapColors, TacticalHud } from './hud';
 
 const STANCE_LABELS = ['AGGRESSIVE', 'DEFENSIVE', 'HOLD FIRE'] as const;
@@ -63,11 +64,13 @@ export function attachTacticalHud(game: Game, options: TacticalHudOptions = {}) 
         game.dispatch({ kind: 'StartResearch', techId: techIndex });
       },
       onMinimapPan: (x, z) => {
-        game.camera.focusWorld(x, game.sampleHeight(x, z), z);
+        game.camera.focusWorld(x, game.sampleSurface(x, z), z);
       },
       onMinimapOrder: (x, z) => {
         unlock();
-        game.dispatch({ kind: game.armed.attackMove ? 'AttackMove' : 'Move', x, z });
+        // Onto the bridge, where the map shows one
+        const bridge = pickBridge(game.sim.layers.decks, [x, 1e4, z], [0, -1, 0]);
+        game.dispatch(game.moveOrder(bridge ?? [x, game.sampleSurface(x, z), z], game.armed.attackMove));
         game.clearArmed();
       },
       onSpawnStressUnits: (countPerSide) => game.spawnStressWave(countPerSide),
@@ -107,6 +110,7 @@ export function attachTacticalHud(game: Game, options: TacticalHudOptions = {}) 
       sim.worldWidth,
       sim.worldDepth,
       sim.obstacles,
+      sim.layers,
     );
   };
 

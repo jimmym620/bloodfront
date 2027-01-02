@@ -1,0 +1,8 @@
+namespace crossing_fixture
+
+/// `bloodfront sim|verify examples/crossing_fixture ...` ends up here.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { std.tasks.PoolTasks } {
+        bfcli.run(std.os.args(), NAME) { seed => build(seed) }
+    }
+}

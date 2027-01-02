@@ -179,6 +179,19 @@ Three optional fields of `ArchetypeDef` (also in the registry JSON, and as `arch
 - `mass` (any unit of your choice, default 1): in a crowd the heavier of two units gives less way. Only the ratio counts, so either give every archetype a mass or none.
 - `slope_slowdown` (default 0): uphill the unit keeps `1 / (1 + slope_slowdown * rise over run)` of its speed. At 2, a slope of 1 in 4 costs a third.
 
+### Water, ships and wading
+
+Set `Terrain.set_water(.Some(level))` in your scenario (or `terrain.water=<level>` as a tuning parameter) and the ground below `level` is under water for the simulation too. A map that does not is dry, as before, and its state hashes and speed stay the same; the theme's water is then only painted on.
+
+- `Locomotion.Foot` and `.Vehicle` wade up to `wade_depth` metres (default 0.5). Structures need ground no deeper than that default.
+- `Locomotion.Ship` (`"ship"`) needs `draught` metres of water (default 1) and never goes ashore. It rides at the water's level, so build its model with the waterline at y = 0.
+- `Locomotion.Amphibious` (`"amphibious"`) goes anywhere. Afloat, its feet are `draught` metres under the surface, which must be less than its `eye_height`.
+- Everything else follows: routes, formations, drop pods, training and `Battle.spawn` put each unit where it can be, a crater can let water in, and shells burst on the surface. Sight is not affected by water.
+- Kinds with different needs follow different routes. Each such class of movement costs one byte per cell and flow fields of its own. `Battle.move_class(archetype)` is what `Terrain.nearest_open` and `FlowField.build` take to answer for one kind.
+- **Your own `match` on `Locomotion` needs arms for `.Ship` and `.Amphibious`.** Everywhere the engine tells only flyers or infantry apart, both count as vehicles.
+- Generate `abi_exports.blood` again (`bloodfront exports`) for the two exports `bf_layer_floats` and `bf_write_layers`. The web host then draws a real surface at the simulated level (`renderer.setSimulatedWater(sim.layers.water)`) instead of the theme's water. A WASM without them is tolerated, and its water is not drawn.
+- Bridges and tunnels: section 14.
+
 ### Blasts that shove
 
 - `WeaponDef.knockback` (default 0) and `SupportDef.knockback` for strikes: the speed in m/s a hit gives a unit of mass 1. A blast shoves outwards and fades to its edge, a direct hit shoves along the shot, and heavier units get less in proportion. Units slide to a halt, stop at walls and keep their orders. Only hostile units are shoved, as only they are harmed.
@@ -191,7 +204,7 @@ Turning any of these on changes how battles go, so check your balance afterwards
 - **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
 - **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
 - **Muzzle speed of `Arcing` weapons:** they take the high arc, so more speed means a longer flight. Set `muzzle_speed` to 1.1 to 1.3 times `sqrt(9.81 * range)`. At 146 m/s, a shell aimed 85 m away stays up for 30 seconds and misses anything that moves.
-- **Snapshots are written as `BFS5`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7) and how fast each unit is going. `BFS2` to `BFS4` saves still load, with defaults for what they lack.
+- **Snapshots are written as `BFS6`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going, the map's water, and its bridges and tunnels. `BFS2` to `BFS5` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
 
 ## 7. Your Game's Own Commands
@@ -372,3 +385,25 @@ beam.remove();
 - `maxLights` of the quality preset is how many are drawn: 64 (low), 160 (medium), 320 (high); `qualityProfiles` may raise it to 1024. Explosions and muzzle flashes share it. Your lights come first, and effects always have up to 16 places left for them; with more lights than room, the ones nearest the camera are drawn.
 - A pixel only reads the lights listed for its 1/64th by 1/64th of the field, up to 128 of them. The cost is in how much lights overlap, so prefer small radii.
 - `maxPrecipitation` of the preset is how many drops or flakes a `rain` or `snow` of 1 draws.
+
+## 14. Bridges and tunnels
+
+Units can pass over and under each other at the same spot. A `Deck` is a straight strip above the ground (a bridge) or under it (a tunnel). Add decks to the terrain before you make the `Battle`:
+
+```blood
+let ramp = t.add_deck(bfground.Deck.bridge(v3(-36.0, 0.6, 0.0), v3(-12.0, 5.4, 0.0), 7.0, 900.0))  // width, health
+let span = t.add_deck(bfground.Deck.bridge(v3(-12.0, 5.4, 0.0), v3(12.0, 5.4, 0.0), 7.0, 900.0))
+let tube = t.add_deck(bfground.Deck.tunnel(v3(34.0, 0.6, 44.0), v3(58.0, 0.6, 44.0), 6.0, 4.0))     // width, headroom
+```
+
+- **Levels:** `add_deck` returns the deck's level, counted from 1; the ground is 0. `World.level` says which one a unit is on. An end within 1 m of another deck's end joins it, one within 1 m of the ground is a way on and off, and any other end leads nowhere. Chain several decks for ramps, bends and forks. `Battle.spawn` takes a level too.
+- **Orders:** `Command.Move`, `.AttackMove` and `.MoveFacing` have `level`, 0 if left out. Units find their own way over bridges and through tunnels; the level matters only when the goal itself is on one.
+- **Under a bridge** whoever is no taller than the room below it can pass: a ship, a tank, infantry. Lower ends close the ground under them. A bridge's piers are only drawn, so nothing runs into them.
+- **Sight and fire:** a bridge is a solid slab and the earth over a tunnel is earth, for sight, shells and blasts alike. Who is in a tunnel is seen and hit only through its ends. `Battle.sees_unit(viewer, slot)` answers it all: use it, not `sees`, wherever your game hides units or picks targets.
+- **Damage:** shells and blasts wear down a deck with `max_health` above 0. `Battle.damage_deck(level, damage)` and `Battle.restore_deck(level)` do it by rule, and `Event.DeckChanged { level, at, standing }` tells of both. Routes change at once. Units on a falling bridge drop, and lose `Config.fall_damage` (0.1) of their full health per metre; those that land where they cannot be, or were in a tunnel, die. With `fall_damage = 0.0` they are put on the nearest ground instead.
+- **In the browser** the engine draws bridges, tunnel portals and ships (`MeshKind.Ship`) by itself, clicks on a bridge mean the bridge, and your own units in a tunnel show as a diamond. Where you turn a click into an order yourself, use `game.moveOrder(point, attack)`, or pass `level: bridgeLevelAt(sim.layers.decks, point)`.
+- **Your own models:** set `mesh` on the `Deck` to the id of a static prop registered with `renderer.registerStaticPropMesh` (or `registerStaticPropPbrAsset`). A bridge runs along Z, is centred on the origin and has its roadway at y = 0. A tunnel's is the portal, standing at the origin and facing +Z.
+- **Shape the ground to the tunnel:** the earth should rise steeply at its ends, or the engine draws a concrete casing until there is enough of it above. Cut the approach into a gentle slope.
+- **Your own `match` on `Event`** needs an arm for `.DeckChanged`.
+- Generate `abi_exports.blood` again (`bloodfront exports`): the three move orders take a last `level` parameter. An older WASM still works, and sends every order to the ground.
+- **Weather** treats a bridge's roadway like the ground: snow settles on it and rain wets it. Nothing settles on water or on the bed under it. Units with fitted feet stand on the roadway.

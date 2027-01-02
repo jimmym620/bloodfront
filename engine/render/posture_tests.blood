@@ -113,3 +113,53 @@ test "a flyer banks into its turn, and a long pause between frames shakes nothin
     paused.advance(mut c, [], 40.0 / 30.0)
     assert drawn(paused, c).0 == spot(0.0, 0.0)
 }
+
+test "what floats lies level on the water, and on the slope of the bank once ashore" {
+    for kind in [bfsim.Locomotion.Ship, bfsim.Locomotion.Amphibious] {
+        let b = on_slope(0.3, kind, 0.0)
+        // The ground at the unit lies 0.15 m up.
+        b.terrain.set_water(.Some(6.0))
+        b.world.pos_y[0] = bfground.unit_footing(b.terrain, b.registry.archetype(0), spot(0.5, 0.5)).y
+        assert drawn(rendering(b, .None), b).0 == spot(0.0, 0.0)
+    }
+    let b = on_slope(0.3, .Amphibious, 0.0)
+    b.terrain.set_water(.Some(-5.0))
+    assert drawn(rendering(b, .None), b).0.x < -0.2
+}
+
+test "the map's water is handed to the host" {
+    let b = on_slope(0.0, .Vehicle, 0.0)
+    let out: Vec<f32> = Vec.filled(layer_floats(b.terrain), 9.0f32)
+    assert write_layers(b.terrain, mut out) == 3 && out[0] == 0.0 && out[2] == 0.0
+    let version = b.terrain.version
+    b.terrain.set_water(.Some(1.5))
+    assert b.terrain.version != version
+    assert write_layers(b.terrain, mut out) == 3 && out[0] == 1.0 && out[1] == 1.5
+    assert write_layers(b.terrain, mut out[0..1]) == 0
+}
+
+test "on a bridge a hull lies on the roadway, its order line ends there, and the host gets the deck" {
+    let b = on_slope(0.0, .Vehicle, std.f32.PI * 0.5)
+    let level = b.terrain.add_deck(bfground.Deck.bridge(bfcore.Vec3 { x: -20.0, y: 0.0, z: 0.5 }, bfcore.Vec3 { x: 20.0, y: 12.0, z: 0.5 }, 8.0, 50.0))
+    let floats: Vec<f32> = Vec.filled(layer_floats(b.terrain), 0.0f32)
+    assert write_layers(b.terrain, mut floats) == LAYER_HEAD_FLOATS + DECK_FLOATS && floats[2] == 1.0
+    // It stands, and opens on the ground at its lower end
+    assert floats[7] == 12.0 && floats[LAYER_HEAD_FLOATS + 10] == 1.0 && floats[LAYER_HEAD_FLOATS + 11] == 1.0
+
+    let id = b.spawn(bfsim.ArchetypeId { index: 0 }, bfsim.FactionId { index: 0 }, spot(4.0, 0.5), std.f32.PI * 0.5, bfsim.NO_SQUAD, level)
+    let rs = rendering(b, .None)
+    let out = Vec.filled(UNIT_INSTANCE_FLOATS * 2, 0.0f32)
+    assert rs.write_unit_instances(b, [], std.u64.MAX, mut out) == 2
+    let tip: f32 = 0.0 - 0.3 / 1.09f32.sqrt()
+    assert out[20].abs() < 0.001 && (out[UNIT_INSTANCE_FLOATS + 20] - tip).abs() < 0.002
+    assert (out[UNIT_INSTANCE_FLOATS + 1] - 7.2).abs() < 0.01
+
+    b.command(1, .Move { unit: id, to: spot(10.0, 0.5), level })
+    for _ in 0..3 { b.step() }
+    let lines = Vec.filled(OVERLAY_LINE_FLOATS, 0.0f32)
+    assert write_order_lines(b, mut lines) == 1 && (lines[4] - 9.5).abs() < 0.01
+
+    let _ = b.damage_deck(level, 60.0)
+    let _ = write_layers(b.terrain, mut floats)
+    assert floats[LAYER_HEAD_FLOATS + 10] == 0.0
+}

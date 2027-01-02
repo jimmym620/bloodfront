@@ -25,6 +25,12 @@ pub struct Config {
     pub formation_width_bias: f32 = 1.0
     /// When true, enforces per-alliance Fog of War & spotter vision for indirect fire.
     pub fog_of_war: bool
+    /// What a unit on a bridge suffers when the bridge is destroyed: this share of its full health for
+    /// every metre it falls, whatever its armor. Where it cannot stand when it lands (on deep water, say), and in a
+    /// tunnel that comes down, it dies. With 0 nobody is harmed: units are set down on the nearest
+    /// ground open to them. For rules of its own a game sets 0 and acts on `Event.DeckChanged`, or
+    /// does what it likes before it calls `Battle.damage_deck`.
+    pub fall_damage: f32 = 0.1
 }
 
 pub fn Config.default() -> Config {
@@ -161,6 +167,8 @@ pub enum Event {
     DropPod { at: bfcore.Vec3, faction: u32, altitude: f32 }
     PodLanded { at: bfcore.Vec3, faction: u32, count: u32 }
     OrbitFire { from: bfcore.Vec3, faction: u32, hit: bool }
+    /// The bridge or tunnel of `level` was destroyed, or stands again. `at` is its middle.
+    DeckChanged { level: u32, at: bfcore.Vec3, standing: bool }
 }
 
 /// Slots handled by one `Lane`: the unit of work the parallel phases hand to a thread.
@@ -338,13 +346,20 @@ pub struct Battle {
     pub game: Vec<u64>
     /// Per slot: the unit is busy shooting until this tick.
     priv engaged_until: Vec<u64>
+    /// Movement class of each archetype, worked out anew every tick. See nav.blood.
+    class_of: Vec<u32>
+    /// `Terrain.deck_version` the routes are for.
+    decks_seen: u64
+    /// By tunnel (deck) and faction: whether that faction or an ally of it has a unit inside.
+    tunnels_held: Vec<bool>
     flows: Vec<FlowField>
     flow_next: u64
     /// Structures ever placed, and how many stand, when the ground under them was last closed.
     footprints_of: (u64, u64)
-    /// Per terrain cell: where in `flows` the field leading there was last put.
+    /// Per terrain cell, one movement class after another: where in `flows` the field leading there was
+    /// last put.
     priv flow_at: Vec<u64>
-    /// Goal cells of the flow fields `plan_moves` found missing.
+    /// `flow_key`s of the flow fields `plan_moves` found missing.
     priv flows_wanted: Vec<u64>
     /// Indices into `flows` chosen for amortized refresh this tick.
     priv stale_flows: Vec<u64>
@@ -363,7 +378,7 @@ pub struct Battle {
     priv flights: Vec<Flight>
     /// What the shots resolved so far this tick changed for the ones still to come.
     priv scars: Vec<Scar>
-    priv upheaval: bool
+    upheaval: bool
     /// False when surely no unit slides, so that nobody has to look.
     priv sliding: bool
     /// Largest unit radius in the registry: how far from its cell a unit can still be struck.
@@ -381,7 +396,7 @@ pub fn Battle.new(
     let rts = bfsim.RtsState.new(registry.factions.len())
     let vision = VisionMap.new(terrain, registry)
     let spatial = SpatialGrid.new(terrain, 8.0)
-    Battle {
+    let b = Battle {
         registry
         world: bfsim.World.new(seed, dt)
         terrain
@@ -401,6 +416,9 @@ pub fn Battle.new(
         events: []
         game: []
         engaged_until: []
+        class_of: []
+        decks_seen: 0
+        tunnels_held: []
         flows: []
         flow_next: 0
         footprints_of: (0, 0)
@@ -424,9 +442,11 @@ pub fn Battle.new(
         sliding: true
         max_radius: 0.0
     }
+    b.sync_classes()
+    b
 }
 
-priv fn Battle.emit(mut b: Battle, event: Event) {
+fn Battle.emit(mut b: Battle, event: Event) {
     if b.record_events { b.events.push(event) }
 }
 
@@ -441,17 +461,24 @@ pub fn Battle.take_events(mut b: Battle) -> Vec<Event> {
 }
 
 /// World-space footing for a unit of `def` at horizontal spot `at`: on terrain for ground
-/// units, or `cruise_altitude` metres above terrain for `Locomotion.Air`.
-priv fn unit_footing(terrain: Terrain, def: bfsim.ArchetypeDef, at: bfcore.Vec2) -> bfcore.Vec3 {
-    let ground = terrain.on_ground(terrain.clamp(at))
-    if def.locomotion == bfsim.Locomotion.Air {
-        bfcore.Vec3 { x: ground.x, y: ground.y + def.cruise_altitude, z: ground.z }
-    } else {
-        ground
+/// units, `cruise_altitude` metres above terrain or water for `Locomotion.Air`, on the water for a
+/// ship, and its `draught` below it for a swimming `Locomotion.Amphibious`.
+pub fn unit_footing(terrain: Terrain, def: bfsim.ArchetypeDef, at: bfcore.Vec2) -> bfcore.Vec3 {
+    let spot = terrain.clamp(at)
+    match def.locomotion {
+        .Foot | .Vehicle => terrain.on_ground(spot),
+        .Air => raised(terrain.on_surface(spot), def.cruise_altitude),
+        .Ship => terrain.on_surface(spot),
+        .Amphibious => {
+            let ground = terrain.on_ground(spot)
+            if terrain.water is .Some(level) { bfcore.Vec3 { y: std.f32.max(ground.y, level - def.draught), ..ground } } else { ground }
+        },
     }
 }
 
 /// Places a unit on the field at `at` (on the ground, or at `cruise_altitude` for `Locomotion.Air`).
+/// Where water, or the lack of it, closes `at` to the unit, it starts on the nearest spot open to it.
+/// `level` puts it on a bridge or in a tunnel instead of on the ground.
 pub fn Battle.spawn(
     mut b: Battle,
     archetype: bfsim.ArchetypeId,
@@ -459,9 +486,19 @@ pub fn Battle.spawn(
     at: bfcore.Vec2,
     yaw: f32,
     squad: u32,
+    level: u32 = 0,
 ) -> bfcore.EntityId {
-    let pos = unit_footing(b.terrain, b.registry.archetype(archetype.index), at)
-    let id = b.world.spawn(b.registry, bfsim.Spawn { archetype, faction, pos, yaw, squad })
+    b.sync_classes()
+    let class = b.class_of[archetype.index.to_u64()]
+    let def = b.registry.archetype(archetype.index)
+    let on = if b.terrain.boards(class) && def.locomotion != bfsim.Locomotion.Air { b.level_now(level) } else { 0u32 }
+    let pos = if b.terrain.deck(on) is .Some(d) {
+        let spot = d.clamp(at, def.radius)
+        bfcore.Vec3 { x: spot.x, y: d.height_at(spot), z: spot.y }
+    } else {
+        unit_footing(b.terrain, def, if class == 0 { at } else { b.terrain.nearest_open(at, class) ?? at })
+    }
+    let id = b.world.spawn(b.registry, bfsim.Spawn { archetype, faction, pos, yaw, squad, level: on })
     while b.engaged_until.len() < b.world.capacity() {
         b.engaged_until.push(0)
     }
@@ -548,8 +585,9 @@ pub fn Battle.events_seen_by(b: Battle, viewer: u32, events: [Event]) -> Vec<Eve
             .DropPod { at, faction, .. } => (faction, at),
             .PodLanded { at, faction, .. } => (faction, at),
             .OrbitFire { from, faction, .. } => (faction, from),
+            .DeckChanged { at, .. } => (std.u32.MAX, at),
         }
-        if b.sees(viewer, owner, at.ground()) {
+        if b.sees_at(viewer, owner, at) {
             out.push(match event {
                 .Impact { at, normal, faction, blast_radius, .. } if !b.sees(viewer, std.u32.MAX, at.ground()) =>
                     Event.Impact { at, normal, faction, blast_radius, hit_unit: false, deflected: false },
@@ -572,13 +610,15 @@ pub fn Battle.can_place_structure(b: Battle, faction: u32, def_id: u32, at: bfco
     b.has_prereq(faction, def.prereq_tech) && b.rts.can_afford(faction, def.costs) && b.has_room(def.radius, at)
 }
 
-/// Whether a structure of `radius` fits at `at`: on open ground and clear of standing structures.
+/// Whether a structure of `radius` fits at `at`: on open ground, in no more than shallow water, and clear
+/// of standing structures.
 priv fn Battle.has_room(b: Battle, radius: f32, at: bfcore.Vec2) -> bool {
     let center = b.terrain.clamp(at)
     for s in b.rts.structures {
         if s.alive && s.pos.dist(center) < radius + b.rts.structure_defs[s.def.to_u64()].radius { return false }
     }
-    b.terrain.footprint_open(Footprint { center, radius })
+    let ground = Footprint { center, radius }
+    b.terrain.footprint_open(ground) && b.terrain.footprint_dry(ground)
 }
 
 /// Closes the ground under standing structures and reopens it where one fell. Ground units
@@ -593,24 +633,24 @@ priv fn Battle.settle_structures(mut b: Battle) {
     b.footprints_of = now
     b.terrain.set_footprints(standing)
     for i in 0..b.world.capacity() {
-        if b.world.is_live_at(i) && !b.flies(i) {
-            let spot = b.landing_spot(b.world.ground_position(i))
+        if b.world.is_live_at(i) && !b.flies(i) && b.world.level[i] == 0 {
+            let spot = b.landing_spot(b.world.ground_position(i), b.class_at(i))
             b.world.pos_x[i] = spot.x
             b.world.pos_z[i] = spot.y
         }
     }
 }
 
-/// `at`, or the nearest open ground when a structure stands there.
-priv fn Battle.landing_spot(b: Battle, at: bfcore.Vec2) -> bfcore.Vec2 {
+/// `at`, or the nearest ground open to movement class `class` when a structure stands there.
+priv fn Battle.landing_spot(b: Battle, at: bfcore.Vec2, class: u32) -> bfcore.Vec2 {
     let cell = b.terrain.index_at(at)
     for c in b.terrain.built {
-        if c.cell == cell { return b.terrain.nearest_open(at) ?? at }
+        if c.cell == cell { return b.terrain.nearest_open(at, class) ?? at }
     }
     at
 }
 
-priv fn Battle.flies(b: Battle, i: u64) -> bool {
+fn Battle.flies(b: Battle, i: u64) -> bool {
     b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air
 }
 
@@ -655,38 +695,50 @@ pub fn Battle.exposure(b: Battle, viewer: bfcore.EntityId, target: bfcore.Entity
     let j = b.world.index_of(target)?
     let eye = raised(b.world.position(i), b.registry.archetype(b.world.archetype[i]).eye_height)
     let seen = b.registry.archetype(b.world.archetype[j])
-    .Some(b.terrain.exposure(eye, b.world.position(j), seen.hull_height, seen.eye_height))
+    .Some(b.terrain.exposure(eye, b.world.position(j), b.hull_of(j, seen), seen.eye_height))
 }
 
-priv fn march(to: bfcore.Vec2, attack: bool) -> bfsim.Order {
-    if attack { bfsim.Order.AttackMove { to } } else { bfsim.Order.Move { to } }
+/// How far above its feet the hull of unit `j`, of archetype `def`, can be seen and hit.
+priv fn Battle.hull_of(b: Battle, j: u64, def: bfsim.ArchetypeDef) -> f32 {
+    if b.world.level[j] != 0 { def.hull_height } else { b.terrain.hull_showing(def, b.world.position(j)) }
+}
+
+priv fn march(to: bfcore.Vec2, attack: bool, level: u32 = 0) -> bfsim.Order {
+    if attack { bfsim.Order.AttackMove { to, level } } else { bfsim.Order.Move { to, level } }
 }
 
 /// Orders a unit to a point. A unit in a squad takes its whole squad along: each member
 /// gets its own formation slot around the point, with the formation facing the way the
 /// squad travels (or `facing_override` when dragged). Blocked destinations snap to the
-/// nearest open cell so units never freeze trying to enter a solid obstacle.
+/// nearest open cell so units never freeze trying to enter a solid obstacle. On a bridge or in a
+/// tunnel (`level`) the squad lines up along it, in as many files as fit; members that cannot go there
+/// head for the point as if it were on the ground.
 priv fn Battle.order_group(
     mut b: Battle,
     unit: bfcore.EntityId,
     to: bfcore.Vec2,
     attack: bool,
     facing_override: Option<f32>,
+    level: u32 = 0,
 ) -> bool {
     if !(to.x.is_finite() && to.y.is_finite()) { return false }
     if facing_override is .Some(y) {
         if !y.is_finite() { return false }
     }
     let .Some(i) = b.world.index_of(unit) else { return false }
+    let deck = b.terrain.deck(level)
+    if level != 0 && deck is .None { return false }
     let lead_air = b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air
-    let goal = if lead_air { b.terrain.clamp(to) } else { b.terrain.nearest_open(to) ?? b.terrain.clamp(to) }
+    let lead_boards = !lead_air && b.terrain.boards(b.class_at(i))
+    let on = if lead_boards { level } else { 0u32 }
+    let goal = if lead_boards && deck is .Some(d) { d.clamp(to, b.registry.archetype(b.world.archetype[i]).radius) } else if lead_air { b.terrain.clamp(to) } else { b.terrain.nearest_open(to, b.class_at(i)) ?? b.terrain.clamp(to) }
     let wrapped_facing: Option<f32> = match facing_override {
         .Some(y) => .Some(bfcore.wrap_angle(y)),
         .None => .None,
     }
     let squad = b.world.squad[i]
     if squad == bfsim.NO_SQUAD {
-        b.world.order[i] = march(goal, attack)
+        b.world.order[i] = march(goal, attack, on)
         b.world.arrive_facing[i] = wrapped_facing
         return true
     }
@@ -700,6 +752,15 @@ priv fn Battle.order_group(
     let heading = wrapped_facing ?? bfcore.yaw_of(goal.sub(centre.scale(1.0 / members.len().to_f32())))
     let use_wide = attack && b.config.formation_width_bias > 1.01
     for m in members {
+        if deck is .Some(d) {
+            if b.terrain.boards(b.class_at(m)) && !b.flies(m) {
+                let radius = b.registry.archetype(b.world.archetype[m]).radius
+                let spot = d.file_spot(goal, centre.scale(1.0 / members.len().to_f32()), b.world.squad_slot[m], b.config.formation_spacing, radius)
+                b.world.order[m] = march(spot, attack, level)
+                b.world.arrive_facing[m] = wrapped_facing
+                continue
+            }
+        }
         let local_off = if use_wide {
             wide_formation_offset(b.world.squad_slot[m], slots, b.config.formation_spacing, b.config.formation_width_bias)
         } else {
@@ -708,7 +769,7 @@ priv fn Battle.order_group(
         let offset = local_off.rotated(heading)
         let raw_spot = b.terrain.clamp(goal.add(offset))
         let is_air = b.registry.archetype(b.world.archetype[m]).locomotion == bfsim.Locomotion.Air
-        let spot = if is_air { raw_spot } else { b.terrain.nearest_open(raw_spot) ?? goal }
+        let spot = if is_air { raw_spot } else { b.terrain.nearest_open(raw_spot, b.class_at(m)) ?? goal }
         b.world.order[m] = march(spot, attack)
         b.world.arrive_facing[m] = wrapped_facing
     }
@@ -718,6 +779,7 @@ priv fn Battle.order_group(
 /// Makes the unit's current position the one its `Defensive` leash is measured from.
 priv fn Battle.anchor_here(mut b: Battle, i: u64) {
     b.world.leash_anchor[i] = b.world.ground_position(i)
+    b.world.leash_level[i] = b.world.level[i]
 }
 
 priv fn Battle.apply_commands(mut b: Battle, rules: GameRules) {
@@ -737,9 +799,9 @@ pub fn Battle.apply(mut b: Battle, command: bfsim.Command) -> bool {
             at.x.is_finite() && at.y.is_finite()
                 && b.theater.request(faction, asset, slot, b.terrain.clamp(at), b.world.tick).is_none()
         },
-        .Move { unit, to } => b.order_group(unit, to, false, .None),
-        .AttackMove { unit, to } => b.order_group(unit, to, true, .None),
-        .MoveFacing { unit, to, yaw, attack } => b.order_group(unit, to, attack, .Some(yaw)),
+        .Move { unit, to, level } => b.order_group(unit, to, false, .None, level),
+        .AttackMove { unit, to, level } => b.order_group(unit, to, true, .None, level),
+        .MoveFacing { unit, to, yaw, attack, level } => b.order_group(unit, to, attack, .Some(yaw), level),
         .FocusTarget { .. } => b.world.apply(command),
         // Told to hold here: this is the spot a defensive unit now keeps to.
         .SetFacing { unit, .. } | .Stop { unit } | .SetStance { unit, .. } => {
@@ -774,7 +836,7 @@ priv fn Battle.receive_support(mut b: Battle) {
     b.theater.step(b.world.tick, mut b.releases)
     for k in 0..b.releases.len() {
         let r = b.releases[k]
-        let ground = b.terrain.on_ground(r.at)
+        let ground = b.terrain.on_surface(r.at)
         match r.payload {
             .Strike { damage, penetration, blast_radius, crater_radius, crater_depth, altitude, fall_speed } => {
                 b.shots.push(Shot {
@@ -808,18 +870,20 @@ priv fn Battle.aim_point(b: Battle, shooter_faction: u32, j: u64, weapon: bfsim.
     let distance = target.ground().dist(muzzle.ground())
     if distance > weapon.range || distance < weapon.min_range || b.out_of_reach(j, weapon) { return .None }
     let seen = b.registry.archetype(b.world.archetype[j])
+    let hull = b.hull_of(j, seen)
     if weapon.trajectory == bfsim.Trajectory.Arcing {
+        if b.terrain.roofed(target) || b.terrain.roofed(muzzle) { return .None }
         if b.config.fog_of_war && shooter_faction.to_u64() < b.registry.factions.len() {
             let alliance = b.registry.factions[shooter_faction.to_u64()].alliance
             if !b.vision.is_visible(b.terrain, alliance, target.ground()) { return .None }
         }
-        return .Some(raised(target, seen.hull_height))
+        return .Some(raised(target, hull))
     }
     if distance > sight { return .None }
-    match b.terrain.exposure(muzzle, target, seen.hull_height, seen.eye_height) {
+    match b.terrain.exposure(muzzle, target, hull, seen.eye_height) {
         .Hidden => .None,
-        .Exposed => .Some(raised(target, seen.hull_height)),
-        .HullDown => .Some(raised(target, seen.eye_height - 0.15 * (seen.eye_height - seen.hull_height))),
+        .Exposed => .Some(raised(target, hull)),
+        .HullDown => .Some(raised(target, seen.eye_height - 0.15 * (seen.eye_height - hull))),
     }
 }
 
@@ -1119,32 +1183,41 @@ priv fn Battle.fire_unit(mut b: Battle, i: u64, target: Option<bfcore.Vec3>) {
 
 /// Coarse 4-cell flow-field goal bucket so all members of a formation share one Dijkstra
 /// field while marching across the map, switching to exact local steering within `direct_range`.
-priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2) -> bfcore.Vec2 {
+priv fn Battle.shared_flow_goal(b: Battle, goal: bfcore.Vec2, class: u32) -> bfcore.Vec2 {
     let c = b.terrain.cell_at(goal)
     let bx = std.num.min((c.0 / 4) * 4 + 2, b.terrain.width - 1)
     let bz = std.num.min((c.1 / 4) * 4 + 2, b.terrain.depth - 1)
     let idx = b.terrain.index(bx, bz)
-    if b.terrain.cost[idx] != 0 {
+    if b.terrain.costs(class)[idx] != 0 {
         let center = b.terrain.cell_center(idx)
-        if b.terrain.walkable_line(center, goal) {
+        if b.terrain.walkable_line(center, goal, class) {
             return center
         }
     }
     goal
 }
 
-/// Index into `flows` of the field leading to `cell`, however old, if there is one.
-priv fn Battle.cached_flow(b: Battle, cell: u64) -> Option<u64> {
-    if cell >= b.flow_at.len() { return .None }
-    let k = b.flow_at[cell]
-    if k >= b.flows.len() || b.flows[k].goal != cell { .None } else { .Some(k) }
+/// Names the flow field for movement class `class` leading to `cell`, or to one of `Terrain.deck_goal`.
+@inline(always) fn Battle.flow_key(b: Battle, cell: u64, class: u32) -> u64 { class.to_u64() * b.terrain.goal_count() + cell }
+
+/// Index into `flows` of the field named `key`, however old, if there is one.
+priv fn Battle.cached_flow(b: Battle, key: u64) -> Option<u64> {
+    if key >= b.flow_at.len() { return .None }
+    let k = b.flow_at[key]
+    if k >= b.flows.len() || b.flow_key(b.flows[k].goal, b.flows[k].class) != key { .None } else { .Some(k) }
 }
 
-/// Index into `flows` of the usable field leading to `cell`, if there is one.
+/// Forgets every route.
+fn Battle.drop_flows(mut b: Battle) {
+    b.flows.clear()
+    b.flow_at.clear()
+}
+
+/// Index into `flows` of the usable field named `key`, if there is one.
 /// With `flow_refresh_budget > 0`, slightly stale fields remain usable while `refresh_stale_flows`
 /// updates a bounded number each tick; `FlowField.next_cell` checks current step walkability live.
-priv fn Battle.find_flow(b: Battle, cell: u64) -> Option<u64> {
-    let k = b.cached_flow(cell)?
+priv fn Battle.find_flow(b: Battle, key: u64) -> Option<u64> {
+    let k = b.cached_flow(key)?
     if b.config.flow_refresh_budget == 0 && b.flows[k].nav_version != b.terrain.nav_version { return .None }
     .Some(k)
 }
@@ -1185,21 +1258,22 @@ priv fn Battle.refresh_stale_flows_parallel(mut b: Battle) needs { std.tasks.Tas
     b.collect_stale_flows()
     let goals: Vec<u64> = []
     for k in b.stale_flows {
-        goals.push(b.flows[k].goal)
+        goals.push(b.flow_key(b.flows[k].goal, b.flows[k].class))
     }
     b.grow_flows_parallel(goals)
     b.step_flow_rebuilds += goals.len().to_u32()
     b.step_move_flows += goals.len().to_u32()
 }
 
-/// `grow_flow` for each of `cells`, which are all different, on all threads.
-priv fn Battle.grow_flows_parallel(mut b: Battle, cells: [u64]) needs { std.tasks.Tasks } {
-    if cells.len() == 0 { return }
+/// `grow_flow` for each of `keys`, which are all different, on all threads.
+priv fn Battle.grow_flows_parallel(mut b: Battle, keys: [u64]) needs { std.tasks.Tasks } {
+    if keys.len() == 0 { return }
     let fields: Vec<FlowField> = []
-    for cell in cells {
+    for key in keys {
         // One without costs is built from nothing.
-        let blank = FlowField { goal: cell, nav_version: 0, cost: [] }
-        fields.push(if b.cached_flow(cell) is .Some(k) { std.mem.replace(mut b.flows[k], move blank) } else { blank })
+        let (goal, class) = b.flow_named(key)
+        let blank = FlowField { goal, nav_version: 0, cost: [], class }
+        fields.push(if b.cached_flow(key) is .Some(k) { std.mem.replace(mut b.flows[k], move blank) } else { blank })
     }
     std.tasks.par_for_chunks_mut(mut fields, 1) { _, mut field => field[0].refresh(b.terrain) }
     for field in move fields {
@@ -1207,30 +1281,37 @@ priv fn Battle.grow_flows_parallel(mut b: Battle, cells: [u64]) needs { std.task
     }
 }
 
-/// Makes sure of an up-to-date field leading to `cell`, from an older one if there is one.
-priv fn Battle.grow_flow(mut b: Battle, cell: u64) {
-    if b.cached_flow(cell) is .Some(k) {
+/// The goal cell and the movement class of the field named `key`.
+fn Battle.flow_named(b: Battle, key: u64) -> (u64, u32) {
+    (key % b.terrain.goal_count(), (key / b.terrain.goal_count()).to_u32())
+}
+
+/// Makes sure of an up-to-date field named `key`, from an older one if there is one.
+priv fn Battle.grow_flow(mut b: Battle, key: u64) {
+    if b.cached_flow(key) is .Some(k) {
         b.flows[k].refresh(b.terrain)
     } else {
-        b.keep_flow(FlowField.build(b.terrain, b.terrain.cell_center(cell)))
+        let (goal, class) = b.flow_named(key)
+        b.keep_flow(FlowField.build_to(b.terrain, goal, class))
     }
 }
 
 /// Keeps `field` for reuse, in place of a stale one for the same goal, or of the oldest when
 /// the cache is full.
 fn Battle.keep_flow(mut b: Battle, move field: FlowField) {
-    let cell = field.goal
-    if b.flow_at.len() < b.terrain.cost.len() { refill(mut b.flow_at, b.terrain.cost.len(), std.u64.MAX) }
-    let k = b.flow_at[cell]
-    if k >= b.flows.len() || b.flows[k].goal != cell {
+    let key = b.flow_key(field.goal, field.class)
+    let keys = b.terrain.goal_count() * (b.terrain.grids.len() + 1)
+    if b.flow_at.len() < keys { refill(mut b.flow_at, keys, std.u64.MAX) }
+    let k = b.flow_at[key]
+    if k >= b.flows.len() || b.flow_key(b.flows[k].goal, b.flows[k].class) != key {
         if b.flows.len() < std.num.max(1u64, b.config.flow_cache) {
-            b.flow_at[cell] = b.flows.len()
+            b.flow_at[key] = b.flows.len()
             b.flows.push(move field)
             return
         }
         k = b.flow_next % b.flows.len()
         b.flow_next += 1
-        b.flow_at[cell] = k
+        b.flow_at[key] = k
     }
     b.flows[k] = move field
 }
@@ -1240,17 +1321,19 @@ priv enum Advance {
     Moving
     Arrived
     Blocked
-    /// Undecided until `flows` holds an up-to-date field leading to `cell`.
-    NoField { cell: u64 }
+    /// Undecided until `flows` holds an up-to-date field named `key`.
+    NoField { key: u64 }
 }
 
 /// Works out one tick of unit `i`'s march toward `goal` along the shared flow field. Reads
-/// nothing another unit's march changes, so marches can be worked out in any order.
-priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32) -> Stride {
+/// nothing another unit's march changes, so marches can be worked out in any order. `goal` is on
+/// `goal_level`, or on the ground if that is a deck that no longer stands.
+priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, goal_level: u32, arrive: f32) -> Stride {
     let pos = b.world.ground_position(i)
     let yaw = b.world.yaw[i]
     let distance = pos.dist(goal)
-    if distance <= arrive { return Stride { pos, yaw, state: .Arrived } }
+    let by_deck = (b.world.level[i] != 0 || goal_level != 0) && def.locomotion != bfsim.Locomotion.Air
+    if distance <= arrive && (!by_deck || b.world.level[i] == b.level_now(goal_level)) { return Stride { pos, yaw, state: .Arrived } }
     if def.speed <= 0.0 { return Stride { pos, yaw, state: .Blocked } }
     if def.locomotion == bfsim.Locomotion.Air {
         let air_goal = b.terrain.clamp(goal)
@@ -1261,34 +1344,41 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
         let moved = step_air(pos, yaw, dir, pos.dist(air_goal), b.world.speed[i], paced, b.world.dt)
         return Stride { pos: b.terrain.clamp(moved.pos), yaw: moved.yaw, speed: moved.speed, state: .Moving }
     }
+    let class = b.class_at(i)
+    let open = b.terrain.costs(class)
     let here = b.terrain.index_at(pos)
     // If a crater closed the goal cell after the order was issued, snap to the nearest open cell.
-    let eff_goal = if b.terrain.cost[b.terrain.index_at(goal)] != 0 {
+    let eff_goal = if open[b.terrain.index_at(goal)] != 0 || b.level_now(goal_level) != 0 {
         goal
     } else {
-        b.terrain.nearest_open(goal) ?? goal
+        b.terrain.nearest_open(goal, class) ?? goal
     }
     let eff_dist = pos.dist(eff_goal)
-    if eff_dist <= arrive { return Stride { pos, yaw, state: .Arrived } }
-    let dir = if here == b.terrain.index_at(eff_goal) || (eff_dist <= b.config.direct_range && b.terrain.walkable_line(pos, eff_goal)) {
+    if eff_dist <= arrive && !by_deck { return Stride { pos, yaw, state: .Arrived } }
+    let dir = if by_deck {
+        match b.deck_heading(i, eff_goal, b.level_now(goal_level), class) {
+            .Ok(d) => d,
+            .Err(state) => return Stride { pos, yaw, state },
+        }
+    } else if here == b.terrain.index_at(eff_goal) || (eff_dist <= b.config.direct_range && b.terrain.walkable_line(pos, eff_goal, class)) {
         eff_goal.sub(pos).normalized()
     } else {
-        let bucket = b.shared_flow_goal(eff_goal)
+        let bucket = b.shared_flow_goal(eff_goal, class)
         // At the shared bucket center, route directly to the exact goal cell.
         let at_bucket = here == b.terrain.index_at(bucket)
-        let cell = b.terrain.index_at(if at_bucket { eff_goal } else { bucket })
-        let .Some(field) = b.find_flow(cell) else {
-            return Stride { pos, yaw, state: .NoField { cell } }
+        let key = b.flow_key(b.terrain.index_at(if at_bucket { eff_goal } else { bucket }), class)
+        let .Some(field) = b.find_flow(key) else {
+            return Stride { pos, yaw, state: .NoField { key } }
         }
         if b.flows[field].direction(b.terrain, pos) is .Some(d) {
             d
         } else if !at_bucket && b.flows[field].nav_version != b.terrain.nav_version {
             // A newly blocked/steep edge severed this unit's stale route: rebuild this field now.
-            return Stride { pos, yaw, state: .NoField { cell } }
+            return Stride { pos, yaw, state: .NoField { key } }
         } else if !at_bucket {
             // Unreachable goal (e.g. walled-off island): stop instead of freezing forever.
             return Stride { pos, yaw, state: .Blocked }
-        } else if b.terrain.walkable_line(pos, eff_goal) {
+        } else if b.terrain.walkable_line(pos, eff_goal, class) {
             eff_goal.sub(pos).normalized()
         } else {
             return Stride { pos, yaw, state: .Arrived }
@@ -1296,7 +1386,7 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
     }
     let on_foot = def.locomotion == bfsim.Locomotion.Foot
     let pinned = if on_foot { 1.0 - SUPPRESSED_SLOWDOWN * b.world.suppression[i] } else { 1.0 }
-    let pace = b.rts.modifiers(b.world.faction[i]).speed_mult * pinned * b.uphill_pace(pos, dir, def)
+    let pace = b.rts.modifiers(b.world.faction[i]).speed_mult * pinned * b.uphill_pace(i, pos, dir, def)
     let paced = bfsim.ArchetypeDef { speed: def.speed * pace, reverse_speed: def.reverse_speed * pace, ..def }
     let moved = if on_foot {
         step_foot(pos, yaw, dir, distance, b.world.speed[i], paced, b.world.dt)
@@ -1304,19 +1394,42 @@ priv fn Battle.stride(b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.V
         step_vehicle(pos, yaw, dir, distance, b.config.reverse_range, b.world.speed[i], paced, b.world.dt)
     }
     let next = b.terrain.clamp(moved.pos)
+    if b.terrain.decks.len() > 0 {
+        let step = b.reach(i, next)
+        let stopped = step.at == pos && next != pos
+        return Stride { pos: step.at, yaw: moved.yaw, speed: if stopped { 0.0 } else { moved.speed }, state: .Moving }
+    }
     // Never drive into a closed cell; a unit already inside one may drive out.
-    let open = b.terrain.cost[b.terrain.index_at(next)] != 0 || b.terrain.cost[here] == 0
-    Stride { pos: if open { next } else { pos }, yaw: moved.yaw, speed: if open { moved.speed } else { 0.0 }, state: .Moving }
+    let clear = open[b.terrain.index_at(next)] != 0 || open[here] == 0
+    Stride { pos: if clear { next } else { pos }, yaw: moved.yaw, speed: if clear { moved.speed } else { 0.0 }, state: .Moving }
+}
+
+/// Which way unit `i` goes toward `goal` on `level` when it is on a deck or the goal is, or why it does not.
+priv fn Battle.deck_heading(b: Battle, i: u64, goal: bfcore.Vec2, level: u32, class: u32) -> Result<bfcore.Vec2, Advance> {
+    let pos = b.world.ground_position(i)
+    let here = b.level_now(b.world.level[i])
+    if here == level && here != 0 { return .Ok(goal.sub(pos).normalized()) }
+    let to = if level != 0 { b.terrain.deck_goal(level, goal) } else { b.terrain.index_at(b.shared_flow_goal(goal, class)) }
+    let key = b.flow_key(to, class)
+    let .Some(field) = b.find_flow(key) else { return .Err(.NoField { key }) }
+    let way = if here != 0 { b.flows[field].along_deck(b.terrain, here, pos) } else { b.flows[field].direction(b.terrain, pos) }
+    if way is .Some(d) { return .Ok(d) }
+    // The ground may have changed since the field was made.
+    if b.flows[field].nav_version != b.terrain.nav_version { .Err(.NoField { key }) } else { .Err(.Blocked) }
 }
 
 /// Distance ahead over which a unit feels the ground rise.
 const SLOPE_LOOKAHEAD: f32 = 2.0
 
 /// Share of its speed a unit keeps at `pos` on its way along `dir`.
-priv fn Battle.uphill_pace(b: Battle, pos: bfcore.Vec2, dir: bfcore.Vec2, def: bfsim.ArchetypeDef) -> f32 {
+priv fn Battle.uphill_pace(b: Battle, i: u64, pos: bfcore.Vec2, dir: bfcore.Vec2, def: bfsim.ArchetypeDef) -> f32 {
     if def.slope_slowdown <= 0.0 { return 1.0 }
     let ahead = pos.add(dir.scale(SLOPE_LOOKAHEAD))
-    let rise = (b.terrain.height_at(ahead.x, ahead.y) - b.terrain.height_at(pos.x, pos.y)) / SLOPE_LOOKAHEAD
+    let rise = (if b.terrain.deck(b.world.level[i]) is .Some(d) {
+        d.height_at(ahead) - d.height_at(pos)
+    } else {
+        b.terrain.height_at(ahead.x, ahead.y) - b.terrain.height_at(pos.x, pos.y)
+    }) / SLOPE_LOOKAHEAD
     1.0 / (1.0 + def.slope_slowdown * std.f32.max(rise, 0.0))
 }
 
@@ -1326,13 +1439,12 @@ priv fn Battle.coast(mut b: Battle, i: u64, def: bfsim.ArchetypeDef) {
     let speed = gain_speed(b.world.speed[i], 0.0, def.acceleration, b.world.dt)
     let here = b.world.ground_position(i)
     let next = b.terrain.clamp(here.add(bfcore.forward(b.world.yaw[i]).scale(speed * b.world.dt)))
-    let open = def.locomotion == bfsim.Locomotion.Air || b.terrain.cost[b.terrain.index_at(next)] != 0
-        || b.terrain.cost[b.terrain.index_at(here)] == 0
-    b.world.speed[i] = if open { speed } else { 0.0 }
-    if open {
-        b.world.pos_x[i] = next.x
-        b.world.pos_z[i] = next.y
-    }
+    let flies = def.locomotion == bfsim.Locomotion.Air
+    let to = if flies { next } else { b.reach(i, next).at }
+    // A step too short to show is not one that something stopped.
+    let stopped = to == here && next != here
+    b.world.speed[i] = if stopped { 0.0 } else { speed }
+    if !stopped { b.put(i, to) }
 }
 
 /// Per-tick cap on `Move`/`AttackMove` flow-field builds: never exceeds `flow_cache`, so a field
@@ -1345,22 +1457,21 @@ priv fn Battle.move_flow_cap(b: Battle) -> u32 {
 /// Moves unit `i` one tick toward `goal`: by `planned` if it is there, else as worked out now.
 /// When `capped` is true (`Move`/`AttackMove`), defers new flow-field builds past `move_flow_cap`
 /// to the next tick so mass orders never thrash the cache.
-priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, arrive: f32, planned: Option<Stride>, capped: bool) -> Advance {
-    let stride = planned ?? b.stride(i, def, goal, arrive)
+priv fn Battle.advance(mut b: Battle, i: u64, def: bfsim.ArchetypeDef, goal: bfcore.Vec2, goal_level: u32, arrive: f32, planned: Option<Stride>, capped: bool) -> Advance {
+    let stride = planned ?? b.stride(i, def, goal, goal_level, arrive)
     let cap = b.move_flow_cap()
     // A stride follows one field at most, so this builds no more than that one.
-    while stride.state is .NoField { cell } {
+    while stride.state is .NoField { key } {
         if capped && b.step_move_flows >= cap {
             b.coast(i, def)
             return .Moving
         }
-        b.grow_flow(cell)
+        b.grow_flow(key)
         b.step_flow_rebuilds += 1
         if capped { b.step_move_flows += 1 }
-        stride = b.stride(i, def, goal, arrive)
+        stride = b.stride(i, def, goal, goal_level, arrive)
     }
-    b.world.pos_x[i] = stride.pos.x
-    b.world.pos_z[i] = stride.pos.y
+    if stride.state == Advance.Moving { b.put(i, stride.pos) }
     b.world.yaw[i] = stride.yaw
     if stride.state == Advance.Moving { b.world.speed[i] = stride.speed } else { b.coast(i, def) }
     stride.state
@@ -1414,7 +1525,7 @@ priv fn Battle.plan_lane(b: Battle, k: u64, mut lane: Lane, again: bool) {
 
 priv fn missing_field(stride: Option<Stride>) -> Option<u64> {
     match stride?.state {
-        .NoField { cell } => .Some(cell),
+        .NoField { key } => .Some(key),
         .Moving | .Arrived | .Blocked => .None,
     }
 }
@@ -1425,10 +1536,10 @@ priv fn Battle.plan_unit(b: Battle, i: u64) -> Option<Stride> {
     if !b.world.is_live_at(i) { return .None }
     let def = b.registry.archetype(b.world.archetype[i])
     let arrive = arrival_radius(def)
-    if b.past_leash(i, def) { return .Some(b.stride(i, def, b.world.leash_anchor[i], arrive)) }
+    if b.past_leash(i, def) { return .Some(b.stride(i, def, b.world.leash_anchor[i], b.world.leash_level[i], arrive)) }
     match b.world.order[i] {
-        .Move { to } => .Some(b.stride(i, def, to, arrive)),
-        .AttackMove { to } => if b.engaged_until[i] <= b.world.tick { .Some(b.stride(i, def, to, arrive)) } else { .None },
+        .Move { to, level } => .Some(b.stride(i, def, to, level, arrive)),
+        .AttackMove { to, level } => if b.engaged_until[i] <= b.world.tick { .Some(b.stride(i, def, to, level, arrive)) } else { .None },
         .Idle | .Face { .. } | .Focus { .. } => .None,
     }
 }
@@ -1442,16 +1553,16 @@ priv fn Battle.plan_moves_serial(mut b: Battle, mut lanes: Vec<Lane>) {
     let room = if b.step_move_flows >= cap { 0u64 } else { (cap - b.step_move_flows).to_u64() }
     for k in 0..lanes.len() {
         for q in 0..lanes[k].strides.len() {
-            if missing_field(lanes[k].strides[q]) is .Some(cell) {
-                if !b.flows_wanted.contains(cell) && b.flows_wanted.len() < room { b.flows_wanted.push(cell) }
+            if missing_field(lanes[k].strides[q]) is .Some(key) {
+                if !b.flows_wanted.contains(key) && b.flows_wanted.len() < room { b.flows_wanted.push(key) }
             }
         }
     }
     if b.flows_wanted.len() == 0 { return }
     let built_n = b.flows_wanted.len().to_u32()
     for q in 0..b.flows_wanted.len() {
-        let cell = b.flows_wanted[q]
-        b.grow_flow(cell)
+        let key = b.flows_wanted[q]
+        b.grow_flow(key)
     }
     b.step_flow_rebuilds += built_n
     b.step_move_flows += built_n
@@ -1468,8 +1579,8 @@ priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks
     let room = if b.step_move_flows >= cap { 0u64 } else { (cap - b.step_move_flows).to_u64() }
     for k in 0..lanes.len() {
         for q in 0..lanes[k].strides.len() {
-            if missing_field(lanes[k].strides[q]) is .Some(cell) {
-                if !b.flows_wanted.contains(cell) && b.flows_wanted.len() < room { b.flows_wanted.push(cell) }
+            if missing_field(lanes[k].strides[q]) is .Some(key) {
+                if !b.flows_wanted.contains(key) && b.flows_wanted.len() < room { b.flows_wanted.push(key) }
             }
         }
     }
@@ -1488,7 +1599,7 @@ priv fn Battle.plan_moves(mut b: Battle, mut lanes: Vec<Lane>) needs { std.tasks
 priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
     let def = b.registry.archetype(b.world.archetype[i])
     if b.past_leash(i, def) {
-        b.world.order[i] = bfsim.Order.Move { to: b.world.leash_anchor[i] }
+        b.world.order[i] = bfsim.Order.Move { to: b.world.leash_anchor[i], level: b.world.leash_level[i] }
         b.world.arrive_facing[i] = .None
     }
     let free = b.engaged_until[i] <= b.world.tick
@@ -1499,14 +1610,14 @@ priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
             b.world.yaw[i] = bfcore.turn_toward(b.world.yaw[i], yaw, def.turn_rate * b.world.dt)
             if b.world.yaw[i] == yaw { b.world.order[i] = bfsim.Order.Idle }
         },
-        .Move { to } => {
-            let res = b.advance(i, def, to, arrival_radius(def), planned, true)
+        .Move { to, level } => {
+            let res = b.advance(i, def, to, level, arrival_radius(def), planned, true)
             b.finish_march(i, res)
         },
-        .AttackMove { to } => {
+        .AttackMove { to, level } => {
             // Halt to fight while there is something to shoot at.
             if free {
-                let res = b.advance(i, def, to, arrival_radius(def), planned, true)
+                let res = b.advance(i, def, to, level, arrival_radius(def), planned, true)
                 b.finish_march(i, res)
             } else {
                 b.coast(i, def)
@@ -1517,7 +1628,7 @@ priv fn Battle.move_unit(mut b: Battle, i: u64, planned: Option<Stride>) {
                 // Close in until the target can be engaged, then hold and fire.
                 if free {
                     let reach = def.radius + b.registry.archetype(b.world.archetype[j]).radius + 1.0
-                    let _ = b.advance(i, def, b.world.ground_position(j), reach, .None, false)
+                    let _ = b.advance(i, def, b.world.ground_position(j), b.world.level[j], reach, .None, false)
                 } else {
                     b.coast(i, def)
                 }
@@ -1536,7 +1647,7 @@ priv fn Battle.nudged(b: Battle, i: u64, push: bfcore.Vec2) -> bfcore.Vec2 {
     if push.x == 0.0 && push.y == 0.0 { return pos }
     let cand = b.terrain.clamp(pos.add(push))
     if b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air { return cand }
-    if b.terrain.cost[b.terrain.index_at(cand)] != 0 || b.terrain.cost[b.terrain.index_at(pos)] == 0 { cand } else { pos }
+    b.reach(i, cand).at
 }
 
 /// Works out where overlapping neighbours shove each unit in lane `k`, using `SpatialGrid`
@@ -1560,14 +1671,14 @@ priv fn Battle.note_spots(mut b: Battle) {
         let m = b.mark(slot)
         widest = std.f32.max(widest, m.radius)
         let def = b.registry.archetypes[b.world.archetype[slot].to_u64()]
-        spots.put(k, m, def.mass, layer_of(def))
+        spots.put(k, m, def.mass, b.layer_at(slot))
     }
     b.spots = move spots
     // The grid dates from the start of the tick, so a neighbour may have left its cell by as
     // far as the fastest unit gets in one.
     let pace: f32 = 0.0
     b.spots.weighed = false
-    b.spots.layered = false
+    b.spots.layered = b.terrain.decks.len() > 0
     for a in b.registry.archetypes {
         if a.mass != b.registry.archetypes[0].mass { b.spots.weighed = true }
         if layer_of(a) != layer_of(b.registry.archetypes[0]) { b.spots.layered = true }
@@ -1580,8 +1691,17 @@ priv fn Battle.note_spots(mut b: Battle) {
     b.spot_reach = widest + pace * boost * b.world.dt + 0.01
 }
 
-/// The `Marks.layer` of an archetype.
-priv fn layer_of(def: bfsim.ArchetypeDef) -> f32 { if def.locomotion == bfsim.Locomotion.Air { 1.0 } else { 0.0 } }
+/// The `Marks.layer` of an archetype where there are no decks.
+priv fn layer_of(def: bfsim.ArchetypeDef) -> f32 { if def.locomotion == bfsim.Locomotion.Air { AIR_LAYER } else { 0.0 } }
+
+/// Above anything on the ground.
+priv const AIR_LAYER: f32 = 100000.0
+
+/// The `Marks.layer` of the unit in `slot`: its height where units pass over and under each other.
+priv fn Battle.layer_at(b: Battle, slot: u64) -> f32 {
+    let kind = layer_of(b.registry.archetypes[b.world.archetype[slot].to_u64()])
+    if b.terrain.decks.len() == 0 || kind != 0.0 { kind } else { b.world.pos_y[slot] }
+}
 
 /// Sum of the pushes on live unit `i`: a quarter of each overlap, away from that neighbour, and
 /// more or less than that as its mass is less or more than the neighbour's.
@@ -1595,7 +1715,7 @@ priv fn Battle.separation(b: Battle, i: u64) -> bfcore.Vec2 {
     let margin = a.radius + b.spot_reach
     let reach = bfcore.Vec2 { x: margin, y: margin }
     let c = cell_box(b.spatial, here.sub(reach), here.add(reach))
-    let me = Pushed { slot: i, at: here, radius: a.radius, mass: a.mass, layer: layer_of(a) }
+    let me = Pushed { slot: i, at: here, radius: a.radius, mass: a.mass, layer: b.layer_at(i) }
     for cz in c.min_z..(c.max_z + 1) {
         let row = cz * b.spatial.cols
         total = b.spots.push(b.spatial.offsets[row + c.min_x], b.spatial.offsets[row + c.max_x + 1], me, total)
@@ -1609,8 +1729,7 @@ priv fn Battle.foot_lane(b: Battle, k: u64, mut lane: Lane) {
     lane.footing.clear()
     for i in (k * LANE_SLOTS)..std.num.min((k + 1) * LANE_SLOTS, b.world.capacity()) {
         if b.world.is_live_at(i) {
-            let def = b.registry.archetype(b.world.archetype[i])
-            lane.footing.push(unit_footing(b.terrain, def, b.world.ground_position(i)))
+            lane.footing.push(b.footing(i))
         } else {
             lane.footing.push(bfcore.Vec3 { x: 0.0, y: 0.0, z: 0.0 })
         }
@@ -1636,24 +1755,29 @@ priv fn Battle.damage(
     let through = penetrating_damage(damage, penetration, plate)
     let deflected = penetration < plate * 0.75
     let open = if def.locomotion == bfsim.Locomotion.Foot {
-        1.0 - b.terrain.cover_at(b.world.ground_position(j))
+        if b.world.level[j] == 0 { 1.0 - b.terrain.cover_at(b.world.ground_position(j)) } else { 1.0 }
     } else {
         1.0
     }
     b.world.health[j] = b.world.health[j] - through * open
     b.world.suppression[j] = std.f32.min(1.0, b.world.suppression[j] + suppression * open)
     b.award_xp(shooter, XP_HIT)
-    if b.world.health[j] <= 0.0 {
-        let pos = b.world.position(j)
-        let supply = b.world.supply_cost[j]
-        if b.world.despawn(b.world.id_at(j)) {
-            b.stats.kills += 1
-            b.rts.reclaim_supply(owner, supply)
-            b.award_xp(shooter, XP_KILL)
-            b.emit(.Killed { at: pos, faction: owner, vehicle: def.locomotion != bfsim.Locomotion.Foot })
-        }
-    }
+    if b.world.health[j] <= 0.0 { b.remove_dead(j, shooter) }
     (facing, deflected)
+}
+
+/// Takes unit `j`, which has no health left, off the field. `shooter` gets the credit.
+fn Battle.remove_dead(mut b: Battle, j: u64, shooter: bfcore.EntityId) {
+    let pos = b.world.position(j)
+    let owner = b.world.faction[j]
+    let supply = b.world.supply_cost[j]
+    let vehicle = b.registry.archetype(b.world.archetype[j]).locomotion != bfsim.Locomotion.Foot
+    if b.world.despawn(b.world.id_at(j)) {
+        b.stats.kills += 1
+        b.rts.reclaim_supply(owner, supply)
+        b.award_xp(shooter, XP_KILL)
+        b.emit(.Killed { at: pos, faction: owner, vehicle })
+    }
 }
 
 priv fn Battle.award_xp(mut b: Battle, shooter: bfcore.EntityId, amount: u32) {
@@ -1684,12 +1808,10 @@ priv fn Battle.slide_units(mut b: Battle) {
         let slide = bfcore.Vec2 { x: b.world.slide_x[i], y: b.world.slide_z[i] }
         let here = b.world.ground_position(i)
         let next = b.terrain.clamp(here.add(slide.scale(b.world.dt)))
-        let free = b.registry.archetype(b.world.archetype[i]).locomotion == bfsim.Locomotion.Air
-            || b.terrain.cost[b.terrain.index_at(here)] == 0 || b.terrain.walkable_line(here, next)
-        if free {
-            b.world.pos_x[i] = next.x
-            b.world.pos_z[i] = next.y
-        }
+        let class = b.class_at(i)
+        let free = b.flies(i) || b.terrain.costs(class)[b.terrain.index_at(here)] == 0
+            || b.world.level[i] != 0 || b.terrain.walkable_line(here, next, class)
+        if free { b.put(i, if b.flies(i) { next } else { b.reach(i, next).at }) }
         let speed = slide.len()
         let left = if free { std.f32.max(0.0, speed - SLIDE_FRICTION * b.world.dt) } else { 0.0 }
         b.world.slide_x[i] = slide.x * (left / speed)
@@ -1718,12 +1840,13 @@ priv fn Battle.structure_distance(b: Battle, si: u64, p: bfcore.Vec3) -> f32 {
     (flat * flat + rise * rise).sqrt()
 }
 
-priv fn Battle.land_pod(mut b: Battle, faction: u32, archetype: u32, count: u32, at: bfcore.Vec2) {
+fn Battle.land_pod(mut b: Battle, faction: u32, archetype: u32, count: u32, at: bfcore.Vec2, level: u32 = 0) {
     if archetype.to_u64() >= b.registry.archetypes.len() || faction.to_u64() >= b.registry.factions.len() { return }
     let squad = if count > 1 { b.world.new_squad() } else { bfsim.NO_SQUAD }
     for k in 0u32..count {
-        let spot = b.landing_spot(at.add(formation_offset(k, count, b.config.formation_spacing)))
-        let _ = b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, spot, 0.0, squad)
+        let beside = at.add(formation_offset(k, count, b.config.formation_spacing))
+        let spot = if level != 0 { beside } else { b.landing_spot(beside, b.class_of[archetype.to_u64()]) }
+        let _ = b.spawn(bfsim.ArchetypeId { index: archetype }, bfsim.FactionId { index: faction }, spot, 0.0, squad, level)
     }
     b.stats.pod_units += count.to_u64()
     // The new units may sit in slots that were someone else's when the shots were traced.
@@ -1736,6 +1859,7 @@ priv enum Struck {
     Nothing
     Unit { slot: u64 }
     Building { index: u64 }
+    Bridge { level: u32 }
 }
 
 /// Resolves a shot that came down at `at` travelling along `travel`. Blast and direct hits
@@ -1743,7 +1867,8 @@ priv enum Struck {
 priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore.Vec3, struck: Struck) {
     match shot.cargo {
         .Pod { archetype, count } => {
-            b.land_pod(shot.faction, archetype.to_u32(), count.to_u32(), at.ground())
+            let level = if struck is .Bridge { level } { level } else { 0u32 }
+            b.land_pod(shot.faction, archetype.to_u32(), count.to_u32(), at.ground(), level)
             b.emit(.PodLanded { at, faction: shot.faction, count: count.to_u32() })
             return
         },
@@ -1764,6 +1889,8 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
             }
         },
         .Building { index } => { let _ = b.damage_structure(index, shot.damage) },
+        // Once the blast has reached those on it.
+        .Bridge { .. } => (),
     }
     if struck is .Unit { slot } { b.shove(slot, travel, shot.knockback) }
     b.emit(.Impact {
@@ -1771,9 +1898,11 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
         normal: bfcore.Vec3 { x: 0.0 - travel.x, y: 0.0 - travel.y, z: 0.0 - travel.z }.normalized()
         faction: shot.faction
         blast_radius: shot.blast_radius
-        hit_unit: struck != Struck.Nothing
+        hit_unit: struck is .Unit { .. } || struck is .Building { .. }
         deflected
     })
+    // Just off whatever it hit, so that this does not count as standing in its way.
+    let burst = at.sub(travel.normalized().scale(0.1))
     if shot.blast_radius > 0.0 {
         b.spatial.query_box(at.ground(), shot.blast_radius + 4.0, mut b.query_scratch)
         for q in 0..b.query_scratch.len() {
@@ -1782,7 +1911,7 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
                 let centre = raised(b.world.position(j), b.registry.archetype(b.world.archetype[j]).hull_height)
                 let away = centre.sub(at)
                 let fade = 1.0 - away.len() / shot.blast_radius
-                if fade > 0.0 {
+                if fade > 0.0 && !b.terrain.shielded(burst, centre) {
                     let _ = b.damage(j, shot.damage * fade, shot.penetration * fade, away, SUPPRESS_BLAST * fade, shot.shooter)
                     b.shove(j, away, shot.knockback * fade)
                 }
@@ -1797,14 +1926,35 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
             }
         }
     }
-    // A burst digs only if its crater reaches the ground: not when it goes off high on an obstacle.
+    b.batter_bridges(shot, at, struck)
+    // A burst digs only if its crater reaches the ground: not when it goes off high on an obstacle, on
+    // a bridge or in a tunnel.
     let reaches_ground = at.y < b.terrain.height_at(at.x, at.z) + shot.crater_radius
+        && !(struck is .Bridge { .. }) && (b.terrain.decks.len() == 0 || b.terrain.tunnel_at(burst) == 0)
     if shot.crater_radius > 0.0 && reaches_ground && b.terrain.contains(at.ground()) {
         if b.terrain.crater(at.ground(), shot.crater_radius, shot.crater_depth) > 0 {
             b.stats.craters += 1
             b.note_scar(at.ground(), shot.crater_radius)
             b.emit(.Crater { at, radius: shot.crater_radius, depth: shot.crater_depth })
         }
+    }
+}
+
+/// What a shot that came down at `at` does to bridges: all its damage to one it struck, and to others
+/// what its blast carries that far.
+priv fn Battle.batter_bridges(mut b: Battle, shot: Shot, at: bfcore.Vec3, struck: Struck) {
+    for k in 0..b.terrain.decks.len() {
+        let d = b.terrain.decks[k]
+        if d.is_tunnel() || !d.standing() { continue }
+        let level = (k + 1).to_u32()
+        let share = if struck == (Struck.Bridge { level }) {
+            1.0
+        } else if shot.blast_radius > 0.0 && b.terrain.tunnel_at(at) == 0 {
+            1.0 - d.distance(at) / shot.blast_radius
+        } else {
+            0.0
+        }
+        if share > 0.0 { let _ = b.damage_deck(level, shot.damage * share) }
     }
 }
 
@@ -1829,8 +1979,9 @@ priv fn Scar.touches(s: Scar, lo: bfcore.Vec2, hi: bfcore.Vec2) -> bool {
 /// be traced in any order.
 priv fn Battle.trace(b: Battle, shot: Shot) -> Flight {
     let step = fly(shot.pos, shot.vel, b.config.gravity, b.world.dt)
-    let nearest: f32 = b.terrain.first_hit(shot.pos, step.0) ?? 2.0
-    let struck = Struck.Nothing
+    let contact = b.terrain.first_contact(shot.pos, step.0) ?? Contact { at: 2.0, level: 0 }
+    let nearest: f32 = contact.at
+    let struck = if contact.level == 0 { Struck.Nothing } else { Struck.Bridge { level: contact.level } }
     if shot.cargo is .Shell {
         if b.nearest_struck(shot, step.0, nearest) is .Some(hit) {
             nearest = hit.0
@@ -1895,6 +2046,7 @@ priv fn Battle.still_holds(b: Battle, shot: Shot, f: Flight) -> bool {
         .Nothing => true,
         .Unit { slot } => b.world.is_live_at(slot),
         .Building { index } => b.rts.structures[index].alive,
+        .Bridge { .. } => true,
     }
     if !standing { return false }
     if b.scars.len() == 0 { return true }
@@ -1942,12 +2094,12 @@ priv fn Battle.finishing_supply(b: Battle) -> Vec<u32> {
 }
 
 /// Capture points and resource nodes, each looking only at the grid cells it covers. Flyers
-/// neither hold ground nor harvest.
-priv fn step_territory(mut rts: bfsim.RtsState, registry: bfsim.Registry, world: bfsim.World, grid: SpatialGrid) {
+/// and units in tunnels neither hold ground nor harvest.
+priv fn step_territory(mut rts: bfsim.RtsState, registry: bfsim.Registry, world: bfsim.World, terrain: Terrain, grid: SpatialGrid) {
     rts.step_territory_and_harvest_with(world, world.dt) { centre, radius =>
         let near: Vec<u64> = []
         grid.query_box(centre, radius, mut near)
-        near.retain() { i => registry.archetype(world.archetype[i]).locomotion != bfsim.Locomotion.Air }
+        near.retain() { i => registry.archetype(world.archetype[i]).locomotion != bfsim.Locomotion.Air && !terrain.is_underground(world.level[i]) }
         near
     }
 }
@@ -2038,15 +2190,18 @@ priv fn Battle.begin_step(mut b: Battle, rules: GameRules) -> bool {
     b.step_flow_rebuilds = 0u32
     b.step_move_flows = 0u32
     let on_tick = rules.on_tick
+    b.sync_classes()
     on_tick(mut b)
     b.apply_commands(rules)
+    // The game may have put up a bridge.
+    if b.decks_seen != b.terrain.deck_version { b.sync_classes() }
     // Advance generic RTS production queues, research, capture points & resource harvesting.
     let supply = b.finishing_supply()
     let trained = b.rts.step_production()
     b.settle_structures()
     for k in 0..trained.len() {
         let tr = trained[k]
-        let id = b.spawn(tr.archetype, bfsim.FactionId { index: tr.faction }, b.landing_spot(tr.at), 0.0, bfsim.NO_SQUAD)
+        let id = b.spawn(tr.archetype, bfsim.FactionId { index: tr.faction }, b.landing_spot(tr.at, b.class_of[tr.archetype.index.to_u64()]), 0.0, bfsim.NO_SQUAD)
         b.world.supply_cost[id.index.to_u64()] = supply[k]
         if tr.rally.dist(tr.at) > 1.0 {
             b.command(b.world.tick, .AttackMove { unit: id, to: tr.rally })
@@ -2055,7 +2210,7 @@ priv fn Battle.begin_step(mut b: Battle, rules: GameRules) -> bool {
     // Nobody moves, arrives or dies between here and fire control, so this one rebuild serves both.
     b.spatial.rebuild(b.world)
     b.rebuild_hostiles()
-    step_territory(mut b.rts, b.registry, b.world, b.spatial)
+    step_territory(mut b.rts, b.registry, b.world, b.terrain, b.spatial)
     b.config.fog_of_war && b.world.tick % VISION_INTERVAL == 0
 }
 
@@ -2080,9 +2235,7 @@ priv fn Battle.fire_units(mut b: Battle, lanes: Vec<Lane>) {
 priv fn Battle.push_apart(mut b: Battle, lanes: Vec<Lane>) {
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) {
-            let p = lanes[i / LANE_SLOTS].places[i % LANE_SLOTS]
-            b.world.pos_x[i] = p.x
-            b.world.pos_z[i] = p.y
+            b.put(i, lanes[i / LANE_SLOTS].places[i % LANE_SLOTS])
         }
     }
     if b.shots.len() > 0 {
@@ -2109,6 +2262,7 @@ priv fn Battle.end_step(mut b: Battle, lanes: Vec<Lane>) {
             b.world.pos_z[i] = p.z
         }
     }
+    b.note_tunnels()
     b.world.tick += 1
     let stale: u32 = 0
     for f in b.flows {
@@ -2156,10 +2310,12 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
     h = bfcore.mix_f32(bfcore.mix_f32(h, b.config.reverse_range), b.config.direct_range)
     h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.max_shot_ticks.to_u64()), b.config.flow_cache)
     h = bfcore.mix_u64(h, if b.config.fog_of_war { 1u64 } else { 0u64 })
+    if b.terrain.decks.len() > 0 { h = bfcore.mix_f32(h, b.config.fall_damage) }
     // Units may still follow a field older than the ground, so which ones are cached matters.
     h = bfcore.mix_u64(bfcore.mix_u64(h, b.config.flow_refresh_budget), b.flow_next)
     for f in b.flows {
         h = bfcore.mix_u64(bfcore.mix_u64(h, f.goal), f.nav_version)
+        if f.class != 0 { h = bfcore.mix_u64(h, f.class.to_u64()) }
     }
     h = bfcore.mix_u64(h, b.shots.len())
     for s in b.shots {

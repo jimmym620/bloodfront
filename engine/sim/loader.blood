@@ -8,9 +8,11 @@ namespace bfsim
 //     "weapons":    [{ "name", "trajectory": "direct" | "arcing", "range", "muzzle_speed",
 //                      "cooldown_ticks", "damage", "penetration", and optionally "min_range",
 //                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback" }],
-//     "archetypes": [{ "name", "locomotion": "foot" | "vehicle", "max_health", "speed", "turn_rate",
-//                      "radius", "hull_height", "eye_height", "size": [width, height, length],
-//                      "sight_range", "armor": name, and optionally "reverse_speed", "weapon": name }],
+//     "archetypes": [{ "name", "locomotion": "foot" | "vehicle" | "air" | "ship" | "amphibious",
+//                      "max_health", "speed", "turn_rate", "radius", "hull_height", "eye_height",
+//                      "size": [width, height, length], "sight_range", "armor": name, and optionally
+//                      "reverse_speed", "weapon": name, "cruise_altitude", "acceleration", "mass",
+//                      "slope_slowdown", "wade_depth", "draught" }],
 //     "factions":   [{ "name", "alliance" }],
 //     "resources":  [{ "name", and optionally "starting", "max_storage" }],
 //     "techs":      [{ "name", "research_ticks", and optionally "costs": { resource: amount },
@@ -180,7 +182,7 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
     check_entry(n, path, [
         "name", "locomotion", "max_health", "speed", "reverse_speed", "turn_rate", "radius", "hull_height"
         "eye_height", "size", "sight_range", "armor", "weapon", "cruise_altitude"
-        "acceleration", "mass", "slope_slowdown"
+        "acceleration", "mass", "slope_slowdown", "wade_depth", "draught"
     ])?
     let .Some(armor) = reference(n, "armor", path, r.armor_names)? else {
         fail LoadError { path: "$path.armor", reason: "missing" }
@@ -192,7 +194,9 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
             "foot" => Locomotion.Foot,
             "vehicle" => Locomotion.Vehicle,
             "air" => Locomotion.Air,
-            _ => fail bad_choice(path, "locomotion", "\"foot\", \"vehicle\" or \"air\""),
+            "ship" => Locomotion.Ship,
+            "amphibious" => Locomotion.Amphibious,
+            _ => fail bad_choice(path, "locomotion", "\"foot\", \"vehicle\", \"air\", \"ship\" or \"amphibious\""),
         }
         max_health: number(n, "max_health", path)?
         speed: number(n, "speed", path)?
@@ -209,6 +213,8 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         acceleration: number_or(n, "acceleration", path, 0.0)?
         mass: number_or(n, "mass", path, 1.0)?
         slope_slowdown: number_or(n, "slope_slowdown", path, 0.0)?
+        wade_depth: number_or(n, "wade_depth", path, WADE_DEPTH)?
+        draught: number_or(n, "draught", path, 1.0)?
     }
 }
 

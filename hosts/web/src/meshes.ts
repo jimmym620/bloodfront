@@ -10,6 +10,8 @@
 //   3.0  = Barrel / muzzle / weapon / emitter core (rotates by turret_yaw - hull_yaw + recoils along local -Z by 0.45, or by what
 //          the id is above 3.0; see `barrelPartId` in parts.ts)
 
+import { createShipGeometry } from './deck_meshes';
+
 export const UNIT_VERTEX_FLOATS = 9;
 
 export interface UnitMeshGeometry {
@@ -226,8 +228,25 @@ function buildScoutVehicleLod1(): UnitMeshGeometry {
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
+/** MeshKind 5: Patrol boat afloat at y = 0, with a deckhouse and a gun on its foredeck. */
+export function buildShipMesh(): UnitMeshGeometry {
+  // Made at a boat's own size, where its proportions are right, and then brought to one unit each way
+  const [beam, height, length] = [3.6, 2.8, 11];
+  const { vertices, indices } = createShipGeometry({ length, beam, draught: 1.2 });
+  const scale = [1 / beam, 1 / height, 1 / length];
+  for (let o = 0; o < vertices.length; o += UNIT_VERTEX_FLOATS) {
+    const normal = scale.map((s, k) => vertices[o + 3 + k]! / s);
+    const long = Math.hypot(...normal);
+    for (let k = 0; k < 3; k++) {
+      vertices[o + k]! *= scale[k]!;
+      vertices[o + 3 + k] = normal[k]! / long;
+    }
+  }
+  return { vertices, indices };
+}
+
 /**
- * Generates a 3-tier LOD set for built-in mesh codes (0..4):
+ * Generates a 3-tier LOD set for built-in mesh codes (0..5):
  * - LOD0 (< 75m): full procedural kitbash
  * - LOD1 (75..165m): simplified hull + turret + barrel (retains animation parts)
  * - LOD2 (> 165m): ultra-light 12-triangle prism impostor
@@ -264,6 +283,10 @@ export function buildUnitLodSet(meshCode: number): UnitLodSet {
         lod1: buildScoutVehicleLod1(),
         lod2: buildLod2ImpostorMesh(0.86, 0.74, 0.96, 0.0),
       };
+    case 5: {
+      const ship = buildShipMesh();
+      return { lod0: ship, lod1: ship, lod2: buildLod2ImpostorMesh(0.9, 0.7, 0.96, 0.0) };
+    }
     default:
       return {
         lod0: buildTrackedArmorMesh(),

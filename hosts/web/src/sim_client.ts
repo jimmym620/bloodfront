@@ -10,6 +10,7 @@
 //   - Everything in `SIM_API` is an async method (`await sim.pickUnit(...)`). Calls and ticks are
 //     executed in the order they were issued.
 
+import { type MapLayers, NO_LAYERS, decodeLayers } from './layers';
 import { type MatchGuard, SHARED_STATE_CALLS } from './match_guard';
 import { EMPTY_TICK_PROFILE, TICK_PROFILE_U32S, decodeTickProfile } from './profiler';
 import {
@@ -154,6 +155,7 @@ export class SimClient {
   public latestFrame: FramePacket;
   public heights: Float32Array;
   public obstacles: Float32Array;
+  public layers: MapLayers = NO_LAYERS;
   public stateHash: bigint;
   public hudSnapshot: HudSnapshot | null;
   /** True when a call since the last tick request may have changed what the frame shows. */
@@ -212,6 +214,7 @@ export class SimClient {
     this.visionBytes = first.visionBytes;
     this.heights = boot.initialHeights;
     this.obstacles = boot.obstacles;
+    if (first.layers) this.layers = decodeLayers(first.layers);
     this.stateHash = first.stateHash;
     this.hudSnapshot = first.hudSnapshot;
     this.terrainVersion = first.terrainVersion;
@@ -464,6 +467,7 @@ export class SimClient {
     if (frame.stateHash !== null) this.stateHash = frame.stateHash;
     if (frame.hudSnapshot) this.hudSnapshot = frame.hudSnapshot;
     if (frame.heights) this.heights = frame.heights;
+    if (frame.layers) this.layers = decodeLayers(frame.layers);
     if (frame.obstacles) this.obstacles = frame.obstacles;
     for (const chunk of frame.chunks ?? []) this.freshChunks.set(chunk.info.index, chunk);
   }
@@ -740,6 +744,12 @@ function tickHashes(req: TickRequest): boolean {
   return req.wantHash || (req.steps > 0 && !req.useFastStep);
 }
 
+/** Absent from older native servers, and empty when nothing changed. */
+function decodeLayerList(r: ByteReader): Float32Array | null {
+  const floats = r.remaining() >= 4 ? r.f32Vec() : null;
+  return floats?.length ? floats : null;
+}
+
 export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
   const tick = Number(r.u64());
   const hash = r.u64();
@@ -771,6 +781,7 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     deaths = new Uint32Array(r.u32());
     for (let i = 0; i < deaths.length; i++) deaths[i] = r.u32();
   }
+  const layers = decodeLayerList(r);
   return {
     tick,
     stateHash: tickHashes(req) ? hash : null,
@@ -791,6 +802,7 @@ export function decodeFrame(r: ByteReader, req: TickRequest): FramePacket {
     terrainVersion,
     chunks: terrainVersion !== req.terrainVersionKnown ? chunks : null,
     heights,
+    layers,
     obstacleCount,
     obstacles,
     losBytes: req.wantLos ? losBytes : null,
@@ -830,6 +842,7 @@ export function decodeInit(r: ByteReader): NativeBootPacket {
   const chunks = r.chunks();
   const obstacles = r.f32Vec();
   const frame = decodeFrame(r, NATIVE_WORLD_REQUEST);
+  const layers = decodeLayerList(r);
   return {
     simThreads,
     gridWidth,
@@ -846,7 +859,7 @@ export function decodeInit(r: ByteReader): NativeBootPacket {
     initialHeights: heights,
     initialChunks: chunks,
     obstacles,
-    initialFrame: { ...frame, stateHash: frame.stateHash ?? 0n, chunks, heights, obstacles },
+    initialFrame: { ...frame, stateHash: frame.stateHash ?? 0n, chunks, heights, layers, obstacles },
   };
 }
 
@@ -953,27 +966,28 @@ class NativeSim {
       return Array.from({ length: r.u32() }, () => r.u64());
     },
 
-    orderMove: (x, z, attack, yaw) => this.count('orderMove', (w) => w.f32(x, z).u8(attack).facing(yaw)),
+    orderMove: (x, z, attack, yaw, level = 0) =>
+      this.count('orderMove', (w) => w.f32(x, z).u8(attack).facing(yaw).u32(level)),
     orderFocus: (target) => this.count('orderFocus', (w) => w.u64(target)),
     orderFacing: (yaw) => this.count('orderFacing', (w) => w.f32(yaw)),
     orderStop: () => this.count('orderStop'),
-    orderContext: async (origin, dir, x, z, attack) => {
+    orderContext: async (origin, dir, x, z, attack, level) => {
       const target = await this.api.hoverUnit(origin, dir);
       const focused = target !== 0n ? await this.api.orderFocus(target) : 0;
-      return focused !== 0 ? focused : this.api.orderMove(x, z, attack);
+      return focused !== 0 ? focused : this.api.orderMove(x, z, attack, undefined, level);
     },
     // As in the WebAssembly ABI, a spectator's orders are not limited to units of one faction.
-    orderMoveUnits: (ids, x, z, attack, yaw) =>
-      this.api.orderMoveUnitsFor(SPECTATOR_FACTION, ids, x, z, attack, yaw),
+    orderMoveUnits: (ids, x, z, attack, yaw, level) =>
+      this.api.orderMoveUnitsFor(SPECTATOR_FACTION, ids, x, z, attack, yaw, level),
     orderStopUnits: (ids) => this.api.orderStopUnitsFor(SPECTATOR_FACTION, ids),
     setStanceUnits: (ids, stance) => this.api.setStanceUnitsFor(SPECTATOR_FACTION, ids, stance),
     orderFocusUnits: (ids, target) => this.api.orderFocusUnitsFor(SPECTATOR_FACTION, ids, target),
     orderFacingUnits: (ids, yaw) => this.api.orderFacingUnitsFor(SPECTATOR_FACTION, ids, yaw),
     setStance: (stance) => this.count('setStance', (w) => w.u32(stance)),
-    orderMoveUnitsFor: async (faction, ids, x, z, attack, yaw) =>
+    orderMoveUnitsFor: async (faction, ids, x, z, attack, yaw, level = 0) =>
       ids.length === 0
         ? 0
-        : this.count('orderMoveUnitsFor', (w) => w.u32(faction).ids(ids).f32(x, z).u8(attack).facing(yaw)),
+        : this.count('orderMoveUnitsFor', (w) => w.u32(faction).ids(ids).f32(x, z).u8(attack).facing(yaw).u32(level)),
     orderFocusUnitsFor: async (faction, ids, target) =>
       ids.length === 0 ? 0 : this.count('orderFocusUnitsFor', (w) => w.u32(faction).ids(ids).u64(target)),
     orderFacingUnitsFor: async (faction, ids, yaw) =>

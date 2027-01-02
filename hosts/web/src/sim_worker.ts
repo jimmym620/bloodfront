@@ -61,6 +61,8 @@ export interface FramePacket {
   terrainVersion: bigint;
   chunks: ChunkPacket[] | null;
   heights: Float32Array | null;
+  /** The map's layers (see `decodeLayers`) when the terrain changed; absent if the simulation has none. */
+  layers?: Float32Array | null;
   obstacleCount: number;
   obstacles: Float32Array | null;
   losBytes: Uint8Array | null;
@@ -180,6 +182,11 @@ export class FrameBufferPool {
   }
 }
 
+/** A stand-in for `WasmSim` need not have layers. */
+function readLayers(sim: WasmSim): Float32Array | null {
+  return typeof sim.readLayers === 'function' ? sim.readLayers() : null;
+}
+
 export class SimHost {
   public readonly buffers = new FrameBufferPool();
   /** Chunks whose WASM dirty flag an explicit `readAllChunks` cleared before a frame sent them. */
@@ -235,6 +242,7 @@ export class SimHost {
     const terrainStartMs = performance.now();
     const chunks = terrainChanged ? this.takeDirtyChunks() : null;
     const heights = terrainChanged ? sim.readHeights() : null;
+    const layers = terrainChanged ? readLayers(sim) : null;
     const workerTerrainMs = terrainChanged ? performance.now() - terrainStartMs : 0;
 
     const obstacles = obstacleCount !== req.obstacleCountKnown ? sim.readObstacles().slice() : null;
@@ -268,6 +276,7 @@ export class SimHost {
       terrainVersion,
       chunks,
       heights,
+      layers,
       obstacleCount,
       obstacles,
       losBytes,
@@ -285,6 +294,7 @@ export class SimHost {
       stateHash: frame.stateHash ?? this.sim.stateHash(),
       chunks,
       heights: this.sim.readHeights(),
+      layers: readLayers(this.sim),
       obstacles: frame.obstacles ?? new Float32Array(0),
     };
   }
@@ -384,19 +394,19 @@ export const SIM_API = {
   selectUnits: (h: SimHost, ids: bigint[], additive: boolean) => h.sim.selectUnits(ids, additive),
 
   // Orders
-  orderMove: (h: SimHost, x: number, z: number, attack: boolean, yaw?: number) =>
-    h.sim.orderMove(x, z, attack, yaw),
+  orderMove: (h: SimHost, x: number, z: number, attack: boolean, yaw?: number, level?: number) =>
+    h.sim.orderMove(x, z, attack, yaw, level),
   orderFocus: (h: SimHost, target: bigint) => h.sim.orderFocus(target),
   orderFacing: (h: SimHost, yaw: number) => h.sim.orderFacing(yaw),
   orderStop: (h: SimHost) => h.sim.orderStop(),
-  /** Right-click: focus the enemy under the ray, or else move to `(x, z)`. */
-  orderContext: (h: SimHost, origin: Vec3, dir: Vec3, x: number, z: number, attack: boolean) => {
+  /** Right-click: focus the enemy under the ray, or else move to `(x, z)` on `level`. */
+  orderContext: (h: SimHost, origin: Vec3, dir: Vec3, x: number, z: number, attack: boolean, level?: number) => {
     const target = h.sim.hoverUnit(origin, dir);
     const focused = target !== 0n ? h.sim.orderFocus(target) : 0;
-    return focused !== 0 ? focused : h.sim.orderMove(x, z, attack);
+    return focused !== 0 ? focused : h.sim.orderMove(x, z, attack, undefined, level);
   },
-  orderMoveUnits: (h: SimHost, ids: bigint[], x: number, z: number, attack: boolean, yaw?: number) =>
-    h.sim.orderMoveUnits(ids, x, z, attack, yaw),
+  orderMoveUnits: (h: SimHost, ids: bigint[], x: number, z: number, attack: boolean, yaw?: number, level?: number) =>
+    h.sim.orderMoveUnits(ids, x, z, attack, yaw, level),
   orderFocusUnits: (h: SimHost, ids: bigint[], target: bigint) => h.sim.orderFocusUnits(ids, target),
   orderFacingUnits: (h: SimHost, ids: bigint[], yaw: number) => h.sim.orderFacingUnits(ids, yaw),
   orderStopUnits: (h: SimHost, ids: bigint[]) => h.sim.orderStopUnits(ids),
@@ -414,7 +424,8 @@ export const SIM_API = {
     z: number,
     attack: boolean,
     yaw?: number,
-  ) => h.sim.orderMoveUnitsFor(faction, ids, x, z, attack, yaw),
+    level?: number,
+  ) => h.sim.orderMoveUnitsFor(faction, ids, x, z, attack, yaw, level),
   orderStopUnitsFor: (h: SimHost, faction: number, ids: bigint[]) => h.sim.orderStopUnitsFor(faction, ids),
   setStanceUnitsFor: (h: SimHost, faction: number, ids: bigint[], stance: number) =>
     h.sim.setStanceUnitsFor(faction, ids, stance),

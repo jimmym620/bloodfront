@@ -18,7 +18,7 @@ struct Marks {
     radius: Vec<f32>
     slot: Vec<u32>
     mass: Vec<f32>
-    /// 0 on the ground, 1 in the air. Units only push those of their own layer.
+    /// How high up a unit is, as `Battle.layer_at` has it. Units only push those within `SAME_LEVEL`.
     layer: Vec<f32>
     /// Whether any two units may differ in `mass`, or in `layer`. Without them their columns are
     /// left alone, which makes a crowd a tenth faster.
@@ -84,6 +84,7 @@ fn Marks.push(m: Marks, from: u64, end: u64, u: Pushed, total: bfcore.Vec2) -> b
     let own = std.simd.f32x4.splat(u.radius)
     let layer = std.simd.f32x4.splat(u.layer)
     let layered = m.layered
+    let level = std.simd.f32x4.splat(SAME_LEVEL * SAME_LEVEL)
     let slack = std.simd.f32x4.splat(1.001)
     let never = std.simd.f32x4.splat(-1.0)
     let sum = total
@@ -102,7 +103,8 @@ fn Marks.push(m: Marks, from: u64, end: u64, u: Pushed, total: bfcore.Vec2) -> b
             // Generous, so that rounding never rules out what the exact test below would keep.
             let reach = std.simd.f32x4.mul(std.simd.f32x4.mul(room, room), slack)
             let near = if layered {
-                apart <= std.simd.f32x4.select(std.simd.f32x4.load_slice(layers, at) == layer, reach, never)
+                let rise = std.simd.f32x4.sub(std.simd.f32x4.load_slice(layers, at), layer)
+                apart <= std.simd.f32x4.select(std.simd.f32x4.mul(rise, rise) < level, reach, never)
             } else {
                 apart <= reach
             }
@@ -128,7 +130,7 @@ fn Marks.push(m: Marks, from: u64, end: u64, u: Pushed, total: bfcore.Vec2) -> b
         // The end of the run, the unit itself, or one on the very same spot.
         for q in at..std.num.min(at + MARK_LANES, end) {
             let j = m.slot[q].to_u64()
-            if j != u.slot && m.layer[q] == u.layer {
+            if j != u.slot && (m.layer[q] - u.layer) * (m.layer[q] - u.layer) < SAME_LEVEL * SAME_LEVEL {
                 let yields = 2.0 * m.mass[q] / (u.mass + m.mass[q])
                 sum = sum.add(shove(u.slot, j, u.at.sub(bfcore.Vec2 { x: m.x[q], y: m.z[q] }), u.radius + m.radius[q], yields))
             }
@@ -146,7 +148,8 @@ fn Marks.push(m: Marks, from: u64, end: u64, u: Pushed, total: bfcore.Vec2) -> b
     // Adding zero for a unit that does not touch, or flies over this one, leaves the sum as it is.
     let none = std.simd.f32x4.splat(0.0)
     let pushes = if m.layered {
-        gap < std.simd.f32x4.select(std.simd.f32x4.load_slice(m.layer, at) == std.simd.f32x4.splat(u.layer), room, none)
+        let rise = std.simd.f32x4.sub(std.simd.f32x4.load_slice(m.layer, at), std.simd.f32x4.splat(u.layer))
+        gap < std.simd.f32x4.select(std.simd.f32x4.mul(rise, rise) < std.simd.f32x4.splat(SAME_LEVEL * SAME_LEVEL), room, none)
     } else {
         gap < room
     }

@@ -104,6 +104,8 @@ priv fn VisionMap.collect_sights(mut v: VisionMap, terrain: Terrain, registry: b
         if fac.to_u64() >= registry.factions.len() { continue }
         let def = registry.archetype(world.archetype[i])
         if def.sight_range <= 0.0 { continue }
+        // Nobody looks out through the earth.
+        if world.level[i] != 0 && terrain.is_underground(world.level[i]) { continue }
         v.add_sight(terrain, registry.factions[fac.to_u64()].alliance, world.ground_position(i), def.sight_range)
     }
     for s in rts.structures {

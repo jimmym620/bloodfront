@@ -30,6 +30,7 @@ import {
   saveRenderScaleMode,
 } from './quality';
 import { type DragOverlayState, type GridMode, type StructureMeshBinding, WebGpuRenderer } from './renderer';
+import { bridgeLevelAt, buildDeckScene, markTunnelUnits, pickBridge } from './decks';
 import type { ShapeList } from './shapes';
 import { SimClient, type SimClientOptions, planSteps } from './sim_client';
 import type { FramePacket, WorldPacket } from './sim_worker';
@@ -431,7 +432,11 @@ export async function createGame(options: GameOptions) {
     const far = h01 + (h11 - h01) * fx;
     return near + (far - near) * fz;
   };
-  camera.setHeightSampler(sampleHeight);
+  /** The ground, or the water over it: what the camera stays above and a click lands on. */
+  const sampleSurface = (wx: number, wz: number): number =>
+    Math.max(sampleHeight(wx, wz), sim.layers.water ?? Number.NEGATIVE_INFINITY);
+  camera.setHeightSampler(sampleSurface);
+  camera.setOverhead((origin, dir) => pickBridge(sim.layers.decks, origin, dir));
 
   const groundAt = (clientX: number, clientY: number): GroundPoint | null => {
     const ray = camera.screenToRay(clientX, clientY);
@@ -447,6 +452,12 @@ export async function createGame(options: GameOptions) {
     const ndcY = (vp[1]! * x + vp[5]! * y + vp[9]! * z + vp[13]!) / w;
     const rect = canvas.getBoundingClientRect();
     return [rect.left + (ndcX * 0.5 + 0.5) * rect.width, rect.top + (0.5 - ndcY * 0.5) * rect.height];
+  };
+
+  /** An order to go to a point of `groundAt`: onto the bridge, if that is where it lies. */
+  const moveOrder = (to: GroundPoint, attack: boolean): NetCommand => {
+    const level = bridgeLevelAt(sim.layers.decks, to);
+    return { kind: attack ? 'AttackMove' : 'Move', x: to[0], z: to[2], ...(level > 0 && { level }) };
   };
 
   const notifySelection = (): void => {
@@ -523,7 +534,22 @@ export async function createGame(options: GameOptions) {
     hudDirty = true;
   };
 
+  let shownDecks = '';
+  /** Draws the water, bridges and tunnels as the simulation has them now. */
+  const syncLayers = (): void => {
+    renderer.setSimulatedWater(sim.layers.water);
+    const { decks } = sim.layers;
+    const key = JSON.stringify(decks);
+    if (key === shownDecks) return;
+    shownDecks = key;
+    const scene = buildDeckScene(decks, sampleHeight);
+    renderer.setDecks(scene);
+    solids.setSlabs(scene.slabs);
+    if (ready) call('onMapChanged');
+  };
+
   const syncTerrainFull = (reframeCamera: boolean): void => {
+    syncLayers();
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
     sim.releaseChunks();
     collapses.noteStructures(sim.obstacles);
@@ -571,6 +597,7 @@ export async function createGame(options: GameOptions) {
 
     const terrainApplyStartMs = performance.now();
     let chunksUpdated = 0;
+    if (frame.layers) syncLayers();
     if (frame.chunks || frame.heights) {
       chunksUpdated = renderer.syncDirtyTerrainChunks(sim.terrainSource());
       sim.releaseChunks();
@@ -807,8 +834,7 @@ export async function createGame(options: GameOptions) {
   const orderContextLockstep = async (
     origin: GroundPoint,
     dir: GroundPoint,
-    x: number,
-    z: number,
+    to: GroundPoint,
     attack: boolean,
   ): Promise<void> => {
     const hovered = sim.hoverUnit(origin, dir);
@@ -818,7 +844,7 @@ export async function createGame(options: GameOptions) {
     await queueLockstepCommand(
       target !== 0n
         ? { kind: 'FocusTarget', target: target.toString() }
-        : { kind: attack ? 'AttackMove' : 'Move', x, z },
+        : moveOrder(to, attack),
       ids,
     );
   };
@@ -853,7 +879,7 @@ export async function createGame(options: GameOptions) {
       }
 
       if (armed.attackMove) {
-        if (ground) dispatch({ kind: 'AttackMove', x: ground[0], z: ground[2] });
+        if (ground) dispatch(moveOrder(ground, true));
         clearArmed();
         return;
       }
@@ -952,14 +978,15 @@ export async function createGame(options: GameOptions) {
         const dz = end[2] - start[2];
         if (Math.hypot(dx, dz) >= 3.0) {
           // Right-click drag: Move + Drag-Facing orientation!
-          dispatch({ kind: e.shiftKey ? 'AttackMove' : 'Move', x: start[0], z: start[2], yaw: Math.atan2(dx, dz) });
+          dispatch({ ...moveOrder(start, e.shiftKey), yaw: Math.atan2(dx, dz) });
         } else {
           // Right-click tap: FocusTarget if enemy clicked, else Move.
           const ray = camera.screenToRay(e.clientX, e.clientY);
           if (match) {
-            void orderContextLockstep(ray.origin, ray.dir, start[0], start[2], e.shiftKey);
+            void orderContextLockstep(ray.origin, ray.dir, start, e.shiftKey);
           } else {
-            void sim.orderContext(ray.origin, ray.dir, start[0], start[2], e.shiftKey);
+            const level = bridgeLevelAt(sim.layers.decks, start);
+            void sim.orderContext(ray.origin, ray.dir, start[0], start[2], e.shiftKey, level);
           }
         }
         hudDirty = true;
@@ -1248,6 +1275,7 @@ export async function createGame(options: GameOptions) {
       dragOverlay.targetColor = strike ? [1.0, 0.56, 0.22] : [0.38, 0.92, 1.0];
     }
     renderer.shapes.clear();
+    markTunnelUnits(renderer.shapes, sim.layers.decks, units, unitCount, RENDER_UNIT_STRIDE_FLOATS, camera);
     call('onDraw', { shapes: renderer.shapes, overlay: dragOverlay, dt, nowMs, unitInterp });
     const packStartMs = performance.now();
     renderer.setUnitTime(sim.tick / SIM_HZ);
@@ -1453,7 +1481,9 @@ export async function createGame(options: GameOptions) {
     },
 
     sampleHeight,
+    sampleSurface,
     groundAt,
+    moveOrder,
     worldToClient,
     focusOnSelection,
     dispatch,

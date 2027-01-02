@@ -14,8 +14,13 @@ pub struct FactionId { pub index: u32 }
 
 /// How a unit moves: `Foot` turns freely on the spot, `Vehicle` steers along a turn radius
 /// and can reverse, `Air` flies at `cruise_altitude` above terrain ignoring ground obstacles.
+/// `Ship` steers like a vehicle, only where the water is at least `draught` deep. `Amphibious` is a
+/// vehicle on land that swims where the water is deeper than its `draught`.
 @derive(Copy, Eq, Show)
-pub enum Locomotion { Foot, Vehicle, Air }
+pub enum Locomotion { Foot, Vehicle, Air, Ship, Amphibious }
+
+/// How deep a unit on land wades, in metres, unless its archetype says otherwise.
+pub const WADE_DEPTH: f32 = 0.5
 
 /// `Direct` shells fly the flat solution and need a sightline; `Arcing` shells lob over cover.
 @derive(Copy, Eq, Show)
@@ -89,6 +94,13 @@ pub struct ArchetypeDef {
     /// How much slower it drives uphill: 1 halves its speed where the ground rises a metre per metre
     /// and takes a sixth where it rises 20 centimetres. 0 drives up at full speed.
     pub slope_slowdown: f32 = 0.0
+    /// Deepest water, in metres, that `Foot` and `Vehicle` units cross. Only counts on maps with
+    /// `Terrain.water`.
+    pub wade_depth: f32 = WADE_DEPTH
+    /// How deep a `Ship` or `Amphibious` unit sits in the water, in metres. A ship's position and heights,
+    /// and its model's ground level, are at the waterline; those of an `Amphibious` unit stay at its
+    /// wheels or tracks.
+    pub draught: f32 = 1.0
 }
 
 @derive(Copy)
@@ -197,6 +209,11 @@ pub fn Registry.problems(r: Registry) -> Vec<str> {
         if !non_negative(a.cruise_altitude) { out.push("archetype $name: cruise_altitude must not be negative") }
         if !(non_negative(a.acceleration) && non_negative(a.slope_slowdown)) {
             out.push("archetype $name: acceleration and slope_slowdown must not be negative")
+        }
+        if !non_negative(a.wade_depth) { out.push("archetype $name: wade_depth must not be negative") }
+        if a.locomotion == Locomotion.Ship && !positive(a.draught) { out.push("archetype $name: a ship needs a positive draught") }
+        if a.locomotion == Locomotion.Amphibious && !(positive(a.draught) && a.draught < a.eye_height) {
+            out.push("archetype $name: needs 0 < draught < eye_height to swim")
         }
         if !positive(a.mass) { out.push("archetype $name: mass must be positive") }
         if a.armor.index.to_u64() >= r.armors.len() { out.push("archetype $name: unknown armor") }

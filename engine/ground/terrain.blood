@@ -45,9 +45,15 @@ pub struct Terrain {
     /// Movement cost multiplier of the cell; 0 means nothing can enter it.
     pub cost: Vec<u8>
     pub obstacles: Vec<Obstacle>
+    /// Height of the water's surface: ground below it is under water. `.None` on a dry map. Change it
+    /// with `set_water`.
+    pub water: Option<f32>
+    /// Bridges and tunnels, the one of level `k` at `k - 1`. Add to them with `add_deck`, and change them
+    /// with `Battle.damage_deck` and `Battle.restore_deck`.
+    pub decks: Vec<Deck>
     /// Largest height difference between neighbouring samples that units can cross.
     pub max_climb: f32
-    /// Bumped whenever a height changes.
+    /// Bumped whenever a height changes, or the water, or a deck comes, goes or is restored.
     pub version: u64
     /// Bumped whenever a change can alter a route: flow fields older than this are stale.
     pub nav_version: u64
@@ -61,6 +67,14 @@ pub struct Terrain {
     /// `nav_version` after the last of `edits`. Anything else means that a caller changed the
     /// ground by itself, and no one knows where.
     edits_nav: u64
+    /// The costs for each movement class from 1 on, and the `nav_version` they are right for.
+    grids: Vec<NavGrid>
+    grids_nav: u64
+    /// How the decks join up with each other and with the cells in `linked`. See deck.blood.
+    deck_links: Vec<DeckLink>
+    linked: Vec<bool>
+    /// Bumped whenever `deck_links` changes.
+    deck_version: u64
     priv dirty: Option<CellRect>
 }
 
@@ -77,6 +91,8 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         cover: Vec.filled(width * depth, 0u8)
         cost: Vec.filled(width * depth, 1u8)
         obstacles: []
+        water: .None
+        decks: []
         max_climb: 1000000.0
         version: 0
         nav_version: 0
@@ -84,6 +100,11 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         edits: []
         edits_dropped: 0
         edits_nav: 0
+        grids: []
+        grids_nav: 0
+        deck_links: []
+        linked: []
+        deck_version: 0
         dirty: .None
     }
 }
@@ -129,10 +150,12 @@ pub fn Terrain.cell_center(t: Terrain, index: u64) -> bfcore.Vec2 {
 
 /// Returns `p` clamped to the field if its cell is walkable, or the center of the nearest
 /// walkable cell (within a 12-cell search radius). Returns `.None` only if no open cell exists nearby.
-pub fn Terrain.nearest_open(t: Terrain, p: bfcore.Vec2) -> Option<bfcore.Vec2> {
+/// `class` is a movement class, from `Battle.move_class`; 0 goes wherever anything does.
+pub fn Terrain.nearest_open(t: Terrain, p: bfcore.Vec2, class: u32 = 0) -> Option<bfcore.Vec2> {
+    let open = t.costs(class)
     let clamped = t.clamp(p)
     let c = t.cell_at(clamped)
-    if t.cost[t.index(c.0, c.1)] != 0 { return .Some(clamped) }
+    if open[t.index(c.0, c.1)] != 0 { return .Some(clamped) }
     let cx = c.0.to_i64()
     let cz = c.1.to_i64()
     let w = t.width.to_i64()
@@ -149,7 +172,7 @@ pub fn Terrain.nearest_open(t: Terrain, p: bfcore.Vec2) -> Option<bfcore.Vec2> {
                         let x = cx + dx
                         if x >= 0 && x < w {
                             let idx = z.to_u64() * t.width + x.to_u64()
-                            if t.cost[idx] != 0 {
+                            if open[idx] != 0 {
                                 let d2 = dx * dx + dz * dz
                                 if !found || d2 < best_dist2 || (d2 == best_dist2 && idx < best_idx) {
                                     found = true
@@ -235,7 +258,8 @@ priv const MAX_EDITS: u64 = 4096
 
 /// Records that the height or cost of cells in `r` changed. `reroute` tells whether that can
 /// alter a route.
-priv fn Terrain.changed(mut t: Terrain, r: CellRect, reroute: bool) {
+fn Terrain.changed(mut t: Terrain, r: CellRect, reroute: bool) {
+    let known = t.grids_nav == t.nav_version
     if t.edits_nav != t.nav_version {
         // Counts as one more that no field accounts for.
         t.edits_dropped += t.edits.len() + 1
@@ -249,6 +273,10 @@ priv fn Terrain.changed(mut t: Terrain, r: CellRect, reroute: bool) {
     t.edits.push(r)
     if reroute { t.nav_version += 1 }
     t.edits_nav = t.nav_version
+    if known {
+        t.regrid(r)
+        t.grids_nav = t.nav_version
+    }
 }
 
 pub fn Terrain.set_height(mut t: Terrain, ix: u64, iz: u64, height: f32) {
@@ -285,7 +313,7 @@ priv fn Terrain.put_cost(mut t: Terrain, cell: u64, cost: u8) {
 }
 
 /// The cells `f` covers: every sample inside it, and always the one nearest its center.
-priv fn Terrain.footprint_cells(t: Terrain, f: Footprint) -> Vec<u64> {
+fn Terrain.footprint_cells(t: Terrain, f: Footprint) -> Vec<u64> {
     let out: Vec<u64> = [t.index_at(f.center)]
     let lo = t.cell_at(bfcore.Vec2 { x: f.center.x - f.radius, y: f.center.y - f.radius })
     let hi = t.cell_at(bfcore.Vec2 { x: f.center.x + f.radius, y: f.center.y + f.radius })
@@ -329,6 +357,7 @@ pub fn Terrain.set_footprints(mut t: Terrain, footprints: Vec<Footprint>) {
         let stood = before.any() { b => b.cell == cell }
         if !stood { t.changed(t.only(cell), false) }
     }
+    if t.grids_nav == t.nav_version { t.grids_nav += 1 }
     t.nav_version += 1
     t.edits_nav = t.nav_version
 }
@@ -361,30 +390,31 @@ priv fn Terrain.too_steep(t: Terrain, a: u64, b: u64) -> bool {
 }
 
 /// Cost of stepping from cell `from` into neighbouring cell `to` (8-connected), or `.None`
-/// when the step is closed: `to` is shut, the climb is too steep, or a diagonal would cut
-/// the corner of a closed cell.
+/// when the step is closed to movement class `class`: `to` is shut, the climb is too steep, or a
+/// diagonal would cut the corner of a closed cell.
 @overflow(wrap)
-pub fn Terrain.step_cost(t: Terrain, from: u64, to: u64) -> Option<u32> {
+pub fn Terrain.step_cost(t: Terrain, from: u64, to: u64, class: u32 = 0) -> Option<u32> {
     let fx = from % t.width
     let tx = to % t.width
     let diagonal = fx != tx && from / t.width != to / t.width
     let side_a = if diagonal { (from / t.width) * t.width + tx } else { from }
     let side_b = if diagonal { (to / t.width) * t.width + fx } else { from }
-    t.step_over(from, to, diagonal, side_a, side_b)
+    t.step_over(t.costs(class), from, to, diagonal, side_a, side_b)
 }
 
 /// `step_cost` for a caller that already knows how the cells lie: a diagonal step passes
-/// between `side_a` (the row of `from`) and `side_b` (the row of `to`).
+/// between `side_a` (the row of `from`) and `side_b` (the row of `to`). `open` are the `costs` of the
+/// class that steps.
 @overflow(wrap)
-@inline(always) fn Terrain.step_over(t: Terrain, from: u64, to: u64, diagonal: bool, side_a: u64, side_b: u64) -> Option<u32> {
-    if t.cost[to] == 0 || t.too_steep(from, to) { return .None }
+@inline(always) fn Terrain.step_over(t: Terrain, open: [u8], from: u64, to: u64, diagonal: bool, side_a: u64, side_b: u64) -> Option<u32> {
+    if open[to] == 0 || t.too_steep(from, to) { return .None }
     if diagonal {
-        if t.cost[side_a] == 0 || t.cost[side_b] == 0 || t.too_steep(from, side_a) || t.too_steep(from, side_b) {
+        if open[side_a] == 0 || open[side_b] == 0 || t.too_steep(from, side_a) || t.too_steep(from, side_b) {
             return .None
         }
-        .Some(14 * t.cost[to].to_u32())
+        .Some(14 * open[to].to_u32())
     } else {
-        .Some(10 * t.cost[to].to_u32())
+        .Some(10 * open[to].to_u32())
     }
 }
 
@@ -406,7 +436,7 @@ priv fn Terrain.steep_count(t: Terrain, r: CellRect) -> u64 {
 
 /// Digs a bowl into the ground: `depth` metres at `center`, fading smoothly to nothing at
 /// `radius`. Returns how many samples moved. Routes are re-planned only if the dig made a
-/// step too steep to cross (or opened one).
+/// step too steep to cross (or opened one), or went below the water.
 pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f32) -> u64 {
     if !(radius > 0.0 && depth > 0.0 && center.x.is_finite() && center.y.is_finite()) { return 0 }
     let lo = t.cell_at(bfcore.Vec2 { x: center.x - radius, y: center.y - radius })
@@ -419,6 +449,7 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
     }
     let steep_before = t.steep_count(around)
     let moved: u64 = 0
+    let wet = false
     for iz in lo.1..=hi.1 {
         for ix in lo.0..=hi.0 {
             let d = bfcore.Vec2 { x: t.world_x(ix), y: t.world_z(iz) }.dist(center) / radius
@@ -427,6 +458,7 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
                 let at = t.index(ix, iz)
                 t.heights[at] = t.heights[at] - depth * fall * fall
                 moved += 1
+                if t.depth_over(t.heights[at]) > 0.0 { wet = true }
             }
         }
     }
@@ -434,7 +466,7 @@ pub fn Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f
         t.version += 1
         let dug = CellRect { min_x: lo.0, min_z: lo.1, max_x: hi.0, max_z: hi.1 }
         t.mark_dirty(dug)
-        t.changed(dug, t.steep_count(around) != steep_before)
+        t.changed(dug, wet || t.steep_count(around) != steep_before)
     }
     moved
 }
@@ -451,5 +483,7 @@ pub fn Terrain.hash(t: Terrain, seed: u64) -> u64 {
     for b in t.built {
         h = bfcore.mix_u64(bfcore.mix_u64(h, b.cell), b.cost.to_u64())
     }
+    if t.water is .Some(level) { h = bfcore.mix_f32(h, level) }
+    h = t.hash_decks(h)
     bfcore.mix_u64(h, t.obstacles.len())
 }

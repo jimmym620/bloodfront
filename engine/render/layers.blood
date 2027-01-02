@@ -1,0 +1,38 @@
+namespace bfrender
+
+// What lies over and under the ground, for the host to draw: the water the simulation knows of, and the
+// bridges and tunnels.
+
+/// Floats `write_layers` begins with: 1 if the map has water (else 0), the height of its surface, and how
+/// many decks follow.
+pub const LAYER_HEAD_FLOATS: u64 = 3
+
+/// Floats per deck, in the order of their levels: `from` (3), `to` (3), width, thickness, headroom (0 for
+/// a bridge), the host's mesh, 1 if it stands, and which ends open on the ground (1 `from`, 2 `to`).
+pub const DECK_FLOATS: u64 = 12
+
+/// Floats `write_layers` needs for `terrain`.
+pub fn layer_floats(terrain: bfground.Terrain) -> u64 { LAYER_HEAD_FLOATS + terrain.decks.len() * DECK_FLOATS }
+
+/// Writes the map's layers. Returns how many floats, or 0 when `out` is too short. They change only
+/// together with `Terrain.version`.
+pub fn write_layers(terrain: bfground.Terrain, mut out: [f32]) -> u64 {
+    let needed = layer_floats(terrain)
+    if out.len() < needed { return 0 }
+    out[0] = if terrain.water.is_some() { 1.0 } else { 0.0 }
+    out[1] = terrain.water ?? 0.0
+    out[2] = terrain.decks.len().to_f32()
+    for k in 0..terrain.decks.len() {
+        let d = terrain.decks[k]
+        let at = LAYER_HEAD_FLOATS + k * DECK_FLOATS
+        out[at] = d.from.x; out[at + 1] = d.from.y; out[at + 2] = d.from.z
+        out[at + 3] = d.to.x; out[at + 4] = d.to.y; out[at + 5] = d.to.z
+        out[at + 6] = d.width
+        out[at + 7] = d.thickness
+        out[at + 8] = d.headroom
+        out[at + 9] = d.mesh.to_f32()
+        out[at + 10] = if d.standing() { 1.0 } else { 0.0 }
+        out[at + 11] = (if d.open_from { 1.0f32 } else { 0.0 }) + (if d.open_to { 2.0f32 } else { 0.0 })
+    }
+    needed
+}

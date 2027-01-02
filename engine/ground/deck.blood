@@ -1,0 +1,722 @@
+namespace bfground
+
+// Bridges and tunnels: straight strips units walk on above or below the ground. Each is a level of its
+// own (`World.level`), numbered from 1 in the order they were added; level 0 is the ground. Units get on
+// and off only at the ends: where one meets the ground, and where it meets the end of another. A bend or
+// a fork is made of several that share an end. On a map without any, nothing here runs.
+
+/// A bridge, or with `headroom` a tunnel. Make one with `Deck.bridge` or `Deck.tunnel` and put it on the
+/// map with `Terrain.add_deck`.
+@derive(Copy, Eq, Show)
+pub struct Deck {
+    /// The middle of each end, at the height units walk at.
+    pub from: bfcore.Vec3
+    pub to: bfcore.Vec3
+    pub width: f32
+    /// How thick the slab of a bridge is, down from where units walk.
+    pub thickness: f32 = 0.6
+    /// Height from a tunnel's floor to its ceiling. 0 for a bridge.
+    pub headroom: f32 = 0.0
+    /// What it takes to bring it down; 0 for one that nothing can.
+    pub max_health: f32 = 0.0
+    pub health: f32 = 0.0
+    /// Free for the host to choose what it draws; the simulation ignores it. 0 is the engine's own.
+    pub mesh: u32 = 0
+    /// Whether units can step between the ground and each end. `Terrain.add_deck` finds out.
+    pub open_from: bool = false
+    pub open_to: bool = false
+}
+
+/// A bridge from `from` to `to`, both the middle of an end of the roadway.
+pub fn Deck.bridge(from: bfcore.Vec3, to: bfcore.Vec3, width: f32, max_health: f32 = 0.0) -> Deck {
+    Deck { from, to, width, max_health, health: max_health }
+}
+
+/// A tunnel, `from` and `to` being the middle of its floor at either end.
+pub fn Deck.tunnel(from: bfcore.Vec3, to: bfcore.Vec3, width: f32, headroom: f32) -> Deck requires headroom > 0.0 {
+    Deck { from, to, width, headroom }
+}
+
+/// An end this close to the ground, or to another deck's end, is moved onto it.
+pub const DECK_SNAP: f32 = 1.0
+
+/// Ground no more than this far above a bridge's roadway belongs to the roadway: nobody walks across
+/// it there except along the bridge.
+priv const DECK_FLUSH: f32 = 0.3
+
+/// Places along a deck that routes to a spot on it lead to.
+const DECK_STOPS: u64 = 4
+
+/// The dearest way along a deck that `FlowField` can take in one step.
+priv const DEAREST_DECK: f32 = 3570.0
+
+/// Units closer in height than this push each other apart where there are decks. Two that pass over and
+/// under each other are always further apart.
+const SAME_LEVEL: f32 = 1.4
+
+pub fn Deck.is_tunnel(d: Deck) -> bool { d.headroom > 0.0 }
+
+/// False once it has been destroyed.
+pub fn Deck.standing(d: Deck) -> bool { d.max_health <= 0.0 || d.health > 0.0 }
+
+/// Length on the map.
+pub fn Deck.length(d: Deck) -> f32 { d.to.ground().dist(d.from.ground()) }
+
+/// Metres along the deck from `from`, and to one side of its middle.
+@derive(Copy)
+struct DeckSpot { along: f32, across: f32 }
+
+priv fn Deck.way(d: Deck) -> bfcore.Vec2 { d.to.ground().sub(d.from.ground()).scale(1.0 / d.length()) }
+
+fn Deck.spot(d: Deck, p: bfcore.Vec2) -> DeckSpot {
+    let way = d.way()
+    let off = p.sub(d.from.ground())
+    DeckSpot { along: off.x * way.x + off.y * way.y, across: off.y * way.x - off.x * way.y }
+}
+
+fn Deck.place(d: Deck, s: DeckSpot) -> bfcore.Vec2 {
+    let way = d.way()
+    bfcore.Vec2 {
+        x: d.from.x + way.x * s.along - way.y * s.across
+        y: d.from.z + way.y * s.along + way.x * s.across
+    }
+}
+
+/// Height of the roadway or the tunnel's floor at `p`; past an end, that of the end.
+pub fn Deck.height_at(d: Deck, p: bfcore.Vec2) -> f32 {
+    let part = std.f32.clamp(d.spot(p).along / d.length(), 0.0, 1.0)
+    d.from.y + (d.to.y - d.from.y) * part
+}
+
+/// The nearest place to `p` that a unit of `radius` can stand on the deck.
+fn Deck.clamp(d: Deck, p: bfcore.Vec2, radius: f32) -> bfcore.Vec2 {
+    let s = d.spot(p)
+    let side = d.side_room(radius)
+    d.place(DeckSpot { along: std.f32.clamp(s.along, 0.0, d.length()), across: std.f32.clamp(s.across, 0.0 - side, side) })
+}
+
+/// Where squad member `slot` goes when its squad, now around `centre`, is sent to `goal` on the deck: in
+/// files as wide as the deck allows, one behind the other back toward where they come from.
+fn Deck.file_spot(d: Deck, goal: bfcore.Vec2, centre: bfcore.Vec2, slot: u32, spacing: f32, radius: f32) -> bfcore.Vec2 {
+    let files = (d.side_room(radius) * 2.0 / spacing).floor().to_u32() + 1
+    let lead = d.spot(goal).along
+    let back = if d.spot(centre).along <= lead { -1.0 } else { 1.0 }
+    let across = ((slot % files).to_f32() - (files - 1).to_f32() * 0.5) * spacing
+    d.clamp(d.place(DeckSpot { along: lead + back * (slot / files).to_f32() * spacing, across }), radius)
+}
+
+priv fn Deck.side_room(d: Deck, radius: f32) -> f32 { std.f32.max(0.0, d.width * 0.5 - radius) }
+
+/// End 0 is `from`, end 1 is `to`.
+priv fn Deck.end_at(d: Deck, end: u64) -> bfcore.Vec3 { if end == 0 { d.from } else { d.to } }
+priv fn Deck.opens(d: Deck, end: u64) -> bool { if end == 0 { d.open_from } else { d.open_to } }
+/// How far past `end` a spot is on the way in; less than 0 outside.
+priv fn Deck.inward(d: Deck, end: u64, s: DeckSpot) -> f32 { if end == 0 { s.along } else { d.length() - s.along } }
+priv fn Deck.way_in(d: Deck, end: u64) -> bfcore.Vec2 { if end == 0 { d.way() } else { d.way().scale(-1.0) } }
+
+/// Lowest and highest point of what is solid in a bridge, or hollow in a tunnel, measured from where
+/// units walk.
+priv fn Deck.span(d: Deck) -> (f32, f32) { if d.is_tunnel() { (0.0, d.headroom) } else { (0.0 - d.thickness, 0.0) } }
+
+priv fn Deck.bounds(d: Deck) -> bfcore.Aabb {
+    let (low, high) = d.span()
+    let half = d.width * 0.5
+    bfcore.Aabb {
+        min: bfcore.Vec3 { x: std.f32.min(d.from.x, d.to.x) - half, y: std.f32.min(d.from.y, d.to.y) + low, z: std.f32.min(d.from.z, d.to.z) - half }
+        max: bfcore.Vec3 { x: std.f32.max(d.from.x, d.to.x) + half, y: std.f32.max(d.from.y, d.to.y) + high, z: std.f32.max(d.from.z, d.to.z) + half }
+    }
+}
+
+/// A way between two nodes of the route network, either way round: cells come first, then two for each
+/// deck, its ends. `a` is always an end.
+@derive(Copy)
+struct DeckLink {
+    a: u64
+    b: u64
+    cost: u32
+}
+
+/// The deck of `level`, unless that is the ground, or destroyed.
+pub fn Terrain.deck(t: Terrain, level: u32) -> Option<Deck> {
+    let k = level.to_u64()
+    if k == 0 || k > t.decks.len() || !t.decks[k - 1].standing() { .None } else { .Some(t.decks[k - 1]) }
+}
+
+/// Whether `level` is that of a tunnel.
+fn Terrain.is_underground(t: Terrain, level: u32) -> bool { if t.deck(level) is .Some(d) { d.is_tunnel() } else { false } }
+
+/// Puts a bridge or tunnel on the map and returns its level. An end within `DECK_SNAP` of another deck's
+/// end, or else of the ground, is moved onto it; any other end leads nowhere. Ends only join ends: to
+/// branch off the middle of a bridge, make it of two. Start a bridge at the edge of the high ground it
+/// leaves from, as the ground right under its roadway is closed.
+pub fn Terrain.add_deck(mut t: Terrain, deck: Deck) -> u32 requires deck.width > 0.0 && (deck.from.x != deck.to.x || deck.from.z != deck.to.z) {
+    let d = Deck { from: t.snapped(deck.from), to: t.snapped(deck.to), ..deck }
+    d.open_from = t.at_ground(d.from)
+    d.open_to = t.at_ground(d.to)
+    t.decks.push(d)
+    t.decks_changed()
+    t.decks.len().to_u32()
+}
+
+priv fn Terrain.at_ground(t: Terrain, p: bfcore.Vec3) -> bool {
+    t.contains(p.ground()) && (p.y - t.height_at(p.x, p.z)).abs() <= DECK_SNAP
+}
+
+priv fn Terrain.snapped(t: Terrain, p: bfcore.Vec3) -> bfcore.Vec3 {
+    for d in t.decks {
+        if d.from.sub(p).len() <= DECK_SNAP { return d.from }
+        if d.to.sub(p).len() <= DECK_SNAP { return d.to }
+    }
+    if t.at_ground(p) { t.on_ground(p.ground()) } else { p }
+}
+
+/// Call after any change to `decks`: works out anew where they lead and what ground they close.
+fn Terrain.decks_changed(mut t: Terrain) {
+    t.deck_links.clear()
+    t.linked.clear()
+    let cells = t.cost.len()
+    for _ in 0..cells { t.linked.push(false) }
+    for k in 0..t.decks.len() {
+        let d = t.decks[k]
+        if !d.standing() { continue }
+        let along = std.f32.clamp(d.length() / t.cell * 10.0, 1.0, DEAREST_DECK).to_u32()
+        t.deck_links.push(DeckLink { a: cells + k * 2, b: cells + k * 2 + 1, cost: along })
+        for end in 0u64..2 {
+            let node = cells + k * 2 + end
+            for j in 0..k {
+                for other in 0u64..2 {
+                    if t.joined(k, end, j, other) { t.deck_links.push(DeckLink { a: node, b: cells + j * 2 + other, cost: 1 }) }
+                }
+            }
+            if d.opens(end) { t.link_ground(d, end, node) }
+        }
+    }
+    t.deck_version += 1
+    t.version += 1
+    t.changed(CellRect { min_x: 0, min_z: 0, max_x: t.width - 1, max_z: t.depth - 1 }, true)
+}
+
+/// Links an end to the cells in front of it.
+priv fn Terrain.link_ground(mut t: Terrain, d: Deck, end: u64, node: u64) {
+    let middle = d.end_at(end).ground()
+    let reach = d.width * 0.5 + t.cell * 2.0
+    let lo = t.cell_at(bfcore.Vec2 { x: middle.x - reach, y: middle.y - reach })
+    let hi = t.cell_at(bfcore.Vec2 { x: middle.x + reach, y: middle.y + reach })
+    for iz in lo.1..=hi.1 {
+        for ix in lo.0..=hi.0 {
+            let cell = t.index(ix, iz)
+            let s = d.spot(t.cell_center(cell))
+            let out = 0.0 - d.inward(end, s)
+            if out > 0.0 && out <= t.cell * 1.6 && s.across.abs() <= (d.width + t.cell) * 0.5 {
+                t.linked[cell] = true
+                // A little dearer than the same way from cell to cell, so that going by the end is never
+                // a short cut from one cell in front of it to another.
+                let cost = (t.cell_center(cell).dist(middle) / t.cell * 11.0).to_u32() + 1
+                t.deck_links.push(DeckLink { a: node, b: cell, cost })
+            }
+        }
+    }
+}
+
+priv fn Terrain.joined(t: Terrain, k: u64, end: u64, j: u64, other: u64) -> bool {
+    k != j && t.decks[j].standing() && t.decks[k].end_at(end) == t.decks[j].end_at(other)
+}
+
+priv fn Terrain.joins_any(t: Terrain, k: u64, end: u64) -> bool {
+    for j in 0..t.decks.len() {
+        if t.joined(k, end, j, 0) || t.joined(k, end, j, 1) { return true }
+    }
+    false
+}
+
+/// Whether the ground in `cell`, where a unit stands at `feet`, is closed to one `height` tall by a deck:
+/// too low a bridge over it, the roadway itself, or a tunnel too near under it.
+fn Terrain.deck_closes(t: Terrain, cell: u64, feet: f32, height: f32) -> bool {
+    let p = t.cell_center(cell)
+    for d in t.decks {
+        if !d.standing() { continue }
+        let s = d.spot(p)
+        if s.across.abs() > d.width * 0.5 || s.along < 0.0 || s.along > d.length() { continue }
+        let floor = d.height_at(p)
+        let (low, high) = d.span()
+        if feet < floor + high + (if d.is_tunnel() { 0.0 } else { DECK_FLUSH }) && feet + height > floor + low + 0.01 { return true }
+    }
+    false
+}
+
+// --- Walking ---
+
+/// Where a unit is, and on which level.
+@derive(Copy)
+struct Footstep {
+    at: bfcore.Vec2
+    level: u32
+}
+
+/// Takes a unit from `from` on `level` as far toward `to` as it can go in one tick, and onto or off a deck
+/// if that is where the step leads. A closed cell stops it, unless it is in one already; on a deck it
+/// keeps between the sides.
+fn Terrain.footstep(t: Terrain, level: u32, class: u32, radius: f32, from: bfcore.Vec2, to: bfcore.Vec2) -> Footstep {
+    let open = t.costs(class)
+    let shut = open[t.index_at(to)] == 0
+    let Some(d) = t.deck(level) else {
+        if t.boards(class) {
+            for k in 0..t.decks.len() {
+                let d = t.decks[k]
+                let s = d.spot(to)
+                if !d.standing() || s.across.abs() > d.width * 0.5 { continue }
+                for end in 0u64..2 {
+                    let deep = d.inward(end, s)
+                    // The cell an end lies in can be closed a little way out in front of it.
+                    let past = deep >= 0.0 || (shut && deep >= 0.0 - t.cell)
+                    if d.opens(end) && past && d.inward(end, d.spot(from)) < 0.0 { return Footstep { at: to, level: (k + 1).to_u32() } }
+                }
+            }
+        }
+        return Footstep { at: if shut && open[t.index_at(from)] != 0 { from } else { to }, level: 0 }
+    }
+    let k = level.to_u64() - 1
+    let s = d.spot(to)
+    let side = d.side_room(radius)
+    let across = std.f32.clamp(s.across, 0.0 - side, side)
+    let at = d.place(DeckSpot { along: s.along, across })
+    let end: u64 = if s.along * 2.0 < d.length() { 0 } else { 1 }
+    let deep = d.inward(end, s)
+    // Where two meet at an angle, a unit is on the one it is further into.
+    for j in 0..t.decks.len() {
+        for other in 0u64..2 {
+            if !t.joined(k, end, j, other) { continue }
+            let next = t.decks[j]
+            let q = next.spot(at)
+            let near = at.dist(d.end_at(end).ground()) <= (d.width + next.width) * 0.5
+            if near && q.across.abs() <= next.width * 0.5 && next.inward(other, q) >= std.f32.max(0.0, deep + 0.001) {
+                return Footstep { at, level: (j + 1).to_u32() }
+            }
+        }
+    }
+    if deep >= 0.0 { return Footstep { at, level } }
+    if d.opens(end) && open[t.index_at(at)] != 0 { return Footstep { at, level: 0 } }
+    let most = if d.opens(end) { t.cell } else if t.joins_any(k, end) { d.width * 0.5 } else { 0.0 }
+    let out = std.f32.min(0.0 - deep, most)
+    Footstep { at: d.place(DeckSpot { along: if end == 0 { 0.0 - out } else { d.length() + out }, across }), level }
+}
+
+// --- Routes ---
+
+/// Number of places a flow field can lead to: every cell, and `DECK_STOPS` along each deck.
+fn Terrain.goal_count(t: Terrain) -> u64 { t.cost.len() + t.decks.len() * DECK_STOPS }
+
+/// Number of costs in a flow field: one for every cell and for every end of a deck.
+fn Terrain.node_count(t: Terrain) -> u64 { t.cost.len() + t.decks.len() * 2 }
+
+/// The goal of a flow field that leads to `p` on `level`, which stands.
+fn Terrain.deck_goal(t: Terrain, level: u32, p: bfcore.Vec2) -> u64 {
+    let k = level.to_u64() - 1
+    let part = std.f32.clamp(t.decks[k].spot(p).along / t.decks[k].length(), 0.0, 0.999)
+    t.cost.len() + k * DECK_STOPS + (part * DECK_STOPS.to_f32()).to_u64()
+}
+
+/// The ends of the deck that `goal`, one of `deck_goal`'s, is on, each with what it costs to get there.
+fn Terrain.goal_ends(t: Terrain, goal: u64) -> [(u64, u32); 2] {
+    let stop = goal - t.cost.len()
+    let k = stop / DECK_STOPS
+    let whole = t.decks[k].length() / t.cell * 10.0
+    let part = ((stop % DECK_STOPS).to_f32() + 0.5) / DECK_STOPS.to_f32()
+    [
+        (t.cost.len() + k * 2, std.f32.clamp(whole * part, 1.0, DEAREST_DECK).to_u32())
+        (t.cost.len() + k * 2 + 1, std.f32.clamp(whole * (1.0 - part), 1.0, DEAREST_DECK).to_u32())
+    ]
+}
+
+/// What a link costs to follow from `node`, and where it leads; `.None` if it does not start there, or
+/// leads to a cell closed in `open`.
+@inline(always) fn DeckLink.onward(l: DeckLink, open: [u8], node: u64) -> Option<(u64, u32)> {
+    let other = if l.a == node { l.b } else if l.b == node { l.a } else { return .None }
+    if other < open.len() && open[other] == 0 { .None } else { .Some((other, l.cost)) }
+}
+
+/// The cheapest way on from `node` that is not along its own deck.
+priv fn FlowField.best_link(f: FlowField, t: Terrain, node: u64) -> Option<(u64, u32)> {
+    let open = t.costs(f.class)
+    let best: Option<(u64, u32)> = .None
+    for l in t.deck_links {
+        if l.b >= open.len() && (l.a - open.len()) / 2 == (l.b - open.len()) / 2 { continue }
+        if l.onward(open, node) is .Some(to) {
+            if f.cost[to.0] == UNREACHABLE { continue }
+            let total = f.cost[to.0] + to.1
+            if total < (best ?? (0u64, UNREACHABLE)).1 { best = .Some((to.0, total)) }
+        }
+    }
+    best
+}
+
+/// The way for a unit at `from`, in a cell in front of a deck, if the cheapest route gets on it.
+fn FlowField.boarding(f: FlowField, t: Terrain, cell: u64, from: bfcore.Vec2) -> Option<bfcore.Vec2> {
+    if f.cost[cell] == UNREACHABLE || f.cost[cell] == 0 { return .None }
+    let (node, total) = f.best_link(t, cell)?
+    if total > f.cost[cell] { return .None }
+    let d = t.decks[(node - t.cost.len()) / 2]
+    let end = (node - t.cost.len()) % 2
+    let s = d.spot(from)
+    let side = std.f32.max(d.width * 0.25, d.width * 0.5 - 1.0)
+    let across = std.f32.clamp(s.across, 0.0 - side, side)
+    // In line with it first, then straight in.
+    let deep = if (s.across - across).abs() < 0.1 { t.cell * 0.5 } else { t.cell * -0.6 }
+    let toward = d.place(DeckSpot { along: if end == 0 { deep } else { d.length() - deep }, across }).sub(from).normalized()
+    if toward.len_sq() > 0.0 { .Some(toward) } else { .None }
+}
+
+/// The way for a unit at `from` on the deck of `level`, off it and on toward the field's goal.
+fn FlowField.along_deck(f: FlowField, t: Terrain, level: u32, from: bfcore.Vec2) -> Option<bfcore.Vec2> {
+    let d = t.deck(level)?
+    let base = t.cost.len() + (level.to_u64() - 1) * 2
+    let s = d.spot(from)
+    let best = std.f32.INFINITY
+    let end: u64 = 0
+    let onto: u64 = 0
+    for e in 0u64..2 {
+        let .Some((node, cost)) = f.best_link(t, base + e) else { continue }
+        let total = cost.to_f32() + std.f32.max(0.0, d.inward(e, s)) / t.cell * 10.0
+        if total < best {
+            best = total
+            end = e
+            onto = node
+        }
+    }
+    if best == std.f32.INFINITY { return .None }
+    let out = d.way_in(end).scale(-1.0)
+    if onto < t.cost.len() { return .Some(out) }
+    // Round the bend in its own lane, far enough to be further into the next deck than in this one.
+    let next = t.decks[(onto - t.cost.len()) / 2]
+    let on = next.way_in((onto - t.cost.len()) % 2)
+    let middle = d.end_at(end).ground()
+    let lane = from.sub(middle)
+    let right = std.f32.clamp(lane.y * out.x - lane.x * out.y, 0.0 - next.side_room(1.0), next.side_room(1.0))
+    let deep = d.width * 0.5 + 0.5
+    let to = bfcore.Vec2 { x: middle.x + on.x * deep - on.y * right, y: middle.y + on.y * deep + on.x * right }
+    .Some(to.sub(from).normalized())
+}
+
+// --- Sight and shots ---
+
+/// The part of a segment inside a deck's solid (or hollow) box, as fractions of its length, and the end it
+/// goes in and comes out by, if it does not pass through the roof, the floor or a side.
+@derive(Copy)
+priv struct Passage {
+    enter: f32
+    leave: f32
+    way_in: Option<u64>
+    way_out: Option<u64>
+}
+
+priv fn Deck.passage(d: Deck, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<Passage> {
+    let p = d.spot(a.ground())
+    let q = d.spot(b.ground())
+    let length = d.length()
+    // Measured from a sloping roadway, a straight line is still a straight line.
+    let slope = (d.to.y - d.from.y) / length
+    let rise_a = a.y - d.from.y - slope * p.along
+    let rise_b = b.y - d.from.y - slope * q.along
+    let (low, high) = d.span()
+    let half = d.width * 0.5
+    let out = Passage { enter: 0.0, leave: 1.0, way_in: .None, way_out: .None }
+    let axes: [(f32, f32, f32, f32); 3] = [(p.along, q.along, 0.0, length), (p.across, q.across, 0.0 - half, half), (rise_a, rise_b, low, high)]
+    for k in 0..axes.len() {
+        let (start, end, min, max) = axes[k]
+        let delta = end - start
+        if delta.abs() < 0.0000001 {
+            if start < min || start > max { return .None }
+            continue
+        }
+        let first = std.f32.min((min - start) / delta, (max - start) / delta)
+        let last = std.f32.max((min - start) / delta, (max - start) / delta)
+        if first > out.enter {
+            out.enter = first
+            out.way_in = if k == 0 { .Some(if delta > 0.0 { 0u64 } else { 1u64 }) } else { .None }
+        }
+        if last < out.leave {
+            out.leave = last
+            out.way_out = if k == 0 { .Some(if delta > 0.0 { 1u64 } else { 0u64 }) } else { .None }
+        }
+    }
+    if out.enter > out.leave { .None } else { .Some(out) }
+}
+
+/// The level of the tunnel `p` is in, 0 if it is in none.
+pub fn Terrain.tunnel_at(t: Terrain, p: bfcore.Vec3) -> u32 {
+    for k in 0..t.decks.len() {
+        let d = t.decks[k]
+        if !d.is_tunnel() || !d.standing() { continue }
+        let s = d.spot(p.ground())
+        let rise = p.y - d.height_at(p.ground())
+        if s.along >= 0.0 && s.along <= d.length() && s.across.abs() <= d.width * 0.5 && rise > -0.05 && rise <= d.headroom {
+            return (k + 1).to_u32()
+        }
+    }
+    0
+}
+
+/// Whether a deck lies over `p`, so that nothing can fall on it or be lobbed from it.
+fn Terrain.roofed(t: Terrain, p: bfcore.Vec3) -> bool {
+    if t.decks.len() == 0 { return false }
+    if t.tunnel_at(p) != 0 { return true }
+    for d in t.decks {
+        if d.is_tunnel() || !d.standing() { continue }
+        let s = d.spot(p.ground())
+        if s.along >= 0.0 && s.along <= d.length() && s.across.abs() <= d.width * 0.5 && p.y < d.height_at(p.ground()) - d.thickness {
+            return true
+        }
+    }
+    false
+}
+
+/// False only when the segment certainly stays clear of every deck.
+fn Terrain.near_decks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> bool {
+    if t.decks.len() == 0 { return false }
+    let around = sweep(a, b)
+    for d in t.decks {
+        if d.standing() && near_box(around, d.bounds()) { return true }
+    }
+    false
+}
+
+/// What a segment runs into, and where. `level` is that of a bridge it hit, 0 for anything else.
+@derive(Copy)
+struct Contact {
+    at: f32
+    level: u32
+}
+
+/// The bridge a segment first meets, if any.
+fn Terrain.bridge_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<Contact> {
+    let best: Option<Contact> = .None
+    for k in 0..t.decks.len() {
+        if t.decks[k].is_tunnel() || !t.decks[k].standing() { continue }
+        if t.decks[k].passage(a, b) is .Some(p) {
+            if best is .Some(c) && c.at <= p.enter { continue }
+            best = .Some(Contact { at: p.enter, level: (k + 1).to_u32() })
+        }
+    }
+    best
+}
+
+/// How far along the segment from `a` to `b` it first meets a bridge, 0 at `a` and 1 at `b`.
+pub fn Terrain.bridge_on(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
+    if t.bridge_hit(a, b) is .Some(c) { .Some(c.at) } else { .None }
+}
+
+/// How far past a tunnel's mouth a line is taken up again, so that it has surely left.
+priv const MOUTH_GAP: f32 = 0.05
+
+/// `first_contact` where there are decks: bridges are solid, and a line passes under the ground only
+/// inside a tunnel, in and out by its ends.
+fn Terrain.contact_by_decks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<Contact> {
+    let gap = MOUTH_GAP / std.f32.max(b.sub(a).len(), MOUTH_GAP)
+    let at: f32 = 0.0
+    let inside = t.tunnel_at(a)
+    for _ in 0..(t.decks.len() * 2 + 2) {
+        if inside != 0 {
+            let k = inside.to_u64() - 1
+            let .Some(p) = t.decks[k].passage(a, b) else { return .Some(Contact { at, level: 0 }) }
+            if p.leave >= 1.0 { return .None }
+            at = std.f32.max(at, p.leave)
+            let .Some(end) = p.way_out else { return .Some(Contact { at, level: 0 }) }
+            if at + gap >= 1.0 { return .None }
+            let next = t.tunnel_at(a.lerp(b, at + gap))
+            if next == inside || (next == 0 && !t.decks[k].opens(end) && !t.joins_any(k, end)) {
+                return .Some(Contact { at, level: 0 })
+            }
+            at += gap
+            inside = next
+            continue
+        }
+        let from = a.lerp(b, at)
+        let rest = 1.0 - at
+        let hit = Contact { at: t.plain_hit(from, b) ?? 2.0, level: 0 }
+        if t.bridge_hit(from, b) is .Some(c) {
+            if c.at < hit.at { hit = c }
+        }
+        for k in 0..t.decks.len() {
+            let d = t.decks[k]
+            if !d.is_tunnel() || !d.standing() { continue }
+            let .Some(p) = d.passage(from, b) else { continue }
+            if p.enter > hit.at || p.enter >= 2.0 { continue }
+            // By an open end it goes in; the roof or a wall, where they stick out, stop it.
+            let open = if p.way_in is .Some(end) { d.opens(end) } else { false }
+            hit = Contact { at: p.enter, level: 0 }
+            inside = if open { (k + 1).to_u32() } else { 0 }
+        }
+        if inside == 0 { return if hit.at > 1.0 { .None } else { .Some(Contact { at: at + hit.at * rest, level: hit.level }) } }
+        at += hit.at * rest
+    }
+    .None
+}
+
+/// Whether a deck, or the earth over a tunnel, keeps a blast at `at` from reaching `to`.
+fn Terrain.shielded(t: Terrain, at: bfcore.Vec3, to: bfcore.Vec3) -> bool {
+    if !t.near_decks(at, to) { return false }
+    if t.tunnel_at(at) != 0 || t.tunnel_at(to) != 0 { return t.contact_by_decks(at, to).is_some() }
+    t.bridge_hit(at, to).is_some()
+}
+
+/// Distance from `p` to the nearest point of a bridge's slab.
+fn Deck.distance(d: Deck, p: bfcore.Vec3) -> f32 {
+    let s = d.spot(p.ground())
+    let along = s.along - std.f32.clamp(s.along, 0.0, d.length())
+    let across = s.across - std.f32.clamp(s.across, d.width * -0.5, d.width * 0.5)
+    let rise = p.y - d.height_at(p.ground())
+    let up = rise - std.f32.clamp(rise, 0.0 - d.thickness, 0.0)
+    (along * along + across * across + up * up).sqrt()
+}
+
+/// Folds the decks into `seed`.
+fn Terrain.hash_decks(t: Terrain, seed: u64) -> u64 {
+    let h = seed
+    for d in t.decks {
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, d.from.x), d.from.y), d.from.z)
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, d.to.x), d.to.y), d.to.z)
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, d.width), d.thickness), d.headroom)
+        h = bfcore.mix_f32(bfcore.mix_f32(h, d.max_health), d.health)
+        h = bfcore.mix_u64(h, (if d.open_from { 1u64 } else { 0u64 }) + (if d.open_to { 2u64 } else { 0u64 }))
+    }
+    h
+}
+
+// --- In battle ---
+
+/// Level `level` as it is now: that of a deck since destroyed is the ground.
+fn Battle.level_now(b: Battle, level: u32) -> u32 { if b.terrain.deck(level).is_some() { level } else { 0 } }
+
+/// Where the unit in slot `i` stands: on its bridge, in its tunnel, or as `unit_footing` has it.
+pub fn Battle.footing(b: Battle, i: u64) -> bfcore.Vec3 {
+    let at = b.world.ground_position(i)
+    if b.world.level[i] != 0 {
+        if b.terrain.deck(b.world.level[i]) is .Some(d) { return bfcore.Vec3 { x: at.x, y: d.height_at(at), z: at.y } }
+    }
+    unit_footing(b.terrain, b.registry.archetype(b.world.archetype[i]), at)
+}
+
+/// Where unit `i` can get to on its way from where it is to `to`. Units in the air go anywhere.
+fn Battle.reach(b: Battle, i: u64, to: bfcore.Vec2) -> Footstep {
+    let from = b.world.ground_position(i)
+    b.terrain.footstep(b.world.level[i], b.class_at(i), b.registry.archetype(b.world.archetype[i]).radius, from, to)
+}
+
+/// Puts unit `i`, which does not fly, at `at`, where `reach` said it can go, and on the level that leads to.
+fn Battle.put(mut b: Battle, i: u64, at: bfcore.Vec2) {
+    if b.terrain.decks.len() > 0 { b.world.level[i] = b.reach(i, at).level }
+    b.world.pos_x[i] = at.x
+    b.world.pos_z[i] = at.y
+}
+
+/// Whether unit `i` is in a tunnel.
+fn Battle.underground(b: Battle, i: u64) -> bool {
+    b.world.level[i] != 0 && b.terrain.is_underground(b.world.level[i])
+}
+
+/// `Battle.sees` for a place at a height: nobody sees into a tunnel but those with a unit in it, and the
+/// owner of what is there.
+pub fn Battle.sees_at(b: Battle, viewer: u32, owner: u32, at: bfcore.Vec3) -> bool {
+    if !b.sees(viewer, owner, at.ground()) { return false }
+    if b.terrain.decks.len() == 0 { return true }
+    b.knows_tunnel(viewer, owner, b.terrain.tunnel_at(bfcore.Vec3 { y: at.y + 0.3, ..at }))
+}
+
+/// Whether `viewer` knows of the live unit in slot `i`: `Battle.sees` with tunnels taken into account.
+pub fn Battle.sees_unit(b: Battle, viewer: u32, i: u64) -> bool {
+    let owner = b.world.faction[i]
+    b.sees(viewer, owner, b.world.ground_position(i))
+        && (!b.underground(i) || b.knows_tunnel(viewer, owner, b.world.level[i]))
+}
+
+priv fn Battle.knows_tunnel(b: Battle, viewer: u32, owner: u32, level: u32) -> bool {
+    let count = b.registry.factions.len()
+    if level == 0 || viewer.to_u64() >= count { return true }
+    if owner.to_u64() < count && !b.registry.hostile(viewer, owner) { return true }
+    let at = (level.to_u64() - 1) * count + viewer.to_u64()
+    at < b.tunnels_held.len() && b.tunnels_held[at]
+}
+
+/// Notes which factions, or their allies, have units in which tunnel. Worked out from the world, so it
+/// is not saved.
+fn Battle.note_tunnels(mut b: Battle) {
+    b.tunnels_held.clear()
+    if !(b.terrain.decks.any() { d => d.is_tunnel() }) { return }
+    let count = b.registry.factions.len()
+    for _ in 0..(b.terrain.decks.len() * count) { b.tunnels_held.push(false) }
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) || !b.underground(i) { continue }
+        for f in 0..count {
+            if !b.registry.hostile(f.to_u32(), b.world.faction[i]) {
+                b.tunnels_held[(b.world.level[i].to_u64() - 1) * count + f] = true
+            }
+        }
+    }
+}
+
+/// Damages the bridge or tunnel of `level`; true when this brings it down. Shells and blasts do so to
+/// bridges by themselves, whoever fired them. One without `max_health` takes no damage. What happens to
+/// those on it: see `Config.fall_damage`.
+pub fn Battle.damage_deck(mut b: Battle, level: u32, damage: f32) -> bool {
+    let .Some(d) = b.terrain.deck(level) else { return false }
+    if d.max_health <= 0.0 || !(damage > 0.0) { return false }
+    let k = level.to_u64() - 1
+    b.terrain.decks[k].health = std.f32.max(0.0, d.health - damage)
+    if b.terrain.decks[k].health > 0.0 { return false }
+    b.deck_moved(level, false)
+    for i in 0..b.world.capacity() {
+        if b.world.is_live_at(i) && b.world.level[i] == level { b.drop_unit(i, d) }
+    }
+    true
+}
+
+/// Makes the destroyed or damaged bridge or tunnel of `level` whole again. Units it would bury are put
+/// beside it.
+pub fn Battle.restore_deck(mut b: Battle, level: u32) {
+    let k = level.to_u64()
+    if k == 0 || k > b.terrain.decks.len() { return }
+    let stood = b.terrain.decks[k - 1].standing()
+    b.terrain.decks[k - 1].health = b.terrain.decks[k - 1].max_health
+    if stood { return }
+    b.deck_moved(level, true)
+    for i in 0..b.world.capacity() {
+        if !b.world.is_live_at(i) || b.world.level[i] != 0 || b.flies(i) { continue }
+        let at = b.world.ground_position(i)
+        let class = b.class_at(i)
+        if b.terrain.decks[k - 1].clamp(at, 0.0).dist(at) > 0.01 || b.terrain.costs(class)[b.terrain.index_at(at)] != 0 { continue }
+        b.settle_at(i, b.terrain.nearest_open(at, class) ?? at)
+    }
+}
+
+/// Everything that follows from a deck having gone or come back, except for the units.
+priv fn Battle.deck_moved(mut b: Battle, level: u32, standing: bool) {
+    b.terrain.decks_changed()
+    // Routes led over it, or around it.
+    b.sync_classes()
+    b.upheaval = true
+    let d = b.terrain.decks[level.to_u64() - 1]
+    b.emit(.DeckChanged { level, at: d.from.lerp(d.to, 0.5), standing })
+}
+
+/// Puts unit `i` on the ground at `at`.
+priv fn Battle.settle_at(mut b: Battle, i: u64, at: bfcore.Vec2) {
+    b.world.level[i] = 0
+    b.world.pos_x[i] = at.x
+    b.world.pos_z[i] = at.y
+    b.world.pos_y[i] = b.footing(i).y
+}
+
+/// What becomes of unit `i` when `d` goes from under it, or comes down on it: see `Config.fall_damage`.
+priv fn Battle.drop_unit(mut b: Battle, i: u64, d: Deck) {
+    let at = b.world.ground_position(i)
+    let class = b.class_at(i)
+    let lands = !d.is_tunnel() && b.terrain.costs(class)[b.terrain.index_at(at)] != 0
+    let height = b.world.pos_y[i]
+    let share = b.config.fall_damage
+    b.settle_at(i, if lands { at } else { b.terrain.nearest_open(at, class) ?? at })
+    if share <= 0.0 { return }
+    let fall = std.f32.max(0.0, height - b.world.pos_y[i])
+    let max = b.registry.archetype(b.world.archetype[i]).max_health
+    b.world.health[i] = if lands { b.world.health[i] - max * share * fall } else { 0.0 }
+    if b.world.health[i] <= 0.0 { b.remove_dead(i, NO_SHOOTER) }
+}

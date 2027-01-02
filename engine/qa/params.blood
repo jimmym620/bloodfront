@@ -70,9 +70,9 @@ priv fn find_named(names: [str], target: str) -> Option<u64> {
 /// Applies one typed `--set key=value` override to `battle` before or during simulation.
 /// Supported keys:
 /// - `sim.gravity`, `sim.formation_spacing`, `sim.acquire_ticks`, `sim.reverse_range`,
-///   `sim.direct_range`, `sim.max_shot_ticks`, `sim.flow_cache`, `terrain.max_climb`
+///   `sim.direct_range`, `sim.max_shot_ticks`, `sim.flow_cache`, `terrain.max_climb`, `terrain.water`
 /// - `weapon.<name>.<damage|penetration|range|min_range|muzzle_speed|cooldown_ticks|blast_radius|crater_radius|crater_depth|dispersion|orbit_damage|knockback>`
-/// - `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height|acceleration|mass|slope_slowdown>`
+/// - `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height|acceleration|mass|slope_slowdown|wade_depth|draught>`
 /// - `armor.<name>.<front|side|rear|top>`
 pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError } {
     let k = ov.key
@@ -94,6 +94,8 @@ pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError
     } else if k == "terrain.max_climb" {
         b.terrain.max_climb = parse_f32(k, v)?
         b.terrain.nav_version += 1
+    } else if k == "terrain.water" {
+        b.terrain.set_water(.Some(parse_f32(k, v)?))
     } else if k.starts_with("weapon.") {
         let parts = k.split(".")
         if parts.len() != 3 { fail ParamError { key: k.clone(), reason: "expected weapon.<name>.<field>" } }
@@ -141,6 +143,8 @@ pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError
         else if field == "acceleration" { b.registry.archetypes[idx].acceleration = parse_f32(k, v)? }
         else if field == "mass" { b.registry.archetypes[idx].mass = parse_f32(k, v)? }
         else if field == "slope_slowdown" { b.registry.archetypes[idx].slope_slowdown = parse_f32(k, v)? }
+        else if field == "wade_depth" { b.registry.archetypes[idx].wade_depth = parse_f32(k, v)? }
+        else if field == "draught" { b.registry.archetypes[idx].draught = parse_f32(k, v)? }
         else { fail ParamError { key: k.clone(), reason: "unknown archetype field '$field'" } }
     } else if k.starts_with("armor.") {
         let parts = k.split(".")
@@ -174,8 +178,9 @@ pub fn builtin_param_specs() -> Vec<ParamSpec> {
         ParamSpec { key: "sim.reverse_range", kind: "f32", default_value: "12.0", description: "Max metres a vehicle reverses to reach rear cover" }
         ParamSpec { key: "sim.direct_range", kind: "f32", default_value: "12.0", description: "Direct-line shortcut radius near movement goal" }
         ParamSpec { key: "terrain.max_climb", kind: "f32", default_value: "2.6", description: "Max crossable elevation step between adjacent cells" }
+        ParamSpec { key: "terrain.water", kind: "f32", default_value: "none", description: "Height of the water's surface in metres; ships need it, other ground units wade only so deep" }
         ParamSpec { key: "weapon.<name>.<field>", kind: "f32|u32", default_value: "per-weapon", description: "Override damage, penetration, range, muzzle_speed, cooldown_ticks, blast_radius, crater_radius, crater_depth, dispersion, orbit_damage, knockback" }
-        ParamSpec { key: "archetype.<name>.<field>", kind: "f32", default_value: "per-archetype", description: "Override max_health, speed, reverse_speed, turn_rate, sight_range, hull_height, eye_height" }
+        ParamSpec { key: "archetype.<name>.<field>", kind: "f32", default_value: "per-archetype", description: "Override max_health, speed, reverse_speed, turn_rate, sight_range, hull_height, eye_height, acceleration, mass, slope_slowdown, wade_depth, draught" }
         ParamSpec { key: "armor.<name>.<arc>", kind: "f32", default_value: "per-armor", description: "Override front, side, rear, or top armor thickness" }
     ]
 }
