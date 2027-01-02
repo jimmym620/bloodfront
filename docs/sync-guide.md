@@ -110,6 +110,8 @@ missile.moveTo(nextX, nextY, nextZ); // every frame, then missile.stop()
 - **Coming from ABI 5:** existing effects work as they are. The engine's explosions, heavy muzzle flashes and wreck fires now have hot air over them, and burning chunks a ribbon of smoke and a splash of dust and sparks. Code that reads the particle ring itself: word 14 was the style row and is now `packLink` in `particles.ts`.
 - **Coming from ABI 4:** in a layer, `kind: VFX_SMOKE` is now `look: 'smoke'` (and so on) and `bounces: true` is `collide: 'bounce'`. `emit` no longer takes `groundY`; the GPU knows the terrain.
 - Attach `new WreckManager()` to turn fallen infantry into fading corpses and destroyed vehicles/aircraft into charred burning wrecks (`wrecks.noteDeaths(frame.deaths)` per packet → `wrecks.ingestUnits(tick, units, count)` → `wrecks.step(dt, particles)` → `renderer.setWrecks(wrecks.instances)`).
+- **Tumbling wrecks:** pass the height of the ground as well, `wrecks.step(dt, particles, sampleHeight)`, and wrecks go on as they drove, fall, tumble and come to rest, soldiers fall over and aircraft come down. Call `wrecks.throwBy(particles.blasts)` between `ingestUnits` and `step` so that explosions throw them about. Without `sampleHeight` they lie where the unit died, as before. This is only drawn; 256 of them tumbling at once cost about 0.2 ms a frame.
+- For loose things of your own, `looseBody`, `throwBody` and `stepBody` in `bodies.ts` do the same for any box. They touch the ground, not each other.
 - A unit leaves the render stream when the Fog of War hides it as well as when it dies. `noteDeaths` takes the slot tags of the units the player saw die (`FramePacket.deaths`, `WasmSim.drainDeaths()`, or the `bf_death_count` / `bf_drain_deaths` exports), and once it has been called only listed units leave wrecks. A host that never calls it keeps the old behaviour, a wreck for every unit that vanishes, so call it to stop false wrecks. Add the two exports to your game's `web.blood` (see `tools/scaffold.ts`); a WASM without them is tolerated.
 - With the Fog of War on, effects and sounds cover only what the player sees, and what their own side does. The `bfweb` host does this by itself. A game with its own Blood host must pass `RenderState.advance` and `AudioMixer.ingest_events` the events from `Battle.events_seen_by`, and call `write_vfx_for_faction` instead of `write_vfx`.
 - Create `WebAudioRuntime` while the game loads, not on the first click: it opens the browser's audio output at once, which takes about 250 ms the first time. It stays silent until `unlock`.
@@ -127,6 +129,11 @@ Three optional fields of `ArchetypeDef` (also in the registry JSON, and as `arch
 - `acceleration` (m/s², default 0 = instant): the unit works up to its speed and brakes twice as hard, so it stops at its goal, and rolls to a halt when it is told to stop or stops to fight. About 2 to 3 suits a tank, 6 a light vehicle, 10 a soldier.
 - `mass` (any unit of your choice, default 1): in a crowd the heavier of two units gives less way. Only the ratio counts, so either give every archetype a mass or none.
 - `slope_slowdown` (default 0): uphill the unit keeps `1 / (1 + slope_slowdown * rise over run)` of its speed. At 2, a slope of 1 in 4 costs a third.
+
+### Blasts that shove
+
+- `WeaponDef.knockback` (default 0) and `SupportDef.knockback` for strikes: the speed in m/s a hit gives a unit of mass 1. A blast shoves outwards and fades to its edge, a direct hit shoves along the shot, and heavier units get less in proportion. Units slide to a halt, stop at walls and keep their orders. Only hostile units are shoved, as only they are harmed.
+- A rule of your own can shove a unit with `Battle.shove(slot, way, knockback)`.
 
 Turning any of these on changes how battles go, so check your balance afterwards.
 

@@ -71,7 +71,7 @@ priv fn find_named(names: [str], target: str) -> Option<u64> {
 /// Supported keys:
 /// - `sim.gravity`, `sim.formation_spacing`, `sim.acquire_ticks`, `sim.reverse_range`,
 ///   `sim.direct_range`, `sim.max_shot_ticks`, `sim.flow_cache`, `terrain.max_climb`
-/// - `weapon.<name>.<damage|penetration|range|min_range|muzzle_speed|cooldown_ticks|blast_radius|crater_radius|crater_depth|dispersion|orbit_damage>`
+/// - `weapon.<name>.<damage|penetration|range|min_range|muzzle_speed|cooldown_ticks|blast_radius|crater_radius|crater_depth|dispersion|orbit_damage|knockback>`
 /// - `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height|acceleration|mass|slope_slowdown>`
 /// - `armor.<name>.<front|side|rear|top>`
 pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError } {
@@ -112,6 +112,7 @@ pub fn apply_param(mut b: bfground.Battle, ov: ParamOverride) fails { ParamError
         else if field == "crater_depth" { b.registry.weapons[idx].crater_depth = parse_f32(k, v)? }
         else if field == "dispersion" { b.registry.weapons[idx].dispersion = parse_f32(k, v)? }
         else if field == "orbit_damage" { b.registry.weapons[idx].orbit_damage = parse_f32(k, v)? }
+        else if field == "knockback" { b.registry.weapons[idx].knockback = parse_f32(k, v)? }
         else { fail ParamError { key: k.clone(), reason: "unknown weapon field '$field'" } }
     } else if k.starts_with("archetype.") {
         let parts = k.split(".")
@@ -173,7 +174,7 @@ pub fn builtin_param_specs() -> Vec<ParamSpec> {
         ParamSpec { key: "sim.reverse_range", kind: "f32", default_value: "12.0", description: "Max metres a vehicle reverses to reach rear cover" }
         ParamSpec { key: "sim.direct_range", kind: "f32", default_value: "12.0", description: "Direct-line shortcut radius near movement goal" }
         ParamSpec { key: "terrain.max_climb", kind: "f32", default_value: "2.6", description: "Max crossable elevation step between adjacent cells" }
-        ParamSpec { key: "weapon.<name>.<field>", kind: "f32|u32", default_value: "per-weapon", description: "Override damage, penetration, range, muzzle_speed, cooldown_ticks, blast_radius, crater_radius, crater_depth, dispersion, orbit_damage" }
+        ParamSpec { key: "weapon.<name>.<field>", kind: "f32|u32", default_value: "per-weapon", description: "Override damage, penetration, range, muzzle_speed, cooldown_ticks, blast_radius, crater_radius, crater_depth, dispersion, orbit_damage, knockback" }
         ParamSpec { key: "archetype.<name>.<field>", kind: "f32", default_value: "per-archetype", description: "Override max_health, speed, reverse_speed, turn_rate, sight_range, hull_height, eye_height" }
         ParamSpec { key: "armor.<name>.<arc>", kind: "f32", default_value: "per-armor", description: "Override front, side, rear, or top armor thickness" }
     ]

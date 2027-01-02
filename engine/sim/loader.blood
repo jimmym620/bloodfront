@@ -7,7 +7,7 @@ namespace bfsim
 //   { "armors":     [{ "name", "front", "side", "rear", "top" }],
 //     "weapons":    [{ "name", "trajectory": "direct" | "arcing", "range", "muzzle_speed",
 //                      "cooldown_ticks", "damage", "penetration", and optionally "min_range",
-//                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage" }],
+//                      "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback" }],
 //     "archetypes": [{ "name", "locomotion": "foot" | "vehicle", "max_health", "speed", "turn_rate",
 //                      "radius", "hull_height", "eye_height", "size": [width, height, length],
 //                      "sight_range", "armor": name, and optionally "reverse_speed", "weapon": name }],
@@ -142,7 +142,7 @@ priv fn read_armor(n: std.json.DocNode, path: str) -> ArmorDef fails { LoadError
 priv fn read_weapon(n: std.json.DocNode, path: str) -> WeaponDef fails { LoadError } {
     check_entry(n, path, [
         "name", "trajectory", "range", "min_range", "muzzle_speed", "cooldown_ticks", "damage", "penetration"
-        "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage"
+        "blast_radius", "crater_radius", "crater_depth", "dispersion", "orbit_damage", "knockback"
     ])?
     WeaponDef {
         trajectory: match text_of(n, "trajectory", path)? {
@@ -157,6 +157,7 @@ priv fn read_weapon(n: std.json.DocNode, path: str) -> WeaponDef fails { LoadErr
         damage: number(n, "damage", path)?
         penetration: number(n, "penetration", path)?
         blast_radius: number_or(n, "blast_radius", path, 0.0)?
+        knockback: number_or(n, "knockback", path, 0.0)?
         crater_radius: number_or(n, "crater_radius", path, 0.0)?
         crater_depth: number_or(n, "crater_depth", path, 0.0)?
         dispersion: number_or(n, "dispersion", path, 0.0)?

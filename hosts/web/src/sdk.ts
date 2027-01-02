@@ -71,6 +71,7 @@ export { ParticleEditor, effectFromJson, effectToJson, type ParticleEditorHooks 
 export { PARTICLE_TEXTURE_SIZE } from './particle_gpu';
 
 export { MAX_WRECKS, WreckManager, leanToTurn } from './wrecks';
+export { footOf, looseBody, stepBody, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 export { UnitInterpolator, lerpAngle, unitSlotTag, type UnitInterpView } from './unit_interp';
 export { SimClient, planSteps, tauriInvoke, type SimClientOptions, type SimThreadMode } from './sim_client';
 export {
