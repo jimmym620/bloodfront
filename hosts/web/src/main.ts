@@ -570,7 +570,7 @@ async function boot(): Promise<void> {
   const renderScale = new DynamicScaleController();
   const applyRenderScaleMode = (mode: RenderScaleMode): void => {
     renderScale.setMode(mode);
-    renderer.setRenderScale(renderScale.getScale());
+    renderer.setRenderScale(renderScale.getScale(), renderScale.getMsaa());
     hud.setRenderScaleMode(mode);
   };
   applyRenderScaleMode(loadRenderScaleMode(window.location.search));
@@ -1981,7 +1981,7 @@ async function boot(): Promise<void> {
     if (measuredGpuMs !== null) {
       lastGpuMs = measuredGpuMs;
       smoothGpuMs = smoothGpuMs === 0 ? measuredGpuMs : smoothGpuMs * 0.8 + measuredGpuMs * 0.2;
-      renderer.setRenderScale(renderScale.update(measuredGpuMs, nowMs));
+      renderer.setRenderScale(renderScale.update(measuredGpuMs, nowMs), renderScale.getMsaa());
     } else if ((profilerVisible || benchRunner || renderScale.getMode() === 'auto') && !gpuTimingInFlight) {
       gpuTimingInFlight = true;
       const gpuStartMs = performance.now();
@@ -1993,7 +1993,9 @@ async function boot(): Promise<void> {
           lastGpuMs = gpuElapsedMs;
           smoothGpuMs = smoothGpuMs === 0 ? gpuElapsedMs : smoothGpuMs * 0.8 + gpuElapsedMs * 0.2;
           gpuTimingInFlight = false;
-          if (renderer.getGpuFrameMs() === null) renderer.setRenderScale(renderScale.update(gpuElapsedMs, performance.now()));
+          if (renderer.getGpuFrameMs() === null) {
+            renderer.setRenderScale(renderScale.update(gpuElapsedMs, performance.now()), renderScale.getMsaa());
+          }
         })
         .catch(() => {
           gpuTimingInFlight = false;

@@ -1,5 +1,5 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { FakeGpu } from './fake_gpu';
 import type { PbrMeshAsset } from './gltf_pbr';
 import { buildBoulderMesh } from './meshes';
@@ -99,6 +99,48 @@ describe('buffers across sizes', () => {
     renderer.setStaticProps(props(4));
     renderer.destroy();
     expect(gpu.live('Instance Buffer')).toEqual([]);
+  });
+});
+
+describe('MSAA', () => {
+  const settle = (): Promise<void> => new Promise((done) => setTimeout(done, 0));
+  const isOn = (): boolean => {
+    renderer.resize();
+    render();
+    return renderer.getRenderResolution().msaa;
+  };
+
+  test('comes on once its pipelines are ready, only at full resolution on the high preset', async () => {
+    renderer.setRenderScale(1);
+    await settle();
+    expect(isOn()).toBe(true);
+    renderer.setRenderScale(1, false);
+    expect(isOn()).toBe(false);
+    renderer.setRenderScale(1);
+    expect(isOn()).toBe(true);
+    renderer.setRenderScale(0.9);
+    expect(isOn()).toBe(false);
+    renderer.setRenderScale(1);
+    renderer.setGraphicsQuality('medium');
+    expect(isOn()).toBe(false);
+    renderer.setGraphicsQuality('high');
+    expect(isOn()).toBe(true);
+  });
+
+  test('if its pipelines fail, the scene is drawn without it', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const device = renderer.getDevice();
+    const create = device.createRenderPipelineAsync.bind(device);
+    device.createRenderPipelineAsync = async (desc) => {
+      if (desc.multisample?.count === 4) throw new Error('out of memory');
+      return create(desc);
+    };
+    renderer = await WebGpuRenderer.create(canvas);
+    renderer.resize();
+    await settle();
+    expect(isOn()).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 });
 

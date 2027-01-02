@@ -82,7 +82,7 @@ export interface ProfilerSnapshot {
   uncappedFps?: number;
   renderStats: FrameRenderStats;
   /** Resolution the 3D scene is drawn at. */
-  renderScale: { mode: RenderScaleMode; scale: number; width: number; height: number };
+  renderScale: { mode: RenderScaleMode; scale: number; width: number; height: number; msaa: boolean };
   /** Rolling sim Hz, stage timings, Blood work counters, and recent lag spikes. */
   telemetry?: ProfilerTelemetryView;
   lockstep: LockstepStats | null;
@@ -752,7 +752,7 @@ export class TacticalHud {
         <div class="prof-row prof-row-wide"><dt>${thread.toUpperCase()} SIM</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
         <div class="prof-row prof-row-wide"><dt>MAIN RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
         <div class="prof-row prof-row-wide"><dt>GPU FRAME</dt><dd>${gpuMs.toFixed(2)} ms/frame</dd></div>
-        <div class="prof-row prof-row-wide"><dt>RENDER SCALE</dt><dd>${formatRenderScale(scale.mode, scale.scale)} (${scale.width}×${scale.height})</dd></div>
+        <div class="prof-row prof-row-wide"><dt>RENDER SCALE</dt><dd>${formatRenderScale(scale.mode, scale.scale)} (${scale.width}×${scale.height}${scale.msaa ? ', MSAA' : ''})</dd></div>
         <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
         <div class="prof-row"><dt>CHUNKS</dt><dd>${s.visibleChunks}</dd></div>
         <div class="prof-row"><dt>UNITS</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>

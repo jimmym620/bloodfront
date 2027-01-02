@@ -2456,13 +2456,13 @@ describe('graphics quality', () => {
   test('presets match the documented budgets', () => {
     const rows = GRAPHICS_QUALITIES.map((q) => {
       const p = GRAPHICS_QUALITY_PROFILES[q];
-      return [q, p.shadowTileSize, p.bloomEnabled, p.maxDpr, p.lod0Dist, p.lod1Dist, p.maxParticles, p.ssaoEnabled, p.softShadows,
+      return [q, p.shadowTileSize, p.bloomEnabled, p.maxDpr, p.lod0Dist, p.lod1Dist, p.maxParticles, p.msaa, p.ssaoEnabled, p.softShadows,
         Math.round(p.boulderDensity * SCATTER_BOULDERS), Math.round(p.foliageDensity * SCATTER_FOLIAGE)];
     });
     expect(rows).toEqual([
-      ['low', 256, false, 1, 35, 85, 4096, false, false, 80, 0],
-      ['medium', 512, true, 1.25, 55, 125, 16384, true, true, 110, 275],
-      ['high', 1024, true, 2, 75, 165, 131072, true, true, 220, 550],
+      ['low', 256, false, 1, 35, 85, 4096, false, false, false, 80, 0],
+      ['medium', 512, true, 1.25, 55, 125, 16384, false, true, true, 110, 275],
+      ['high', 1024, true, 2, 75, 165, 131072, true, true, true, 220, 550],
     ]);
   });
 
@@ -2696,6 +2696,7 @@ describe('render scale', () => {
       expect(c.getScale()).toBe(scale);
       run(c, 30, 0, 3000);
       expect(c.getScale()).toBe(scale);
+      expect(c.getMsaa()).toBe(scale === 1);
     }
   });
 
@@ -2703,24 +2704,27 @@ describe('render scale', () => {
     const c = new DynamicScaleController();
     expect(c.getScale()).toBe(1);
     let now = run(c, 20, 0, 440);
-    expect(c.getScale()).toBe(1);
+    expect([c.getScale(), c.getMsaa()]).toEqual([1, true]);
     now = run(c, 20, now, 40);
-    expect(c.getScale()).toBe(0.9);
+    // MSAA goes first, then resolution
+    expect([c.getScale(), c.getMsaa()]).toEqual([1, false]);
     now = run(c, 20, now, 400);
-    expect(c.getScale()).toBe(0.9);
+    expect(c.getScale()).toBe(1);
+    now = run(c, 20, now, 60);
+    expect([c.getScale(), c.getMsaa()]).toEqual([0.9, false]);
     now = run(c, 20, now, 5000);
     expect(c.getScale()).toBe(0.5);
     now = run(c, 2, now, 500);
     expect(c.getScale()).toBe(0.6);
     run(c, 2, now, 5000);
-    expect(c.getScale()).toBe(1);
+    expect([c.getScale(), c.getMsaa()]).toEqual([1, true]);
   });
 
   test('auto holds between the thresholds, and settles when the cost follows the pixel count', () => {
     const c = new DynamicScaleController();
     let now = run(c, 20, 0, 480);
     now = run(c, 8, now, 5000);
-    expect(c.getScale()).toBe(0.9);
+    expect([c.getScale(), c.getMsaa()]).toEqual([1, false]);
 
     for (const fullResMs of [5, 9, 12, 16, 24]) {
       c.setMode('auto');
