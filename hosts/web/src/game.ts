@@ -42,6 +42,7 @@ import { type UnitInterpView, UnitInterpolator } from './unit_interp';
 import { type AbilitySlotHud, type HudSnapshot, RENDER_UNIT_STRIDE_FLOATS } from './wasm';
 import { RagdollManager } from './ragdoll';
 import { WreckManager } from './wrecks';
+import { GroundScars, type GroundScarOptions } from './ground_scars';
 
 /** Simulation ticks per second. */
 export const SIM_HZ = 30;
@@ -194,6 +195,11 @@ export interface GameOptions {
    * allows. True by default; false leaves them to fall as one box, like other wrecks.
    */
   ragdolls?: boolean;
+  /**
+   * Shelling turns the ground to a layer of the ground paint for good, for looks only. Off by default;
+   * true paints `mud`.
+   */
+  groundScars?: boolean | GroundScarOptions;
   /** Shake the camera for nearby blasts; it gets used to a barrage. True by default. */
   cameraShake?: boolean;
   /** The element that shows the selection box; one is made if left out. */
@@ -312,6 +318,9 @@ export async function createGame(options: GameOptions) {
   if (options.ragdolls ?? true) wrecks.setRagdolls(ragdolls);
   const collapses = new CollapseManager(renderer);
   const solids = new Solids();
+  const scars = options.groundScars
+    ? new GroundScars(renderer.groundPaint, options.groundScars === true ? {} : options.groundScars)
+    : null;
   const assets = new AssetManager({
     gpuDevice: renderer.getDevice?.() ?? null,
     audioContext: () => audio.getAudioContext(),
@@ -732,6 +741,8 @@ export async function createGame(options: GameOptions) {
     collapses.clear();
     solids.clear();
     renderer.setDebris([]);
+    renderer.resetProps();
+    scars?.clear();
     renderer.text.clear();
     if (rebuilt) syncTerrainFull(reframeOnWorld || boundsOf !== gridKey());
     else syncTerrainChanges();
@@ -1322,6 +1333,8 @@ export async function createGame(options: GameOptions) {
       collapses.clear();
       solids.clear();
       renderer.setDebris([]);
+      renderer.resetProps();
+      scars?.clear();
     } else {
       ragdolls.setViewpoint(camera.eye);
       wrecks.ingestUnits(sim.tick, units, unitCount, RENDER_UNIT_STRIDE_FLOATS);
@@ -1384,6 +1397,11 @@ export async function createGame(options: GameOptions) {
 
     call('onVfx', vfx, vfxCount, dt);
     particles.reactToSimVfx(vfx, vfxCount, dt, sampleHeight, camera.eye);
+    if (!exactView) {
+      renderer.stepProps(paused ? 0 : dt, particles.blasts, sampleHeight, units, unitCount, particles);
+      scars?.note(particles.blasts, sampleHeight);
+      scars?.step(paused ? 0 : dt);
+    }
     const mergedVfx = particles.mergeWithSimVfx(vfx, vfxCount, unitAlpha);
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
     renderer.uploadParticles(particles.takeGpuFrame());

@@ -106,6 +106,9 @@ import { SunPass, sunPassWanted } from './sun_pass';
 import { TONE_TABLE_SIZE, type ColorGrade, toneTable } from './tone';
 import type { UnitInterpView } from './unit_interp';
 import type { BrokenStructure, DebrisInstance } from './collapse';
+import { PropFelling, type Breakable, type PropShape } from './felling';
+import type { Blast, GroundHeight } from './bodies';
+import type { VisualParticleSystem } from './particles';
 import { breakMesh, type MeshPiece } from './fracture';
 import { orderForVertexReuse, type IndexRange } from './vertex_order';
 import {
@@ -331,6 +334,11 @@ export interface StaticPropInstance {
   obstacle?: number;
   /** Draws it only once its `obstacle` has fallen: the rubble left behind. It never breaks. */
   afterFall?: boolean;
+  /**
+   * Lets blasts and heavy vehicles knock it over, for looks only: a tree, a post. The renderer keeps how
+   * it lies by this object, so pass the same ones to `setStaticProps` again to keep them down.
+   */
+  breakable?: Breakable;
 }
 
 export interface StructureMeshBinding {
@@ -1184,6 +1192,12 @@ export class WebGpuRenderer {
   // First-class 3D static world props & RTS structure meshes (drawn via static_prop_vs + unit_fs)
   private staticPropInstanceBuffer: GPUBuffer | null = null;
   private staticPropBatches: StaticPropBatch[] = [];
+  private readonly felling = new PropFelling((meshId) => this.propShape(meshId));
+  /** Where each breakable prop sits in the instance buffer. */
+  private readonly breakableSlots = new Map<StaticPropInstance, number>();
+  private readonly propShapes = new WeakMap<UnitMeshGeometry, PropShape>();
+  private stumpInstanceBuffer: GPUBuffer | null = null;
+  private stumpBatches: StaticPropBatch[] = [];
   private landmarkProps: StaticPropInstance[] = [];
   private mapProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
@@ -3316,12 +3330,14 @@ export class WebGpuRenderer {
   /** Replaces the list of static world landmarks / props (separate from synced RTS structures). */
   public setStaticProps(props: readonly StaticPropInstance[]): void {
     this.landmarkProps = props.slice();
+    this.felling.setProps([...this.landmarkProps, ...this.mapProps]);
     this.uploadCombinedStaticProps();
   }
 
   /** The props of a loaded map, beside the game's own of `setStaticProps`. */
   public setMapProps(props: readonly StaticPropInstance[]): void {
     this.mapProps = props.slice();
+    this.felling.setProps([...this.landmarkProps, ...this.mapProps]);
     this.uploadCombinedStaticProps();
   }
 
@@ -3372,9 +3388,24 @@ export class WebGpuRenderer {
     const combined = [...this.landmarkProps, ...this.mapProps, ...this.structureProps, ...this.deckProps]
       .filter((p) => p.obstacle === undefined || this.fallenObstacles.has(p.obstacle) === (p.afterFall ?? false));
     this.noteStructureLooks();
-    const packed = packStaticPropInstances(combined);
+    const drawn: StaticPropInstance[] = [];
+    const breakable: Array<[StaticPropInstance, number, number]> = [];
+    const ofMesh = new Map<number, number>();
+    for (const prop of combined) {
+      // A prop that is gone keeps its place, at no size
+      const as = prop.breakable ? this.felling.drawn(prop) ?? { ...prop, sx: 0, sy: 0, sz: 0 } : prop;
+      const nth = ofMesh.get(as.meshId) ?? 0;
+      ofMesh.set(as.meshId, nth + 1);
+      if (prop.breakable) breakable.push([prop, as.meshId, nth]);
+      drawn.push(as);
+    }
+    const packed = packStaticPropInstances(drawn);
     this.staticPropBatches = packed.batches;
     this.staticPropData = packed.data;
+    this.breakableSlots.clear();
+    const first = new Map(packed.batches.map((b) => [b.meshId, b.firstInstance]));
+    for (const [prop, meshId, nth] of breakable) this.breakableSlots.set(prop, first.get(meshId)! + nth);
+    this.uploadStumps();
     if (packed.data.length === 0) return;
     const bytes = packed.data.byteLength;
     if (!this.staticPropInstanceBuffer || this.staticPropInstanceBuffer.size < bytes) {
@@ -3387,6 +3418,89 @@ export class WebGpuRenderer {
     }
     this.device.queue.writeBuffer(this.staticPropInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
     this.farShadowDirty = true;
+  }
+
+  /** The foot, height and half width of a prop's mesh. */
+  private propShape(meshId: number): PropShape | null {
+    const geometry = this.staticPropMeshes.get(meshId)?.geometry;
+    if (!geometry) return null;
+    const known = this.propShapes.get(geometry);
+    if (known) return known;
+    const { vertices } = geometry;
+    const low = [Infinity, Infinity, Infinity];
+    const high = [-Infinity, -Infinity, -Infinity];
+    for (let o = 0; o < vertices.length; o += UNIT_VERTEX_FLOATS) {
+      for (let k = 0; k < 3; k++) {
+        low[k] = Math.min(low[k]!, vertices[o + k]!);
+        high[k] = Math.max(high[k]!, vertices[o + k]!);
+      }
+    }
+    // The foot is the middle of what touches the ground, which for a leaning trunk is not the middle of the box
+    let [x, z, n] = [0, 0, 0];
+    for (let o = 0; o < vertices.length; o += UNIT_VERTEX_FLOATS) {
+      if (vertices[o + 1]! > low[1]! + (high[1]! - low[1]!) * 0.04) continue;
+      x += vertices[o]!;
+      z += vertices[o + 2]!;
+      n++;
+    }
+    const shape: PropShape = {
+      foot: [x / Math.max(n, 1), low[1]!, z / Math.max(n, 1)],
+      height: high[1]! - low[1]!,
+      radius: Math.max(high[0]! - low[0]!, high[2]! - low[2]!) / 2,
+    };
+    this.propShapes.set(geometry, shape);
+    return shape;
+  }
+
+  /**
+   * Knocks over the `breakable` props that `blasts` (`particles.blasts`) and the heavy vehicles among
+   * `units` reach, and moves those on their way down. For looks only. `createGame` calls it each frame.
+   */
+  public stepProps(
+    dtSec: number, blasts: readonly Blast[], ground: GroundHeight, units?: Float32Array, unitCount = 0,
+    particles?: VisualParticleSystem,
+  ): void {
+    this.felling.topple(blasts, ground);
+    if (units && dtSec > 0) this.felling.crush(units, unitCount, ground);
+    const moved = this.felling.step(dtSec, particles);
+    for (const prop of moved) {
+      const slot = this.breakableSlots.get(prop);
+      if (slot === undefined) continue;
+      const { data } = packStaticPropInstances([this.felling.drawn(prop) ?? { ...prop, sx: 0, sy: 0, sz: 0 }]);
+      this.device.queue.writeBuffer(this.staticPropInstanceBuffer!, slot * STATIC_PROP_INSTANCE_FLOATS * 4, data.buffer, data.byteOffset, data.byteLength);
+      // Lamps pick what casts a shadow from here
+      this.staticPropData.set(data, slot * STATIC_PROP_INSTANCE_FLOATS);
+    }
+    if (moved.length > 0 && this.felling.fallingCount === 0) this.farShadowDirty = true;
+    this.uploadStumps();
+  }
+
+  /** Stands the broken props up again, as when another battle starts. */
+  public resetProps(): void {
+    if (this.felling.reset().length > 0) this.uploadCombinedStaticProps();
+  }
+
+  /** Props broken so far, and those still on their way down. */
+  public getBrokenPropCounts(): { broken: number; falling: number } {
+    return { broken: this.felling.brokenCount, falling: this.felling.fallingCount };
+  }
+
+  private uploadStumps(): void {
+    const stumps = this.felling.takeStumps();
+    if (!stumps) return;
+    const packed = packStaticPropInstances(stumps);
+    this.stumpBatches = packed.batches;
+    const bytes = packed.data.byteLength;
+    if (bytes === 0) return;
+    if (!this.stumpInstanceBuffer || this.stumpInstanceBuffer.size < bytes) {
+      this.stumpInstanceBuffer?.destroy();
+      this.stumpInstanceBuffer = this.device.createBuffer({
+        label: 'Stump Instance Buffer',
+        size: Math.max(bytes * 2, STATIC_PROP_INSTANCE_FLOATS * 4 * 64),
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.stumpInstanceBuffer, 0, packed.data.buffer, packed.data.byteOffset, bytes);
   }
 
   /** Uploads client-side fading corpses & burning vehicle wrecks (drawn with each unit's static mesh). */
@@ -3582,17 +3696,24 @@ export class WebGpuRenderer {
   }
 
   private drawStaticProps(pass: GPURenderPassEncoder, isShadow: boolean): number {
-    if (!this.staticPropInstanceBuffer || this.staticPropBatches.length === 0) return 0;
+    return this.drawPropList(pass, isShadow, this.staticPropInstanceBuffer, this.staticPropBatches)
+      + this.drawPropList(pass, isShadow, this.stumpInstanceBuffer, this.stumpBatches);
+  }
+
+  private drawPropList(
+    pass: GPURenderPassEncoder, isShadow: boolean, instances: GPUBuffer | null, batches: readonly StaticPropBatch[],
+  ): number {
+    if (!instances || batches.length === 0) return 0;
     pass.setPipeline(isShadow ? this.shadowStaticPropPipeline : this.scenePipelines.staticProp);
     if (!isShadow) pass.setBindGroup(0, this.frameBindGroup);
     let calls = 0;
-    for (const batch of this.staticPropBatches) {
+    for (const batch of batches) {
       if (batch.count <= 0) continue;
       const entry = this.staticPropMeshes.get(batch.meshId);
       if (!entry) continue;
       const { mesh } = entry;
       pass.setVertexBuffer(0, mesh.vertexBuffer);
-      pass.setVertexBuffer(1, this.staticPropInstanceBuffer, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
+      pass.setVertexBuffer(1, instances, batch.firstInstance * STATIC_PROP_INSTANCE_FLOATS * 4);
       pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
       if (!isShadow && mesh.submeshes && mesh.submeshes.length > 0) {
         for (const sub of mesh.submeshes) {
@@ -5316,6 +5437,7 @@ export class WebGpuRenderer {
       for (const tex of entry.textures) tex.destroy();
     }
     this.footingTerrain?.destroy();
+    this.stumpInstanceBuffer?.destroy();
     this.staticPropInstanceBuffer?.destroy();
     this.ragdollLayer.destroy();
     this.wreckInstanceBuffer?.destroy();

@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`Blast`](#blast) · [`BridgeSpan`](#bridgespan) · [`BrokenMesh`](#brokenmesh) · [`BrokenStructure`](#brokenstructure) · [`CollapseManager`](#collapsemanager) · [`DeathPose`](#deathpose) · [`DebrisInstance`](#debrisinstance) · [`FallenUnit`](#fallenunit) · [`GroundHeight`](#groundheight) · [`LooseBody`](#loosebody) · [`MAX_RUBBLE`](#max_rubble) · [`MAX_WRECKS`](#max_wrecks) · [`MeshPiece`](#meshpiece) · [`PoseSource`](#posesource) · [`RagdollInstance`](#ragdollinstance) · [`RagdollManager`](#ragdollmanager) · [`RagdollRig`](#ragdollrig) · [`Solid`](#solid) · [`Solids`](#solids) · [`StructureBreaker`](#structurebreaker) · [`WreckManager`](#wreckmanager) · [`breakMesh`](#breakmesh) · [`buildRagdollRig`](#buildragdollrig) · [`footOf`](#footof) · [`leanToTurn`](#leantoturn) · [`looseBody`](#loosebody) · [`stepBody`](#stepbody) · [`throwBody`](#throwbody)
+[`Blast`](#blast) · [`Breakable`](#breakable) · [`BridgeSpan`](#bridgespan) · [`BrokenMesh`](#brokenmesh) · [`BrokenStructure`](#brokenstructure) · [`CollapseManager`](#collapsemanager) · [`DeathPose`](#deathpose) · [`DebrisInstance`](#debrisinstance) · [`FallenUnit`](#fallenunit) · [`GroundHeight`](#groundheight) · [`LooseBody`](#loosebody) · [`MAX_FALLING`](#max_falling) · [`MAX_RUBBLE`](#max_rubble) · [`MAX_WRECKS`](#max_wrecks) · [`MeshPiece`](#meshpiece) · [`PoseSource`](#posesource) · [`PropFelling`](#propfelling) · [`PropShape`](#propshape) · [`RagdollInstance`](#ragdollinstance) · [`RagdollManager`](#ragdollmanager) · [`RagdollRig`](#ragdollrig) · [`Solid`](#solid) · [`Solids`](#solids) · [`StructureBreaker`](#structurebreaker) · [`WreckManager`](#wreckmanager) · [`breakMesh`](#breakmesh) · [`buildRagdollRig`](#buildragdollrig) · [`footOf`](#footof) · [`leanToTurn`](#leantoturn) · [`looseBody`](#loosebody) · [`stepBody`](#stepbody) · [`throwBody`](#throwbody)
 
 ## Blast
 
@@ -18,6 +18,21 @@ interface Blast {
 ```
 
 A burst that throws what is near: where, and how far it reaches, in metres.
+
+## Breakable
+
+```ts
+interface Breakable {
+  /** A blast fells it within this share of the blast's radius, seen from above. 0.8 if left out. */
+  reach?: number;
+  /** Drawn where it stood once it is broken: a stump, the foot of a post. */
+  stump?: StaticPropInstance;
+  /** Takes the prop away when it breaks, for a `stump` that replaces it, in place of laying it down. */
+  gone?: boolean;
+}
+```
+
+What happens to a prop that may be broken. Set it as `StaticPropInstance.breakable`.
 
 ## BridgeSpan
 
@@ -198,6 +213,14 @@ interface LooseBody {
 }
 ```
 
+## MAX_FALLING
+
+```ts
+const MAX_FALLING = 96
+```
+
+Most props falling at the same moment. Further ones wait their turn.
+
 ## MAX_RUBBLE
 
 ```ts
@@ -229,6 +252,50 @@ interface MeshPiece {
 ```ts
 type PoseSource = (unit: FallenUnit) => DeathPose | null;
 ```
+
+## PropFelling
+
+```ts
+class PropFelling {
+  constructor(private readonly shapeOf: (meshId: number) => PropShape | null);
+  /** Takes the props the renderer draws. Broken ones among them stay broken. */
+  setProps(props: readonly StaticPropInstance[]): void;
+  /** Stands everything up again, as when another battle starts. */
+  reset(): StaticPropInstance[];
+  /** How `prop` is drawn: itself while it stands, null once it is gone. */
+  drawn(prop: StaticPropInstance): StaticPropInstance | null;
+  /** The stumps of what has broken, if they changed since the last call. */
+  takeStumps(): StaticPropInstance[] | null;
+  /** Props on their way down, or waiting to be. */
+  get fallingCount(): number;
+  /** Props that have broken, falling ones included. */
+  get brokenCount(): number;
+  /** Fells what the blasts reach, away from each. Pass `particles.blasts`. */
+  topple(blasts: readonly Blast[], ground: GroundHeight): void;
+  /**
+   * Knocks over what the heavy vehicles among the units drive into: those that move, stand on the ground
+   * and are at least 1.6 m wide. `units` are the simulation's render records.
+   */
+  crush(units: Float32Array, count: number, ground: GroundHeight, stride = RENDER_UNIT_STRIDE_FLOATS): void;
+  /** Moves the falling props on, and returns those whose `drawn` has changed. */
+  step(dtSec: number, particles?: VisualParticleSystem): readonly StaticPropInstance[];
+}
+```
+
+Keeps the breakable props in a grid, fells those a blast or a vehicle reaches, and says how each is to
+be drawn. A fallen prop stays as it came to lie until `reset` or `setProps` with new objects.
+
+## PropShape
+
+```ts
+interface PropShape {
+  foot: readonly [number, number, number];
+  height: number;
+  radius: number;
+}
+```
+
+The size of a prop's mesh in its own units: where its foot is, how tall and how wide it is.
 
 ## RagdollInstance
 

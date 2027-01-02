@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`DEFAULT_GROUND_LAYERS`](#default_ground_layers) · [`DeckMaterial`](#deckmaterial) · [`DeckMaterials`](#deckmaterials) · [`GroundArea`](#groundarea) · [`GroundBrush`](#groundbrush) · [`GroundLayer`](#groundlayer) · [`GroundPaint`](#groundpaint) · [`GroundSnapshot`](#groundsnapshot) · [`MAX_GROUND_LAYERS`](#max_ground_layers) · [`MapDeck`](#mapdeck) · [`MapLayers`](#maplayers) · [`MapPiers`](#mappiers) · [`NO_LAYERS`](#no_layers) · [`bridgeLevelAt`](#bridgelevelat) · [`decodeLayers`](#decodelayers) · [`inTunnel`](#intunnel) · [`pickBridge`](#pickbridge)
+[`DEFAULT_GROUND_LAYERS`](#default_ground_layers) · [`DeckMaterial`](#deckmaterial) · [`DeckMaterials`](#deckmaterials) · [`GroundArea`](#groundarea) · [`GroundBrush`](#groundbrush) · [`GroundLayer`](#groundlayer) · [`GroundPaint`](#groundpaint) · [`GroundScarOptions`](#groundscaroptions) · [`GroundScars`](#groundscars) · [`GroundSnapshot`](#groundsnapshot) · [`MAX_GROUND_LAYERS`](#max_ground_layers) · [`MapDeck`](#mapdeck) · [`MapLayers`](#maplayers) · [`MapPiers`](#mappiers) · [`NO_LAYERS`](#no_layers) · [`bridgeLevelAt`](#bridgelevelat) · [`decodeLayers`](#decodelayers) · [`inTunnel`](#intunnel) · [`pickBridge`](#pickbridge)
 
 ## DEFAULT_GROUND_LAYERS
 
@@ -150,6 +150,35 @@ class GroundPaint {
 ```
 
 Layers painted on the ground, for looks only: `game.ground`.
+
+## GroundScarOptions
+
+```ts
+interface GroundScarOptions {
+  /** Name of the ground layer that shelled ground turns into. `mud` if left out, which the engine's layers have. */
+  layer?: string;
+  /** How far one blast at its centre moves the ground to that layer, 0 to 1. 0.45 if left out. */
+  strength?: number;
+  /** Radius of the scar as a share of the blast's. 0.65 if left out. */
+  reach?: number;
+}
+```
+
+What `GroundScars` paints.
+
+## GroundScars
+
+```ts
+class GroundScars {
+  constructor(private readonly ground: GroundPaint, private readonly options: GroundScarOptions = {});
+  /** Takes the blasts of a frame, such as `particles.blasts`: those near the ground will scar it. */
+  note(blasts: readonly Blast[], height: GroundHeight): void;
+  /** Paints what is waiting, at most four times a second. */
+  step(dtSec: number): void;
+  /** Takes the scars away, as when another battle starts. Paint of the game's own over them goes too. */
+  clear(): void;
+}
+```
 
 ## GroundSnapshot
 

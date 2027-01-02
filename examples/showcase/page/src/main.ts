@@ -40,6 +40,8 @@ try {
     theme: THEME,
     // Only the bridge shakes the view, see `show.ts`.
     cameraShake: false,
+    // Where the shells keep falling, the grass gives way to bare earth.
+    groundScars: { layer: 'soil' },
     camera: { minPitch: 0.16, minDistance: 14, maxDistance: 420, far: 1400, pickDistance: 1000 },
     hooks: {
       onDraw: (draw) => drawAircraft(game, draw),

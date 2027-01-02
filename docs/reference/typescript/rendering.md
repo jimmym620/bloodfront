@@ -331,6 +331,11 @@ interface StaticPropInstance {
   obstacle?: number;
   /** Draws it only once its `obstacle` has fallen: the rubble left behind. It never breaks. */
   afterFall?: boolean;
+  /**
+   * Lets blasts and heavy vehicles knock it over, for looks only: a tree, a post. The renderer keeps how
+   * it lies by this object, so pass the same ones to `setStaticProps` again to keep them down.
+   */
+  breakable?: Breakable;
 }
 ```
 
@@ -521,6 +526,18 @@ class WebGpuRenderer {
     sampleHeight: (x: number, z: number) => number,
     factionPalette?: ReadonlyArray<{ primary: [number, number, number]; accent: [number, number, number] }>,
   ): void;
+  /**
+   * Knocks over the `breakable` props that `blasts` (`particles.blasts`) and the heavy vehicles among
+   * `units` reach, and moves those on their way down. For looks only. `createGame` calls it each frame.
+   */
+  stepProps(
+    dtSec: number, blasts: readonly Blast[], ground: GroundHeight, units?: Float32Array, unitCount = 0,
+    particles?: VisualParticleSystem,
+  ): void;
+  /** Stands the broken props up again, as when another battle starts. */
+  resetProps(): void;
+  /** Props broken so far, and those still on their way down. */
+  getBrokenPropCounts(): { broken: number; falling: number };
   /** Uploads client-side fading corpses & burning vehicle wrecks (drawn with each unit's static mesh). */
   setWrecks(wrecks: readonly StaticPropInstance[]): void;
   /** How a unit was drawn when it died, for its ragdoll; null if its mesh cannot be one. */

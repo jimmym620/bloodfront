@@ -1,4 +1,4 @@
-import { type Game, type LightHandle, type StaticPropInstance, loadGlbPbrAsset, skyAt } from '../../../../hosts/web/src/sdk';
+import { type Breakable, type Game, type LightHandle, type StaticPropInstance, loadGlbPbrAsset, skyAt } from '../../../../hosts/web/src/sdk';
 import { BRIDGE_END, FIELDS, FORDS, FORD_HALF_WIDTH, HALF, HAMLET, ROAD, TRACKS, VILLAGE, WOODS, distanceToPath, noise, random, riverX } from './layout';
 
 /** Files in `public/assets/props`, in mesh id order. */
@@ -9,6 +9,39 @@ const MODELS = [
 type Model = (typeof MODELS)[number];
 /** Clear of the ids a map's own props would use. */
 const FIRST_ID = 500;
+
+const STUMP_ID = FIRST_ID + MODELS.length;
+/** What a blast or a tank knocks over: trees and posts lie where they fall, bushes and walls are gone. */
+const FELLED: ReadonlySet<Model> = new Set(['pine_a', 'pine_b', 'oak_a', 'oak_b', 'birch_a', 'dead_tree', 'lamp_post']);
+
+/** A splintered stump of a metre across and high, to be scaled to the trunk it stands for. */
+function stumpMesh(): { vertices: Float32Array; indices: Uint32Array } {
+  const sides = 7;
+  const vertices: number[] = [];
+  const indices: number[] = [];
+  const rnd = random(5);
+  const tops = Array.from({ length: sides }, () => 0.55 + rnd() * 0.45);
+  const ring = (i: number, y: number, r: number): [number, number, number] => {
+    const a = (i / sides) * Math.PI * 2;
+    return [Math.cos(a) * r, y, Math.sin(a) * r];
+  };
+  const face = (...corners: [number, number, number][]): void => {
+    const [a, b, c] = corners as [[number, number, number], [number, number, number], [number, number, number]];
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const n = [u[1]! * v[2]! - u[2]! * v[1]!, u[2]! * v[0]! - u[0]! * v[2]!, u[0]! * v[1]! - u[1]! * v[0]!];
+    const length = Math.hypot(...n) || 1;
+    const first = vertices.length / 9;
+    for (const p of corners) vertices.push(...p, n[0]! / length, n[1]! / length, n[2]! / length, 0, 0, 0);
+    for (let i = 2; i < corners.length; i++) indices.push(first, first + i - 1, first + i);
+  };
+  for (let i = 0; i < sides; i++) {
+    const j = (i + 1) % sides;
+    face(ring(i, 0, 0.62), ring(i, tops[i]!, 0.4), ring(j, tops[j]!, 0.4), ring(j, 0, 0.62));
+    face([0, 0.5, 0], ring(j, tops[j]!, 0.4), ring(i, tops[i]!, 0.4));
+  }
+  return { vertices: new Float32Array(vertices), indices: new Uint32Array(indices) };
+}
 
 /** [model, x, z, yaw], set by hand. */
 type Placed = readonly [Model, number, number, number];
@@ -98,15 +131,28 @@ export async function buildScenery(game: Game): Promise<Scenery> {
   // The simulation's boxes for the houses stay solid, but the models stand in for them, and fall with them.
   renderer.registerObstacleMesh(0, { vertices: new Float32Array(27), indices: new Uint32Array(3) });
 
+  renderer.registerStaticPropMesh(STUMP_ID, stumpMesh());
+  const breaking = (model: Model, x: number, y: number, z: number, yaw: number, scale: number): Breakable | undefined => {
+    if (model === 'bush_a') return { gone: true };
+    if (model === 'stone_wall') return { gone: true, reach: 0.45 };
+    if (!FELLED.has(model)) return undefined;
+    const thick = model === 'lamp_post' ? 0.25 : 0.55 * scale;
+    return {
+      stump: { meshId: STUMP_ID, x, y, z, yaw, sx: thick, sy: thick * 1.2, sz: thick, primary: [0.42, 0.3, 0.18] },
+    };
+  };
+
   const props: StaticPropInstance[] = [];
   const add = (model: Model, x: number, z: number, yaw: number, scale = 1, fall: Pick<StaticPropInstance, 'obstacle' | 'afterFall'> = {}): void => {
     const id = MODELS.indexOf(model);
     const { offset, size } = boxes[id]!;
     const [ox, oy, oz] = offset.map((v) => v * scale) as [number, number, number];
     const [c, s] = [Math.cos(yaw), Math.sin(yaw)];
+    const ground = game.sampleHeight(x, z);
     props.push({
-      meshId: FIRST_ID + id, yaw, x: x + ox * c + oz * s, y: game.sampleHeight(x, z) + oy, z: z - ox * s + oz * c,
+      meshId: FIRST_ID + id, yaw, x: x + ox * c + oz * s, y: ground + oy, z: z - ox * s + oz * c,
       sx: size[0]! * scale, sy: size[1]! * scale, sz: size[2]! * scale, ...fall,
+      breakable: breaking(model, x, ground, z, yaw, scale),
     });
   };
   const width = (model: Model): number => boxes[MODELS.indexOf(model)]!.size[0]!;

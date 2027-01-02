@@ -110,6 +110,21 @@ describe('buffers across sizes', () => {
     render();
   });
 
+  test('a blast fells a breakable prop, draws its stump, and a reset stands it up', () => {
+    renderer.registerStaticPropMesh(1, buildBoulderMesh());
+    renderer.registerStaticPropMesh(2, buildBoulderMesh());
+    const stump = { meshId: 2, x: 1, y: 0, z: 0 };
+    renderer.setStaticProps([...props(3, 1), { meshId: 1, x: 1, y: 0, z: 0, breakable: { stump } }]);
+    for (let i = 0; i < 300; i++) renderer.stepProps(1 / 60, i === 0 ? [{ x: 0, y: 0, z: 0, radius: 5 }] : [], () => 0);
+    expect(renderer.getBrokenPropCounts()).toEqual({ broken: 1, falling: 0 });
+    render();
+    renderer.setStaticProps(props(1, 1));
+    render();
+    renderer.resetProps();
+    expect(renderer.getBrokenPropCounts().broken).toBe(0);
+    render();
+  });
+
   test('wrecks draw at 1, 4 and past the first buffer', () => {
     for (const count of [1, 4, 200, 4]) {
       renderer.setWrecks(props(count, 0));

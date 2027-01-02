@@ -564,6 +564,37 @@ let down = b.damage_obstacle(index, 120.0)  // true when this hit brings it down
 - **Stripped cover:** `Config.cover_strip` is the percent of cover that a blast of 100 damage takes from the cell at its centre, fading to nothing at its radius, so that woods thin out. A blast high above the ground takes none.
 - **Saves and hashes:** snapshots are `BFS8` and keep all of it.
 - **Action for a game:** none unless you use it. Rebuild the WASM and the web host together. Code that matches every `bfground.Event` needs an arm for `ObstacleDestroyed`, and code that builds `bfground.Obstacle` or reads `Terrain.obstacles` should check `standing()`.
+- **Water:** water is one level for the whole map (`Terrain.set_water`), so ground dug below it is under water, linked to a river or not: units wade or are stopped by it as anywhere else, and the web host draws it. A game that wants dry pits keeps its craters above the level, as the showcase did with a rule of its own until now.
+
+### Props that fall (web host)
+
+Mark a static prop `breakable` and blasts and heavy vehicles knock it over. Only drawn: the simulation, its hashes and its cover do not change (`cover_strip` above is what thins a wood's cover).
+
+```ts
+renderer.setStaticProps([
+  { meshId: PINE, x, y, z, sx: 4, sy: 8, sz: 4, breakable: {
+    reach: 0.8,                                     // felled within this share of a blast's radius
+    stump: { meshId: STUMP, x, y, z, sx: 0.5, sy: 0.6, sz: 0.5 },
+  } },
+  { meshId: WALL, x: x2, y, z, breakable: { gone: true, stump: { meshId: RUBBLE, x: x2, y, z } } },
+]);
+```
+
+- A blast near the ground lays a prop down away from it, about the foot of its mesh, to rest on the ground under its top. `gone: true` takes it away instead, for the `stump` to replace it.
+- A vehicle knocks props over when it moves, is on the ground and is at least 1.6 m wide (`ArchetypeDef.size`). Soldiers and aircraft do not.
+- A standing prop costs nothing each frame and instanced drawing stays. At most 96 fall at once; others wait their turn. Indexing 10,000 props takes 2 ms, 96 falling under 0.1 ms a frame, and 5,000 moving vehicles about 0.2 ms.
+- A prop stays down while you pass the same objects to `setStaticProps` again. `createGame` stands all up when another battle starts. It works for `setStaticProps` and `setMapProps`, not for the engine's own scattered rocks and tufts.
+- A page with its own loop calls `renderer.stepProps(dt, particles.blasts, sampleHeight, units, unitCount, particles)` after `particles.reactToSimVfx`, and `renderer.resetProps()` for another battle.
+
+### Ground that shelling turns to mud (web host)
+
+`createGame({ groundScars: true })`, or `{ groundScars: { layer: 'soil', strength: 0.45, reach: 0.65 } }`: every blast near the ground paints uneven patches of that layer into the ground paint (section 10), and they build up where shells keep falling. Off by default.
+
+- `layer` has to be one of the ground's layers; the engine's own have `mud`.
+- A map without paint works: it changes to the painted shader at its first scar, so from then on it costs what painted ground costs. Before that, and with the option off, nothing changes.
+- The paint is the game's own `game.ground`, so `sample` and `save` see the scars. Another battle restores the paint as it was before the first scar, in squares of 32 texels: paint of yours made in such a square afterwards goes too.
+- Painting runs at most four times a second; 64 blasts take about 1 ms. A page with its own loop uses `new GroundScars(game.ground)`: `note(particles.blasts, sampleHeight)`, `step(dt)`, `clear()`.
+- **Action for a game:** none unless you use these. Sync the web files; no shader or ABI change.
 
 ## 18. Coming From v0.8.0 With a Web Host of Your Own
 
