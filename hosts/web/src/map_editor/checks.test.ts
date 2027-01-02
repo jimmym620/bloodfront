@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { DATA_FIELDS, findProblems } from './checks';
 import { DATA_SECTIONS, type DataSection, type MapDocument, type MapObject } from './map_document';
+import { type MapCapturePoint } from './map_document';
 import { testMap } from './test_map';
 
 const withEntry = (section: DataSection, at: number, patch: Record<string, unknown>): MapDocument => {
@@ -96,4 +97,29 @@ describe('the map is checked', () => {
     expect(withObject('t1', { headroom: 0, width: 0 })).toHaveLength(2);
     expect(findProblems({ ...testMap(), objects: [{ kind: 'obstacle', id: 'far', x: 0, z: -99, size: [1, 1, 1] }] })[0]!.object).toBe('far');
   });
+});
+
+test('capture points and resource nodes', () => {
+  const doc = testMap();
+  const bad: MapDocument = {
+    ...doc,
+    objects: [
+      { kind: 'capture_point', id: 'c', x: 0, z: 0, radius: 0, owner: 'green', captureRate: -1, resource: 'gold', income: -1, victoryPoints: -1 },
+      { kind: 'resource_node', id: 'n', x: 99, z: 0, radius: 2, resource: 'gold', amount: -1, harvest: -1 },
+    ],
+  };
+  expect(findProblems(bad).map((p) => `${p.path}: ${p.message}`).sort()).toEqual([
+    'map.objects[0].capture_rate: must not be negative',
+    'map.objects[0].income: must not be negative',
+    'map.objects[0].owner: `green` is not defined',
+    'map.objects[0].radius: must be positive',
+    'map.objects[0].resource: `gold` is not defined',
+    'map.objects[0].victory_points: must not be negative',
+    'map.objects[1].amount: must not be negative',
+    'map.objects[1].harvest: must not be negative',
+    'map.objects[1].resource: `gold` is not defined',
+    'map.objects[1].x: is outside the terrain',
+  ]);
+  const fine = { ...doc, objects: [{ ...(bad.objects[0] as MapCapturePoint), radius: 3, owner: null, captureRate: 0, resource: null, income: 0, victoryPoints: 0 }] };
+  expect(findProblems(fine)).toEqual([]);
 });

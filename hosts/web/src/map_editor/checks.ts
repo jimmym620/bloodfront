@@ -2,7 +2,7 @@
 // `Registry.problems` in `engine/sim/registry.blood`, and those of the map itself. The fields of the data
 // sections are described once, here, and the Data form is drawn from the same table.
 
-import { isRecord } from './map_file';
+import { isRecord, OBJECT_KEYS } from './map_file';
 import { DATA_SECTIONS, type DataEntry, type DataSection, type MapDocument } from './map_document';
 import { type Problem } from './session';
 
@@ -235,9 +235,9 @@ function checkMap(doc: MapDocument, names: Names, out: Problem[]): void {
   const outside = (x: number, z: number): boolean => x < originX || x > farX || z < originZ || z > farZ;
   doc.objects.forEach((o, i) => {
     const report = (key: string, message: string): void => {
-      out.push({ path: `map.objects[${i}].${key}`, message, object: o.id, field: key });
+      out.push({ path: `map.objects[${i}].${OBJECT_KEYS[key] ?? key}`, message, object: o.id, field: key });
     };
-    const named = (key: 'archetype' | 'structure' | 'faction', section: DataSection, name: string): void => {
+    const named = (key: 'archetype' | 'structure' | 'faction' | 'owner' | 'resource', section: DataSection, name: string): void => {
       if (!names[section].has(name)) report(key, `\`${name}\` is not defined`);
     };
     if (o.kind === 'unit') named('archetype', 'archetypes', o.archetype);
@@ -252,6 +252,15 @@ function checkMap(doc: MapDocument, names: Names, out: Problem[]): void {
       report('x', 'is outside the terrain');
     }
     if (o.kind === 'obstacle' && !o.size.every((side) => Math.fround(side) > 0)) report('size', 'must be positive');
+    if (o.kind === 'capture_point' || o.kind === 'resource_node') {
+      if (!(Math.fround(o.radius) > 0)) report('radius', 'must be positive');
+      if (o.resource !== null) named('resource', 'resources', o.resource);
+      if (o.kind === 'capture_point' && o.owner !== null) named('owner', 'factions', o.owner);
+      const amounts = o.kind === 'capture_point'
+        ? { captureRate: o.captureRate, income: o.income, victoryPoints: o.victoryPoints }
+        : { amount: o.amount, harvest: o.harvest };
+      for (const [key, value] of Object.entries(amounts)) if (Math.fround(value) < 0) report(key, 'must not be negative');
+    }
   });
 }
 

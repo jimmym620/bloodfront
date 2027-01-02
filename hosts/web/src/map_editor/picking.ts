@@ -135,11 +135,28 @@ export function hitObject(doc: MapDocument, sizes: ReturnType<typeof volumes>, o
       return hitBox(ray, o.x, y, o.z, o.size, 0);
     case 'prop':
       return hitSphere(ray, o.x, y + o.lift + propRadius(o.scale), o.z, propRadius(o.scale));
+    // A circle on the ground has no volume: `pickObject` finds it by the ground under the pointer
+    case 'capture_point':
+    case 'resource_node':
+      return Infinity;
   }
 }
 
-/** The nearest object under a ray. */
-export function pickObject(doc: MapDocument, ray: Ray): ObjectId | null {
+/** The smallest circle of a capture point or resource node around `at`, so that a node inside a point can be had. */
+function zoneAt(doc: MapDocument, [x, , z]: Vec3): ObjectId | null {
+  let radius = Infinity;
+  let id: ObjectId | null = null;
+  for (const o of doc.objects) {
+    if ((o.kind === 'capture_point' || o.kind === 'resource_node') && o.radius < radius && Math.hypot(o.x - x, o.z - z) <= o.radius) {
+      radius = o.radius;
+      id = o.id;
+    }
+  }
+  return id;
+}
+
+/** The nearest object under a ray; failing that, the circle that holds `ground`, the ground under the pointer. */
+export function pickObject(doc: MapDocument, ray: Ray, ground: Vec3 | null = null): ObjectId | null {
   const sizes = volumes(doc);
   let best = Infinity;
   let id: ObjectId | null = null;
@@ -150,7 +167,7 @@ export function pickObject(doc: MapDocument, ray: Ray): ObjectId | null {
       id = o.id;
     }
   }
-  return id;
+  return id ?? (ground && zoneAt(doc, ground));
 }
 
 /** The middle of an object, on the ground for those that stand on it. */

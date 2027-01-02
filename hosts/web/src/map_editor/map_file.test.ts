@@ -1,5 +1,7 @@
 // @ts-ignore -- bun:test is provided by the Bun test runner at runtime
 import { describe, expect, test } from 'bun:test';
+// @ts-ignore -- Node's files are there under the Bun test runner
+import { readFileSync } from 'node:fs';
 import firstExport from './first_editor_export.json';
 import { findProblems } from './checks';
 import { checkTerrainShape, DEFAULT_TERRAIN, decodeMap, encodeMap, MapError } from './map_file';
@@ -140,6 +142,22 @@ describe('a file that is not right is refused whole, naming the place', () => {
     // Too large for a number: JSON reads it as infinity
     expect(() => decodeMap(file.replace('"range":40', '"range":1e999'))).toThrow('weapons[0].range: expected a finite number');
   });
+});
+
+test('capture points and resource nodes, from the file the Blood loader is tested with', () => {
+  const source = readFileSync(new URL('../../../../engine/ground/map_file_tests.blood', import.meta.url), 'utf8');
+  const shared = source.split('priv const MF_FILE: str = """\n')[1]!.split('\n"""')[0]!;
+  const back = decodeMap(shared);
+  const zones = back.objects.filter((o) => o.kind === 'capture_point' || o.kind === 'resource_node');
+  expect(zones).toEqual([
+    { kind: 'capture_point', id: 'c1', x: 1, z: -1, radius: 2, owner: 'blue', captureRate: 0.2, resource: 'ore', income: 3, victoryPoints: 1 },
+    { kind: 'capture_point', id: 'c2', x: -2, z: 2, radius: 1, owner: null, captureRate: 0.5, resource: null, income: 0, victoryPoints: 0 },
+    { kind: 'resource_node', id: 'n1', x: -1, z: 1, radius: 1.5, resource: 'ore', amount: 500, harvest: 2 },
+  ]);
+  expect(findProblems(back).filter((p) => zones.some((o) => o.id === p.object))).toEqual([]);
+  // Written as the loader read them, to the byte
+  const lines = (text: string) => text.split('\n').filter((l) => /^\{"kind":"(capture_point|resource_node)"/.test(l));
+  expect(lines(encodeMap(back))).toEqual(lines(shared));
 });
 
 test('a map carries its own files, and only sound ones', () => {

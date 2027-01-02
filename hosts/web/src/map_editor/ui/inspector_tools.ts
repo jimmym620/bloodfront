@@ -4,6 +4,7 @@ import { type MapDeck } from '../map_document';
 import { type EditorSession, type ToolSettings } from '../session';
 import { createNumberField, createRangeField, type UndoHooks } from './controls';
 import { el, rgbCss } from './dom';
+import { selectField } from './inspector_objects';
 import { formatClock, polarToWind, windToPolar } from './logic';
 import { TOOL_HINTS } from './tool_rail';
 
@@ -349,6 +350,7 @@ export function renderPlaceToolInspector(
   const factions = session.document.data.factions.map((f) => f.name);
   const models = session.assets.filter((a) => a.kind === 'model').map((a) => a.key);
   const defaultFaction = factions[0] ?? 'Vanguard';
+  const resources = session.document.data.resources.map((r) => r.name);
 
   const cur = session.settings.place ?? {
     kind: 'unit' as const,
@@ -368,6 +370,8 @@ export function renderPlaceToolInspector(
     { value: 'structure', label: 'Building' },
     { value: 'prop', label: 'Prop' },
     { value: 'obstacle', label: 'Obstacle' },
+    { value: 'capture_point', label: 'Capture point' },
+    { value: 'resource_node', label: 'Resource node' },
   ];
   for (const k of kinds) {
     const opt = el('option');
@@ -389,6 +393,14 @@ export function renderPlaceToolInspector(
     } else if (next === 'prop') {
       session.setSettings({
         place: { kind: 'prop', model: models[0] ?? 'pine_cluster.glb' },
+      });
+    } else if (next === 'capture_point') {
+      session.setSettings({
+        place: { kind: 'capture_point', radius: 12, owner: null, resource: resources[0] ?? null },
+      });
+    } else if (next === 'resource_node') {
+      session.setSettings({
+        place: { kind: 'resource_node', radius: 8, resource: resources[0] ?? '' },
       });
     } else {
       session.setSettings({
@@ -455,6 +467,35 @@ export function renderPlaceToolInspector(
     });
     modelField.append(modelLbl, modelSel);
     sec.appendChild(modelField);
+  } else if (cur.kind === 'capture_point' || cur.kind === 'resource_node') {
+    sec.appendChild(
+      createNumberField({
+        id: 'bfe-place-radius',
+        label: 'Radius',
+        value: cur.radius,
+        unit: 'm',
+        min: 0.5,
+        step: 0.5,
+        onChange: (radius) => session.setSettings({ place: { ...cur, radius } }),
+      }).root,
+    );
+    if (cur.kind === 'capture_point') {
+      sec.append(
+        selectField('bfe-place-owner', 'Owner', factions, cur.owner ?? '', (owner) =>
+          session.setSettings({ place: { ...cur, owner: owner || null } }), 'Neutral'),
+        selectField('bfe-place-res', 'Resource', resources, cur.resource ?? '', (resource) =>
+          session.setSettings({ place: { ...cur, resource: resource || null } }), 'None'),
+      );
+    } else if (resources.length > 0) {
+      sec.appendChild(
+        selectField('bfe-place-res', 'Resource', resources, cur.resource, (resource) =>
+          session.setSettings({ place: { ...cur, resource } })),
+      );
+    } else {
+      const hint = el('div', 'bfe-field-label');
+      hint.textContent = 'Add a resource in the Data workspace to place a node.';
+      sec.appendChild(hint);
+    }
   } else {
     const dims = el('div', 'bfe-grid-3');
     dims.append(

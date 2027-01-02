@@ -232,7 +232,7 @@ export function computeVisibleRange(
 
 // ---- Scene Objects Display & Filtering ----
 
-export type SceneTypeFilter = 'all' | 'unit' | 'structure' | 'prop' | 'obstacle' | 'deck';
+export type SceneTypeFilter = 'all' | 'unit' | 'structure' | 'prop' | 'obstacle' | 'deck' | 'zone';
 
 const metres = (n: number): number => Math.round(n * 10) / 10;
 const span = ({ from, to }: { from: readonly number[]; to: readonly number[] }): number => Math.round(Math.hypot(to[0]! - from[0]!, to[2]! - from[2]!));
@@ -251,6 +251,10 @@ export function objectLabel(obj: MapObject): string {
       return `${obj.model ?? 'Bridge'} ${metres(span(obj))} m`;
     case 'tunnel':
       return `${obj.model ?? 'Tunnel'} ${metres(span(obj))} m`;
+    case 'capture_point':
+      return `Point ${metres(obj.radius)} m`;
+    case 'resource_node':
+      return `${obj.resource} ${metres(obj.amount)}`;
   }
 }
 
@@ -268,10 +272,15 @@ export function objectKindLabel(kind: MapObject['kind']): string {
       return 'Bridge';
     case 'tunnel':
       return 'Tunnel';
+    case 'capture_point':
+      return 'Capture point';
+    case 'resource_node':
+      return 'Resource node';
   }
 }
 
 export function objectFaction(obj: MapObject): string | null {
+  if (obj.kind === 'capture_point') return obj.owner;
   return obj.kind === 'unit' || obj.kind === 'structure' ? obj.faction : null;
 }
 
@@ -283,6 +292,8 @@ export function matchesSceneFilter(
   if (typeFilter !== 'all') {
     if (typeFilter === 'deck') {
       if (obj.kind !== 'bridge' && obj.kind !== 'tunnel') return false;
+    } else if (typeFilter === 'zone') {
+      if (obj.kind !== 'capture_point' && obj.kind !== 'resource_node') return false;
     } else if (obj.kind !== typeFilter) {
       return false;
     }

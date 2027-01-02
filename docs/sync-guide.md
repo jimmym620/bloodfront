@@ -410,7 +410,7 @@ let tube = t.add_deck(bfground.Deck.tunnel(v3(34.0, 0.6, 44.0), v3(58.0, 0.6, 44
 
 ## 15. Maps
 
-A map file (format at the top of `hosts/web/src/map_editor/map_file.ts`) holds a game's rules, its ground, water, bridges, tunnels, obstacles, units and structures, and what only the picture has: paint, ground layers, sky, weather, props and files of its own. The browser game loads, changes and saves them:
+A map file (format at the top of `hosts/web/src/map_editor/map_file.ts`) holds a game's rules, its ground, water, bridges, tunnels, obstacles, units, structures, capture points and resource nodes, and what only the picture has: paint, ground layers, sky, weather, props and files of its own. The browser game loads, changes and saves them:
 
 ```ts
 const game = await createGame({ canvas, mapAssets: [{ key: 'tree', name: 'Tree', kind: 'model', url: '/models/tree.glb' }], map: text });
@@ -421,7 +421,8 @@ const document = await game.saveMap('Crossing');     // the running battle as a 
 ```
 
 - **What it replaces:** the whole battle (your scenario's rules included) with the map's data, at tick 0 and paused or running as it was. `Config`, tick length, seed and the orbital theater stay. A refused map changes nothing; the error names the place (`map.objects[3].archetype`).
-- **Not part of a map:** capture points, resource nodes, movement costs and cover your scenario places by code. A game that needs them adds them from its own sections of the file (kept and written back).
+- **Capture points and resource nodes:** objects of kind `capture_point` (`x`, `z`, `radius`, `owner`, `capture_rate`, `resource`, `income`, `victory_points`) and `resource_node` (`x`, `z`, `radius`, `resource`, `amount`, `harvest`). Names stand for factions and resources; `owner` and a point's `resource` may be `null`. A loaded map starts with no capture under way. The editor draws their circles while editing; during Play only the minimap marks capture points, and nodes are not drawn, so a game that wants them seen draws them from its own shapes. A game that placed them by code must not add them a second time.
+- **Not part of a map:** movement costs and cover your scenario places by code, and what is under way. A game that needs them adds them from its own sections of the file (kept and written back).
 - **Models:** a `prop` is drawn with the model its `model` key names, in `GameOptions.mapAssets` or the file's `assets`. A bridge or tunnel with `model` uses that mesh as described in section 14. A key nobody has is warned about and left out.
 - **Names:** archetypes and factions keep the looks your scenario gave them by name; new names get the default look.
 - **Lockstep:** `loadMap`, `updateMap` and `setMapHeights` are refused during a match. `GameOptions.map` loads before a match starts.

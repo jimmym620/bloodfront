@@ -84,15 +84,48 @@ export interface MapDeck {
   model: string | null;
 }
 
-export type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck;
+/** Ground that changes hands when one faction alone stands on it, and pays whoever holds it. It starts uncaptured by anyone new. */
+export interface MapCapturePoint {
+  kind: 'capture_point';
+  id: ObjectId;
+  x: number;
+  z: number;
+  radius: number;
+  /** Faction name, or `null` for none. */
+  owner: string | null;
+  /** How much of a capture is made in a second; 1 takes it. */
+  captureRate: number;
+  /** Resource name, or `null` for one that pays none. */
+  resource: string | null;
+  /** Of `resource`, a second. */
+  income: number;
+  /** A second. */
+  victoryPoints: number;
+}
+
+/** A deposit that the units standing on it empty. */
+export interface MapResourceNode {
+  kind: 'resource_node';
+  id: ObjectId;
+  x: number;
+  z: number;
+  radius: number;
+  resource: string;
+  /** What is left in it. */
+  amount: number;
+  /** What one unit takes a second. */
+  harvest: number;
+}
+
+export type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck | MapCapturePoint | MapResourceNode;
 
 /** The fields of `T`, one kind at a time, without `K`. `Omit` of the union would keep only what all share. */
 export type ObjectWithout<K extends string, T = MapObject> = T extends MapObject ? Omit<T, K> : never;
 
-export type ObjectFieldType = 'text' | 'model' | 'number' | 'vec3';
+export type ObjectFieldType = 'text' | 'text_or_null' | 'number' | 'vec3';
 const AT = { x: 'number', z: 'number' } as const;
-const DECK = { from: 'vec3', to: 'vec3', width: 'number', thickness: 'number', headroom: 'number', maxHealth: 'number', model: 'model' } as const;
-/** The fields of each kind besides `kind` and `id`, in the order a file keeps them. `model` is text or `null`. */
+const DECK = { from: 'vec3', to: 'vec3', width: 'number', thickness: 'number', headroom: 'number', maxHealth: 'number', model: 'text_or_null' } as const;
+/** The fields of each kind besides `kind` and `id`, in the order a file keeps them. */
 export const OBJECT_FIELDS: Record<MapObject['kind'], Readonly<Record<string, ObjectFieldType>>> = {
   unit: { archetype: 'text', faction: 'text', ...AT, yaw: 'number' },
   structure: { structure: 'text', faction: 'text', ...AT },
@@ -100,6 +133,10 @@ export const OBJECT_FIELDS: Record<MapObject['kind'], Readonly<Record<string, Ob
   prop: { model: 'text', x: 'number', lift: 'number', z: 'number', yaw: 'number', scale: 'number' },
   bridge: DECK,
   tunnel: DECK,
+  capture_point: {
+    ...AT, radius: 'number', owner: 'text_or_null', captureRate: 'number', resource: 'text_or_null', income: 'number', victoryPoints: 'number',
+  },
+  resource_node: { ...AT, radius: 'number', resource: 'text', amount: 'number', harvest: 'number' },
 };
 
 export interface MapEnvironment {
