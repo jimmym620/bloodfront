@@ -225,7 +225,7 @@ export function formatResourceCosts(
   return costs
     .map((c) => {
       const res = resources.find((r) => r.index === c.resource);
-      const label = res ? res.name.slice(0, 3).toUpperCase() : `R${c.resource}`;
+      const label = res ? res.name.toLowerCase() : `resource ${c.resource}`;
       return `${Math.round(c.amount)} ${label}`;
     })
     .join(' · ');
@@ -430,7 +430,7 @@ export class TacticalHud {
       btn.className = 'ctrl-btn prof-stress-btn';
       btn.style.flex = '1';
       btn.title = `Spawn ${perSide} extra units per side to stress-test the simulation`;
-      btn.textContent = `+${total} UNITS`;
+      btn.textContent = `+${total} units`;
       btn.addEventListener('click', () => {
         btn.blur(); // keep SPACE (pause) from pressing it again
         this.callbacks.onSpawnStressUnits?.(perSide);
@@ -444,26 +444,26 @@ export class TacticalHud {
     benchBtn.type = 'button';
     benchBtn.className = 'ctrl-btn ctrl-btn-primary prof-stress-btn';
     benchBtn.style.flex = '1';
-    benchBtn.textContent = 'RUN BENCHMARK';
+    benchBtn.textContent = 'Run benchmark';
     benchBtn.addEventListener('click', () => this.callbacks.onRunBenchmark?.());
     const traceBtn = document.createElement('button');
     traceBtn.id = 'btn-prof-trace';
     traceBtn.type = 'button';
     traceBtn.className = 'ctrl-btn prof-stress-btn';
     traceBtn.title = 'Copy a JSON telemetry trace (stage timings + recent lag spikes) to clipboard';
-    traceBtn.textContent = 'COPY TRACE';
+    traceBtn.textContent = 'Copy trace';
     traceBtn.addEventListener('click', () => {
       traceBtn.blur();
       this.callbacks.onCopyTrace?.();
     });
     actionRow.append(benchBtn, traceBtn);
     this.gfxRow = new SegmentedRow(
-      'GFX:', 'Graphics quality', 'btn-gfx',
+      'Quality', 'Graphics quality', 'btn-gfx',
       GRAPHICS_QUALITIES.map((q) => [q, GRAPHICS_QUALITY_LABELS[q]] as const),
       (quality) => this.callbacks.onSetGraphicsQuality?.(quality),
     );
     this.scaleRow = new SegmentedRow(
-      'SCALE:', 'Render scale', 'btn-scale',
+      'Scale', 'Render scale', 'btn-scale',
       RENDER_SCALE_MODES.map((m) => [m, RENDER_SCALE_LABELS[m]] as const),
       (mode) => this.callbacks.onSetRenderScale?.(mode),
     );
@@ -498,7 +498,7 @@ export class TacticalHud {
       this.listeningAction = null;
       this.inputMap.resetDefaults();
       this.renderKeybindList();
-      this.showToast('KEYBINDS RESET TO DEFAULTS');
+      this.showToast('Keybindings reset to defaults');
     });
     this.btnKeysCloseEl?.addEventListener('click', () => {
       this.closeKeybindModal();
@@ -525,7 +525,7 @@ export class TacticalHud {
           this.listeningAction = null;
           this.inputMap.rebind(action, e.code);
           this.renderKeybindList();
-          this.showToast(`BOUND ${KEYBIND_ACTION_LABELS[action].toUpperCase()} → ${formatKeyCode(e.code)}`);
+          this.showToast(`Bound ${KEYBIND_ACTION_LABELS[action]} to ${formatKeyCode(e.code)}`);
           return;
         }
         if (e.code === 'Escape') {
@@ -570,8 +570,8 @@ export class TacticalHud {
       const listening = this.listeningAction === action;
       const codes = map.getBindings(action);
       const badgeText = listening
-        ? 'PRESS ANY KEY...'
-        : codes.map(formatKeyCode).join(' / ') || 'UNBOUND';
+        ? 'Press a key...'
+        : codes.map(formatKeyCode).join(' / ') || 'Unbound';
       return `
         <div class="keys-row">
           <span class="keys-action-label">${KEYBIND_ACTION_LABELS[action]}</span>
@@ -757,20 +757,21 @@ export class TacticalHud {
     const scale = prof.renderScale;
     const totalUnits = s.visibleUnits + s.culledUnits;
     const net = prof.lockstep;
-    let netText = 'OFFLINE (LOCAL)';
+    let netText = 'Offline (local)';
     let netClass = '';
     if (net) {
       if (net.desynced) {
-        netText = `DESYNC T${net.turn}`;
+        netText = `Desync T${net.turn}`;
         netClass = 'prof-desync';
       } else if (net.connected) {
         netText = `P${net.player} T${net.turn} · ${net.rttMs.toFixed(0)}ms`;
       } else {
-        netText = 'CONNECTING...';
+        netText = 'Connecting...';
       }
     }
 
     const thread = prof.simThread;
+    const threadLabel = thread === 'native' ? 'Native' : thread === 'worker' ? 'Worker' : 'Main';
     const badge = formatSimMode({ simMode: thread, simThreads: prof.simThreads ?? 1 });
     const gpuMs = prof.gpuMs ?? prof.renderMs;
     const uncappedFps = prof.uncappedFps ?? Math.round(1000 / Math.max(0.1, Math.max(prof.renderMs, gpuMs)));
@@ -781,48 +782,48 @@ export class TacticalHud {
       const rateClass = tel.targetSimHz <= 0 ? '' : rateRatio >= 0.85 ? 'prof-ok' : rateRatio >= 0.55 ? 'prof-warn' : 'prof-desync';
       const rateText = tel.targetSimHz > 0
         ? `${tel.actualSimHz.toFixed(1)} / ${tel.targetSimHz.toFixed(0)} Hz`
-        : 'PAUSED';
+        : 'Paused';
       const st = tel.stages;
       const lp = tel.lastProfile;
       const spikeRows = tel.recentSpikes.length === 0
-        ? '<div class="prof-spike-none">NO LAG SPIKES (≥16ms)</div>'
+        ? '<div class="prof-spike-none">No lag spikes (≥16 ms)</div>'
         : tel.recentSpikes.slice(0, 3).map((sp) => (
             `<div class="prof-spike-item"><span>T${sp.tick} · ${sp.totalMs.toFixed(1)}ms</span><span>${sp.cause}</span></div>`
           )).join('');
       telHtml = `
-        <div class="prof-row prof-row-wide"><dt>SIM RATE</dt><dd class="${rateClass}">${rateText}</dd></div>
-        <div class="prof-row prof-row-wide"><dt>SIM P95 / MAX</dt><dd>${tel.simP95Ms.toFixed(1)} / ${tel.simMaxMs.toFixed(1)} ms</dd></div>
-        <div class="prof-row prof-row-wide"><dt>STAGES (ms)</dt><dd>S:${st.step.toFixed(1)} R:${st.readback.toFixed(1)} T:${st.terrain.toFixed(1)} P:${st.pack.toFixed(1)}</dd></div>
-        <div class="prof-row prof-row-wide"><dt>FLOWS / CRATERS</dt><dd>${lp.flowRebuilds} built (${lp.flowStale} stale) · ${lp.craters} cr</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Sim rate</dt><dd class="${rateClass}">${rateText}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Sim p95 / max</dt><dd>${tel.simP95Ms.toFixed(1)} / ${tel.simMaxMs.toFixed(1)} ms</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Stages (ms)</dt><dd>S:${st.step.toFixed(1)} R:${st.readback.toFixed(1)} T:${st.terrain.toFixed(1)} P:${st.pack.toFixed(1)}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Flows / craters</dt><dd>${lp.flowRebuilds} built (${lp.flowStale} stale) · ${lp.craters} cr</dd></div>
         <div class="prof-spikes">
-          <div class="prof-spikes-hdr"><span>SPIKES (5S: ${tel.spikesLast5s})</span><span>CAUSE</span></div>
+          <div class="prof-spikes-hdr"><span>Spikes (5s: ${tel.spikesLast5s})</span><span>Cause</span></div>
           ${spikeRows}
         </div>
       `;
     }
     this.profilerBodyEl.innerHTML = `
       <div class="prof-header">
-        <span>PROFILER</span>
-        <span>${prof.fps} FPS (VSYNC)</span>
+        <span>Profiler</span>
+        <span>${prof.fps} FPS (vsync)</span>
       </div>
       <dl class="prof-grid">
         <div class="prof-row prof-row-wide">
-          <dt>SIM THREAD</dt>
+          <dt>Sim thread</dt>
           <dd class="prof-badge prof-badge-${thread}">${badge}</dd>
         </div>
-        <div class="prof-row prof-row-wide"><dt>UNCAPPED</dt><dd>~${uncappedFps.toLocaleString('en-US')} FPS</dd></div>
-        <div class="prof-row prof-row-wide"><dt>${thread.toUpperCase()} SIM</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
-        <div class="prof-row prof-row-wide"><dt>MAIN RENDER</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
-        <div class="prof-row prof-row-wide"><dt>GPU FRAME</dt><dd>${gpuMs.toFixed(2)} ms/frame</dd></div>
-        <div class="prof-row prof-row-wide"><dt>RENDER SCALE</dt><dd>${formatRenderScale(scale.mode, scale.scale)} (${scale.width}×${scale.height}${scale.msaa ? ', MSAA' : ''})</dd></div>
-        <div class="prof-row"><dt>DRAWS</dt><dd>${s.drawCalls}</dd></div>
-        <div class="prof-row"><dt>CHUNKS</dt><dd>${s.visibleChunks}</dd></div>
-        <div class="prof-row"><dt>UNITS</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>
-        <div class="prof-row"><dt>CULLED</dt><dd>${s.culledUnits}</dd></div>
-        <div class="prof-row prof-row-wide"><dt>GPU COMPUTE</dt><dd>${s.particles.toLocaleString('en-US')} / ${s.particleCapacity.toLocaleString('en-US')} particles</dd></div>
-        <div class="prof-row"><dt>SIM VFX</dt><dd>${s.vfx}</dd></div>
-        <div class="prof-row"><dt>DECALS</dt><dd>${s.decals}</dd></div>
-        <div class="prof-row prof-row-full"><dt>LOCKSTEP</dt><dd class="${netClass}">${netText}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Uncapped</dt><dd>~${uncappedFps.toLocaleString('en-US')} FPS</dd></div>
+        <div class="prof-row prof-row-wide"><dt>${threadLabel} sim</dt><dd>${prof.simMs.toFixed(2)} ms/tick</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Main render</dt><dd>${prof.renderMs.toFixed(2)} ms/frame</dd></div>
+        <div class="prof-row prof-row-wide"><dt>GPU frame</dt><dd>${gpuMs.toFixed(2)} ms/frame</dd></div>
+        <div class="prof-row prof-row-wide"><dt>Render scale</dt><dd>${formatRenderScale(scale.mode, scale.scale)} (${scale.width}×${scale.height}${scale.msaa ? ', MSAA' : ''})</dd></div>
+        <div class="prof-row"><dt>Draws</dt><dd>${s.drawCalls}</dd></div>
+        <div class="prof-row"><dt>Chunks</dt><dd>${s.visibleChunks}</dd></div>
+        <div class="prof-row"><dt>Units</dt><dd>${s.visibleUnits}/${totalUnits}</dd></div>
+        <div class="prof-row"><dt>Culled</dt><dd>${s.culledUnits}</dd></div>
+        <div class="prof-row prof-row-wide"><dt>GPU compute</dt><dd>${s.particles.toLocaleString('en-US')} / ${s.particleCapacity.toLocaleString('en-US')} particles</dd></div>
+        <div class="prof-row"><dt>Sim VFX</dt><dd>${s.vfx}</dd></div>
+        <div class="prof-row"><dt>Decals</dt><dd>${s.decals}</dd></div>
+        <div class="prof-row prof-row-full"><dt>Lockstep</dt><dd class="${netClass}">${netText}</dd></div>
         ${telHtml}
       </dl>
     `;
@@ -1004,7 +1005,7 @@ export class TacticalHud {
       html.push(
         `<button class="faction-chip ${active ? 'active' : ''}" data-faction="${f.index}" type="button">` +
           `<span class="faction-dot" style="background:${col}"></span>` +
-          `<span>${f.name.toUpperCase()}</span>` +
+          `<span>${f.name}</span>` +
           `<span class="faction-alive">${f.alive}</span>` +
           `</button>`,
       );
@@ -1012,7 +1013,7 @@ export class TacticalHud {
     const specActive = snap.player_faction === SPECTATOR_FACTION;
     html.push(
       `<button class="faction-chip ${specActive ? 'active' : ''}" data-faction="${SPECTATOR_FACTION}" type="button">` +
-        `<span>ALL</span></button>`,
+        `<span>All</span></button>`,
     );
     const nextHtml = html.join('');
     if (this.factionBarEl.dataset.key !== nextHtml) {
@@ -1066,7 +1067,7 @@ export class TacticalHud {
     const supplyCapped = rts.supply_cap > 0 && rts.supply_used >= rts.supply_cap;
     const supplyHtml =
       rts.supply_cap > 0
-        ? `<span class="rts-supply ${supplyCapped ? 'capped' : ''}">SUP ${rts.supply_used}/${rts.supply_cap}</span>`
+        ? `<span class="rts-supply ${supplyCapped ? 'capped' : ''}">Supply ${rts.supply_used}/${rts.supply_cap}</span>`
         : '';
 
     const resHtml =
@@ -1086,14 +1087,14 @@ export class TacticalHud {
     const vpHtml =
       rts.vp_target > 0
         ? `<div class="rts-vp-wrap">
-            <div class="rts-vp-row"><span>VICTORY POINTS</span><span>${Math.floor(rts.victory_points)}/${Math.round(rts.vp_target)}</span></div>
+            <div class="rts-vp-row"><span>Victory points</span><span>${Math.floor(rts.victory_points)}/${Math.round(rts.vp_target)}</span></div>
             <div class="bar-track"><div class="bar-fill bar-vp" style="width:${vpPct}%"></div></div>
           </div>`
         : '';
 
     const structsHtml =
       ownedStructures.length > 0
-        ? `<div class="rts-section-label">PRODUCTION</div>
+        ? `<div class="rts-section-label">Production</div>
            <div class="rts-list">${ownedStructures
              .map((s) => {
                const building = s.build_remaining > 0;
@@ -1103,40 +1104,40 @@ export class TacticalHud {
                    : 100;
                if (building) {
                  return `<button class="rts-item-btn" type="button" disabled>
-                   <span>${s.name.toUpperCase()}</span>
-                   <span class="rts-item-meta">BUILD ${pct}%</span>
+                   <span>${s.name}</span>
+                   <span class="rts-item-meta">Building ${pct}%</span>
                  </button>`;
                }
                const recipes = resolveStructureRecipes(s, rts);
                const queueMeta =
                  s.queue_len > 0
-                   ? `Q:${s.queue_len} (${Math.ceil(s.train_remaining / 30)}s)`
-                   : 'READY';
+                   ? `Queue ${s.queue_len} (${Math.ceil(s.train_remaining / 30)}s)`
+                   : 'Ready';
                if (recipes.length > 0) {
                  const recipeBtns = recipes
                    .map((rec) => {
                      const costStr = formatResourceCosts(rec.costs, rts.resources);
                      const metaParts: string[] = [];
                      if (costStr) metaParts.push(costStr);
-                     if (rec.supply_cost > 0) metaParts.push(`${rec.supply_cost} SUP`);
-                     const meta = metaParts.length > 0 ? metaParts.join(' · ') : 'TRAIN';
+                     if (rec.supply_cost > 0) metaParts.push(`${rec.supply_cost} supply`);
+                     const meta = metaParts.length > 0 ? metaParts.join(' · ') : 'Train';
                      return `<button class="rts-item-btn rts-recipe-btn" data-train-struct="${s.index}" data-train-recipe="${rec.index}" type="button">
-                       <span>${rec.name.toUpperCase()}</span>
+                       <span>${rec.name}</span>
                        <span class="rts-item-meta">${meta}</span>
                      </button>`;
                    })
                    .join('');
                  return `<div class="rts-struct-card">
                    <div class="rts-struct-header">
-                     <span>${s.name.toUpperCase()}</span>
+                     <span>${s.name}</span>
                      <span class="rts-item-meta">${queueMeta}</span>
                    </div>
                    <div class="rts-recipe-list">${recipeBtns}</div>
                  </div>`;
                }
                return `<button class="rts-item-btn" data-train-struct="${s.index}" data-train-recipe="0" type="button">
-                 <span>${s.name.toUpperCase()}</span>
-                 <span class="rts-item-meta">${s.queue_len > 0 ? queueMeta : 'TRAIN'}</span>
+                 <span>${s.name}</span>
+                 <span class="rts-item-meta">${s.queue_len > 0 ? queueMeta : 'Train'}</span>
                </button>`;
              })
              .join('')}</div>`
@@ -1144,20 +1145,20 @@ export class TacticalHud {
 
     const techsHtml =
       rts.techs.length > 0
-        ? `<div class="rts-section-label">RESEARCH</div>
+        ? `<div class="rts-section-label">Research</div>
            <div class="rts-list">${rts.techs
              .map((t) => {
                const cls = t.done ? 'done' : t.active ? 'active' : '';
                const meta = t.done
-                 ? 'DONE'
+                 ? 'Done'
                  : t.active
                    ? `${Math.ceil(t.remaining_ticks / 30)}s`
                    : t.available
-                     ? 'RESEARCH'
-                     : 'LOCKED';
+                     ? 'Research'
+                     : 'Locked';
                const disabled = t.done || t.active || !t.available ? 'disabled' : '';
                return `<button class="rts-item-btn ${cls}" data-research-tech="${t.index}" type="button" ${disabled}>
-                 <span>${t.name.toUpperCase()}</span>
+                 <span>${t.name}</span>
                  <span class="rts-item-meta">${meta}</span>
                </button>`;
              })
@@ -1170,21 +1171,21 @@ export class TacticalHud {
         const costStr = formatResourceCosts(def.costs, rts.resources);
         const metaParts: string[] = [];
         if (isArmed) {
-          metaParts.push('CLICK MAP');
+          metaParts.push('Click map');
         } else {
           if (costStr) metaParts.push(costStr);
-          if (def.supply_grant > 0) metaParts.push(`+${def.supply_grant} SUP`);
-          if (metaParts.length === 0) metaParts.push('PLACE');
+          if (def.supply_grant > 0) metaParts.push(`+${def.supply_grant} supply`);
+          if (metaParts.length === 0) metaParts.push('Place');
         }
         return `<button class="rts-item-btn rts-build-btn ${isArmed ? 'armed' : ''}" data-build-struct="${def.index}" type="button">
-          <span>BUILD ${def.name.toUpperCase()}</span>
+          <span>${def.name}</span>
           <span class="rts-item-meta">${metaParts.join(' · ')}</span>
         </button>`;
       })
       .join('');
 
     const buildHtml = `
-      <div class="rts-section-label">CONSTRUCTION</div>
+      <div class="rts-section-label">Build</div>
       <div class="rts-list">
         ${buildButtonsHtml}
       </div>
@@ -1192,7 +1193,7 @@ export class TacticalHud {
 
     this.rtsPanelEl.innerHTML = `
       <div class="rts-header">
-        <span>RTS COMMAND</span>
+        <span>Base</span>
         ${supplyHtml}
       </div>
       ${resHtml}
@@ -1223,17 +1224,19 @@ export class TacticalHud {
     const p = snap.primary;
     if (!p || snap.selected_count === 0) {
       const emptyKey = 'empty';
+      this.selectionCardEl.classList.add('is-empty');
       if (this.selectionCardEl.dataset.key !== emptyKey) {
         this.selectionCardEl.dataset.key = emptyKey;
         this.selectionCardEl.innerHTML = `
           <div class="sel-empty">
-            <span class="sel-empty-title">NO UNITS SELECTED</span>
-            <span class="sel-empty-sub">LMB click or drag box to select · RMB ground to Move · RMB drag to Set Facing</span>
+            <span class="sel-empty-title">No units selected</span>
+            <span class="sel-empty-sub">Click or drag to select · Right-click to move</span>
           </div>`;
       }
       return;
     }
 
+    this.selectionCardEl.classList.remove('is-empty');
     const hpPct = Math.round((p.health / Math.max(1, p.max_health)) * 100);
     const cdPct =
       p.cooldown_total > 0
@@ -1241,7 +1244,7 @@ export class TacticalHud {
         : 100;
     const fCol = factionHex(snap.factions, p.faction_index);
     const countBadge = snap.selected_count > 1 ? `<span class="sel-count">×${snap.selected_count}</span>` : '';
-    const coverText = p.cover_pct > 0 ? `COVER ${p.cover_pct}%` : 'OPEN';
+    const coverText = p.cover_pct > 0 ? `Cover ${p.cover_pct}%` : 'Open';
     const liveStance = resolveHudStance(snap, this.activeStance);
     this.activeStance = liveStance;
     const own = snap.player_faction === SPECTATOR_FACTION || snap.player_faction === p.faction_index;
@@ -1254,7 +1257,7 @@ export class TacticalHud {
       <div class="sel-header">
         <div class="sel-title-wrap">
           <span class="faction-dot" style="background:${fCol}"></span>
-          <span class="sel-name">${p.archetype.toUpperCase()}</span>
+          <span class="sel-name">${p.archetype}</span>
           ${countBadge}
         </div>
         ${own ? `<span class="sel-order-pill">${p.order}</span>` : ''}
@@ -1262,18 +1265,18 @@ export class TacticalHud {
       <div class="sel-body">
         <div class="sel-bars">
           <div class="bar-row">
-            <span class="bar-label">HULL</span>
+            <span class="bar-label">Hull</span>
             <div class="bar-track"><div class="bar-fill bar-hp" style="width:${hpPct}%"></div></div>
             <span class="bar-val">${Math.ceil(p.health)}/${Math.round(p.max_health)}</span>
           </div>
           <div class="bar-row">
-            <span class="bar-label">${p.weapon.toUpperCase()}</span>
+            <span class="bar-label">${p.weapon}</span>
             <div class="bar-track"><div class="bar-fill bar-cd" style="width:${cdPct}%"></div></div>
-            <span class="bar-val">${p.cooldown_remaining === 0 ? 'RDY' : `${p.cooldown_remaining}t`}</span>
+            <span class="bar-val">${p.cooldown_remaining === 0 ? 'Ready' : `${p.cooldown_remaining}t`}</span>
           </div>
           <div class="sel-tags">
-            <span class="sel-tag">${p.faction.toUpperCase()}</span>
-            <span class="sel-tag">${p.on_foot ? 'INFANTRY' : 'VEHICLE'}</span>
+            <span class="sel-tag">${p.faction}</span>
+            <span class="sel-tag">${p.on_foot ? 'Infantry' : 'Vehicle'}</span>
             <span class="sel-tag">${coverText}</span>
           </div>
         </div>
@@ -1312,15 +1315,15 @@ export class TacticalHud {
   private ordersMarkup(attackMoveArmed: boolean): string {
     return `
       <div class="sel-stance-row">
-        <span class="sel-stance-label">STANCE</span>
-        <button class="stance-btn ${this.activeStance === 0 ? 'active' : ''}" data-stance="0" type="button">AGG</button>
-        <button class="stance-btn ${this.activeStance === 1 ? 'active' : ''}" data-stance="1" type="button">DEF</button>
-        <button class="stance-btn ${this.activeStance === 2 ? 'active' : ''}" data-stance="2" type="button">HOLD</button>
+        <span class="sel-stance-label">Stance</span>
+        <button class="stance-btn ${this.activeStance === 0 ? 'active' : ''}" data-stance="0" type="button">Aggressive</button>
+        <button class="stance-btn ${this.activeStance === 1 ? 'active' : ''}" data-stance="1" type="button">Defensive</button>
+        <button class="stance-btn ${this.activeStance === 2 ? 'active' : ''}" data-stance="2" type="button">Hold fire</button>
       </div>
       <div class="sel-actions">
-        <button id="act-amove" class="mini-btn ${attackMoveArmed ? 'armed' : ''}" type="button">ATK-MOVE <kbd>X</kbd></button>
-        <button id="act-stop" class="mini-btn" type="button">STOP <kbd>H</kbd></button>
-        <button id="act-focus" class="mini-btn" type="button">FOCUS <kbd>F</kbd></button>
+        <button id="act-amove" class="mini-btn ${attackMoveArmed ? 'armed' : ''}" type="button">Attack-move <kbd>X</kbd></button>
+        <button id="act-stop" class="mini-btn" type="button">Stop <kbd>H</kbd></button>
+        <button id="act-focus" class="mini-btn" type="button">Focus <kbd>F</kbd></button>
       </div>
     `;
   }
@@ -1334,12 +1337,16 @@ export class TacticalHud {
     const fac = snap.factions.find((f) => f.index === activeFaction);
     const domPct = Math.round((fac?.orbital_dominance ?? 0) * 100);
     const first = snap.abilities[0];
-    const assetStatus = first ? first.asset_status.replace('_', ' ').toUpperCase() : 'NO ORBIT';
+    const formatStatus = (raw: string): string => {
+      const s = raw.replace(/_/g, ' ');
+      return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+    };
+    const assetStatus = first ? formatStatus(first.asset_status) : 'No orbit';
     const assetHp = first ? `${Math.round(first.asset_health)}/${Math.round(first.asset_max_health)}` : '--';
 
     this.orbitalStatusEl.innerHTML = `
       <div class="orb-row">
-        <span class="orb-title">ORBITAL CONTROL</span>
+        <span class="orb-title">Orbital control</span>
         <span class="orb-pct">${domPct}%</span>
       </div>
       <div class="bar-track orb-track"><div class="bar-fill bar-orb" style="width:${domPct}%"></div></div>
@@ -1369,11 +1376,11 @@ export class TacticalHud {
           ab.cooldown_total > 0
             ? Math.round((ab.cooldown_remaining / Math.max(1, ab.cooldown_total)) * 100)
             : 0;
-        let sub = 'READY';
-        if (isArmed) sub = 'CLICK TARGET';
-        else if (ab.asset_status !== 'on_station') sub = ab.asset_status.toUpperCase();
-        else if (ab.cooldown_remaining > 0) sub = `CD ${Math.ceil(ab.cooldown_remaining / 30)}s`;
-        else if (!ab.dominance_ok) sub = `REQ ${Math.round(ab.min_dominance * 100)}% ORB`;
+        let sub = 'Ready';
+        if (isArmed) sub = 'Click target';
+        else if (ab.asset_status !== 'on_station') sub = formatStatus(ab.asset_status);
+        else if (ab.cooldown_remaining > 0) sub = `${Math.ceil(ab.cooldown_remaining / 30)}s`;
+        else if (!ab.dominance_ok) sub = `Needs ${Math.round(ab.min_dominance * 100)}% orbit`;
 
         return `
           <button class="ability-btn ${ab.ready ? 'ready' : 'locked'} ${isArmed ? 'armed' : ''}" data-ab-idx="${idx}" type="button">
@@ -1506,7 +1513,7 @@ export class BenchmarkModal {
     this.resultsEl.classList.toggle('hidden', state.running);
     this.btnRun.classList.toggle('hidden', state.running);
     this.btnCancel.classList.toggle('hidden', !state.running);
-    this.btnRun.textContent = state.hasReport ? 'RUN AGAIN' : 'START';
+    this.btnRun.textContent = state.hasReport ? 'Run again' : 'Start';
     this.btnRun.disabled = state.busy;
     this.btnCopy.disabled = state.running || !state.hasReport;
     this.btnSave.disabled = state.running || !state.hasReport;
@@ -1519,12 +1526,12 @@ export class BenchmarkModal {
 
   public setSystem(system: BenchmarkSystemInfo): void {
     const entries: Array<[string, string]> = [
-      ['OS / ARCH', formatMachine(system)],
+      ['OS / arch', formatMachine(system)],
       ['GPU', system.gpu],
-      ['SIM MODE', formatSimMode(system)],
-      ['RESOLUTION', formatResolution(system)],
-      ['GRAPHICS', formatGraphics(system)],
-      ['RENDER SCALE', formatSystemScale(system)],
+      ['Sim mode', formatSimMode(system)],
+      ['Resolution', formatResolution(system)],
+      ['Graphics', formatGraphics(system)],
+      ['Render scale', formatSystemScale(system)],
     ];
     this.systemEl.replaceChildren(
       ...entries.map(([name, value]) => {
@@ -1541,8 +1548,8 @@ export class BenchmarkModal {
 
   public setProgress(progress: BenchmarkProgress): void {
     const pct = Math.round(progress.fraction * 100);
-    const phase = progress.phase === 'measure' ? 'MEASURING' : 'WARMING UP';
-    const text = `STAGE ${progress.stageIndex + 1}/${progress.stageCount} · ${progress.stage.label.toUpperCase()} — ${phase}...`;
+    const phase = progress.phase === 'measure' ? 'measuring' : 'warming up';
+    const text = `Stage ${progress.stageIndex + 1}/${progress.stageCount} · ${progress.stage.label} — ${phase}...`;
     // Called every frame of the measured run: touch the page only when something changed.
     if (this.stageEl.textContent !== text) this.stageEl.textContent = text;
     if (this.barEl.getAttribute('aria-valuenow') !== String(pct)) {
@@ -1560,7 +1567,7 @@ export class BenchmarkModal {
     scoreEl.className = 'bench-score';
     const value = document.createElement('strong');
     value.textContent = report.score.toLocaleString('en-US');
-    scoreEl.append('SCORE', value);
+    scoreEl.append('Score', value);
     if (cmp) {
       const { text, className } = deltaCell(cmp.score);
       const delta = document.createElement('span');
@@ -1591,11 +1598,11 @@ export class BenchmarkModal {
       }
       const rows = cmp.stages.flatMap((stage) => {
         const metrics: Array<[string, BenchmarkDelta]> = [
-          ['UNCAPPED FPS', stage.uncappedFps],
-          ['1% LOW FPS', stage.p1LowFps],
-          ['SIM MS / TICK', stage.simMs],
-          ['RENDER MS', stage.renderMs],
-          ['GPU MS', stage.gpuMs],
+          ['Uncapped FPS', stage.uncappedFps],
+          ['1% low FPS', stage.p1LowFps],
+          ['Sim ms / tick', stage.simMs],
+          ['Render ms', stage.renderMs],
+          ['GPU ms', stage.gpuMs],
         ];
         return metrics.map(([name, delta], i): TableCell[] => [
           ...(i === 0 ? [{ text: stage.label, className: 'bench-text', rowSpan: metrics.length }] : []),
@@ -1605,12 +1612,12 @@ export class BenchmarkModal {
           deltaCell(delta),
         ]);
       });
-      this.resultsEl.append(buildTable(['STAGE', 'METRIC', 'THIS PC', 'LOADED BASELINE', 'Δ SPEED'], rows, 2));
+      this.resultsEl.append(buildTable(['Stage', 'Metric', 'This PC', 'Baseline', 'Δ speed'], rows, 2));
     }
 
     this.resultsEl.append(
       buildTable(
-        ['STAGE', 'UNITS', 'FPS', 'UNCAPPED', '1% LOW', 'SIM MS', 'SIM P95', 'RENDER MS', 'GPU MS', 'DRAWS', 'PARTICLES'],
+        ['Stage', 'Units', 'FPS', 'Uncapped', '1% low', 'Sim ms', 'Sim p95', 'Render ms', 'GPU ms', 'Draws', 'Particles'],
         report.stages.map((s) => [
           { text: s.label, className: 'bench-text' },
           { text: s.avgUnits.toLocaleString('en-US') },

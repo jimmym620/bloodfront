@@ -36,9 +36,9 @@ export interface GraphicsQualityProfile {
 export const GRAPHICS_QUALITIES: readonly GraphicsQuality[] = ['low', 'medium', 'high'];
 
 export const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>> = {
-  low: 'LOW',
-  medium: 'MED',
-  high: 'HIGH',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
 };
 
 export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<GraphicsQualityProfile>>> = {
@@ -90,7 +90,7 @@ export type RenderScaleMode = 'auto' | '100' | '75' | '50';
 export const RENDER_SCALE_MODES: readonly RenderScaleMode[] = ['auto', '100', '75', '50'];
 
 export const RENDER_SCALE_LABELS: Readonly<Record<RenderScaleMode, string>> = {
-  auto: 'AUTO',
+  auto: 'Auto',
   '100': '100%',
   '75': '75%',
   '50': '50%',
@@ -125,9 +125,9 @@ export function saveRenderScaleMode(mode: RenderScaleMode): void {
   }
 }
 
-/** `75%`, or `AUTO 80%` when the scale was chosen automatically. */
+/** `75%`, or `Auto 80%` when the scale was chosen automatically. */
 export function formatRenderScale(mode: RenderScaleMode, scale: number): string {
-  return `${mode === 'auto' ? 'AUTO ' : ''}${Math.round(scale * 100)}%`;
+  return `${mode === 'auto' ? 'Auto ' : ''}${Math.round(scale * 100)}%`;
 }
 
 /** Pixel size of the 3D scene drawn for a canvas of `width` x `height`. */

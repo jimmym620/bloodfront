@@ -1500,7 +1500,7 @@ describe('9. HUD dynamic RTS structure_defs, recipes & live stance sync', () => 
     expect(defs.length).toBe(2);
     expect(defs[0]?.name).toBe('Supply Depot');
     expect(defs[1]?.name).toBe('Heavy Motor Pool');
-    expect(formatResourceCosts(defs[1]!.costs, rtsWithDefs.resources)).toBe('150 ALL · 40 FUE');
+    expect(formatResourceCosts(defs[1]!.costs, rtsWithDefs.resources)).toBe('150 alloy · 40 fuel');
 
     const recipes = resolveStructureRecipes(rtsWithDefs.structures[0]!, rtsWithDefs);
     expect(recipes.length).toBe(2);
@@ -2228,7 +2228,7 @@ describe('hardware benchmark', () => {
   test('formatBenchmarkMarkdown writes well-formed tables, with deltas for a baseline', () => {
     const alone = formatBenchmarkMarkdown(makeReport(2));
     expect(alone).toContain('**Score: 500**');
-    expect(alone).toContain('NATIVE 12C');
+    expect(alone).toContain('Native 12c');
     expect(alone).toContain('Apple \\| M4');
     expect(alone).toContain('| System | This PC |\n');
     expect(alone).not.toContain('Δ');
@@ -2240,7 +2240,7 @@ describe('hardware benchmark', () => {
     expect(compared).toContain('| Graphics | n/a | n/a |');
     expect(compared).not.toContain('graphics preset');
     const presets = formatBenchmarkMarkdown(makeReport(2, { gfxQuality: 'low' }), makeReport(2, { gfxQuality: 'medium' }));
-    expect(presets).toContain('| Graphics | LOW | MED |');
+    expect(presets).toContain('| Graphics | Low | Medium |');
     expect(presets).toContain('same graphics preset');
     expect(compared).toContain('| Render scale | n/a | n/a |');
     expect(compared).not.toContain('render scales');
@@ -2248,7 +2248,7 @@ describe('hardware benchmark', () => {
       makeReport(2, { renderScaleMode: 'auto', effectiveRenderScale: 0.8 }),
       makeReport(2, { renderScaleMode: '100', effectiveRenderScale: 1 }),
     );
-    expect(scaled).toContain('| Render scale | AUTO 80% | 100% |');
+    expect(scaled).toContain('| Render scale | Auto 80% | 100% |');
     expect(scaled).toContain('different render scales');
     const rows = compared.split('\n').filter((line) => /^\| (Stage|---|Baseline|\d,000 Units)/.test(line)).slice(1);
     expect(rows).toHaveLength(6);
@@ -2390,7 +2390,7 @@ describe('desktop updater', () => {
     );
     install();
     await settle();
-    expect(toasts).toEqual(['UPDATE FAILED: no network']);
+    expect(toasts).toEqual(['Update failed: no network']);
     install();
     await settle();
     expect(log.slice(2)).toEqual(['downloading', 'install_app_update', 'idle', 'downloading', 'install_app_update', 'idle']);
@@ -3023,7 +3023,7 @@ describe('render scale', () => {
     expect(scaledSceneSize(1440, 900, 0.8)).toEqual({ width: 1152, height: 720 });
     expect(scaledSceneSize(801, 455, 0.5)).toEqual({ width: 401, height: 228 });
     expect(scaledSceneSize(1, 1, 0.5)).toEqual({ width: 1, height: 1 });
-    expect(formatRenderScale('auto', 0.7)).toBe('AUTO 70%');
+    expect(formatRenderScale('auto', 0.7)).toBe('Auto 70%');
     expect(formatRenderScale('100', 1)).toBe('100%');
   });
 });

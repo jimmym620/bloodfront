@@ -189,7 +189,7 @@ Supported keys:
 - `sim.gravity`, `sim.formation_spacing`, `sim.acquire_ticks`, `sim.reverse_range`,
   `sim.direct_range`, `sim.max_shot_ticks`, `sim.flow_cache`, `terrain.max_climb`, `terrain.water`
 - `weapon.<name>.<damage|penetration|range|min_range|muzzle_speed|cooldown_ticks|blast_radius|crater_radius|crater_depth|dispersion|orbit_damage|knockback>`
-- `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height|acceleration|mass|slope_slowdown|wade_depth|draught>`
+- `archetype.<name>.<max_health|speed|reverse_speed|turn_rate|sight_range|hull_height|eye_height|acceleration|mass|slope_slowdown|wade_depth|draught|crash_damage>`
 - `armor.<name>.<front|side|rear|top>`
 
 ### apply_params

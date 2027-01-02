@@ -688,7 +688,7 @@ turret bone follows the joints, for a skeleton that has one.
 function formatRenderScale(mode: RenderScaleMode, scale: number): string
 ```
 
-`75%`, or `AUTO 80%` when the scale was chosen automatically.
+`75%`, or `Auto 80%` when the scale was chosen automatically.
 
 ## groundProps
 

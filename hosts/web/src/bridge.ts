@@ -36,7 +36,7 @@ export class DevBridgeClient {
       this.ws = ws;
       ws.addEventListener('open', () => {
         ws.send(JSON.stringify({ type: 'hello', role: 'hosts/web' }));
-        this.handlers.onToast('DEV BRIDGE CONNECTED');
+        this.handlers.onToast('Dev bridge connected');
       });
       ws.addEventListener('message', (ev) => {
         try {
@@ -64,7 +64,7 @@ export class DevBridgeClient {
     const type = String(msg.type ?? '');
     const reqId = msg.requestId;
 
-    if ((type === 'set_param' || type === 'send_command') && !this.handlers.guard.allow('THE DEV BRIDGE')) {
+    if ((type === 'set_param' || type === 'send_command') && !this.handlers.guard.allow('The dev bridge')) {
       this.reply(reqId, { ok: false, error: 'lockstep match' });
       return;
     }
@@ -73,7 +73,7 @@ export class DevBridgeClient {
       const key = String(msg.key ?? '');
       const value = String(msg.value ?? '');
       const ok = sim.setParam(`${key}=${value}`);
-      if (ok) this.handlers.onToast(`PARAM ${key}=${value}`);
+      if (ok) this.handlers.onToast(`Param ${key}=${value}`);
       this.reply(reqId, { ok, key, value, tick: Number(sim.tick()) });
     } else if (type === 'send_command') {
       const cmd = String(msg.command ?? '');
@@ -104,7 +104,7 @@ export class DevBridgeClient {
         hud: sim.readHudSnapshot(),
       });
     } else if (type === 'reload_wasm') {
-      this.handlers.onToast('HOT RELOAD SIGNAL RECEIVED');
+      this.handlers.onToast('Hot reload requested');
       this.handlers.onReloadRequested();
       this.reply(reqId, { ok: true });
     }

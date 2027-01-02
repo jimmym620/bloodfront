@@ -280,7 +280,7 @@ export class LockstepClient {
       this.currentTurn = Number(msg.currentTurn ?? 0);
       const inProgress = this.currentTurn > 0 || msg.inProgress === true;
       const seed = Number(msg.seed ?? 1);
-      this.handlers.onToast(`LOCKSTEP ROOM ${String(msg.room)} // P${this.player}`);
+      this.handlers.onToast(`Lockstep room ${String(msg.room)} · P${this.player}`);
       this.handlers.onJoined(this.player, seed, inProgress);
       if (inProgress) this.requestSnapshot();
     } else if (type === 'join_rejected') {
@@ -306,7 +306,7 @@ export class LockstepClient {
       const turn = Number(msg.turn ?? 0);
       const hashes = (msg.hashes ?? {}) as Record<string, string>;
       this.desynced = true;
-      this.handlers.onToast(`LOCKSTEP DESYNC AT TURN ${turn}`);
+      this.handlers.onToast(`Lockstep desync at turn ${turn}`);
       this.handlers.onDesync(turn, hashes);
     } else if (type === 'snapshot_requested') {
       const targetPlayer = Number(

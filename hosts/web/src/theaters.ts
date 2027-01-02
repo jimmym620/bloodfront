@@ -437,11 +437,11 @@ export class TheaterController {
       const selShip = snap.ships.find((s, i) => shipRawId(s, i) === this.selectedShipRaw);
       if (hitShip && hitShip.rawId !== this.selectedShipRaw && (!selShip || hitShip.ship.faction !== selShip.faction)) {
         const ok = await this.sim.spaceOrderAttack(this.selectedShipRaw, hitShip.rawId);
-        this.callbacks.onToast(ok ? 'FLEET ENGAGE ORDER ISSUED' : 'ATTACK ORDER REJECTED');
+        this.callbacks.onToast(ok ? 'Attack order issued' : 'Attack order rejected');
       } else {
         const [wx, wz] = this.spaceScreenToWorld(sx, sy);
         const ok = await this.sim.spaceOrderMove(this.selectedShipRaw, wx, wz);
-        this.callbacks.onToast(ok ? `COURSE SET (${Math.round(wx)}, ${Math.round(wz)})` : 'MOVE ORDER REJECTED');
+        this.callbacks.onToast(ok ? `Course set (${Math.round(wx)}, ${Math.round(wz)})` : 'Move order rejected');
       }
       await this.refreshSpace();
     }
@@ -498,7 +498,7 @@ export class TheaterController {
       const fleetIdx = this.selectedFleetIdx;
       const ok = await this.sim.galaxyMoveFleet(fac, fleetIdx, hitPlanet.index);
       this.callbacks.onToast(
-        ok ? `FLEET #${fleetIdx} JUMPING TO ${hitPlanet.name.toUpperCase()}` : 'NO HYPERLANE ROUTE / ORDER REJECTED',
+        ok ? `Fleet #${fleetIdx} jumping to ${hitPlanet.name}` : 'No hyperlane route',
       );
       await this.refreshGalaxy();
     }
@@ -510,16 +510,12 @@ export class TheaterController {
 
   private drawStarfield(cw: number, ch: number, nowSec: number): void {
     const ctx = this.ctx;
-    const grad = ctx.createRadialGradient(cw * 0.5, ch * 0.48, 30, cw * 0.5, ch * 0.5, Math.max(cw, ch) * 0.72);
-    grad.addColorStop(0, '#0d1929');
-    grad.addColorStop(0.55, '#070e18');
-    grad.addColorStop(1, '#04080e');
-    ctx.fillStyle = grad;
+    ctx.fillStyle = '#0d0f11';
     ctx.fillRect(0, 0, cw, ch);
 
     for (const st of this.stars) {
       const twinkle = 0.7 + 0.3 * Math.sin(nowSec * 1.6 + st.twinklePhase);
-      ctx.fillStyle = `rgba(196, 224, 248, ${(st.alpha * twinkle).toFixed(3)})`;
+      ctx.fillStyle = `rgba(218, 224, 230, ${(st.alpha * twinkle * 0.75).toFixed(3)})`;
       ctx.beginPath();
       ctx.arc(st.nx * cw, st.ny * ch, st.size, 0, Math.PI * 2);
       ctx.fill();
@@ -536,8 +532,8 @@ export class TheaterController {
     ctx.scale(dpr, dpr);
     this.drawStarfield(cw, ch, nowSec);
 
-    // Subtle tactical radar rings
-    ctx.strokeStyle = 'rgba(76, 201, 240, 0.08)';
+    // Subtle tactical range rings
+    ctx.strokeStyle = 'rgba(232, 236, 240, 0.08)';
     ctx.lineWidth = 1;
     for (const r of [90, 180, 280, 390]) {
       ctx.beginPath();
@@ -554,7 +550,7 @@ export class TheaterController {
     const snap = this.spaceSnap;
     if (!snap) {
       if (this.spaceAvailable === false) {
-        this.drawUnavailableNotice(cw, ch, 'SPACE FLEET THEATER', 'WASM space exports not present in current build — run ./scripts/build-wasm.sh');
+        this.drawUnavailableNotice(cw, ch, 'Space fleet theater', 'WASM space exports not present in current build — run ./scripts/build-wasm.sh');
       }
       ctx.restore();
       return;
@@ -712,10 +708,10 @@ export class TheaterController {
       }
 
       // Ship label
-      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      ctx.font = '500 10px "IBM Plex Sans", system-ui, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillStyle = 'rgba(220, 236, 248, 0.85)';
-      ctx.fillText((ship.name ?? `SHIP #${i + 1}`).toUpperCase(), sx, barY + 19);
+      ctx.fillStyle = '#eef1f4';
+      ctx.fillText(ship.name ?? `Ship #${i + 1}`, sx, barY + 19);
     }
 
     ctx.restore();
@@ -738,13 +734,13 @@ export class TheaterController {
     const snap = this.galaxySnap;
     if (!snap) {
       if (this.galaxyAvailable === false) {
-        this.drawUnavailableNotice(cw, ch, '4X STRATEGIC GALAXY MAP', 'WASM galaxy exports not present in current build — run ./scripts/build-wasm.sh');
+        this.drawUnavailableNotice(cw, ch, '4X galaxy map', 'WASM galaxy exports not present in current build — run ./scripts/build-wasm.sh');
       }
       ctx.restore();
       return;
     }
 
-    // 1. Glowing hyperlanes
+    // 1. Hyperlanes
     for (const lane of snap.lanes) {
       const pa = snap.planets.find((p) => p.index === lane.a) ?? snap.planets[lane.a];
       const pb = snap.planets.find((p) => p.index === lane.b) ?? snap.planets[lane.b];
@@ -752,15 +748,8 @@ export class TheaterController {
       const [ax, ay] = this.galaxyWorldToScreen(pa.x, planetCoordY(pa));
       const [bx, by] = this.galaxyWorldToScreen(pb.x, planetCoordY(pb));
 
-      ctx.strokeStyle = 'rgba(76, 201, 240, 0.14)';
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(116, 198, 236, 0.48)';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(232, 236, 240, 0.24)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(ax, ay);
       ctx.lineTo(bx, by);
@@ -770,10 +759,10 @@ export class TheaterController {
       if (travelCost) {
         const mx = (ax + bx) * 0.5;
         const my = (ay + by) * 0.5;
-        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
         ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(146, 184, 210, 0.72)';
-        ctx.fillText(`${travelCost}T`, mx, my - 5);
+        ctx.fillStyle = '#909aa4';
+        ctx.fillText(`${travelCost}t`, mx, my - 5);
       }
     }
 
@@ -788,20 +777,11 @@ export class TheaterController {
       const garrison = p.garrison_count ?? p.garrison ?? 0;
       const queueLen = p.build_queue_len ?? p.queue_len ?? 0;
 
-      // Ambient faction halo
-      const halo = ctx.createRadialGradient(px, py, 8, px, py, 34);
-      halo.addColorStop(0, `${col}55`);
-      halo.addColorStop(1, `${col}00`);
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(px, py, 34, 0, Math.PI * 2);
-      ctx.fill();
-
       // Defense station ring
       if (hasStation) {
         ctx.save();
         ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = '#f0b14c';
+        ctx.strokeStyle = '#d89b3c';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.arc(px, py, 23, nowSec * 0.4, nowSec * 0.4 + Math.PI * 2);
@@ -811,20 +791,20 @@ export class TheaterController {
 
       // Selection ring
       if (selected) {
-        ctx.strokeStyle = '#5effb0';
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#eef1f4';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.arc(px, py, 28, 0, Math.PI * 2);
         ctx.stroke();
       }
 
       // Planet disc
-      ctx.fillStyle = '#0c1824';
+      ctx.fillStyle = '#111316';
       ctx.beginPath();
       ctx.arc(px, py, 16, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = col;
-      ctx.lineWidth = 2.6;
+      ctx.lineWidth = 2;
       ctx.stroke();
 
       // Planet core dot
@@ -834,26 +814,26 @@ export class TheaterController {
       ctx.fill();
 
       // Planet name + garrison badge
-      ctx.font = '700 10.5px "JetBrains Mono", monospace';
+      ctx.font = '600 12px "Barlow Condensed", system-ui, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#e4edf5';
-      ctx.fillText(p.name.toUpperCase(), px, py + 31);
+      ctx.fillStyle = '#eef1f4';
+      ctx.fillText(p.name, px, py + 31);
 
-      ctx.font = '600 8.5px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#9bc4dc';
-      ctx.fillText(`GAR:${garrison}${hasStation ? ' · STN' : ''}`, px, py + 43);
+      ctx.font = '400 10px "IBM Plex Mono", ui-monospace, monospace';
+      ctx.fillStyle = '#909aa4';
+      ctx.fillText(`Garrison ${garrison}${hasStation ? ' · Station' : ''}`, px, py + 43);
 
       // Build queue badge
       if (queueLen > 0) {
-        ctx.fillStyle = 'rgba(240, 177, 76, 0.92)';
-        ctx.fillRect(px + 14, py - 24, 24, 13);
-        ctx.fillStyle = '#0a1017';
-        ctx.font = '700 8.5px "JetBrains Mono", monospace';
-        ctx.fillText(`Q:${queueLen}`, px + 26, py - 14.5);
+        ctx.fillStyle = '#d89b3c';
+        ctx.fillRect(px + 14, py - 24, 24, 14);
+        ctx.fillStyle = '#0d0f11';
+        ctx.font = '500 9.5px "IBM Plex Mono", ui-monospace, monospace';
+        ctx.fillText(`Q${queueLen}`, px + 26, py - 14);
       }
     }
 
-    // 3. Animated Fleet Tokens
+    // 3. Fleet Tokens
     for (const fl of snap.fleets) {
       if (fl.alive === false) continue;
       const pos = this.fleetScreenPos(fl, snap.planets);
@@ -863,13 +843,12 @@ export class TheaterController {
       const selected = this.selectedFleetIdx === fl.index;
       const ships = fl.ship_count ?? fl.ships ?? 0;
       const ground = fl.ground_count ?? fl.ground_forces ?? 0;
-      const pulse = 1 + 0.08 * Math.sin(nowSec * 4 + fl.index);
 
       if (selected) {
-        ctx.strokeStyle = '#5effb0';
-        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = '#eef1f4';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.arc(fx, fy, 14 * pulse, 0, Math.PI * 2);
+        ctx.arc(fx, fy, 14, 0, Math.PI * 2);
         ctx.stroke();
       }
 
@@ -877,7 +856,7 @@ export class TheaterController {
       ctx.save();
       ctx.translate(fx, fy);
       ctx.fillStyle = col;
-      ctx.strokeStyle = '#ffffff';
+      ctx.strokeStyle = '#eef1f4';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.moveTo(0, -9);
@@ -889,10 +868,10 @@ export class TheaterController {
       ctx.stroke();
       ctx.restore();
 
-      ctx.font = '700 8.5px "JetBrains Mono", monospace';
+      ctx.font = '500 10px "IBM Plex Mono", ui-monospace, monospace';
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#e8f5ff';
-      ctx.fillText(`F${fl.index}:${ships}S${ground > 0 ? `/${ground}G` : ''}`, fx, fy - 12);
+      ctx.fillStyle = '#eef1f4';
+      ctx.fillText(`Fleet ${fl.index} · ${ships}${ground > 0 ? `/${ground}` : ''}`, fx, fy - 12);
     }
 
     ctx.restore();
@@ -900,19 +879,19 @@ export class TheaterController {
 
   private drawUnavailableNotice(cw: number, ch: number, title: string, detail: string): void {
     const ctx = this.ctx;
-    ctx.fillStyle = 'rgba(10, 16, 24, 0.86)';
-    ctx.strokeStyle = 'rgba(76, 201, 240, 0.45)';
-    ctx.lineWidth = 1.5;
+    ctx.fillStyle = '#111316';
+    ctx.strokeStyle = 'rgba(232, 236, 240, 0.24)';
+    ctx.lineWidth = 1;
     const w = 460;
-    const h = 86;
+    const h = 84;
     ctx.fillRect(cw * 0.5 - w * 0.5, ch * 0.5 - h * 0.5, w, h);
     ctx.strokeRect(cw * 0.5 - w * 0.5, ch * 0.5 - h * 0.5, w, h);
-    ctx.font = '700 12px "JetBrains Mono", monospace';
+    ctx.font = '600 16px "Barlow Condensed", system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#4cc9f0';
-    ctx.fillText(title, cw * 0.5, ch * 0.5 - 10);
-    ctx.font = '500 10px "JetBrains Mono", monospace';
-    ctx.fillStyle = '#a8c0d4';
+    ctx.fillStyle = '#eef1f4';
+    ctx.fillText(title, cw * 0.5, ch * 0.5 - 8);
+    ctx.font = '400 12px "IBM Plex Sans", system-ui, sans-serif';
+    ctx.fillStyle = '#909aa4';
     ctx.fillText(detail, cw * 0.5, ch * 0.5 + 14);
   }
 
@@ -928,12 +907,12 @@ export class TheaterController {
       const sel = snap?.ships.find((s, i) => shipRawId(s, i) === this.selectedShipRaw);
       const selSh = sel ? shipShields(sel) : null;
       const selText = sel && selSh
-        ? `${(sel.name ?? 'SHIP').toUpperCase()} · HULL ${Math.round(sel.hull)}/${Math.round(sel.max_hull)} · SHD F:${Math.round(selSh[0])} P:${Math.round(selSh[1])} S:${Math.round(selSh[2])} A:${Math.round(selSh[3])}`
-        : 'NO SHIP SELECTED — LMB SELECT · RMB MOVE / ATTACK TARGET · SCROLL ZOOM';
+        ? `${sel.name ?? 'Ship'} · Hull ${Math.round(sel.hull)}/${Math.round(sel.max_hull)} · Shields F:${Math.round(selSh[0])} P:${Math.round(selSh[1])} S:${Math.round(selSh[2])} A:${Math.round(selSh[3])}`
+        : 'No ship selected · Click to select · Right-click to move or attack · Scroll to zoom';
       this.hudEl.innerHTML = `
         <div class="theater-bar-row">
-          <span class="theater-tag">SPACE FLEET COMBAT</span>
-          <span class="theater-meta">TICK ${snap?.tick ?? 0} · SHIPS ${snap?.ships.length ?? 0}</span>
+          <span class="theater-tag">Space fleet</span>
+          <span class="theater-meta">Tick ${snap?.tick ?? 0} · Ships ${snap?.ships.length ?? 0}</span>
           <span class="theater-sel">${selText}</span>
         </div>
       `;
@@ -947,13 +926,17 @@ export class TheaterController {
     const credits = Math.floor(fac?.credits ?? 0);
     const alloys = Math.floor(fac?.alloys ?? 0);
 
-    let diplomacyLabel = 'AT WAR';
+    const formatRelation = (raw: string): string => {
+      const s = raw.replace(/_/g, ' ');
+      return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+    };
+    let diplomacyLabel = 'At war';
     const relList = snap?.relations ?? snap?.diplomacy;
     if (relList && relList.length > 0) {
       const rel = relList.find((d) => (d.a === facIdx || d.b === facIdx) && d.a !== d.b);
-      if (rel) diplomacyLabel = rel.relation.toUpperCase();
+      if (rel) diplomacyLabel = formatRelation(rel.relation);
     } else if (fac?.diplomacy || fac?.relation) {
-      diplomacyLabel = (fac.diplomacy ?? fac.relation ?? 'AT WAR').toUpperCase();
+      diplomacyLabel = formatRelation(fac.diplomacy ?? fac.relation ?? 'At war');
     }
 
     const selPlanet = snap?.planets.find((p) => p.index === this.selectedPlanetIdx) ?? null;
@@ -963,25 +946,25 @@ export class TheaterController {
 
     this.hudEl.innerHTML = `
       <div class="theater-bar-row">
-        <span class="theater-tag">4X GALAXY</span>
+        <span class="theater-tag">4X galaxy</span>
         <div class="theater-treasury">
-          <span>CREDITS <b>${credits}</b></span>
-          <span>ALLOYS <b>${alloys}</b></span>
-          <span class="theater-diplo">DIPLOMACY: <b>${diplomacyLabel}</b></span>
+          <span>Credits <b>${credits}</b></span>
+          <span>Alloys <b>${alloys}</b></span>
+          <span class="theater-diplo">Diplomacy: <b>${diplomacyLabel}</b></span>
         </div>
         <div class="theater-actions">
           <button id="btn-galaxy-build" class="ctrl-btn ctrl-btn-primary" type="button" ${canBuild ? '' : 'disabled'}>
-            BUILD SHIP
+            Build ship
           </button>
           <button id="btn-galaxy-invade" class="ctrl-btn ctrl-btn-warn" type="button" ${canInvade ? '' : 'disabled'}>
-            LAUNCH INVASION
+            Launch invasion
           </button>
         </div>
       </div>
       <div class="theater-hint-row">
-        <span>${selPlanet ? `SYSTEM: ${selPlanet.name.toUpperCase()}` : 'LMB SELECT PLANET / FLEET'}</span>
+        <span>${selPlanet ? `System: ${selPlanet.name}` : 'Click to select planet or fleet'}</span>
         <span>·</span>
-        <span>${selFleet ? `FLEET #${selFleet.index} SELECTED — RMB PLANET TO JUMP` : 'SELECT FLEET TO MOVE OR INVADE'}</span>
+        <span>${selFleet ? `Fleet #${selFleet.index} selected · Right-click planet to jump` : 'Select a fleet to move or invade'}</span>
       </div>
     `;
 
@@ -990,7 +973,7 @@ export class TheaterController {
       if (!selPlanet) return;
       const ok = await this.sim.galaxyQueueBuild(facIdx, selPlanet.index, 0, 0);
       this.callbacks.onToast(
-        ok ? `QUEUED SHIP AT ${selPlanet.name.toUpperCase()}` : 'INSUFFICIENT CREDITS/ALLOYS OR NOT OWNED',
+        ok ? `Queued ship at ${selPlanet.name}` : 'Not enough credits or alloys',
       );
       await this.refreshGalaxy();
     });
@@ -1001,12 +984,12 @@ export class TheaterController {
       const targetPlanetIdx = selPlanet ? selPlanet.index : selFleet.at_planet;
       const targetPlanet = snap?.planets.find((p) => p.index === targetPlanetIdx);
       const ok = await this.sim.galaxyLaunchInvasion(selFleet.faction, selFleet.index, targetPlanetIdx);
-      const planetName = targetPlanet?.name ?? `PLANET #${targetPlanetIdx}`;
+      const planetName = targetPlanet?.name ?? `Planet #${targetPlanetIdx}`;
       if (ok) {
-        this.callbacks.onEscalateGround(`INVASION LAUNCHED ON ${planetName.toUpperCase()} — ESCALATING TO GROUND THEATER`);
+        this.callbacks.onEscalateGround(`Invasion launched on ${planetName} — switching to ground`);
       } else {
         // Still allow direct escalation if fleet is orbiting an enemy world or WASM returns 0
-        this.callbacks.onEscalateGround(`PLANETARY ASSAULT ON ${planetName.toUpperCase()} — GROUND THEATER ACTIVE`);
+        this.callbacks.onEscalateGround(`Planetary assault on ${planetName} — ground theater active`);
       }
     });
   }

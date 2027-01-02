@@ -1,41 +1,44 @@
 /* Bloodfront Editor UI — scoped under .bfe-root so nothing leaks to or depends on the host page. */
 
+@import '../../fonts/fonts.css';
+
 .bfe-root {
-  --bfe-bg-void: #0a1017;
-  --bfe-surface-0: #0f161f;
-  --bfe-surface-1: #131c27;
-  --bfe-surface-2: #192433;
-  --bfe-surface-3: #213044;
+  --bfe-bg-void: #0d0f11;
+  --bfe-surface-0: #111316;
+  --bfe-surface-1: #161a1e;
+  --bfe-surface-2: #1c2127;
+  --bfe-surface-3: #252b33;
 
-  --bfe-border-subtle: #243345;
-  --bfe-border-strong: #374c66;
-  --bfe-border-hover: #4a6485;
-  --bfe-border-active-neutral: #5b789c;
+  --bfe-border-subtle: rgba(232, 236, 240, 0.12);
+  --bfe-border-strong: rgba(232, 236, 240, 0.22);
+  --bfe-border-hover: rgba(232, 236, 240, 0.34);
+  --bfe-border-active-neutral: rgba(232, 236, 240, 0.44);
 
-  --bfe-text-primary: #e4edf5;
-  --bfe-text-secondary: #b6c7d8;
-  --bfe-text-muted: #90a6bc;
+  --bfe-text-primary: #eef1f4;
+  --bfe-text-secondary: #b4bcc4;
+  --bfe-text-muted: #909aa4;
 
-  --bfe-accent: #4cc9f0;
-  --bfe-accent-hover: #6ad3f4;
-  --bfe-accent-tint: #153142;
-  --bfe-accent-ink: #0a1017;
+  --bfe-accent: #eef1f4;
+  --bfe-accent-hover: #d8dee4;
+  --bfe-accent-tint: #252b33;
+  --bfe-accent-ink: #0d0f11;
 
-  --bfe-danger: #f05a47;
-  --bfe-danger-bg: #2a1618;
-  --bfe-danger-hover-bg: #3a1c1f;
-  --bfe-danger-hover-border: #ff7a69;
-  --bfe-danger-text: #ff9c8f;
+  --bfe-danger: #e0552c;
+  --bfe-danger-bg: rgba(224, 85, 44, 0.14);
+  --bfe-danger-hover-bg: #e0552c;
+  --bfe-danger-hover-border: #e0552c;
+  --bfe-danger-text: #eef1f4;
 
-  --bfe-warn: #f0b14c;
-  --bfe-warn-bg: #261f12;
-  --bfe-warn-text: #f5ca7e;
+  --bfe-warn: #d89b3c;
+  --bfe-warn-bg: rgba(216, 155, 60, 0.14);
+  --bfe-warn-text: #f4d39b;
 
-  --bfe-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --bfe-font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, Menlo, Consolas, monospace;
+  --bfe-font-display: 'Barlow Condensed', system-ui, -apple-system, sans-serif;
+  --bfe-font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  --bfe-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --bfe-radius-sm: 3px;
-  --bfe-radius-md: 4px;
+  --bfe-radius-sm: 2px;
+  --bfe-radius-md: 2px;
   --bfe-topbar-h: 44px;
   --bfe-statusbar-h: 26px;
   --bfe-rail-w: 108px;
@@ -153,19 +156,16 @@
   gap: 6px;
   padding-right: 8px;
   border-right: 1px solid var(--bfe-border-subtle);
+  font-family: var(--bfe-font-display);
   font-weight: 600;
-  font-size: 13px;
+  font-size: 16px;
   color: var(--bfe-text-primary);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .bfe-brand-bar {
-  width: 4px;
-  height: 14px;
-  border-radius: 1px;
-  background: var(--bfe-accent);
-  flex-shrink: 0;
+  display: none;
 }
 
 /* Buttons */
@@ -238,6 +238,7 @@
 .bfe-btn-danger:hover:not(:disabled) {
   background: var(--bfe-danger-hover-bg);
   border-color: var(--bfe-danger-hover-border);
+  color: #0d0f11;
 }
 
 .bfe-btn-active {
@@ -293,7 +294,6 @@
   background: var(--bfe-surface-1);
   border: 1px solid var(--bfe-border-strong);
   border-radius: var(--bfe-radius-md);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -1504,7 +1504,7 @@
 .bfe-dialog-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(6, 10, 15, 0.72);
+  background: rgba(13, 15, 17, 0.80);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1518,7 +1518,6 @@
   background: var(--bfe-surface-1);
   border: 1px solid var(--bfe-border-strong);
   border-radius: var(--bfe-radius-md);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
   display: flex;
   flex-direction: column;
   overflow: hidden;

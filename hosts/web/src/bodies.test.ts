@@ -216,6 +216,23 @@ describe('wrecks that move', () => {
     }
   });
 
+  test('an aircraft comes down where it was heading, whatever goes off around it', () => {
+    const land = (blast: boolean): number[] => {
+      const wrecks = new WreckManager();
+      wrecks.step(0, undefined, FLAT);
+      const plane = (x: number): Unit => ({ tag: 1, onFoot: false, x, y: 30, z: 0 });
+      wrecks.ingestUnits(1, pack([plane(0)]), 1);
+      wrecks.ingestUnits(2, pack([plane(0.5)]), 1);
+      wrecks.ingestUnits(3, pack([]), 0);
+      if (blast) wrecks.throwBy([{ x: 0, y: 29, z: 1, radius: 9 }]);
+      const [wreck] = run(wrecks, 2, FLAT);
+      // It spins on the way
+      expect(Math.abs(wreck!.turn![1])).toBeGreaterThan(0.1);
+      return [wreck!.x, wreck!.z];
+    };
+    expect(land(true)).toEqual(land(false));
+  });
+
   test('a blast throws the bodies near it, also those that lay there before', () => {
     const wrecks = new WreckManager();
     wrecks.ingestUnits(1, pack([{ tag: 1, onFoot: true, x: 2, y: 0, z: 0 }, { tag: 2, onFoot: true, x: 60, y: 0, z: 0 }]), 2);

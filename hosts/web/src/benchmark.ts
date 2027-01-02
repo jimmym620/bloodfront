@@ -248,7 +248,8 @@ export function formatDelta(delta: BenchmarkDelta): string {
 }
 
 export function formatSimMode(system: Pick<BenchmarkSystemInfo, 'simMode' | 'simThreads'>): string {
-  return system.simMode === 'native' ? `NATIVE ${system.simThreads}C` : system.simMode.toUpperCase();
+  if (system.simMode === 'native') return `Native ${system.simThreads}c`;
+  return system.simMode === 'worker' ? 'Worker' : 'Main';
 }
 
 export function formatMachine(system: Pick<BenchmarkSystemInfo, 'os' | 'arch'>): string {

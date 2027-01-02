@@ -21,7 +21,7 @@ export const HUD_PANELS: ReadonlyArray<readonly [id: string, html: string]> = [
   [
     'minimap-canvas',
     `<section class="panel panel-minimap" aria-label="Tactical Radar Minimap">
-      <div class="subpanel-header"><span>TACTICAL RADAR</span><span class="subpanel-hint">LMB pan · RMB move</span></div>
+      <div class="subpanel-header"><span>Radar</span><span class="subpanel-hint">LMB pan · RMB move</span></div>
       <canvas id="minimap-canvas" width="196" height="156"></canvas>
     </section>`,
   ],
@@ -38,10 +38,10 @@ export const HUD_PANELS: ReadonlyArray<readonly [id: string, html: string]> = [
 export const KEYS_MODAL_HTML = `<div id="keys-modal" class="keys-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="keys-modal-title">
   <div class="keys-card panel">
     <header class="keys-header">
-      <div class="title-badge"><span class="title-accent"></span><h2 id="keys-modal-title" class="keys-title">KEYBINDINGS</h2></div>
+      <div class="title-badge"><span class="title-accent"></span><h2 id="keys-modal-title" class="keys-title">Keybindings</h2></div>
       <div class="keys-header-actions">
-        <button id="btn-keys-reset" class="ctrl-btn" type="button">RESET DEFAULTS</button>
-        <button id="btn-keys-close" class="ctrl-btn ctrl-btn-primary" type="button"><span>CLOSE</span> <kbd>Esc</kbd></button>
+        <button id="btn-keys-reset" class="ctrl-btn" type="button">Reset defaults</button>
+        <button id="btn-keys-close" class="ctrl-btn ctrl-btn-primary" type="button"><span>Close</span> <kbd>Esc</kbd></button>
       </div>
     </header>
     <p class="keys-subtitle">Click any action badge to rebind. Changes persist immediately.</p>

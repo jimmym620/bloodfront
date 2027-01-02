@@ -9,9 +9,10 @@ namespace bfground
 
 /// First bytes of a snapshot; its last byte counts up when the layout changes. "BFS1" saves are
 /// refused: they lack the economy, theater, handle generations and statistics.
-pub const SNAPSHOT_MAGIC: u32 = 0x42465336u32 // "BFS6"
+pub const SNAPSHOT_MAGIC: u32 = 0x42465337u32 // "BFS7"
 
 /// The oldest still loaded, "BFS2". What the older ones lack:
+/// - before 7: `Battle.wrecks`. Those in the air come down on nobody.
 /// - before 6: the map's layers (`LAYER_WATER`, `LAYER_DECKS`). Theirs are dry, without bridges or tunnels.
 /// - before 5: `World.speed`, what slides and how hard shots shove. Units with an `acceleration` set
 ///   off anew, and shells in the air shove nobody.
@@ -382,6 +383,15 @@ pub fn Battle.save_snapshot(b: Battle) -> Vec<u8> {
     push_flows(mut out, b)
     out.push_u64_le(b.game.len())
     for word in b.game { out.push_u64_le(word) }
+    out.push_u64_le(b.wrecks.len())
+    for w in b.wrecks {
+        push_v3(mut out, w.pos)
+        push_v3(mut out, w.vel)
+        out.push_u32_le(w.archetype)
+        out.push_u32_le(w.faction)
+        out.push_u32_le(w.level)
+        out.push_byte((if w.falling { 1u8 } else { 0u8 }) | (if w.live { 2u8 } else { 0u8 }))
+    }
 
     std.bytes.Bytes.into_vec(move out)
 }
@@ -600,6 +610,18 @@ pub fn Battle.load_snapshot_with_rts(
     if version >= 3 { b.read_flows(mut r, bytes)? }
     if version >= 4 {
         for _ in 0..r.count(bytes, 8)? { b.game.push(r.u64(bytes)?) }
+    }
+    if version >= 7 {
+        for _ in 0..r.count(bytes, 37)? {
+            let pos = r.v3(bytes)?
+            let vel = r.v3(bytes)?
+            let archetype = r.below(bytes, b.registry.archetypes.len())?
+            let faction = r.below(bytes, b.registry.factions.len())?
+            let level = r.below(bytes, b.terrain.decks.len() + 1)?
+            let state = r.u8(bytes)?
+            if state > 3 { fail BadSnapshot { at: r.at - 1 } }
+            b.wrecks.push(Wreck { pos, vel, archetype, faction, level, falling: state & 1 != 0, live: state & 2 != 0 })
+        }
     }
     if r.at != bytes.len() { fail BadSnapshot { at: r.at } }
     b.note_tunnels()

@@ -6,7 +6,7 @@ import { type Game, SIM_HZ } from './game';
 import { pickBridge } from './decks';
 import { type MinimapColors, TacticalHud } from './hud';
 
-const STANCE_LABELS = ['AGGRESSIVE', 'DEFENSIVE', 'HOLD FIRE'] as const;
+const STANCE_LABELS = ['Aggressive', 'Defensive', 'Hold fire'] as const;
 
 export interface TacticalHudOptions {
   minimap?: MinimapColors;
@@ -49,7 +49,7 @@ export function attachTacticalHud(game: Game, options: TacticalHudOptions = {}) 
       onSetStance: (stance) => {
         unlock();
         game.dispatch({ kind: 'SetStance', stance });
-        game.toast(`STANCE: ${STANCE_LABELS[stance]}`);
+        game.toast(`Stance: ${STANCE_LABELS[stance]}`);
       },
       onArmBuildStructure: (defId) => {
         unlock();
@@ -80,12 +80,12 @@ export function attachTacticalHud(game: Game, options: TacticalHudOptions = {}) 
         const trace = game.exportTrace();
         if (navigator.clipboard?.writeText) {
           void navigator.clipboard.writeText(trace).then(
-            () => hud.showToast('COPIED TELEMETRY TRACE JSON'),
-            () => hud.showToast('CLIPBOARD BLOCKED — SEE CONSOLE'),
+            () => hud.showToast('Copied telemetry trace JSON'),
+            () => hud.showToast('Clipboard blocked — see console'),
           );
         } else {
           console.log(trace);
-          hud.showToast('TRACE LOGGED TO CONSOLE');
+          hud.showToast('Trace logged to console');
         }
       },
       onSetGraphicsQuality: (quality) => game.setGraphicsQuality(quality),
