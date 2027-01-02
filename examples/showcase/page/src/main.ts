@@ -22,7 +22,7 @@ const THEME = {
   fogEnd: 900,
   nightLight: 0.22,
   clouds: 0.34,
-  mist: { density: 0.0007, height: 26, level: -0.8 },
+  mist: { density: 0.00045, height: 26, level: -0.8 },
   horizon: { mountains: 420, level: 1 },
   waterShallow: [0.06, 0.1, 0.082],
   waterDeep: [0.018, 0.036, 0.038],

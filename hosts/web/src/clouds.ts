@@ -68,5 +68,5 @@ export function driftClouds(at: [number, number], wind: readonly [number, number
 export function cloudCover(clouds: number, overcast: number): { cover: number; shade: number } {
   if (clouds <= 0) return { cover: 0, shade: 0 };
   // A closed cover has no edges to cast: `weatherSky` already dims the sun for it
-  return { cover: clouds + (1 - clouds) * overcast, shade: 0.72 * (1 - overcast) };
+  return { cover: clouds + (1 - clouds) * overcast, shade: 0.84 * (1 - overcast) };
 }

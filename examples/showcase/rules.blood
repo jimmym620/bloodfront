@@ -185,30 +185,23 @@ priv fn place(faction: u32, post: u64, t: f32, bridge_open: bool) -> Place {
     Place { at: clear_of_houses(v2(std.f32.clamp(x, -192.0, 192.0), z), room), level: 0 }
 }
 
-/// The circuits the gunships fly over their own side, six on each: its middle, seen from Azure's
-/// side, and its reach. They lie where none of the show's cameras (`page/src/show.ts`) comes near.
-@derive(Copy)
-priv struct Circuit {
-    x: f32
-    z: f32
-    wide: f32
-    deep: f32
-}
+/// Gunships fly in pairs. A pair hovers behind its own front and fires, then goes to another place along
+/// it, and every third time it goes in over the enemy's first line before it comes back.
+const PAIR: u64 = 2
+const PAIRS: u64 = 6
+const HOVER_SECONDS: f32 = 9.0
 
-const FLIGHT: u64 = 6
-const CIRCUITS: [Circuit; 2] = [
-    Circuit { x: 44.0, z: -135.0, wide: 34.0, deep: 42.0 },
-    Circuit { x: 74.0, z: 40.0, wide: 34.0, deep: 28.0 },
-]
-const CIRCUIT_SPEED: f32 = 0.34
-
-/// The point gunship `n` of a side heads for. It moves on every tick and stays ahead of the gunship,
-/// which so flies one even curve.
-priv fn circuit(faction: u32, n: u64, t: f32) -> bfcore.Vec2 {
+/// The place gunship `n` of a side holds or heads for, `t` seconds into the battle.
+priv fn station(faction: u32, n: u64, t: f32) -> bfcore.Vec2 {
     let s = side_of(faction)
-    let c = CIRCUITS[n / FLIGHT]
-    let turn = s * (t * CIRCUIT_SPEED + (n % FLIGHT).to_f32() * std.f32.PI * 2.0 / FLIGHT.to_f32())
-    v2(s * (c.x + c.wide * turn.cos()), c.z + c.deep * turn.sin())
+    let pair = n / PAIR
+    let turn = (t / HOVER_SECONDS + scatter(pair * 17 + faction.to_u64() * 5) + 1.0).to_u64()
+    let pick = (turn * 31 + pair) * 2 + faction.to_u64()
+    // The pairs share out the front; each keeps to its own part of it.
+    let middle = (pair.to_f32() - (PAIRS - 1).to_f32() * 0.5) * 58.0
+    let z = middle + scatter(pick * 3 + 1) * 64.0 + (if n % PAIR == 0 { 0.0 } else { 17.0 })
+    let depth = if (turn + pair) % 3 == 0 { -24.0 } else { 30.0 + scatter(pick * 3 + 2) * 30.0 }
+    v2(river_x(z) + s * (depth + (if n % PAIR == 0 { 0.0 } else { 9.0 })), z)
 }
 
 priv fn seconds(b: bfground.Battle) -> f32 { b.world.tick.to_f32() * DT }
@@ -242,7 +235,7 @@ fn deploy(mut b: bfground.Battle, army: u64) {
     for post in 0..ARMY {
         if !filled(army, post) { continue }
         for faction in 0u32..2 {
-            let at = if post >= FIRST_GUNSHIP { circuit(faction, post - FIRST_GUNSHIP, 0.0) } else { place(faction, post, 0.0, true).at }
+            let at = if post >= FIRST_GUNSHIP { station(faction, post - FIRST_GUNSHIP, 0.0) } else { place(faction, post, 0.0, true).at }
             enlist(mut b, faction, post, at)
         }
     }
@@ -255,13 +248,18 @@ const SLACK: f32 = 2.5
 /// Sends unit `i` to its post, if it is not there or on the way.
 priv fn send(mut b: bfground.Battle, i: u64) {
     let faction = b.world.faction[i]
-    let to = place(faction, b.world.squad_slot[i].to_u64(), seconds(b), !blown(b))
+    let post = b.world.squad_slot[i].to_u64()
+    let to = if post >= FIRST_GUNSHIP {
+        Place { at: station(faction, post - FIRST_GUNSHIP, seconds(b)), level: 0 }
+    } else {
+        place(faction, post, seconds(b), !blown(b))
+    }
     let heading = match b.world.order[i] {
         .Move { to: old, .. } | .AttackMove { to: old, .. } => old,
         .Idle | .Face { .. } | .Focus { .. } => b.world.ground_position(i),
     }
     if heading.dist(to.at) <= SLACK { return }
-    let yaw = facing(faction, b.world.squad_slot[i].to_u64())
+    let yaw = facing(faction, post)
     let _ = b.world.apply(.MoveFacing { unit: b.world.id_at(i), to: to.at, yaw, attack: false, level: if b.terrain.deck(to.level) is .Some(d) && d.standing() { to.level } else { 0 } })
 }
 
@@ -374,10 +372,7 @@ priv fn on_tick(mut b: bfground.Battle) {
     heal(mut b)
     for i in 0..b.world.capacity() {
         if !b.world.is_live_at(i) { continue }
-        if b.world.archetype[i] == GUNSHIP.index {
-            let to = circuit(b.world.faction[i], b.world.squad_slot[i].to_u64() - FIRST_GUNSHIP, seconds(b))
-            let _ = b.world.apply(.Move { unit: b.world.id_at(i), to })
-        } else if (tick + i) % LOOK_TICKS == 0 {
+        if (tick + i) % LOOK_TICKS == 0 {
             send(mut b, i)
         }
     }

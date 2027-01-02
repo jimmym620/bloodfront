@@ -1012,55 +1012,77 @@ fn skybox_vs(@builtin(vertex_index) vid: u32) -> SkyOut {
   return out;
 }
 
-// Distances at which the two ranges of hills beyond the map stand
-const NEAR_RANGE: f32 = 1300.0;
-const FAR_RANGE: f32 = 2700.0;
+// How far from the middle of the map the ranges beyond it stand, nearest first, and how tall they are
+const RANGES = array<f32, 3>(640.0, 1400.0, 2800.0);
+const RANGE_TALL = array<f32, 3>(0.17, 0.44, 1.0);
 
-/// Height of a range where the line of sight `toward` meets it, above the land's level; `seed` tells ranges apart.
-fn range_height(toward: vec2<f32>, range: f32, seed: f32) -> f32 {
-  let at = (frame.cameraPos.xz + toward * range) / range;
+/// Height of a range at `at`, a direction from the middle of the map, from 0 to 1; `seed` tells ranges apart.
+fn range_height(at: vec2<f32>, seed: f32) -> f32 {
   return value_noise(at * 2.3 + seed) * 0.6 + value_noise(at * 6.1 + seed) * 0.27 + value_noise(at * 17.0 + seed) * 0.13;
 }
 
-/// Lays the land beyond the map over the sky: level ground, then hills, then mountains.
+/// Lays the land beyond the map over the sky: rolling ground, foothills, then two ranges of mountains.
 fn land_beyond(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
-  let flat = length(dir.xz);
-  let toward = dir.xz / max(flat, 1e-4);
+  let flat = max(length(dir.xz), 1e-4);
+  let toward = dir.xz / flat;
+  let from = frame.cameraPos.xz;
   let eye = frame.cameraPos.y - frame.lightGrid.w;
   let sun = normalize(frame.sunDir.xyz);
-  let ambient = frame.skyHorizon.rgb * 0.75 + frame.skyZenith.rgb + frame.groundBounce.rgb;
-  let side = vec2<f32>(-toward.y, toward.x);
+  let ambient = frame.skyHorizon.rgb * 0.62 + frame.skyZenith.rgb * 0.85 + frame.groundBounce.rgb;
+  var ranges = RANGES;
+  var talls = RANGE_TALL;
   var color = sky;
-  for (var k = 0; k < 2; k++) {
-    let range = select(NEAR_RANGE, FAR_RANGE, k == 0);
-    let tall = frame.foliageSecondary.w * select(0.42, 1.0, k == 0);
-    let seed = select(4.7, 31.3, k == 0);
-    let height = range_height(toward, range, seed) * tall;
-    let here = eye + dir.y / max(flat, 1e-4) * range;
+  for (var k = 2; k >= 0; k--) {
+    let range = ranges[k];
+    let along = dot(from, toward);
+    let inside = along * along - dot(from, from) + range * range;
+    // A camera this far out has the range behind it or under it
+    if (inside <= 0.0) { continue; }
+    let reach = sqrt(inside) - along;
+    if (reach <= 0.0) { continue; }
+    let at = (from + toward * reach) / range;
+    let tall = frame.foliageSecondary.w * talls[k];
+    let seed = 4.7 + f32(k) * 13.3;
+    let height = (0.12 + 0.88 * range_height(at, seed)) * tall;
+    let here = eye + dir.y / flat * reach;
     // The outline is a pixel or two wide
-    let cover = smoothstep(0.0, range * 0.0024, height - here);
+    let cover = smoothstep(0.0, reach * 0.0024, height - here);
     if (cover > 0.0) {
-      // Slopes that fall toward the sun along the range are lit, the others lie in shade
-      let beside = range_height(normalize(toward + side * 0.02), range, seed) * tall;
-      let fall = clamp((height - beside) / (range * 0.02) * 1.6, -1.0, 1.0);
-      let lit = clamp(0.45 + 0.55 * fall * sign(dot(side, sun.xz) + 1e-4), 0.0, 1.0);
-      let ground = mix(frame.terrainGrass.rgb, frame.terrainRockLight.rgb, smoothstep(0.35, 0.8, here / max(tall, 1.0)));
+      // Slopes that fall toward the sun along the range are lit, the others lie in shade. Spurs run down them.
+      let side = vec2<f32>(-at.y, at.x);
+      let down = here / max(tall, 1.0);
+      let spur = at * 34.0 + side * down * 2.5;
+      let bumps = value_noise(spur) + 0.5 * value_noise(spur * 2.7);
+      let bumps_beside = value_noise(spur + side * 0.3) + 0.5 * value_noise((spur + side * 0.3) * 2.7);
+      let beside = range_height(at + side * 0.02, seed);
+      let fall = clamp((height / max(tall, 1.0) - 0.12 - beside * 0.88) * 9.0 + (bumps - bumps_beside) * 0.9, -1.0, 1.0);
+      let lit = clamp(0.42 + 0.58 * fall * sign(dot(side, sun.xz) + 1e-4), 0.0, 1.0);
+      // Woods in the folds, rock toward the top
+      let wood = smoothstep(0.55, 0.95, bumps) * (1.0 - smoothstep(0.25, 0.6, down));
+      let grown = mix(frame.terrainGrass.rgb, frame.foliagePrimary.rgb * 0.6, wood);
+      let ground = mix(grown, frame.terrainRockLight.rgb, smoothstep(0.35, 0.8, down));
       let place = vec3<f32>(0.0, max(here, 0.0) + frame.lightGrid.w, 0.0);
-      let shaded = ground * (ambient + frame.sunRadiance.rgb * (lit * 0.45));
+      let shaded = ground * (ambient + frame.sunRadiance.rgb * (lit * (0.2 + 0.4 * max(sun.y, 0.0))));
       // Far air is blue by day whatever the fog is
       let haze = mix(frame.fogColor.rgb, frame.skyHorizon.rgb, 0.5);
-      let hidden = 1.0 - (1.0 - select(0.5, 0.74, k == 0)) * (1.0 - mist_share(place, range));
+      let hidden = 1.0 - (1.0 - smoothstep(-300.0, 4200.0, range)) * (1.0 - mist_share(place, reach));
       color = mix(color, mix(shaded, haze, hidden), cover);
     }
   }
   let down = eye / max(-dir.y, 1e-5);
-  let reach = down * flat;
-  if (dir.y < 0.0 && reach < NEAR_RANGE) {
-    let place = frame.cameraPos.xyz + dir * down;
-    let patches = value_noise(place.xz * 0.011) * 0.6 + value_noise(place.xz * 0.05) * 0.4;
-    let ground = mix(frame.terrainLoam.rgb, frame.terrainGrass.rgb, patches);
-    let lit = ground * (ambient + frame.sunRadiance.rgb * (max(sun.y, 0.0) * 0.32 * cloud_sunlight(place)));
-    color = mix(color, through_air(lit, place, down, 0.92), 1.0 - smoothstep(NEAR_RANGE * 0.7, NEAR_RANGE, reach));
+  let place = frame.cameraPos.xyz + dir * down;
+  let out_there = length(place.xz);
+  if (dir.y < 0.0 && out_there < RANGES[0]) {
+    let broad = value_noise(place.xz * 0.011);
+    let patches = broad * 0.6 + value_noise(place.xz * 0.05) * 0.4;
+    // The ground rolls: what falls toward the sun is brighter
+    let toward_sun = normalize(sun.xz + vec2<f32>(1e-4, 0.0));
+    let roll = broad - value_noise((place.xz + toward_sun * 22.0) * 0.011);
+    let wood = smoothstep(0.62, 0.72, value_noise(place.xz * 0.019 + 7.0) * 0.75 + value_noise(place.xz * 0.11) * 0.25);
+    let ground = mix(mix(frame.terrainLoam.rgb, frame.terrainGrass.rgb, patches), frame.foliagePrimary.rgb * 0.5, wood * 0.8);
+    let sunny = clamp(max(sun.y, 0.0) * 0.34 + roll * 0.9, 0.02, 0.6) * cloud_sunlight(place);
+    let lit = ground * (ambient + frame.sunRadiance.rgb * sunny);
+    color = mix(color, through_air(lit, place, down, 0.55), 1.0 - smoothstep(RANGES[0] * 0.86, RANGES[0], out_there));
   }
   return color;
 }
@@ -1087,7 +1109,9 @@ fn clouds_over(sky: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
   let sunDot = max(dot(dir, sun), 0.0);
   // Thin edges in front of the sun glow
   let rim = pow(sunDot, 12.0) * (1.0 - body) * 1.4;
-  let color = frame.skyHorizon.rgb * 0.85 + frame.skyZenith.rgb * 0.6 + frame.sunRadiance.rgb * (0.03 + 0.2 * lit + 0.25 * rim)
+  // Without a sun there is little to light them: at night they are darker than the sky
+  let night = 1.0 - smoothstep(0.15, 0.9, dot(frame.sunRadiance.rgb, vec3<f32>(0.33)));
+  let color = (frame.skyHorizon.rgb * 0.85 + frame.skyZenith.rgb * 0.6) * (1.0 - 0.45 * night) + frame.sunRadiance.rgb * (0.03 + 0.2 * lit + 0.25 * rim)
     + frame.sunWarmth.rgb * 0.12;
   return mix(sky, color, body * seen * 0.94);
 }
