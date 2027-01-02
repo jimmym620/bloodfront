@@ -1,12 +1,13 @@
 namespace bfsim
 
-/// One input to the simulation. Players, AI and agents all act only through these.
+/// One input to the simulation. Players, AI and agents all act only through these. A `level` says
+/// whether a point is on the ground (0) or on a bridge or in a tunnel (see `World.level`).
 @derive(Copy, Eq, Show)
 pub enum Command {
     /// Go to a ground point and hold there.
-    Move { unit: bfcore.EntityId, to: bfcore.Vec2 }
+    Move { unit: bfcore.EntityId, to: bfcore.Vec2, level: u32 = 0 }
     /// Go to a ground point, stopping to fight whatever comes into view on the way.
-    AttackMove { unit: bfcore.EntityId, to: bfcore.Vec2 }
+    AttackMove { unit: bfcore.EntityId, to: bfcore.Vec2, level: u32 = 0 }
     /// Engage one target for as long as it lives.
     FocusTarget { unit: bfcore.EntityId, target: bfcore.EntityId }
     /// Hold position and turn to face `yaw`.
@@ -17,7 +18,7 @@ pub enum Command {
     /// decides what the asset and slot are (an orbital strike, a drop pod, ...).
     CallSupport { faction: u32, asset: u32, slot: u32, at: bfcore.Vec2 }
     /// Move (or attack-move) to a ground point and turn to face `yaw` upon arrival.
-    MoveFacing { unit: bfcore.EntityId, to: bfcore.Vec2, yaw: f32, attack: bool }
+    MoveFacing { unit: bfcore.EntityId, to: bfcore.Vec2, yaw: f32, attack: bool, level: u32 = 0 }
     /// Start building structure definition `def_id` at a ground point.
     PlaceStructure { faction: u32, def_id: u32, at: bfcore.Vec2 }
     /// Queue training recipe `recipe` on the structure at index `structure`.
@@ -88,6 +89,15 @@ pub fn CommandLog.rewind(mut log: CommandLog) { log.cursor = 0 }
 
 priv fn push_id(mut out: std.bytes.Bytes, id: bfcore.EntityId) { out.push_u64_le(id.raw()) }
 priv fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_u32_le(v.to_bits()) }
+/// A level other than the ground's sets this bit of the tag and follows the command's other fields.
+priv const LEVEL_BIT: u8 = 128
+
+priv fn push_tag(mut out: std.bytes.Bytes, tag: u8, level: u32) {
+    out.push_byte(if level == 0 { tag } else { tag | LEVEL_BIT })
+}
+priv fn push_level(mut out: std.bytes.Bytes, level: u32) { if level != 0 { out.push_u32_le(level) } }
+fn mix_level(h: u64, level: u32) -> u64 { if level == 0 { h } else { bfcore.mix_u64(h, level.to_u64()) } }
+
 priv fn push_point(mut out: std.bytes.Bytes, p: bfcore.Vec2) {
     push_f32(mut out, p.x)
     push_f32(mut out, p.y)
@@ -101,15 +111,17 @@ pub fn CommandLog.encode(log: CommandLog) -> Vec<u8> {
     for e in log.entries {
         out.push_u64_le(e.tick)
         match e.command {
-            .Move { unit, to } => {
-                out.push_byte(0)
+            .Move { unit, to, level } => {
+                push_tag(mut out, 0, level)
                 push_id(mut out, unit)
                 push_point(mut out, to)
+                push_level(mut out, level)
             },
-            .AttackMove { unit, to } => {
-                out.push_byte(1)
+            .AttackMove { unit, to, level } => {
+                push_tag(mut out, 1, level)
                 push_id(mut out, unit)
                 push_point(mut out, to)
+                push_level(mut out, level)
             },
             .FocusTarget { unit, target } => {
                 out.push_byte(2)
@@ -132,12 +144,13 @@ pub fn CommandLog.encode(log: CommandLog) -> Vec<u8> {
                 out.push_u32_le(slot)
                 push_point(mut out, at)
             },
-            .MoveFacing { unit, to, yaw, attack } => {
-                out.push_byte(6)
+            .MoveFacing { unit, to, yaw, attack, level } => {
+                push_tag(mut out, 6, level)
                 push_id(mut out, unit)
                 push_point(mut out, to)
                 push_f32(mut out, yaw)
                 out.push_byte(if attack { 1u8 } else { 0u8 })
+                push_level(mut out, level)
             },
             .PlaceStructure { faction, def_id, at } => {
                 out.push_byte(7)
@@ -189,11 +202,13 @@ pub fn CommandLog.hash_pending(log: CommandLog, seed: u64) -> u64 {
         let e = log.entries[idx]
         h = bfcore.mix_u64(h, e.tick)
         match e.command {
-            .Move { unit, to } => {
+            .Move { unit, to, level } => {
                 h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 0), unit.raw()), to.x), to.y)
+                h = mix_level(h, level)
             },
-            .AttackMove { unit, to } => {
+            .AttackMove { unit, to, level } => {
                 h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 1), unit.raw()), to.x), to.y)
+                h = mix_level(h, level)
             },
             .FocusTarget { unit, target } => {
                 h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 2), unit.raw()), target.raw())
@@ -208,9 +223,10 @@ pub fn CommandLog.hash_pending(log: CommandLog, seed: u64) -> u64 {
                 h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 5), faction.to_u64()), asset.to_u64()), slot.to_u64())
                 h = bfcore.mix_f32(bfcore.mix_f32(h, at.x), at.y)
             },
-            .MoveFacing { unit, to, yaw, attack } => {
+            .MoveFacing { unit, to, yaw, attack, level } => {
                 h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_u64(bfcore.mix_u64(h, 6), unit.raw()), to.x), to.y)
                 h = bfcore.mix_u64(bfcore.mix_f32(h, yaw), if attack { 1u64 } else { 0u64 })
+                h = mix_level(h, level)
             },
             .PlaceStructure { faction, def_id, at } => {
                 h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, 7), faction.to_u64()), def_id.to_u64())
@@ -278,6 +294,14 @@ pub fn Reader.point(mut r: Reader, bytes: [u8]) -> bfcore.Vec2 fails { BadReplay
     bfcore.Vec2 { x, y }
 }
 
+/// The level of a command whose tag says it has one.
+priv fn Reader.level(mut r: Reader, bytes: [u8], raised: bool) -> u32 fails { BadReplay } {
+    if !raised { return 0 }
+    let level = r.u32(bytes)?
+    if level == 0 { fail BadReplay { at: r.at - 4 } }
+    level
+}
+
 /// Reads back what `encode` wrote. Fails on truncated input, unknown tags, trailing bytes or
 /// ticks out of order.
 pub fn CommandLog.decode(bytes: [u8]) -> CommandLog fails { BadReplay } {
@@ -289,13 +313,18 @@ pub fn CommandLog.decode(bytes: [u8]) -> CommandLog fails { BadReplay } {
         let tick = r.u64(bytes)?
         if tick < last_tick { fail BadReplay { at: r.at } }
         last_tick = tick
-        let tag = r.u8(bytes)?
+        let marked = r.u8(bytes)?
+        let tag = marked & (LEVEL_BIT - 1)
+        let raised = marked != tag
+        if raised && tag != 0 && tag != 1 && tag != 6 { fail BadReplay { at: r.at - 1 } }
         let command = if tag == 0 {
             let unit = r.id(bytes)?
-            Command.Move { unit, to: r.point(bytes)? }
+            let to = r.point(bytes)?
+            Command.Move { unit, to, level: r.level(bytes, raised)? }
         } else if tag == 1 {
             let unit = r.id(bytes)?
-            Command.AttackMove { unit, to: r.point(bytes)? }
+            let to = r.point(bytes)?
+            Command.AttackMove { unit, to, level: r.level(bytes, raised)? }
         } else if tag == 2 {
             let unit = r.id(bytes)?
             Command.FocusTarget { unit, target: r.id(bytes)? }
@@ -314,7 +343,7 @@ pub fn CommandLog.decode(bytes: [u8]) -> CommandLog fails { BadReplay } {
             let to = r.point(bytes)?
             let yaw = r.f32(bytes)?
             let attack = r.u8(bytes)? != 0u8
-            Command.MoveFacing { unit, to, yaw, attack }
+            Command.MoveFacing { unit, to, yaw, attack, level: r.level(bytes, raised)? }
         } else if tag == 7 {
             let faction = r.u32(bytes)?
             let def_id = r.u32(bytes)?

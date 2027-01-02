@@ -48,9 +48,12 @@ pub struct Terrain {
     /// Height of the water's surface: ground below it is under water. `.None` on a dry map. Change it
     /// with `set_water`.
     pub water: Option<f32>
+    /// Bridges and tunnels, the one of level `k` at `k - 1`. Add to them with `add_deck`, and change them
+    /// with `Battle.damage_deck` and `Battle.restore_deck`.
+    pub decks: Vec<Deck>
     /// Largest height difference between neighbouring samples that units can cross.
     pub max_climb: f32
-    /// Bumped whenever a height changes, or the water.
+    /// Bumped whenever a height changes, or the water, or a deck comes, goes or is restored.
     pub version: u64
     /// Bumped whenever a change can alter a route: flow fields older than this are stale.
     pub nav_version: u64
@@ -67,6 +70,11 @@ pub struct Terrain {
     /// The costs for each movement class from 1 on, and the `nav_version` they are right for.
     grids: Vec<NavGrid>
     grids_nav: u64
+    /// How the decks join up with each other and with the cells in `linked`. See deck.blood.
+    deck_links: Vec<DeckLink>
+    linked: Vec<bool>
+    /// Bumped whenever `deck_links` changes.
+    deck_version: u64
     priv dirty: Option<CellRect>
 }
 
@@ -84,6 +92,7 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         cost: Vec.filled(width * depth, 1u8)
         obstacles: []
         water: .None
+        decks: []
         max_climb: 1000000.0
         version: 0
         nav_version: 0
@@ -93,6 +102,9 @@ pub fn Terrain.flat(width: u64, depth: u64, cell: f32, origin: bfcore.Vec2, heig
         edits_nav: 0
         grids: []
         grids_nav: 0
+        deck_links: []
+        linked: []
+        deck_version: 0
         dirty: .None
     }
 }
@@ -472,5 +484,6 @@ pub fn Terrain.hash(t: Terrain, seed: u64) -> u64 {
         h = bfcore.mix_u64(bfcore.mix_u64(h, b.cell), b.cost.to_u64())
     }
     if t.water is .Some(level) { h = bfcore.mix_f32(h, level) }
+    h = t.hash_decks(h)
     bfcore.mix_u64(h, t.obstacles.len())
 }

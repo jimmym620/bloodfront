@@ -77,6 +77,7 @@ const MAX_PENDING_DEATHS: u64 = 4096
 priv struct Tracked {
     id: bfcore.EntityId
     faction: u32
+    level: u32
 }
 
 /// A unit that left the world, waiting for the host to draw its wreck.
@@ -85,6 +86,8 @@ priv struct Death {
     slot: u64
     faction: u32
     at: bfcore.Vec2
+    /// It died in a tunnel, where nothing shows of it.
+    buried: bool
 }
 
 /// Persistent renderer-side state derived from a battle: chunked terrain dirtiness, visual
@@ -124,7 +127,7 @@ pub fn RenderState.new(battle: bfground.Battle, move visuals: VisualRegistry) ->
 }
 
 priv fn tracked_at(world: bfsim.World, i: u64) -> Option<Tracked> {
-    if world.is_live_at(i) { .Some(Tracked { id: world.id_at(i), faction: world.faction[i] }) } else { .None }
+    if world.is_live_at(i) { .Some(Tracked { id: world.id_at(i), faction: world.faction[i], level: world.level[i] }) } else { .None }
 }
 
 priv fn tracked_units(world: bfsim.World) -> Vec<Option<Tracked>> {
@@ -137,7 +140,8 @@ priv fn tracked_units(world: bfsim.World) -> Vec<Option<Tracked>> {
 
 /// Records every unit that left the world since the last call; the simulation removes units only
 /// when they die. Reads `last_ground`, so it has to run before `track_motion` moves it on.
-priv fn RenderState.track_deaths(mut r: RenderState, world: bfsim.World) {
+priv fn RenderState.track_deaths(mut r: RenderState, battle: bfground.Battle) {
+    let world = battle.world
     for i in 0..world.capacity() {
         if i >= r.tracked.len() {
             r.tracked.push(tracked_at(world, i))
@@ -147,7 +151,9 @@ priv fn RenderState.track_deaths(mut r: RenderState, world: bfsim.World) {
             if world.index_of(was.id) is .None && r.deaths.len() < MAX_PENDING_DEATHS {
                 // A slot already given to a new unit no longer holds where the old one fell.
                 let at = if world.is_live_at(i) && i < r.last_ground.len() { r.last_ground[i] } else { world.ground_position(i) }
-                r.deaths.push(Death { slot: i, faction: was.faction, at })
+                let k = was.level.to_u64()
+                let buried = k > 0 && k <= battle.terrain.decks.len() && battle.terrain.decks[k - 1].is_tunnel()
+                r.deaths.push(Death { slot: i, faction: was.faction, at, buried })
             }
         }
         r.tracked[i] = tracked_at(world, i)
@@ -171,7 +177,7 @@ pub fn RenderState.write_deaths(mut r: RenderState, battle: bfground.Battle, pla
     if out.len() < r.deaths.len() { return 0 }
     let written: u64 = 0
     for d in r.deaths {
-        if battle.sees(player_faction, d.faction, d.at) {
+        if !d.buried && battle.sees(player_faction, d.faction, d.at) {
             out[written] = unit_slot_tag(d.slot)
             written += 1
         }
@@ -224,7 +230,7 @@ priv fn RenderState.push_emitter(mut r: RenderState, e: VfxEmitter) {
 /// advances active VFX emitter lifetimes by `dt_sec`.
 pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, events: [bfground.Event], dt_sec: f32) {
     let _ = r.chunks.sync_terrain(mut battle.terrain)
-    r.track_deaths(battle.world)
+    r.track_deaths(battle)
     r.track_motion(battle)
 
     // Age and compact existing emitters.
@@ -427,6 +433,26 @@ pub fn RenderState.advance(mut r: RenderState, mut battle: bfground.Battle, even
                     lifetime: 0.45
                 })
             },
+            .DeckChanged { level, standing, .. } => {
+                // It breaks up along its whole length.
+                let k = level.to_u64()
+                if standing || k == 0 || k > battle.terrain.decks.len() { continue }
+                let d = battle.terrain.decks[k - 1]
+                let bursts = std.num.max(2u64, (d.length() / d.width).round().to_u64())
+                for q in 0..bursts {
+                    let at = d.from.lerp(d.to, (q.to_f32() + 0.5) / bursts.to_f32())
+                    r.push_emitter(VfxEmitter {
+                        a: at
+                        b: bfcore.Vec3 { x: at.x, y: at.y + d.width * 0.3, z: at.z }
+                        color: Rgb.new(0.86, 0.68, 0.48)
+                        start_radius: d.width * 0.2
+                        end_radius: d.width * 0.7
+                        kind: VFX_EXPLOSION
+                        age: 0.0
+                        lifetime: 0.9
+                    })
+                }
+            },
         }
     }
 }
@@ -471,7 +497,7 @@ pub fn RenderState.write_unit_instances_for_faction(
     let selected = slot_mask(selected_slots, battle.world.capacity())
     let written: u64 = 0
     for i in 0..battle.world.capacity() {
-        if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
+        if battle.world.is_live_at(i) && battle.sees_unit(player_faction, i) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let a_style = r.visuals.archetype_style(battle.world.archetype[i])
             let f_style = r.visuals.faction_style(battle.world.faction[i])
@@ -819,7 +845,7 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
     let written: u64 = 0
     for i in 0..battle.world.capacity() {
         if written >= max_lines { break }
-        if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
+        if battle.world.is_live_at(i) && battle.sees_unit(player_faction, i) {
             let start = bfcore.Vec3 { x: battle.world.pos_x[i], y: battle.world.pos_y[i] + 0.5, z: battle.world.pos_z[i] }
             match battle.world.order[i] {
                 .Idle => (),
@@ -841,7 +867,7 @@ pub fn write_order_lines_for_faction(battle: bfground.Battle, player_faction: u3
                 },
                 .Focus { target } => {
                     if battle.world.index_of(target) is .Some(j) {
-                        if !battle.sees(player_faction, battle.world.faction[j], battle.world.ground_position(j)) { continue }
+                        if !battle.sees_unit(player_faction, j) { continue }
                         let end = bfcore.Vec3 { x: battle.world.pos_x[j], y: battle.world.pos_y[j] + 1.2, z: battle.world.pos_z[j] }
                         let at = written * OVERLAY_LINE_FLOATS
                         out[at] = start.x; out[at + 1] = start.y; out[at + 2] = start.z

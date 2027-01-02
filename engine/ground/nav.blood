@@ -12,6 +12,12 @@ pub struct MoveClass {
     /// Metres of water over the ground, at least and at most. Dry ground has endlessly little.
     pub min_depth: f32
     pub max_depth: f32
+    /// Metres of room it needs under a bridge. Only told apart where there are decks.
+    pub height: f32 = 0.0
+    /// How deep its feet are in the water when it floats, endlessly deep if it does not.
+    pub afloat: f32 = std.f32.INFINITY
+    /// Whether it can go onto bridges and into tunnels.
+    pub boards: bool = true
 }
 
 /// Class 0: goes wherever anything does.
@@ -25,6 +31,18 @@ struct NavGrid {
 
 /// What a unit of `def` needs on this map. `ANYWHERE` unless the map tells it apart.
 fn Terrain.class_for(t: Terrain, def: bfsim.ArchetypeDef) -> MoveClass {
+    let class = t.water_class(def)
+    if t.decks.len() == 0 || def.locomotion == bfsim.Locomotion.Air { return class }
+    MoveClass {
+        // Rounded up, so that much the same units share a class.
+        height: (std.f32.max(def.eye_height, def.size.y) * 2.0).ceil() * 0.5
+        afloat: if def.locomotion == bfsim.Locomotion.Ship { 0.0 } else if def.locomotion == bfsim.Locomotion.Amphibious { def.draught } else { std.f32.INFINITY }
+        boards: def.locomotion != bfsim.Locomotion.Ship
+        ..class
+    }
+}
+
+priv fn Terrain.water_class(t: Terrain, def: bfsim.ArchetypeDef) -> MoveClass {
     match def.locomotion {
         .Ship => MoveClass { min_depth: def.draught, ..ANYWHERE },
         .Foot | .Vehicle => if t.water.is_some() { MoveClass { max_depth: def.wade_depth, ..ANYWHERE } } else { ANYWHERE },
@@ -57,13 +75,18 @@ pub fn Terrain.set_water(mut t: Terrain, level: Option<f32>) {
 /// Whether `class` can be in `cell`, as far as anyone can.
 priv fn Terrain.fits(t: Terrain, class: MoveClass, cell: u64) -> bool {
     let depth = t.depth_over(t.heights[cell])
-    depth >= class.min_depth && depth <= class.max_depth
+    if !(depth >= class.min_depth && depth <= class.max_depth) { return false }
+    if t.decks.len() == 0 { return true }
+    !t.deck_closes(cell, t.heights[cell] + std.f32.max(0.0, depth - class.afloat), class.height)
 }
 
 /// The costs for movement class `class`: 0 where it cannot go.
 @inline(always) fn Terrain.costs(t: Terrain, class: u32) -> [u8] from { t } {
     if class == 0 { t.cost } else { t.grids[class.to_u64() - 1].cost }
 }
+
+/// Whether class `class` can go onto bridges and into tunnels.
+fn Terrain.boards(t: Terrain, class: u32) -> bool { class == 0 || t.grids[class.to_u64() - 1].class.boards }
 
 /// Keeps a grid for each of `classes`, the movement classes from 1 on.
 fn Terrain.set_classes(mut t: Terrain, classes: Vec<MoveClass>) {
@@ -92,10 +115,11 @@ fn Terrain.regrid_all(mut t: Terrain) {
     t.grids_nav = t.nav_version
 }
 
-/// Whether every cell under `f` is shallow enough to build in.
+/// Whether every cell under `f` is shallow enough to build in, and clear of decks.
 fn Terrain.footprint_dry(t: Terrain, f: Footprint) -> bool {
     for cell in t.footprint_cells(f) {
         if t.depth_over(t.heights[cell]) > bfsim.WADE_DEPTH { return false }
+        if t.deck_closes(cell, t.heights[cell], structure_height(f.radius)) { return false }
     }
     true
 }
@@ -121,10 +145,12 @@ fn Battle.sync_classes(mut b: Battle) {
     for k in 0..classes.len() {
         if same && b.terrain.grids[k].class != classes[k] { same = false }
     }
-    if !same {
-        b.terrain.set_classes(classes)
+    if !same { b.terrain.set_classes(classes) }
+    if !same || b.decks_seen != b.terrain.deck_version {
+        b.decks_seen = b.terrain.deck_version
         b.drop_flows()
-    } else if b.terrain.grids_nav != b.terrain.nav_version {
+    }
+    if b.terrain.grids_nav != b.terrain.nav_version {
         // Someone changed the ground by hand.
         b.terrain.regrid_all()
     }

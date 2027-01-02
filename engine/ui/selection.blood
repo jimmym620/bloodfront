@@ -167,7 +167,7 @@ pub fn pick_unit_ray_for_faction(
     let best_t: f32 = 2.0
     let best_id: Option<bfcore.EntityId> = .None
     for i in 0..battle.world.capacity() {
-        if battle.world.is_live_at(i) && battle.sees(player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
+        if battle.world.is_live_at(i) && battle.sees_unit(player_faction, i) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let pad = std.f32.max(0.75, def.radius * 0.45)
             if bfground.cylinder_hit(origin, end, battle.world.position(i), def.radius + pad, def.eye_height + 0.45) is .Some(t) {
@@ -201,7 +201,7 @@ pub fn SelectionState.select_screen_box(
     let friendly: Vec<bfcore.EntityId> = []
     let all: Vec<bfcore.EntityId> = []
     for i in 0..battle.world.capacity() {
-        if battle.world.is_live_at(i) && battle.sees(s.player_faction, battle.world.faction[i], battle.world.ground_position(i)) {
+        if battle.world.is_live_at(i) && battle.sees_unit(s.player_faction, i) {
             let def = battle.registry.archetype(battle.world.archetype[i])
             let center = bfcore.Vec3 {
                 x: battle.world.pos_x[i]

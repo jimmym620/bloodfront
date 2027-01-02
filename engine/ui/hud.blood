@@ -490,7 +490,7 @@ pub fn build_hud_snapshot(
     }
     for i in 0..battle.world.capacity() {
         let pos = battle.world.ground_position(i)
-        if battle.world.is_live_at(i) && battle.sees(selection.player_faction, battle.world.faction[i], pos) {
+        if battle.world.is_live_at(i) && battle.sees_unit(selection.player_faction, i) {
             let at = map_fraction(battle.terrain, pos)
             let def = battle.registry.archetype(battle.world.archetype[i])
             blips.push(MinimapBlip {

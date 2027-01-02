@@ -215,7 +215,7 @@ priv fn Pass.muster(mut p: Pass, battle: Battle, config: SkirmishAiConfig, home:
         if !battle.world.is_live_at(j) || !battle.registry.hostile(config.faction, battle.world.faction[j]) { continue }
         let at = battle.world.ground_position(j)
         let d = at.dist(home)
-        if d < nearest && battle.sees(config.faction, battle.world.faction[j], at) {
+        if d < nearest && battle.sees_unit(config.faction, j) {
             nearest = d
             p.enemy = .Some(at)
         }

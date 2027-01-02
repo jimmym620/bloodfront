@@ -27,7 +27,7 @@ pub fn problems(b: bfground.Battle) -> Vec<str> {
             } else {
                 if !b.terrain.contains(p.ground()) { out.push("unit $i: off the field") }
                 let kind = w.archetype[i].to_u64()
-                if kind < b.registry.archetypes.len() && p.y != bfground.unit_footing(b.terrain, b.registry.archetypes[kind], p.ground()).y {
+                if kind < b.registry.archetypes.len() && p.y != b.footing(i).y {
                     out.push("unit $i: not on the ground")
                 }
                 if w.yaw[i] < 0.0 - std.f32.PI || w.yaw[i] >= std.f32.PI { out.push("unit $i: yaw outside [-PI, PI)") }
