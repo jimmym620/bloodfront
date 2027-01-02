@@ -1561,7 +1561,10 @@ fn vfx_quad(
     let peak = alpha * select(1.0, alpha * alpha * alpha * alpha, kind > 1.5);
     seen = sqrt(clamp(log(max(peak, 0.01) * 100.0) / 3.2, 0.0, 1.0));
   } else if (kind > 2.5 && kind < 3.5) {
-    seen = select(0.0, 1.0, alpha * alpha * 0.42 >= 0.01);
+    // A ring climbs and falls with the ground by up to 0.7 of its radius, so its quad has to cover a ball
+    // of 1.23 radii, which looks larger still from close by
+    let near = 1.23 * radius / max(distance(frame.cameraPos.xyz, a), 0.01);
+    seen = select(0.0, 1.23 / sqrt(max(1.0 - near * near, 0.1)), alpha * alpha * 0.42 >= 0.01);
   }
 
   // Kind 0: Tracer ribbon | Kind 5: Drop-pod plasma streak | Kind 6: Orbital sky beam column

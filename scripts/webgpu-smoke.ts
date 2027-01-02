@@ -216,7 +216,7 @@ function assert(ok: boolean, label: string): void {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Scorch marks on uneven ground
+// Scorch marks and shockwave rings on uneven ground
 // ---------------------------------------------------------------------------------------------------
 {
   const [X, Z] = [stats.centerX - 24, stats.centerZ + 20];
@@ -233,8 +233,14 @@ function assert(ok: boolean, label: string): void {
     const at = (dx: number, dz: number): number => heights[(iz + dz) * columns + ix + dx]!;
     return (at(0, 0) * (1 - fx) + at(1, 0) * fx) * (1 - fz) + (at(0, 1) * (1 - fx) + at(1, 1) * fx) * fz;
   };
-  for (const [name, x, z] of [['the side of a hill', X + 6, Z + 3], ['the top of a hill', X, Z]] as const) {
+  camera.focusWorld(X, height(X, Z), Z, 30);
+  for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
+  const [towardsX, towardsZ] = [camera.eye[0]! - X, camera.eye[2]! - Z].map((v, _, all) => v / Math.hypot(...all)) as [number, number];
+  for (const [name, x, z] of [['the side of a hill', X + 6, Z + 3], ['the top of a hill', X, Z], ['a slope facing the camera', X + towardsX * 4, Z + towardsZ * 4]] as const) {
     const radius = 6;
+    // From steeply above, a slope facing the camera reaches furthest down the picture
+    const steep = name === 'a slope facing the camera';
+    (camera as unknown as { desired: { pitch: number } }).desired.pitch = steep ? 1.1 : 0.64;
     camera.focusWorld(x, height(x, z), z, 30);
     for (let i = 0; i < 60; i++) camera.update(1 / 30, renderer.resize().aspect);
     const draw = async (marks: number[]): Promise<Uint8Array> => {
@@ -248,20 +254,28 @@ function assert(ok: boolean, label: string): void {
     const bare = await draw([]);
     const marked = await draw([x, height(x, z) + 0.06, z, 0, 0.7, 0, 9, 0, 9, 1, radius, 7]);
     await check(`scorch mark on ${name}`);
-    let inside = 0;
-    let painted = 0;
+    const ring = await draw([x, height(x, z) + 0.06, z, x, height(x, z), z, 1, 1, 1, 1, radius, 3]);
+    await check(`shockwave ring on ${name}`);
+    const counts = { mark: [0, 0], ring: [0, 0] };
+    const count = (what: [number, number], picture: Uint8Array, at: number): void => {
+      what[0]++;
+      if (Math.abs(picture[at]! - bare[at]!) + Math.abs(picture[at + 1]! - bare[at + 1]!) + Math.abs(picture[at + 2]! - bare[at + 2]!) > 30) what[1]++;
+    };
     for (let py = 0; py < size.height; py += 3) {
       for (let px = 0; px < size.width; px += 3) {
         const { origin, dir } = camera.ndcToRay((px + 0.5) / size.width * 2 - 1, 1 - (py + 0.5) / size.height * 2);
         let t = 0;
         while (t < 200 && origin[1] + dir[1] * t > height(origin[0] + dir[0] * t, origin[2] + dir[2] * t)) t += 0.05;
-        if (Math.hypot(origin[0] + dir[0] * t - x, origin[2] + dir[2] * t - z) > radius * 0.45) continue;
-        inside++;
+        const away = Math.hypot(origin[0] + dir[0] * t - x, origin[2] + dir[2] * t - z) / radius;
+        const level = Math.abs(origin[1] + dir[1] * t - height(x, z)) / radius;
         const at = (py * size.width + px) * 3;
-        if (Math.abs(marked[at]! - bare[at]!) + Math.abs(marked[at + 1]! - bare[at + 1]!) + Math.abs(marked[at + 2]! - bare[at + 2]!) > 30) painted++;
+        if (away <= 0.45) count(counts.mark as [number, number], marked, at);
+        if (away > 0.88 && away < 0.97 && level < 0.52) count(counts.ring as [number, number], ring, at);
       }
     }
-    assert(inside > 500 && painted > inside * 0.98, `scorch mark on ${name}: ${painted} of ${inside} sampled pixels painted`);
+    for (const [what, [inside, painted]] of [['scorch mark', counts.mark], ['shockwave ring', counts.ring]] as const) {
+      assert(inside! > 200 && painted! > inside! * 0.995, `${what} on ${name}: ${painted} of ${inside} sampled pixels painted`);
+    }
   }
   renderer.setWaterEnabled(true, stats.minHeight + (stats.maxHeight - stats.minHeight) * 0.3);
   camera.configureBounds(stats.centerX, stats.centerY, stats.centerZ, stats.spanX, stats.spanZ);
