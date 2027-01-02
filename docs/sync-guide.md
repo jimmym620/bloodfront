@@ -7,19 +7,19 @@ Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). D
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:
 
 ```ts
-import { SHADER_ABI_VERSION } from './sdk'; // currently 9
+import { SHADER_ABI_VERSION } from './sdk'; // currently 10
 ```
 
 - Whenever Bloodfront changes WGSL uniform layouts or bind groups (any file in `engine/render/shaders`), `SHADER_ABI_VERSION` is incremented.
 - **Best practice:** Import `WebGpuRenderer` and runtime helpers from `hosts/web/src/sdk.ts` directly so syncing Bloodfront updates shaders and WebGPU bind groups atomically.
-- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 9` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
+- If a game maintains a custom host pass, assert `SHADER_ABI_VERSION === 10` at boot so bind-group changes surface immediately with a clear message instead of a silent WebGPU validation error.
 
-### Current Bind-Group Contract (`SHADER_ABI_VERSION = 9`)
+### Current Bind-Group Contract (`SHADER_ABI_VERSION = 10`)
 - `tactical.wgsl`:
   - `FrameUniforms`: `284` floats (`1136` bytes) — `220` base floats + `16 x vec4<f32>` biome theme uniforms (`THEME_UNIFORM_OFFSET = 220`, with `fogColor.w` carrying GPU sub-tick `interpAlpha`).
   - `@group(0)`: `frame`, `shadowSampler`, `shadowMap` (`texture_depth_2d_array`, 2 layers: 0 = near cascade, 1 = far 30 Hz cascade), `fowSampler`, `fowMap` (shadow passes bind `@group(0) @binding(0)` uniform-only).
   - `@group(1)`: `texSampler` + `auxTexture` (terrain LOS), OR 4 PBR maps (`aux`, `normal`, `mr`, `emissive`) and the `unitMaterial` uniform (binding 5, new in 7; `teamColor` added to it in 9) on units/static props, OR on the VFX and particle passes `sceneDepthTex`, `puffSampler`, `puffLightA`, `puffLightB`, `particles`, `particleStyles`, `particlePictures` and `ribbons` (bindings 0..7, made by `createVfxBindGroupLayout`; 7 is new in 6), OR `decalHeights` on the scorch marks (binding 0, new in 8).
-  - `@group(2)`: `jointMatrices` storage buffer (16 pose banks × 64 joints) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
+  - `@group(2)`: `skin` storage buffer (16 pose banks × 64 joints, then a `vec4` per bank for the turret bone, new in 10) on skinned units, OR `particleLayer` when the finished particles are laid over the scene.
   - `@group(3)`: binding 0 = `units` (48-byte `UnitPacked`), binding 1 = `prevUnits` (32-byte `UnitPrevPose` for GPU-side 144 Hz interpolation).
 - `cull_compute.wgsl`:
   - `@group(0)`: bindings 0..5 + binding 6 = `prevUnits` (`UnitPrevPose`); `CullParams` carries `interpAlpha` and `flags` (`bit 0` skips far cascade culling on throttled frames).
@@ -53,6 +53,12 @@ Never shoehorn buildings or landmarks into live unit slots:
 - **Static landmarks:** `renderer.registerStaticPropMesh(id, geom)` or `await renderer.registerStaticPropPbrAsset(id, glbAsset)`, then `renderer.setStaticProps([...])`.
 - **Textured models keep their own colours:** a glTF material with a base colour texture, on a unit or a static prop, is drawn with that texture and its own roughness, metallic and emissive values: no team tint, and nothing changes per part id. Turret and barrel motion still work. A white model without a texture takes its team's colours as before.
 - **Team colours on textured models** (new in 9): give the glTF material a custom property `teamColor`, which Blender exports as `extras` with *Include > Custom Properties* ticked. `"alpha"` tints where the base colour texture's alpha is high, so one texture can hold both kinds of surface. Leave the material's `alphaMode` as it is, since the engine draws it opaque. `true` tints the whole material, for a model that keeps its banners or plates in a material of their own, and costs one more draw call. The texture's brightness stays and its hue is replaced, so paint those parts white or light grey: dark paint gives a dark team colour. Alpha needs a PNG or WebP base colour, as JPEG has none; `bloodfront validate-asset` warns about that. Only the base model is read, LODs follow it.
+- **Turrets and barrels** (new in 10), on units:
+  - *Without a skeleton*, name the objects: `part_turret` turns to the unit's aim about the middle of the model, `part_weapon` also recoils. `part_hull`, `part_dark` and `part_emissive` pick a colour on models without a texture. A prefix and a Blender suffix are fine (`tank_lod0_part_turret.001`).
+  - *With a skeleton*, name the bones: everything bound to a bone called `turret`, or to one below it, turns about that bone, and bones below it called `barrel`, `weapon`, `gun` or `cannon` recoil. Words may be joined as in `Gun_L` or `gunLeft`. The aim is added to what the clips do, so leave the turret's own turning out of them.
+  - A skeleton with a turret bone keeps walking while it fires, and the engine recoils its barrels. Standing, it plays its fire clip, which brings its own recoil; without a fire clip the engine recoils there too. Other skeletons stop walking to play the fire clip, as before.
+  - Barrels recoil a fifth of their length. A custom property `recoil` on any of the barrel objects or bones sets the distance instead, in the model's own units, for all barrels of that model. It used to be 45% of the whole unit's length, which still holds for meshes built in code with part id 3.
+  - Far LODs of a skeleton model are rigid. They now keep its proportions, which needs nothing from you, and aim if they are marked in either of these two ways.
 - **Normal maps** are read as glTF defines them (+X right, +Y up). Before version 7 the red channel came out mirrored, so remove any flip you added at load.
 - **Glossy glTF materials** stay calm at a distance: their textures have mip levels, and `unit_fs` widens the highlight where the surface or its normal map bends inside one pixel. Author roughness for close up and use the same maps for every LOD. Normal maps have to hold unit-length normals, as a short normal is read as a rougher surface. Leave a few pixels of padding around UV islands, or their neighbours' colours bleed in from far away.
 - **Outlines** are smoothed with 4x MSAA on presets whose `msaa` is true, which is only `high` here, and with FXAA otherwise. It is on at full render scale only, and comes on a moment after start, once its pipelines are compiled. A game with its own `main.ts` should call `renderer.setRenderScale(controller.update(...), controller.getMsaa())`, so that `AUTO` switches MSAA off before it lowers the resolution. Left out, the second argument is true at a scale of 1. `postfx.wgsl`, `renderer.ts` and `quality.ts` have to be synced together.

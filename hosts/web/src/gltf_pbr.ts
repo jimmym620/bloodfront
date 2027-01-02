@@ -4,6 +4,8 @@
 // skeletal skins (inverseBindMatrices), node hierarchy transforms,
 // and keyframe TRS animation clip evaluation (with quaternion slerp).
 
+import { markAimedBones, partIdForName, setRecoilTravel } from './parts';
+
 export interface PbrMaterialData {
   baseColorFactor: [number, number, number, number];
   metallicFactor: number;
@@ -114,6 +116,10 @@ export interface PbrMeshAsset {
   normOffset?: [number, number, number];
   /** Unit-box normalization scale `[sx, sy, sz]` applied by `parseGlbPbrAsset`. */
   normScale?: [number, number, number];
+  /** The node of the bone called `turret`, which the engine turns to the unit's aim. */
+  turretNode?: number;
+  /** How far its barrels recoil, in the model's own units. Absent without barrels. */
+  recoilTravel?: number;
 }
 
 interface GltfAccessor {
@@ -146,6 +152,7 @@ interface GltfMaterial {
 }
 
 interface GltfNode {
+  name?: string;
   mesh?: number;
   skin?: number;
   children?: number[];
@@ -153,6 +160,8 @@ interface GltfNode {
   rotation?: [number, number, number, number];
   scale?: [number, number, number];
   matrix?: number[];
+  /** `recoil` on any barrel: how far the barrels recoil, in the model's own units. */
+  extras?: { recoil?: number };
 }
 
 interface GltfSkinDef {
@@ -172,6 +181,7 @@ interface GltfDoc {
   scenes?: Array<{ nodes?: number[] }>;
   scene?: number;
   meshes?: Array<{
+    name?: string;
     primitives?: Array<{
       attributes: {
         POSITION?: number;
@@ -532,6 +542,7 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
       if (uv) hasUvs = true;
       if (joints && weights) hasSkinning = true;
 
+      const partId = partIdForName(nodes[inst.nodeIdx]?.name, mesh?.name, Boolean(joints && weights));
       const vCount = pos.length / 3;
       const { POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0 } = prim.attributes;
       const vertexKey = [POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0].join();
@@ -562,8 +573,8 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
 
         const u = uv ? uv[i * 2]! : 0;
         const v = uv ? uv[i * 2 + 1]! : 0;
-        rawVerts.push(px, py, pz, nx, ny, nz, u, v, 0);
-        rawBindVerts.push(lx, ly, lz, lnx, lny, lnz, u, v, 0);
+        rawVerts.push(px, py, pz, nx, ny, nz, u, v, partId);
+        rawBindVerts.push(lx, ly, lz, lnx, lny, lnz, u, v, partId);
         rawVertexNodes.push(inst.nodeIdx);
 
         if (joints && weights) {
@@ -674,7 +685,7 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     animations.push({ name: anim.name ?? `clip_${animations.length}`, duration, tracks });
   }
 
-  return {
+  const asset: PbrMeshAsset = {
     vertices,
     indices,
     material: submeshes[0]?.material ?? materialAt(-1),
@@ -692,6 +703,9 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
     normOffset: [cx, minY, cz],
     normScale: [sx, sy, sz],
   };
+  markAimedBones(asset, nodes.map((n) => n.name));
+  setRecoilTravel(asset, nodes.find((n) => typeof n.extras?.recoil === 'number')?.extras?.recoil);
+  return asset;
 }
 
 function findKeyframePair(times: Float32Array, t: number): { i0: number; i1: number; alpha: number } {

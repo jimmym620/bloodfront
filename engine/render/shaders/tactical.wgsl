@@ -71,8 +71,15 @@ struct UnitMaterial {
 // Opaque scene depth for the VFX pass, which has no depth attachment of its own.
 @group(1) @binding(0) var sceneDepthTex: texture_depth_2d;
 
-// 16 pose banks of 64 joints: (clip idle|walk|fire|die) * 4 + phase bucket (0|25|50|75% of the clip)
-@group(2) @binding(0) var<storage, read> jointMatrices: array<mat4x4<f32>>;
+// `evaluatePoseBanks` in `hosts/web/src/renderer.ts` writes it.
+struct SkinPalette {
+  // 16 pose banks of 64 joints: (clip idle|walk|fire|die) * 4 + phase bucket (0|25|50|75% of the clip)
+  joints: array<mat4x4<f32>, 1024>,
+  // Per bank, xyz: where the turret bone is in that pose. w: 0 when the skeleton has none, 1 when it has,
+  // 2 when it has one and the model has no fire clip
+  turrets: array<vec4<f32>, 16>,
+}
+@group(2) @binding(0) var<storage, read> skin: SkinPalette;
 
 // One unit, 48 bytes. `UnitPacker` in `hosts/web/src/gpu_cull.ts` writes it; cull_compute.wgsl reads it too.
 struct UnitPacked {
@@ -418,6 +425,32 @@ fn terrain_detail_fbm(xz: vec2<f32>) -> f32 {
   return v;
 }
 
+// Turns turret and barrel vertices (partId >= 1.5) to the aim, about the upright axis through `pivot`, and
+// kicks barrels (partId >= 2.5) back along it. The part id of a barrel is 3 plus how far it can go in the
+// local space of the mesh; 3 itself stands for 0.45.
+fn aim_part_local(
+  localPos: vec3<f32>,
+  localNormal: vec3<f32>,
+  partId: f32,
+  relYaw: f32,
+  recoil: f32,
+  pivot: vec3<f32>,
+) -> mat2x3<f32> {
+  if (partId < 1.5) {
+    return mat2x3<f32>(localPos, localNormal);
+  }
+  let travel = select(partId - 3.0, 0.45, partId == 3.0);
+  let kick = select(0.0, recoil * travel, partId >= 2.5);
+  let ct = cos(relYaw);
+  let st = sin(relYaw);
+  let p = localPos - vec3<f32>(pivot.x, 0.0, pivot.z + kick);
+  let n = localNormal;
+  return mat2x3<f32>(
+    vec3<f32>(p.x * ct + p.z * st + pivot.x, p.y, -p.x * st + p.z * ct + pivot.z),
+    vec3<f32>(n.x * ct + n.z * st, n.y, -n.x * st + n.z * ct),
+  );
+}
+
 // Shared local unit turret yaw + barrel recoil + procedural infantry stride bob/sway
 fn animate_unit_local(
   localPos: vec3<f32>,
@@ -428,21 +461,14 @@ fn animate_unit_local(
   recoil: f32,
   instPos: vec3<f32>,
   flags: u32,
+  turretPivot: vec3<f32>,
 ) -> mat2x3<f32> {
-  var p = localPos;
-  var n = localNormal;
-  // Barrel vertices (partId >= 2.5): recoil kick-back along local -Z before turret rotation
-  if (partId >= 2.5) {
-    p.z -= recoil * 0.45;
-  }
-  // Turret & barrel vertices (partId >= 1.5): rotate locally by (turret_yaw - hull_yaw) around Y
   let relYaw = turretYaw - hullYaw;
   let ct = cos(relYaw);
   let st = sin(relYaw);
-  if (partId >= 1.5) {
-    p = vec3<f32>(p.x * ct + p.z * st, p.y, -p.x * st + p.z * ct);
-    n = vec3<f32>(n.x * ct + n.z * st, n.y, -n.x * st + n.z * ct);
-  }
+  let aimed = aim_part_local(localPos, localNormal, partId, relYaw, recoil, turretPivot);
+  var p = aimed[0];
+  var n = aimed[1];
   // Procedural infantry stride bob/sway (FLAG_ON_FOOT) vs vehicle suspension recoil kickback & idle micro-bob
   if ((flags & 8u) != 0u) {
     let localY = max(p.y, 0.0);
@@ -475,18 +501,19 @@ fn animate_unit_local(
 }
 
 // First joint matrix of the pose bank a unit is in. `selectUnitAnimation` in `hosts/web/src/clips.ts`
-// makes the same choice for the skeleton gizmos.
-fn anim_bank_offset(flags: u32, hpFrac: f32, recoil: f32) -> u32 {
+// makes the same choice for the skeleton gizmos. A model with a turret bone (`turretMode` > 0) keeps
+// walking while it fires, as its turret and barrels then move by themselves.
+fn anim_bank(flags: u32, hpFrac: f32, recoil: f32, turretMode: f32) -> u32 {
   var clipSlot = 0u; // idle
   if (hpFrac <= 0.01) {
     clipSlot = 3u; // die
-  } else if ((flags & 16u) != 0u || recoil > 0.15) {
+  } else if (((flags & 16u) != 0u || recoil > 0.15) && turretMode < 1.5 && (turretMode < 0.5 || (flags & 32u) == 0u)) {
     clipSlot = 2u; // fire
   } else if ((flags & 32u) != 0u) {
     clipSlot = 1u; // walk
   }
   let phase = (flags >> 6u) & 3u;
-  return (clipSlot * 4u + phase) * 64u;
+  return clipSlot * 4u + phase;
 }
 
 // 4-bone linear-blend GPU skeletal skinning in local mesh space
@@ -497,27 +524,15 @@ fn skin_vertex_local(
   weights: vec4<f32>,
   bankOffset: u32,
 ) -> mat2x3<f32> {
-  let maxIdx = max(arrayLength(&jointMatrices), 1u) - 1u;
   // Joints past the palette stay inside their own bank instead of reading the next pose
   let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u));
-  let j0 = min(bankOffset + j.x, maxIdx);
-  let j1 = min(bankOffset + j.y, maxIdx);
-  let j2 = min(bankOffset + j.z, maxIdx);
-  let j3 = min(bankOffset + j.w, maxIdx);
-
-  let wSum = weights.x + weights.y + weights.z + weights.w;
-  var w = weights;
-  if (wSum > 1e-5) {
-    w = weights / wSum;
-  } else {
-    w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
-  }
+  let w = weights / (weights.x + weights.y + weights.z + weights.w);
 
   let skinMat =
-    jointMatrices[j0] * w.x +
-    jointMatrices[j1] * w.y +
-    jointMatrices[j2] * w.z +
-    jointMatrices[j3] * w.w;
+    skin.joints[bankOffset + j.x] * w.x +
+    skin.joints[bankOffset + j.y] * w.y +
+    skin.joints[bankOffset + j.z] * w.z +
+    skin.joints[bankOffset + j.w] * w.w;
 
   let skinnedPos = (skinMat * vec4<f32>(localPos, 1.0)).xyz;
   let skinMat3 = mat3x3<f32>(skinMat[0].xyz, skinMat[1].xyz, skinMat[2].xyz);
@@ -525,6 +540,32 @@ fn skin_vertex_local(
   let nLen = length(rawNorm);
   let skinnedNormal = select(localNormal, rawNorm / nLen, nLen > 1e-5);
   return mat2x3<f32>(skinnedPos, skinnedNormal);
+}
+
+// A vertex of a model with a skeleton: posed by its clip, then aimed. Its far LODs are rigid, which their
+// vertices say with weights of zero, and move like any other rigid unit.
+fn animate_skinned_unit_local(
+  localPos: vec3<f32>,
+  localNormal: vec3<f32>,
+  partId: f32,
+  joints: vec4<f32>,
+  weights: vec4<f32>,
+  unit: UnitState,
+) -> mat2x3<f32> {
+  let turretMode = skin.turrets[0].w;
+  if (weights.x + weights.y + weights.z + weights.w < 1e-5) {
+    return animate_unit_local(
+      localPos, localNormal, partId, unit.yaw, unit.turretYaw, unit.recoil, unit.pos, unit.flags, skin.turrets[0].xyz,
+    );
+  }
+  let bank = anim_bank(unit.flags, unit.hpFrac, unit.recoil, turretMode);
+  let posed = skin_vertex_local(localPos, localNormal, joints, weights, bank * 64u);
+  if (turretMode < 0.5) {
+    return posed;
+  }
+  // The fire clip has a recoil of its own
+  let recoil = select(unit.recoil, 0.0, bank / 4u == 2u);
+  return aim_part_local(posed[0], posed[1], partId, unit.turretYaw - unit.yaw, recoil, skin.turrets[bank].xyz);
 }
 
 // ============================================================================
@@ -596,6 +637,7 @@ fn shadow_unit_vs(
     unit.recoil,
     pos,
     unit.flags,
+    vec3<f32>(0.0),
   );
   let scaled = anim[0] * scale;
   let c = cos(yaw);
@@ -616,8 +658,7 @@ fn shadow_skinned_unit_vs(
   let pos = unit.pos;
   let yaw = unit.yaw;
   let scale = unit.scale;
-  let bank = anim_bank_offset(unit.flags, unit.hpFrac, unit.recoil);
-  let skinned = skin_vertex_local(localPos, vec3<f32>(0.0, 1.0, 0.0), joints, weights, bank);
+  let skinned = animate_skinned_unit_local(localPos, vec3<f32>(0.0, 1.0, 0.0), partId, joints, weights, unit);
   let uScale = max(scale.x, max(scale.y, scale.z));
   let scaled = skinned[0] * uScale;
   let c = cos(yaw);
@@ -909,6 +950,7 @@ fn unit_vs(input: UnitVsIn) -> UnitVsOut {
     unit.recoil,
     pos,
     unit.flags,
+    vec3<f32>(0.0),
   );
   let animPos = anim[0];
   let animNormal = anim[1];
@@ -961,8 +1003,7 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   let yaw = unit.yaw;
   let scale = unit.scale;
 
-  let bank = anim_bank_offset(unit.flags, unit.hpFrac, unit.recoil);
-  let skinned = skin_vertex_local(input.localPos, input.localNormal, input.joints, input.weights, bank);
+  let skinned = animate_skinned_unit_local(input.localPos, input.localNormal, input.partId, input.joints, input.weights, unit);
   let animPos = skinned[0];
   let animNormal = skinned[1];
 

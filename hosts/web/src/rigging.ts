@@ -13,6 +13,7 @@ import {
   sampleAnimationClip,
   writeMat4FromTrs,
 } from './gltf_pbr';
+import { markAimedBones, setRecoilTravel } from './parts';
 
 export type RigPreset = 'humanoid' | 'mech' | 'tank' | 'turret' | 'ship';
 
@@ -423,8 +424,11 @@ function synthesizePresetClips(
     const swivel = idx(preset === 'tank' ? 'turret' : 'head');
     const barrel = idx('barrel');
 
+    // The engine turns a bone called `turret` to the aim, so only an emplacement's head scans by itself
+    const scans = swivel >= 0 && preset === 'turret';
+
     // idle: slow sector scan
-    if (swivel >= 0) {
+    if (scans) {
       idleTracks.push(makeRotationTrack(swivel, tIdle, [
         [0, 0, 0], [0, 0.35, 0], [0, 0, 0], [0, -0.35, 0], [0, 0, 0],
       ]));
@@ -444,7 +448,7 @@ function synthesizePresetClips(
         [0, 0, 0], [0.05, 0, 0.03], [0, 0, 0], [-0.04, 0, -0.03], [0, 0, 0],
       ]));
     }
-    if (swivel >= 0) {
+    if (scans) {
       walkTracks.push(makeRotationTrack(swivel, tWalk, [
         [0, 0, 0], [0, 0.55, 0], [0, 0, 0], [0, -0.55, 0], [0, 0, 0],
       ]));
@@ -793,8 +797,8 @@ export function autoRigAsset(
       const nz = (pz - cz) / spanZ;
       let assigned = 1; // hull / base
       if (preset === 'tank') {
-        if (ny >= 0.56 && nz > 0.18 && Math.abs(nx) < 0.18) assigned = 3; // barrel
-        else if (ny >= 0.54) assigned = 2; // turret
+        if (ny >= 0.56 && nz > 0.04 && Math.abs(nx) < 0.18) assigned = 3; // barrel
+        else if (ny >= 0.53) assigned = 2; // turret
       } else {
         if (ny >= 0.52 && nz > 0.16 && Math.abs(nx) < 0.20) assigned = 3; // barrel
         else if (ny >= 0.46) assigned = 2; // head
@@ -907,7 +911,10 @@ export function autoRigAsset(
     normScale: [spanX, spanY, spanZ],
   };
 
-  ASSET_NODE_NAMES.set(rigged, [...bones.map((b) => b.name), 'SkinnedMesh']);
+  const nodeNames = [...bones.map((b) => b.name), 'SkinnedMesh'];
+  ASSET_NODE_NAMES.set(rigged, nodeNames);
+  markAimedBones(rigged, nodeNames);
+  setRecoilTravel(rigged, undefined);
   return rigged;
 }
 
@@ -1380,14 +1387,14 @@ function buildPresetRawMesh(preset: RigPreset): PbrMeshAsset {
       baseColor = [0.46, 0.52, 0.44, 1.0];
       metallic = 0.55;
       roughness = 0.45;
-      // Tracks & lower hull (ny < 0.54)
+      // Tracks & lower hull (ny < 0.53)
       addBox(mb, -0.58, 0.18, 0, 0.18, 0.18, 0.92);
       addBox(mb, 0.58, 0.18, 0, 0.18, 0.18, 0.92);
       addBox(mb, 0, 0.28, 0, 0.48, 0.20, 0.86);
-      // Turret (ny >= 0.54)
+      // Turret (ny >= 0.53)
       addBox(mb, 0, 0.68, -0.04, 0.38, 0.18, 0.42);
       addBox(mb, 0, 0.88, -0.08, 0.14, 0.05, 0.14);
-      // Main cannon barrel (ny >= 0.56 && nz > 0.18 && |nx| < 0.18)
+      // Main cannon barrel (ny >= 0.56 && nz > 0.04 && |nx| < 0.18)
       addCylinderZ(mb, 0, 0.70, 0.36, 1.28, 0.06, 10);
       addBox(mb, 0, 0.70, 1.28, 0.09, 0.08, 0.08);
       break;
