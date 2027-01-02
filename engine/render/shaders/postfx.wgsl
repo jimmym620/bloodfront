@@ -2,10 +2,12 @@
 // 1. Bright-pass bloom extraction
 // 2. Separable Gaussian blur (horizontal & vertical)
 // 3. Half-resolution horizon-based ambient occlusion from the depth buffer + depth-aware blur
-// 4. FXAA anti-aliasing + AO + sharpening of a scaled-up scene + ACES filmic tonemapping + bloom composite + radial vignette
+// 4. MSAA resolve of colour and depth
+// 5. FXAA anti-aliasing + AO + sharpening of a scaled-up scene + ACES filmic tonemapping + bloom composite + radial vignette
 
 struct PostParams {
-  // x: texelW, y: texelH, z: bloomThreshold, w: bloomIntensity
+  // x: texelW, y: texelH, z: bloomThreshold, w: bloomIntensity; the composite instead has
+  // z: 1 to run FXAA, 0 after MSAA
   p0: vec4<f32>,
   // x: exposure, y: vignetteStrength, zw: blur direction; the composite instead has
   // z: aoStrength, w: render scale (scene pixels per screen pixel along one axis)
@@ -199,6 +201,30 @@ fn sample_tonemapped_luma(uv: vec2<f32>, exposure: f32) -> f32 {
   return dot(c, vec3<f32>(0.299, 0.587, 0.114));
 }
 
+@group(0) @binding(1) var msaaDepthTex: texture_depth_multisampled_2d;
+@group(0) @binding(2) var msaaColorTex: texture_multisampled_2d<f32>;
+
+struct ResolveOut {
+  @location(0) color: vec4<f32>,
+  @builtin(frag_depth) depth: f32,
+}
+
+// Averages the samples of a pixel. Brighter ones count for less: a plain average in HDR lets one very
+// bright sample fill the pixel, and its outline stays jagged after tonemapping.
+@fragment
+fn msaa_resolve_fs(input: FullscreenOut) -> ResolveOut {
+  let pixel = vec2<i32>(input.pos.xy);
+  var sum = vec4<f32>(0.0);
+  var weights = 0.0;
+  for (var i = 0; i < i32(textureNumSamples(msaaColorTex)); i++) {
+    let color = textureLoad(msaaColorTex, pixel, i);
+    let weight = 1.0 / (1.0 + max(color.r, max(color.g, color.b)));
+    sum += color * weight;
+    weights += weight;
+  }
+  return ResolveOut(sum / weights, textureLoad(msaaDepthTex, pixel, 0));
+}
+
 @fragment
 fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let texel = post.p0.xy;
@@ -232,28 +258,32 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   let lumaMax = max(lumaMaxCard, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
   let lumaRange = lumaMax - lumaMin;
 
-  var dir = vec2<f32>(
-    -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
-    (lumaNW + lumaSW) - (lumaNE + lumaSE),
-  );
-  let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
-  let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-  dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
+  // MSAA has smoothed the outlines already, and FXAA on top would blur thin parts away
+  var smoothed = hdrM;
+  if (post.p0.z > 0.5 && lumaRange > max(0.025, lumaMax * 0.0625)) {
+    var dir = vec2<f32>(
+      -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+      (lumaNW + lumaSW) - (lumaNE + lumaSE),
+    );
+    let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);
+    let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
 
-  let rgbA = 0.5 * (
-    textureSample(srcTex, linearSampler, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-    textureSample(srcTex, linearSampler, uv + dir * (2.0 / 3.0 - 0.5)).rgb
-  );
-  let rgbB = rgbA * 0.5 + 0.25 * (
-    textureSample(srcTex, linearSampler, uv + dir * -0.5).rgb +
-    textureSample(srcTex, linearSampler, uv + dir * 0.5).rgb
-  );
-  let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
-  let aaHdr = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+    let rgbA = 0.5 * (
+      textureSampleLevel(srcTex, linearSampler, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+      textureSampleLevel(srcTex, linearSampler, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
+    );
+    let rgbB = rgbA * 0.5 + 0.25 * (
+      textureSampleLevel(srcTex, linearSampler, uv + dir * -0.5, 0.0).rgb +
+      textureSampleLevel(srcTex, linearSampler, uv + dir * 0.5, 0.0).rgb
+    );
+    let lumaB = dot(aces_filmic(rgbB * exposure), vec3<f32>(0.299, 0.587, 0.114));
+    smoothed = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+  }
   // Lasers, smoke and overlay lines lower the scene's alpha by their own coverage, so what is drawn over
   // the opaque scene is not darkened by the crevices behind it
   let ao = mix(1.0, textureSample(aoTex, linearSampler, uv).r, post.p1.z * center.a);
-  let hdr = ao * select(hdrM, aaHdr, lumaRange > max(0.025, lumaMax * 0.0625));
+  let hdr = ao * smoothed;
 
   let bloom = textureSample(bloomTex, linearSampler, uv).rgb;
   let bloomAdd = bloom * post.p0.w;
@@ -272,7 +302,10 @@ fn composite_fs(input: FullscreenOut) -> @location(0) vec4<f32> {
   }
   let cardAvg = (colN + colS + colW + colE) * 0.25;
   let contrastWeight = 0.18 * (1.0 - smoothstep(0.10, 0.35, lumaRange));
-  col = clamp(col + (col - cardAvg) * contrastWeight, vec3<f32>(0.0), vec3<f32>(1.0));
+  // Within the neighbours' range, or dark pixels beside brighter ones turn black
+  let lo = min(col, min(min(colN, colS), min(colW, colE)));
+  let hi = max(col, max(max(colN, colS), max(colW, colE)));
+  col = clamp(col + (col - cardAvg) * contrastWeight, lo, hi);
 
   // Subtle radial ambient-occlusion vignette (darkens screen corners gently without crushing center)
   let centered = (input.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.15, 1.0);

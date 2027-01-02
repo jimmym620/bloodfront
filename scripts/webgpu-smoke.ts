@@ -3,7 +3,7 @@
 // Covers every graphics preset, live switches between them, resizes, render scales, terrain edits, props,
 // GPU culling of up to 10,000 units, whose counts it checks against a CPU reference, and the order in
 // which the GPU draws particles. Also where ribbons lie, what the GPU spawns by itself, what hot air bends and
-// how textured units are coloured and lit, and that their gloss does not sparkle.
+// how textured units are coloured and lit, that their gloss does not sparkle, and that MSAA keeps thin parts whole.
 //
 // Dawn is not a project dependency (the binary is large and needs a GPU). To run:
 //   ./scripts/build-wasm.sh && (cd hosts/web && bun install)
@@ -223,8 +223,9 @@ for (const [width, height] of [[1280, 720], [801, 455], [1, 1]] as const) {
   for (const quality of ['low', 'medium', 'high'] as const) {
     renderer.setGraphicsQuality(quality);
     for (const mode of [...RENDER_SCALE_MODES.slice(1), '100'] as const) {
-      const scale = new DynamicScaleController(mode).getScale();
-      renderer.setRenderScale(scale);
+      const controller = new DynamicScaleController(mode);
+      const scale = controller.getScale();
+      renderer.setRenderScale(scale, controller.getMsaa());
       renderFrames(2);
       const scene = renderer.getRenderResolution();
       const label = `${quality} at ${mode}% of ${width}x${height}: scene ${scene.width}x${scene.height}`;
@@ -233,6 +234,7 @@ for (const [width, height] of [[1280, 720], [801, 455], [1, 1]] as const) {
       const expected = [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))];
       const sizesOk = canvas.width === width && canvas.height === height && scene.width === expected[0] && scene.height === expected[1];
       if (!sizesOk) assert(false, `${label}: wrong sizes`);
+      if (scene.msaa !== (quality === 'high' && scale === 1)) assert(false, `${label}: MSAA is ${scene.msaa ? 'on' : 'off'}`);
     }
   }
 }
@@ -695,6 +697,35 @@ await check('every particle look');
   const brightness = before.reduce((sum, v) => sum + v, 0) / before.length;
   assert(sparkle < 4 && brightness > 100, `engraved gold far away keeps still as it moves (${sparkle.toFixed(1)} of 255, brightness ${brightness.toFixed(0)})`);
   await check('textured units');
+
+  // A leaning pole half a pixel wide falls between the middles of many pixels. MSAA must leave hardly any gaps there
+  const [half, tall] = [0.0065, 3];
+  const pole = { vertices: new Float32Array([[-half, 0], [half, 0], [half + 0.4, tall], [-half + 0.4, tall]].flatMap(([x, y]) => [x!, y!, 0, 0, 0, 1, 0, 0, 0])), indices: new Uint32Array([0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0]) };
+  renderer.registerStaticPropMesh(31, pole);
+  renderer.uploadUnitsAndOverlays(new Float32Array(0), 0, new Float32Array(0), 0);
+  const gapsWith = async (msaa: boolean): Promise<number> => {
+    renderer.setRenderScale(1, msaa);
+    const shots = [];
+    for (const shown of [false, true]) {
+      renderer.setStaticProps(shown ? [{ meshId: 31, x: at[0], y: at[1], z: at[2], sx: 1, sy: 1, sz: 1, yaw: Math.atan2(camera.eye[0]! - at[0], camera.eye[2]! - at[2]), primary: [1, 1, 1], accent: [1, 1, 1] }] : []);
+      renderer.render(camera.viewProj, camera.invViewProj, camera.eye, time);
+      await device.queue.onSubmittedWorkDone();
+      shots.push(await readPixels());
+    }
+    const [without, withPole] = shots as [Awaited<ReturnType<typeof readPixels>>, Awaited<ReturnType<typeof readPixels>>];
+    const { width, height } = without;
+    let gaps = 0;
+    for (let y = height / 2 - 60; y < height / 2 - 20; y++) {
+      let most = 0;
+      for (let i = (y * width + width / 2 - 60) * 3; i < (y * width + width / 2 + 60) * 3; i++) most = Math.max(most, Math.abs(withPole.rgb[i]! - without.rgb[i]!));
+      if (most < 12) gaps++;
+    }
+    return gaps / 40;
+  };
+  const [jagged, smooth] = [await gapsWith(false), await gapsWith(true)];
+  assert(smooth < 0.15 && jagged > 0.3, `MSAA draws a pole half a pixel wide almost without gaps (${(smooth * 100).toFixed(0)}% of its height missing, ${(jagged * 100).toFixed(0)}% without MSAA)`);
+  renderer.setStaticProps([]);
+  await check('thin parts');
 }
 
 // ---------------------------------------------------------------------------------------------------

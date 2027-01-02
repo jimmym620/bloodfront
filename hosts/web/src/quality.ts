@@ -16,6 +16,8 @@ export interface GraphicsQualityProfile {
   maxParticles: number;
   /** Hot air bends the view of what is behind it. */
   heatShimmer: boolean;
+  /** Smooths outlines with 4x multisampling at full resolution. FXAA does it otherwise, which costs less. */
+  msaa: boolean;
   /** Half-resolution ambient occlusion computed from the depth buffer. */
   ssaoEnabled: boolean;
   /** Rotates the shadow filter per pixel, which trades banding for fine grain. */
@@ -35,15 +37,15 @@ export const GRAPHICS_QUALITY_LABELS: Readonly<Record<GraphicsQuality, string>> 
 
 export const GRAPHICS_QUALITY_PROFILES: Readonly<Record<GraphicsQuality, Readonly<GraphicsQualityProfile>>> = {
   low: {
-    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, heatShimmer: false,
+    shadowTileSize: 256, bloomEnabled: false, maxDpr: 1.0, lod0Dist: 35, lod1Dist: 85, maxParticles: 4096, heatShimmer: false, msaa: false,
     ssaoEnabled: false, softShadows: false, boulderDensity: 80 / 220, foliageDensity: 0,
   },
   medium: {
-    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, heatShimmer: true,
+    shadowTileSize: 512, bloomEnabled: true, maxDpr: 1.25, lod0Dist: 55, lod1Dist: 125, maxParticles: 16384, heatShimmer: true, msaa: false,
     ssaoEnabled: true, softShadows: true, boulderDensity: 0.5, foliageDensity: 0.5,
   },
   high: {
-    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, heatShimmer: true,
+    shadowTileSize: 1024, bloomEnabled: true, maxDpr: 2.0, lod0Dist: 75, lod1Dist: 165, maxParticles: GPU_MAX_PARTICLES, heatShimmer: true, msaa: true,
     ssaoEnabled: true, softShadows: true, boulderDensity: 1, foliageDensity: 1,
   },
 };
@@ -124,7 +126,8 @@ export function scaledSceneSize(width: number, height: number, scale: number): {
   return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
 }
 
-const AUTO_SCALE_LADDER = [0.5, 0.6, 0.7, 0.8, 0.9, 1] as const;
+/** The top rung adds MSAA, so that a busy GPU loses that before it loses resolution. */
+const AUTO_SCALE_LADDER = [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1] as const;
 const AUTO_STEP_DOWN_MS = 10.5;
 const AUTO_STEP_UP_MS = 6;
 const AUTO_COOLDOWN_MS = 450;
@@ -156,7 +159,12 @@ export class DynamicScaleController {
     return this.mode === 'auto' ? AUTO_SCALE_LADDER[this.rung]! : FIXED_RENDER_SCALES[this.mode];
   }
 
-  /** Switches mode. `auto` starts over from full resolution. */
+  /** Whether to draw with MSAA, on presets that have it. */
+  public getMsaa(): boolean {
+    return this.mode === 'auto' ? this.rung === AUTO_SCALE_LADDER.length - 1 : this.getScale() === 1;
+  }
+
+  /** Switches mode. `auto` starts over from full resolution with MSAA. */
   public setMode(mode: RenderScaleMode): void {
     this.mode = mode;
     this.rung = AUTO_SCALE_LADDER.length - 1;
