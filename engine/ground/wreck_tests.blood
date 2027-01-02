@@ -1,0 +1,110 @@
+namespace bfground
+
+// Wrecks: what is destroyed in the air comes down on someone, what drove goes on for a bit, and what
+// carries explosives goes off.
+
+const WR_FLYER: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 5 }
+const WR_BOMB: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 6 }
+
+/// `sc_registry` without weapons in use, with a flyer that crashes and a unit that explodes.
+priv fn wr_battle(crash: f32) -> Battle {
+    let b = sc_battle(97, 7)
+    for i in 0..b.registry.archetypes.len() { b.registry.archetypes[i].weapon = .None }
+    let charge = b.registry.weapon(bfsim.WeaponId { index: 0 })
+    b.registry.weapons.push(bfsim.WeaponDef { damage: 5000.0, penetration: 5000.0, blast_radius: 6.0, crater_radius: 0.0, knockback: 0.0, ..charge })
+    b.registry.weapon_names.push("charge")
+    let id = bfsim.WeaponId { index: (b.registry.weapons.len() - 1).to_u32() }
+    b.registry.archetypes.push(bfsim.ArchetypeDef {
+        locomotion: .Air, cruise_altitude: 20.0, speed: 12.0, mass: 30.0, crash_damage: crash, ..b.registry.archetype(SC_TANK.index)
+    })
+    b.registry.archetype_names.push("flyer")
+    b.registry.archetypes.push(bfsim.ArchetypeDef { death_weapon: .Some(id), speed: 0.0, ..b.registry.archetype(SC_TANK.index) })
+    b.registry.archetype_names.push("bomb")
+    b
+}
+
+priv fn wr_kill(mut b: Battle, i: u64) {
+    b.world.health[i] = 0.0
+    b.remove_dead(i, NO_SHOOTER)
+}
+
+test "a flyer shot down falls the way it flew and crushes friend and foe under it" {
+    for side in [SC_US, SC_THEM] {
+        let b = wr_battle(0.05)
+        let _ = sc_place(mut b, WR_FLYER, SC_US, 0.0, -40.0)
+        b.world.yaw[0] = 0.0
+        b.world.speed[0] = 12.0
+        // 20 m at 9.81 m/s^2 take two seconds: it comes down 24 m ahead.
+        let _ = sc_place(mut b, SC_WALKER, side, 0.0, -15.8)
+        let _ = sc_place(mut b, SC_WALKER, side, 0.0, 0.0)
+        let _ = sc_place(mut b, SC_WALKER, side, 12.0, -15.8)
+        wr_kill(mut b, 0)
+        assert b.wrecks.len() == 1 && b.wrecks[0].falling
+        b.run(55)
+        assert b.world.live_count() == 3 && b.wrecks.len() == 1
+        b.run(20)
+        assert b.world.live_count() == 2 && !b.world.is_live_at(1) && b.stats.kills == 2
+        b.run(60)
+        assert b.wrecks.len() == 0
+    }
+}
+
+test "without the two fields nothing is left of a unit that could hurt anyone" {
+    let b = wr_battle(0.0)
+    let _ = sc_place(mut b, WR_FLYER, SC_US, 0.0, 0.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_THEM, 0.0, 0.0)
+    wr_kill(mut b, 0)
+    assert b.wrecks.len() == 0
+    b.run(90)
+    assert b.world.live_count() == 1 && b.stats.craters == 0
+}
+
+test "a wreck on the ground slides on: a slow one hurts, a fast one kills" {
+    let hurt: Vec<f32> = []
+    for speed in [3.0f32, 14.0] {
+        let b = wr_battle(0.0)
+        b.registry.archetypes[SC_TANK.index].crash_damage = 0.02
+        b.registry.archetypes[SC_TANK.index].mass = 60.0
+        let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+        b.world.yaw[0] = 0.0
+        b.world.speed[0] = speed
+        let reach = b.registry.archetype(SC_TANK.index).radius + b.registry.archetype(SC_WALKER.index).radius
+        let _ = sc_place(mut b, SC_WALKER, SC_US, 0.0, reach + 0.1)
+        let full = b.world.health[1]
+        wr_kill(mut b, 0)
+        b.run(40)
+        assert b.wrecks.len() == 0
+        hurt.push(if b.world.is_live_at(1) { full - b.world.health[1] } else { full })
+    }
+    assert hurt[0] > 0.0 && hurt[0] < hurt[1]
+}
+
+test "what explodes takes its own side along, one after another" {
+    let b = wr_battle(0.0)
+    for k in 0..4 { let _ = sc_place(mut b, WR_BOMB, SC_US, 0.0, k.to_f32() * 5.5) }
+    let _ = sc_place(mut b, WR_BOMB, SC_US, 0.0, 40.0)
+    wr_kill(mut b, 0)
+    for left in [3u64, 2, 1] {
+        // The one that just went, the next, and the one out of reach
+        b.step()
+        assert b.world.live_count() == left + 0
+    }
+    b.run(10)
+    assert b.world.live_count() == 1 && b.wrecks.len() == 0
+}
+
+test "a wreck in the air is part of the save and of the hash" {
+    let b = wr_battle(0.05)
+    let _ = sc_place(mut b, WR_FLYER, SC_US, 0.0, 0.0)
+    let _ = sc_place(mut b, SC_WALKER, SC_THEM, 0.0, 0.0)
+    let same = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    wr_kill(mut b, 0)
+    b.run(20)
+    same.run(20)
+    assert b.state_hash() != same.state_hash()
+    let r = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    assert r.wrecks.len() == 1 && r.state_hash() == b.state_hash()
+    b.run(80)
+    r.run(80)
+    assert r.state_hash() == b.state_hash() && !b.world.is_live_at(1)
+}

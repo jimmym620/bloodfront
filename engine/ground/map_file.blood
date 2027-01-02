@@ -424,8 +424,10 @@ priv fn write_data(b: Battle) -> Vec<str> {
             "\"sight_range\":${a.sight_range}", "\"armor\":${quoted(r.armor_names[a.armor.index.to_u64()])}"
             "\"cruise_altitude\":${a.cruise_altitude}", "\"acceleration\":${a.acceleration}", "\"mass\":${a.mass}"
             "\"slope_slowdown\":${a.slope_slowdown}", "\"wade_depth\":${a.wade_depth}", "\"draught\":${a.draught}"
+            "\"crash_damage\":${a.crash_damage}"
         ]
         if a.weapon is .Some(w) { fields.push("\"weapon\":${quoted(r.weapon_names[w.index.to_u64()])}") }
+        if a.death_weapon is .Some(w) { fields.push("\"death_weapon\":${quoted(r.weapon_names[w.index.to_u64()])}") }
         archetypes.push(object(fields))
     }
     let factions: Vec<str> = []

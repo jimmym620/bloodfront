@@ -107,6 +107,8 @@ export const DATA_FIELDS: Record<DataSection, readonly FieldSpec[]> = {
     movement('slope_slowdown', 'number', 'Slowdown uphill', amount(0)),
     movement('wade_depth', 'number', 'Wading depth', { ...amount(0.5), unit: 'm' }),
     movement('draught', 'number', 'Draught', { default: 1, unit: 'm' }),
+    combat('death_weapon', 'reference', 'Goes off when destroyed', { section: 'weapons' }),
+    combat('crash_damage', 'number', 'Damage of its wreck', amount(0)),
   ],
   factions: [NAME, general('alliance', 'count', 'Alliance', { required: true })],
   resources: [

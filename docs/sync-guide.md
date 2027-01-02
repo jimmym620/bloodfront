@@ -200,6 +200,14 @@ Set `Terrain.set_water(.Some(level))` in your scenario (or `terrain.water=<level
 - `WeaponDef.knockback` (default 0) and `SupportDef.knockback` for strikes: the speed in m/s a hit gives a unit of mass 1. A blast shoves outwards and fades to its edge, a direct hit shoves along the shot, and heavier units get less in proportion. Units slide to a halt, stop at walls and keep their orders. Only hostile units are shoved, as only they are harmed.
 - A rule of your own can shove a unit with `Battle.shove(slot, way, knockback)`.
 
+### Wrecks that crash
+
+Two optional fields of `ArchetypeDef`. Left out, a destroyed unit is simply gone, as before, and hashes stay the same.
+
+- `death_weapon`: a weapon whose blast, crater and knockback go off when the unit is destroyed, for friend and foe alike. Close together, they set each other off one after another.
+- `crash_damage` (default 0): the wreck goes on as the unit went. One in the air falls and hits what is under it, one on the ground slides to a halt and runs over who is in its way. The damage is `crash_damage * mass * speed² / 2`, and armor does not help: with a mass of 30 and 0.05, a gunship that comes down at 30 m/s does 675, a truck at 8 m/s 48. Bridges and structures take it too. The `death_weapon` of a flyer goes off where it lands.
+- `Battle.wrecks` lists the wrecks that still move. `WreckManager` draws them on the same path and spins those that fall.
+
 Turning any of these on changes how battles go, so check your balance afterwards.
 
 ## 6. Simulation Changes That Affect Existing Games
@@ -207,7 +215,7 @@ Turning any of these on changes how battles go, so check your balance afterwards
 - **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
 - **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
 - **Muzzle speed of `Arcing` weapons:** they take the high arc, so more speed means a longer flight. Set `muzzle_speed` to 1.1 to 1.3 times `sqrt(9.81 * range)`. At 146 m/s, a shell aimed 85 m away stays up for 30 seconds and misses anything that moves.
-- **Snapshots are written as `BFS6`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going, the map's water, and its bridges and tunnels. `BFS2` to `BFS5` saves still load, with defaults for what they lack.
+- **Snapshots are written as `BFS7`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going, the map's water, and its bridges and tunnels, and wrecks that still move. `BFS2` to `BFS6` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
 - **The picture tells less about the enemy, and more about your game** (nothing to change): order lines show the player's own side and its allies only, and everyone's to a spectator. The engine's HUD shows each faction in the `primary` colour of its `FactionStyle`, which `hud.factions[i].color` carries as `#rrggbb` for a HUD of your own. It leaves out the orbital panel in a game without orbital support, and the order buttons for units the player does not command.
 - **Near models reach further in small battles** (nothing to change): with fewer than 500 units on the map, LOD1 and LOD2 begin up to three times further away, so that a few tanks no longer turn into plain boxes in plain sight. Battles with 500 units and more look and cost as before.

@@ -19,6 +19,10 @@ const TICKS_PER_SEC = 30;
 const MAX_UNIT_SPEED = 60;
 /** Standing soldiers go down with this much spin, in radians per second. */
 const KNOCKED_OVER = 2.8;
+/** Higher over the ground than this it was flying: it comes down spinning, and no blast turns it from its way. */
+const FLEW_ABOVE = 3;
+/** What was flying spins with this to twice this, in radians per second. */
+const OUT_OF_CONTROL = 1.6;
 /** What topples does so with this many times the spin that just tips it. */
 const TIPPED_WELL = 1.35;
 
@@ -100,6 +104,8 @@ export class WreckManager {
   private readonly evicted: LooseBody[] = [];
   private rng = 0x51a7_7e3d;
   private toppling: ReadonlySet<number> = new Set();
+  /** As the last `step` had it. */
+  private ground: GroundHeight | undefined;
 
   constructor(maxWrecks = MAX_WRECKS) {
     this.maxWrecks = Math.max(1, maxWrecks);
@@ -227,12 +233,17 @@ export class WreckManager {
 
   /**
    * Throws every wreck and body near a blast, such as `particles.blasts`. Call it after `ingestUnits`, so
-   * that what just died is thrown by what killed it, and before `step`.
+   * that what just died is thrown by what killed it, and before `step`. Aircraft on their way down are not
+   * thrown, so that they land where the simulation has them crash (`ArchetypeDef.crash_damage`).
    */
   public throwBy(blasts: readonly Blast[]): void {
     for (const blast of blasts) {
-      for (const w of this.wrecks) throwBody(w.body, blast, () => this.nextRand());
+      for (const w of this.wrecks) if (w.onFoot || !this.flew(w.body)) throwBody(w.body, blast, () => this.nextRand());
     }
+  }
+
+  private flew(b: LooseBody): boolean {
+    return this.ground !== undefined && !b.resting && b.y - b.hy - this.ground(b.x, b.z) > FLEW_ABOVE;
   }
 
   /** The body of a unit as it stood, going on as it went. */
@@ -258,6 +269,10 @@ export class WreckManager {
       // About the feet, not the middle
       body.vx -= body.wz * up;
       body.vz += body.wx * up;
+    } else if (this.flew(body)) {
+      body.wy = OUT_OF_CONTROL * (1 + this.nextRand()) * (this.nextRand() < 0.5 ? -1 : 1);
+      body.wx = (this.nextRand() - 0.5) * OUT_OF_CONTROL;
+      body.wz = (this.nextRand() - 0.5) * OUT_OF_CONTROL;
     }
     return body;
   }
@@ -319,6 +334,7 @@ export class WreckManager {
    */
   public step(dtSec: number, particles?: VisualParticleSystem, ground?: GroundHeight, solids?: Solids): readonly StaticPropInstance[] {
     const dt = Math.max(0, Math.min(dtSec, 0.25));
+    this.ground = ground;
     let write = 0;
     this.outInstances.length = 0;
     for (const body of this.evicted) solids?.remove(body);

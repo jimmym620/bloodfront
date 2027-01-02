@@ -108,6 +108,21 @@ pub struct Shot {
     pub knockback: f32 = 0.0
 }
 
+/// What is left of a destroyed unit for as long as it can still hurt someone. See `ArchetypeDef.crash_damage`.
+@derive(Copy)
+pub struct Wreck {
+    pub pos: bfcore.Vec3
+    pub vel: bfcore.Vec3
+    pub archetype: u32
+    pub faction: u32
+    /// The bridge or tunnel it is on, 0 for none.
+    pub level: u32
+    /// In the air, and will hit what it falls on.
+    pub falling: bool
+    /// Its `ArchetypeDef.death_weapon` has yet to go off.
+    pub live: bool
+}
+
 /// Shooter of a shot no unit on the field fired. Never names a live entity.
 pub const NO_SHOOTER: bfcore.EntityId = bfcore.EntityId { index: std.u32.MAX, generation: std.u32.MAX }
 
@@ -336,6 +351,8 @@ pub struct Battle {
     pub log: bfsim.CommandLog
     pub config: Config
     pub shots: Vec<Shot>
+    /// Wrecks that still move or are about to go off. What lies still is no longer here.
+    pub wrecks: Vec<Wreck>
     pub stats: Stats
     /// Observational per-tick work counters for host profilers (never affects determinism).
     pub last_profile: TickProfile
@@ -409,6 +426,7 @@ pub fn Battle.new(
         log: bfsim.CommandLog.new()
         config
         shots: []
+        wrecks: []
         stats: Stats {
             shots: 0, hits: 0, hits_front: 0, hits_side: 0, hits_rear: 0, hits_top: 0, kills: 0, craters: 0
             strikes: 0, pods: 0, pod_units: 0, orbit_shots: 0, orbit_hits: 0, commands: 0, rejected: 0
@@ -1775,12 +1793,149 @@ fn Battle.remove_dead(mut b: Battle, j: u64, shooter: bfcore.EntityId) {
     let owner = b.world.faction[j]
     let supply = b.world.supply_cost[j]
     let vehicle = b.registry.archetype(b.world.archetype[j]).locomotion != bfsim.Locomotion.Foot
+    b.leave_wreck(j)
     if b.world.despawn(b.world.id_at(j)) {
         b.stats.kills += 1
         b.rts.reclaim_supply(owner, supply)
         b.award_xp(shooter, XP_KILL)
         b.emit(.Killed { at: pos, faction: owner, vehicle })
     }
+}
+
+/// A wreck in the place of unit `j`, going on as the unit went.
+priv fn Battle.leave_wreck(mut b: Battle, j: u64) {
+    let def = b.registry.archetype(b.world.archetype[j])
+    if def.death_weapon.is_none() && def.crash_damage <= 0.0 { return }
+    let way = bfcore.forward(b.world.yaw[j]).scale(b.world.speed[j])
+    b.wrecks.push(Wreck {
+        pos: b.world.position(j)
+        vel: bfcore.Vec3 { x: way.x + b.world.slide_x[j], y: 0.0, z: way.y + b.world.slide_z[j] }
+        archetype: b.world.archetype[j]
+        faction: b.world.faction[j]
+        level: b.world.level[j]
+        falling: def.locomotion == bfsim.Locomotion.Air
+        live: true
+    })
+}
+
+/// Share of its speed along the ground a wreck keeps when it comes down.
+const SKID: f32 = 0.5
+/// A wreck slower than this hurts nobody any more.
+const WRECK_STOPS: f32 = 1.0
+
+/// Moves every wreck on by a tick. Those that go off or hit someone can make more wrecks, which
+/// have their turn in the next tick: a row of fuel trucks goes up one after another.
+priv fn Battle.step_wrecks(mut b: Battle) {
+    if b.wrecks.len() == 0 { return }
+    let wrecks = std.mem.take(mut b.wrecks)
+    let left: Vec<Wreck> = []
+    for w in wrecks {
+        let next = if w.falling { b.fall(w) } else { b.skid(w) }
+        if next is .Some(n) { left.push(n) }
+    }
+    for w in b.wrecks { left.push(w) }
+    b.wrecks = move left
+}
+
+/// One tick of a wreck in the air.
+priv fn Battle.fall(mut b: Battle, w: Wreck) -> Option<Wreck> {
+    let step = fly(w.pos, w.vel, b.config.gravity, b.world.dt)
+    if !step.0.is_finite() { return .None }
+    let contact = b.terrain.first_contact(w.pos, step.0) ?? Contact { at: 2.0, level: 0 }
+    let nearest = contact.at
+    let building: Option<u64> = .None
+    for si in 0..b.rts.structures.len() {
+        let s = b.rts.structures[si]
+        if !s.alive { continue }
+        let radius = b.rts.structure_defs[s.def.to_u64()].radius
+        if cylinder_hit(w.pos, step.0, b.terrain.on_ground(s.pos), radius, structure_height(radius)) is .Some(at) {
+            if at < nearest {
+                nearest = at
+                building = .Some(si)
+            }
+        }
+    }
+    if nearest > 1.0 {
+        // Off the field there is nothing to fall on.
+        if !b.terrain.contains(step.0.ground()) { return .None }
+        return .Some(Wreck { pos: step.0, vel: step.1, ..w })
+    }
+    let at = w.pos.lerp(step.0, nearest)
+    let down = Wreck { pos: at, vel: step.1, falling: false, level: if building.is_none() { contact.level } else { 0 }, ..w }
+    let def = b.registry.archetype(w.archetype)
+    let energy = crash_energy(def, step.1)
+    if building is .Some(si) { let _ = b.damage_structure(si, energy * def.crash_damage) }
+    if building.is_none() && contact.level > 0 { let _ = b.damage_deck(contact.level, energy * def.crash_damage) }
+    let _ = b.run_into(down, def)
+    b.go_off(down, def)
+    // It stays where it hit a building, and sinks where it hit water.
+    if building.is_some() || b.terrain.water_depth(at.ground()) > WADE_SKID { return .None }
+    .Some(Wreck { vel: bfcore.Vec3 { x: step.1.x * SKID, y: 0.0, z: step.1.z * SKID }, live: false, ..down })
+}
+
+/// Deepest water a wreck slides through, in metres.
+const WADE_SKID: f32 = 0.5
+
+/// One tick of a wreck on the ground.
+priv fn Battle.skid(mut b: Battle, w: Wreck) -> Option<Wreck> {
+    let def = b.registry.archetype(w.archetype)
+    if w.live { b.go_off(w, def) }
+    let on = Wreck { live: false, ..w }
+    let slide = on.vel.ground()
+    let speed = slide.len() - SLIDE_FRICTION * b.world.dt
+    // On a bridge or in a tunnel it stays where it is.
+    if speed < WRECK_STOPS || def.crash_damage <= 0.0 || w.level != 0 { return .None }
+    let to = w.pos.ground().add(slide.scale(b.world.dt))
+    if !b.terrain.contains(to) || b.terrain.water_depth(to) > WADE_SKID { return .None }
+    let ground = b.terrain.on_ground(to)
+    if (ground.y - w.pos.y) > slide.len() * b.world.dt { return .None }
+    let v = slide.scale(speed / slide.len())
+    on.pos = ground
+    on.vel = bfcore.Vec3 { x: v.x, y: 0.0, z: v.y }
+    let kept = b.run_into(on, def)
+    on.vel = on.vel.scale(kept)
+    if on.vel.len() < WRECK_STOPS { return .None }
+    .Some(on)
+}
+
+priv fn crash_energy(def: bfsim.ArchetypeDef, vel: bfcore.Vec3) -> f32 { 0.5 * def.mass * vel.dot(vel) }
+
+/// Hits everyone on the ground a wreck touches, friend or foe, and returns the share of its speed it
+/// keeps: the heavier they are, the less.
+priv fn Battle.run_into(mut b: Battle, w: Wreck, def: bfsim.ArchetypeDef) -> f32 {
+    if def.crash_damage <= 0.0 { return 1.0 }
+    let kept: f32 = 1.0
+    b.spatial.query_box(w.pos.ground(), def.radius + b.max_radius, mut b.query_scratch)
+    for q in 0..b.query_scratch.len() {
+        let j = b.query_scratch[q]
+        if !b.world.is_live_at(j) || b.flies(j) || b.world.level[j] != w.level { continue }
+        let other = b.registry.archetype(b.world.archetype[j])
+        let from = b.world.position(j).sub(w.pos)
+        if from.ground().len() > def.radius + other.radius || from.y.abs() > other.eye_height + def.hull_height { continue }
+        let vel = w.vel.scale(kept)
+        b.world.health[j] = b.world.health[j] - crash_energy(def, vel) * def.crash_damage
+        b.world.suppression[j] = std.f32.min(1.0, b.world.suppression[j] + SUPPRESS_HIT)
+        // What one loses in momentum the other gains.
+        b.shove(j, vel, vel.ground().len() * def.mass * other.mass / (def.mass + other.mass))
+        kept *= def.mass / (def.mass + other.mass)
+        if b.world.health[j] <= 0.0 { b.remove_dead(j, NO_SHOOTER) }
+    }
+    kept
+}
+
+/// Sets off the `death_weapon` of a wreck.
+priv fn Battle.go_off(mut b: Battle, w: Wreck, def: bfsim.ArchetypeDef) {
+    let .Some(id) = def.death_weapon else { return }
+    let weapon = b.registry.weapon(id)
+    let at = raised(w.pos, 0.1)
+    let charge = Shot {
+        pos: at, vel: w.vel, faction: w.faction, damage: weapon.damage, penetration: weapon.penetration
+        blast_radius: weapon.blast_radius, crater_radius: weapon.crater_radius, crater_depth: weapon.crater_depth
+        cargo: .Shell, age: 0, knockback: weapon.knockback
+    }
+    let up = bfcore.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    b.emit(.Impact { at, normal: up, faction: w.faction, blast_radius: weapon.blast_radius, hit_unit: false, deflected: false })
+    b.burst(charge, at, raised(w.pos, def.hull_height), if w.level > 0 { Struck.Bridge { level: w.level } } else { Struck.Nothing }, true)
 }
 
 priv fn Battle.award_xp(mut b: Battle, shooter: bfcore.EntityId, amount: u32) {
@@ -1905,12 +2060,17 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
         deflected
     })
     // Just off whatever it hit, so that this does not count as standing in its way.
-    let burst = at.sub(travel.normalized().scale(0.1))
+    b.burst(shot, at, at.sub(travel.normalized().scale(0.1)), struck, false)
+}
+
+/// The blast of `shot` at `at`, and what it does to bridges and the ground. `burst` is the point that has
+/// to see whom the blast reaches, `struck` what was hit already. It spares friends unless `everyone`.
+priv fn Battle.burst(mut b: Battle, shot: Shot, at: bfcore.Vec3, burst: bfcore.Vec3, struck: Struck, everyone: bool) {
     if shot.blast_radius > 0.0 {
         b.spatial.query_box(at.ground(), shot.blast_radius + 4.0, mut b.query_scratch)
         for q in 0..b.query_scratch.len() {
             let j = b.query_scratch[q]
-            if struck != (Struck.Unit { slot: j }) && b.world.is_live_at(j) && b.registry.hostile(shot.faction, b.world.faction[j]) {
+            if struck != (Struck.Unit { slot: j }) && b.world.is_live_at(j) && (everyone || b.registry.hostile(shot.faction, b.world.faction[j])) {
                 let centre = raised(b.world.position(j), b.registry.archetype(b.world.archetype[j]).hull_height)
                 let away = centre.sub(at)
                 let fade = 1.0 - away.len() / shot.blast_radius
@@ -1922,7 +2082,7 @@ priv fn Battle.impact(mut b: Battle, shot: Shot, at: bfcore.Vec3, travel: bfcore
         }
         for si in 0..b.rts.structures.len() {
             if struck != (Struck.Building { index: si }) && b.rts.structures[si].alive
-                && b.registry.hostile(shot.faction, b.rts.structures[si].faction)
+                && (everyone || b.registry.hostile(shot.faction, b.rts.structures[si].faction))
             {
                 let fade = 1.0 - b.structure_distance(si, at) / shot.blast_radius
                 if fade > 0.0 { let _ = b.damage_structure(si, shot.damage * fade) }
@@ -2131,6 +2291,7 @@ pub fn Battle.step(mut b: Battle, rules: GameRules = GameRules.none()) {
     }
     b.push_apart(lanes)
     b.fly_shots([])
+    b.step_wrecks()
     b.add_lanes(mut lanes)
     for k in 0..lanes.len() {
         b.foot_lane(k, mut lanes[k])
@@ -2165,6 +2326,7 @@ pub fn Battle.step_parallel(mut b: Battle, rules: GameRules = GameRules.none()) 
     let flights = std.mem.take(mut b.flights)
     b.trace_shots(mut flights)
     b.fly_shots(flights)
+    b.step_wrecks()
     b.flights = move flights
     b.add_lanes(mut lanes)
     std.tasks.par_for_chunks_mut(mut lanes, 1) { k, mut lane => b.foot_lane(k, mut lane[0]) }
@@ -2241,7 +2403,7 @@ priv fn Battle.push_apart(mut b: Battle, lanes: Vec<Lane>) {
             b.put(i, lanes[i / LANE_SLOTS].places[i % LANE_SLOTS])
         }
     }
-    if b.shots.len() > 0 {
+    if b.shots.len() > 0 || b.wrecks.len() > 0 {
         b.spatial.rebuild(b.world)
         b.rebuild_hostiles()
     }
@@ -2339,6 +2501,12 @@ pub fn Battle.state_hash(b: Battle) -> u64 {
     }
     for i in 0..b.world.capacity() {
         if b.world.is_live_at(i) { h = bfcore.mix_u64(h, b.engaged_until[i]) }
+    }
+    for w in b.wrecks {
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, w.pos.x), w.pos.y), w.pos.z)
+        h = bfcore.mix_f32(bfcore.mix_f32(bfcore.mix_f32(h, w.vel.x), w.vel.y), w.vel.z)
+        h = bfcore.mix_u64(bfcore.mix_u64(bfcore.mix_u64(h, w.archetype.to_u64()), w.faction.to_u64()), w.level.to_u64())
+        h = bfcore.mix_u64(h, (if w.falling { 1u64 } else { 0u64 }) + (if w.live { 2u64 } else { 0u64 }))
     }
     if b.game.len() > 0 {
         h = bfcore.mix_u64(h, b.game.len())

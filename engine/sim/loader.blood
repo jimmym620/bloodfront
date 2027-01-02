@@ -12,7 +12,7 @@ namespace bfsim
 //                      "max_health", "speed", "turn_rate", "radius", "hull_height", "eye_height",
 //                      "size": [width, height, length], "sight_range", "armor": name, and optionally
 //                      "reverse_speed", "weapon": name, "cruise_altitude", "acceleration", "mass",
-//                      "slope_slowdown", "wade_depth", "draught" }],
+//                      "slope_slowdown", "wade_depth", "draught", "death_weapon": name, "crash_damage" }],
 //     "factions":   [{ "name", "alliance" }],
 //     "resources":  [{ "name", and optionally "starting", "max_storage" }],
 //     "techs":      [{ "name", "research_ticks", and optionally "costs": { resource: amount },
@@ -182,13 +182,15 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
     check_entry(n, path, [
         "name", "locomotion", "max_health", "speed", "reverse_speed", "turn_rate", "radius", "hull_height"
         "eye_height", "size", "sight_range", "armor", "weapon", "cruise_altitude"
-        "acceleration", "mass", "slope_slowdown", "wade_depth", "draught"
+        "acceleration", "mass", "slope_slowdown", "wade_depth", "draught", "death_weapon", "crash_damage"
     ])?
     let .Some(armor) = reference(n, "armor", path, r.armor_names)? else {
         fail LoadError { path: "$path.armor", reason: "missing" }
     }
     let weapon: Option<WeaponId> = .None
     if reference(n, "weapon", path, r.weapon_names)? is .Some(w) { weapon = .Some(WeaponId { index: w }) }
+    let death_weapon: Option<WeaponId> = .None
+    if reference(n, "death_weapon", path, r.weapon_names)? is .Some(w) { death_weapon = .Some(WeaponId { index: w }) }
     ArchetypeDef {
         locomotion: match text_of(n, "locomotion", path)? {
             "foot" => Locomotion.Foot,
@@ -215,6 +217,8 @@ priv fn read_archetype(n: std.json.DocNode, path: str, r: Registry) -> Archetype
         slope_slowdown: number_or(n, "slope_slowdown", path, 0.0)?
         wade_depth: number_or(n, "wade_depth", path, WADE_DEPTH)?
         draught: number_or(n, "draught", path, 1.0)?
+        death_weapon
+        crash_damage: number_or(n, "crash_damage", path, 0.0)?
     }
 }
 
