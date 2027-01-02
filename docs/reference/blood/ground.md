@@ -26,6 +26,8 @@ pub struct Battle {
     pub log: bfsim.CommandLog
     pub config: Config
     pub shots: Vec<Shot>
+    /// Wrecks that still move or are about to go off. What lies still is no longer here.
+    pub wrecks: Vec<Wreck>
     pub stats: Stats
     /// Observational per-tick work counters for host profilers (never affects determinism).
     pub last_profile: TickProfile
@@ -2059,6 +2061,25 @@ pub fn bfground.VisionMap.state_at_cell(v: VisionMap, alliance: u32, ix: u64, iz
 
 Returns visibility state (`VIS_UNEXPLORED`, `VIS_EXPLORED`, or `VIS_VISIBLE`) of cell `(ix, iz)`.
 
+### Wreck
+
+```blood
+pub struct Wreck {
+    pub pos: bfcore.Vec3
+    pub vel: bfcore.Vec3
+    pub archetype: u32
+    pub faction: u32
+    /// The bridge or tunnel it is on, 0 for none.
+    pub level: u32
+    /// In the air, and will hit what it falls on.
+    pub falling: bool
+    /// Its `ArchetypeDef.death_weapon` has yet to go off.
+    pub live: bool
+}
+```
+
+What is left of a destroyed unit for as long as it can still hurt someone. See `ArchetypeDef.crash_damage`.
+
 ## Functions
 
 ### blend
@@ -2523,6 +2544,14 @@ const SEEKS_GROUND: u32 = 0
 
 Events of `SkirmishAi.phase`.
 
+### SKID
+
+```blood
+const SKID: f32 = 0.5
+```
+
+Share of its speed along the ground a wreck keeps when it comes down.
+
 ### SLIDE_FRICTION
 
 ```blood
@@ -2542,7 +2571,7 @@ Distance ahead over which a unit feels the ground rise.
 ### SNAPSHOT_MAGIC
 
 ```blood
-pub const SNAPSHOT_MAGIC: u32 = 0x42465336u32
+pub const SNAPSHOT_MAGIC: u32 = 0x42465337u32
 ```
 
 First bytes of a snapshot; its last byte counts up when the layout changes. "BFS1" saves are
@@ -2555,6 +2584,7 @@ const SNAPSHOT_OLDEST: u32 = 0x42465332u32
 ```
 
 The oldest still loaded, "BFS2". What the older ones lack:
+- before 7: `Battle.wrecks`. Those in the air come down on nobody.
 - before 6: the map's layers (`LAYER_WATER`, `LAYER_DECKS`). Theirs are dry, without bridges or tunnels.
 - before 5: `World.speed`, what slides and how hard shots shove. Units with an `acceleration` set
   off anew, and shells in the air shove nobody.
@@ -2612,6 +2642,14 @@ pub const VIS_UNEXPLORED: u8 = 0u8
 pub const VIS_VISIBLE: u8 = 2u8
 ```
 
+### WADE_SKID
+
+```blood
+const WADE_SKID: f32 = 0.5
+```
+
+Deepest water a wreck slides through, in metres.
+
 ### WATCH_THRESHOLD
 
 ```blood
@@ -2632,6 +2670,14 @@ const WAVE_READY: u32 = 1
 ```blood
 const WAVE_SPENT: u32 = 2
 ```
+
+### WRECK_STOPS
+
+```blood
+const WRECK_STOPS: f32 = 1.0
+```
+
+A wreck slower than this hurts nobody any more.
 
 ### XP_HIT
 

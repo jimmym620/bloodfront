@@ -272,7 +272,8 @@ class WreckManager {
   ): void;
   /**
    * Throws every wreck and body near a blast, such as `particles.blasts`. Call it after `ingestUnits`, so
-   * that what just died is thrown by what killed it, and before `step`.
+   * that what just died is thrown by what killed it, and before `step`. Aircraft on their way down are not
+   * thrown, so that they land where the simulation has them crash (`ArchetypeDef.crash_damage`).
    */
   throwBy(blasts: readonly Blast[]): void;
   /**

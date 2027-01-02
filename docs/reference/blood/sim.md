@@ -47,6 +47,13 @@ pub struct ArchetypeDef {
     /// and its model's ground level, are at the waterline; those of an `Amphibious` unit stay at its
     /// wheels or tracks.
     pub draught: f32 = 1.0
+    /// What goes off when it is destroyed, where it stands or where its wreck comes down: the blast, crater
+    /// and knockback of this weapon, for friend and foe alike. With `.None` it just falls apart.
+    pub death_weapon: Option<WeaponId> = .None
+    /// How hard its wreck hits what it runs or falls into: damage per unit of energy, which is half its
+    /// `mass` times its speed squared. Armor does not help. A wreck goes on as the unit went, one in the
+    /// air falls. 0 leaves no wreck that could hit anyone.
+    pub crash_damage: f32 = 0.0
 }
 ```
 
