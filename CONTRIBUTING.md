@@ -29,3 +29,5 @@ Run these from the repository root:
 ## Sending Changes
 
 Open a pull request with your change and wait for CI to pass. Keep changes focused and include tests for new engine behavior.
+
+What you contribute is licensed under the same [MIT licence](LICENSE) as the rest of the engine.

@@ -32,3 +32,6 @@ captures/
 *.mp4
 *.webm
 !docs/**/*.png
+
+# Local cache of the Serena code tool
+.serena/
