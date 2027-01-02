@@ -1137,6 +1137,7 @@ export function exportRiggedGlb(asset: PbrMeshAsset): Uint8Array {
     if (mrRef) pbrMr.metallicRoughnessTexture = mrRef;
 
     const matObj: Record<string, unknown> = { name, pbrMetallicRoughness: pbrMr };
+    if (mrRef && mat.occlusionStrength) matObj.occlusionTexture = { ...mrRef, strength: mat.occlusionStrength };
     const normRef = addTex(mat.normalImageBytes, mat.normalMimeType);
     if (normRef) matObj.normalTexture = normRef;
     const emisRef = addTex(mat.emissiveImageBytes, mat.emissiveMimeType);

@@ -70,9 +70,10 @@ import {
 } from './quality';
 import { HEAT_BLEND, HEAT_FORMAT, PARTICLE_LAYER_ADD, PARTICLE_LAYER_BLEND, PARTICLE_LAYER_DEPTH, PARTICLE_LAYER_TEST, type ParticleLayerDraw, PARTICLE_TEXTURE_SIZE, PARTICLE_VERTEX_BUFFERS, ParticleGpu, createParticleLayerLayout, createVfxBindGroupLayout } from './particle_gpu';
 import { cullCode, postfxCode, shaderCode } from './shaders';
-import { GroundPaintGpu, groundPaintLayout } from './ground_paint_gpu';
+import { GroundPaintGpu, groundPaintLayout, loadPicture } from './ground_paint_gpu';
 import type { GroundPaint } from './ground_paint';
-import { bridgeFooting, type DeckScene } from './decks';
+import { splitDeckSurfaces, type DeckSurface } from './deck_meshes';
+import { bridgeFooting, type DeckMaterial, type DeckMaterials, type DeckScene } from './decks';
 import { SHAPE_VERTEX_FLOATS, ShapeList, type ShapeVertices } from './shapes';
 import {
   type ChunkInfo,
@@ -207,6 +208,12 @@ interface SubmeshDraw {
 /** One authored material of an asset. `textures` are the ones it owns, possibly shared with its siblings. */
 interface UnitMaterial {
   materialIndex: number;
+  bindGroup: GPUBindGroup;
+  textures: GPUTexture[];
+}
+
+interface LoadedDeckMaterial {
+  tileSize: number;
   bindGroup: GPUBindGroup;
   textures: GPUTexture[];
 }
@@ -1160,6 +1167,10 @@ export class WebGpuRenderer {
   private mapProps: StaticPropInstance[] = [];
   private structureProps: StaticPropInstance[] = [];
   private deckProps: StaticPropInstance[] = [];
+  /** Every deck there has been, as the wreckage of a fallen one is still drawn with its mesh. */
+  private readonly deckMeshes = new Map<number, UnitMeshGeometry>();
+  private deckMaterials: ReadonlyMap<DeckSurface, LoadedDeckMaterial> = new Map();
+  private deckMaterialRequest = 0;
   /** Boxes of `DeckScene.cleared`. */
   private deckGround: Float32Array = new Float32Array(0);
   private bridges: DeckScene['bridges'] = [];
@@ -1698,6 +1709,7 @@ export class WebGpuRenderer {
     emissiveTex: GPUTexture,
     hasAlbedoMap = false,
     teamColor?: PbrMaterialData['teamColor'],
+    occlusion = 0,
   ): GPUBindGroup {
     return this.device.createBindGroup({
       label: 'Unit PBR Material BindGroup',
@@ -1708,13 +1720,13 @@ export class WebGpuRenderer {
         { binding: 2, resource: normalTex.createView() },
         { binding: 3, resource: mrTex.createView() },
         { binding: 4, resource: emissiveTex.createView() },
-        { binding: 5, resource: { buffer: this.unitMaterialBuffer(hasAlbedoMap, teamColor) } },
+        { binding: 5, resource: { buffer: this.unitMaterialBuffer(hasAlbedoMap, teamColor, occlusion) } },
       ],
     });
   }
 
-  private unitMaterialBuffer(hasAlbedoMap: boolean, teamColor: PbrMaterialData['teamColor']): GPUBuffer {
-    const kind = `${hasAlbedoMap ? 'textured' : 'plain'}, team colour: ${teamColor ?? 'unmarked'}`;
+  private unitMaterialBuffer(hasAlbedoMap: boolean, teamColor: PbrMaterialData['teamColor'], occlusion: number): GPUBuffer {
+    const kind = `${hasAlbedoMap ? 'textured' : 'plain'}, team colour: ${teamColor ?? 'unmarked'}, occlusion: ${occlusion}`;
     let buffer = this.unitMaterialBuffers.get(kind);
     if (!buffer) {
       buffer = this.device.createBuffer({
@@ -1723,6 +1735,7 @@ export class WebGpuRenderer {
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       this.device.queue.writeBuffer(buffer, 0, new Uint32Array([hasAlbedoMap ? 1 : 0, teamColor === 'alpha' ? 2 : teamColor ? 1 : 0]));
+      this.device.queue.writeBuffer(buffer, 8, new Float32Array([occlusion]));
       this.unitMaterialBuffers.set(kind, buffer);
     }
     return buffer;
@@ -2020,6 +2033,7 @@ export class WebGpuRenderer {
         emissiveTex ?? this.defaultEmissiveTexture,
         albedo !== null,
         mat.teamColor,
+        mr ? mat.occlusionStrength : 0,
       ),
       textures: [albedoTex, normal, mrTex, emissiveTex].filter((t) => t !== null && t !== undefined),
     };
@@ -3159,13 +3173,84 @@ export class WebGpuRenderer {
 
   /** Draws the bridges and tunnels of `buildDeckScene`, in place of those before. */
   public setDecks({ meshes, props, cleared, bridges }: DeckScene): void {
-    for (const { id, geometry } of meshes) this.registerStaticPropMesh(id, geometry);
+    for (const { id, geometry } of meshes) this.deckMeshes.set(id, geometry);
+    this.registerDeckMeshes(meshes.map((m) => m.id));
     this.deckProps = props;
     this.deckGround = cleared;
     this.bridges = bridges;
     this.refreshPropObstacles();
     this.syncFooting();
     this.uploadCombinedStaticProps();
+  }
+
+  /**
+   * Gives the built-in bridges and tunnel portals, those standing and those to come, pictures in place of their
+   * plain colours. Resolves when they are on screen; of several calls the latest wins.
+   */
+  public async setDeckMaterials(materials: DeckMaterials): Promise<void> {
+    const request = ++this.deckMaterialRequest;
+    const loaded = new Map<DeckSurface, LoadedDeckMaterial>();
+    const free = (): void => loaded.forEach(({ textures }) => textures.forEach((t) => t.destroy()));
+    const results = await Promise.allSettled((['road', 'concrete'] as const).map(async (surface) => {
+      const material = materials[surface];
+      if (material) loaded.set(surface, await this.loadDeckMaterial(material));
+    }));
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed || this.destroyed || request !== this.deckMaterialRequest) {
+      free();
+      if (failed) throw failed.reason;
+      return;
+    }
+    const before = this.deckMaterials;
+    this.deckMaterials = loaded;
+    this.registerDeckMeshes(this.deckMeshes.keys());
+    for (const { textures } of before.values()) for (const t of textures) t.destroy();
+  }
+
+  private async loadDeckMaterial({ albedo, normal, orm, tileSize = 3 }: DeckMaterial): Promise<LoadedDeckMaterial> {
+    const results = await Promise.allSettled([
+      loadPicture(this.device, albedo, 'rgba8unorm-srgb'),
+      loadPicture(this.device, normal, 'rgba8unorm'),
+      loadPicture(this.device, orm, 'rgba8unorm'),
+    ]);
+    const textures = results.flatMap((r) => (r.status === 'fulfilled' && r.value ? [r.value] : []));
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed) {
+      for (const t of textures) t.destroy();
+      throw failed.reason;
+    }
+    const [color, bumps, surface] = results.map((r) => (r.status === 'fulfilled' ? r.value : undefined));
+    let mr = surface;
+    if (!mr) {
+      mr = this.createSolid1x1Texture('Deck Roughness', 'rgba8unorm', [255, 217, 0, 255]);
+      textures.push(mr);
+    }
+    return {
+      tileSize,
+      textures,
+      bindGroup: this.createUnitMatBindGroup(
+        color!, bumps ?? this.defaultNormalTexture, mr, this.defaultEmissiveTexture, true, undefined, surface ? 1 : 0,
+      ),
+    };
+  }
+
+  private registerDeckMeshes(ids: Iterable<number>): void {
+    for (const id of ids) {
+      const geometry = this.deckMeshes.get(id)!;
+      if (this.deckMaterials.size === 0) {
+        this.registerStaticPropMesh(id, geometry);
+        continue;
+      }
+      const tileOf = (surface: DeckSurface): number => this.deckMaterials.get(surface)?.tileSize ?? 1;
+      const split = splitDeckSurfaces(geometry, { road: tileOf('road'), concrete: tileOf('concrete'), plain: 1 });
+      this.claimStaticProp(id);
+      const mesh = this.uploadLodMesh(`Deck ${id}`, split.geometry, split.ranges);
+      mesh.submeshes = split.ranges.map(({ surface, firstIndex, indexCount }) => ({
+        firstIndex, indexCount, bindGroup: this.deckMaterials.get(surface)?.bindGroup ?? this.defaultUnitMatBindGroup,
+      }));
+      // The pictures belong to all decks together, so no mesh owns them
+      this.installStaticProp(id, { mesh, geometry: split.geometry, bindGroup: this.defaultUnitMatBindGroup, textures: [] });
+    }
   }
 
   /** Scattered props keep clear of the structures and of the decks. */
@@ -5115,6 +5200,7 @@ export class WebGpuRenderer {
     this.defaultMrTexture.destroy();
     this.defaultEmissiveTexture.destroy();
     for (const buffer of this.unitMaterialBuffers.values()) buffer.destroy();
+    for (const { textures } of this.deckMaterials.values()) for (const t of textures) t.destroy();
     this.shadowTexture.destroy();
     this.losTexture.destroy();
     this.fowTexture.destroy();

@@ -20,6 +20,11 @@ export interface PbrMaterialData {
   normalMimeType?: string;
   metallicRoughnessImageBytes?: Uint8Array;
   metallicRoughnessMimeType?: string;
+  /**
+   * How strongly the red of the metallic-roughness picture darkens corners in ambient light, 0 to 1. Set for a
+   * glTF material whose `occlusionTexture` is that same picture, as exporters pack them; one of its own is not read.
+   */
+  occlusionStrength?: number;
   emissiveImageBytes?: Uint8Array;
   emissiveMimeType?: string;
   /**
@@ -162,6 +167,7 @@ interface GltfMaterial {
     metallicRoughnessTexture?: GltfTextureRef;
   };
   normalTexture?: GltfTextureRef;
+  occlusionTexture?: GltfTextureRef & { strength?: number };
   emissiveTexture?: GltfTextureRef;
   emissiveFactor?: [number, number, number];
   extras?: { teamColor?: unknown };
@@ -384,22 +390,25 @@ function readIndices(doc: GltfDoc, bin: DataView, accessorIndex: number): Uint32
   return out;
 }
 
+function imageOf(doc: GltfDoc, texIndex: number | undefined): number | undefined {
+  const texture = texIndex === undefined ? undefined : doc.textures?.[texIndex];
+  return texture?.extensions?.KHR_texture_basisu?.source ?? texture?.source;
+}
+
 function extractTextureBytes(
   doc: GltfDoc,
   buffer: ArrayBuffer,
   binOffset: number,
   texIndex: number | undefined,
 ): { bytes: Uint8Array; mimeType: string } | null {
-  if (texIndex === undefined) return null;
-  const texture = doc.textures?.[texIndex];
-  const imgIdx = texture?.extensions?.KHR_texture_basisu?.source ?? texture?.source;
+  const imgIdx = imageOf(doc, texIndex);
   const imgDef = imgIdx !== undefined ? doc.images?.[imgIdx] : undefined;
   if (imgDef?.bufferView === undefined) return null;
   const bv = doc.bufferViews?.[imgDef.bufferView];
   if (!bv) return null;
   return {
     bytes: new Uint8Array(buffer, binOffset + (bv.byteOffset ?? 0), bv.byteLength).slice(),
-    mimeType: imgDef.mimeType ?? (texture?.extensions?.KHR_texture_basisu ? KTX2_MIME : 'image/png'),
+    mimeType: imgDef.mimeType ?? (doc.textures![texIndex!]!.extensions?.KHR_texture_basisu ? KTX2_MIME : 'image/png'),
   };
 }
 
@@ -422,6 +431,7 @@ function uvUnpackOf(def: GltfMaterial | undefined): ((u: number, v: number) => [
 function readMaterial(
   def: GltfMaterial | undefined,
   readTexture: (texIndex: number | undefined) => { bytes: Uint8Array; mimeType: string } | null,
+  imageIndex: (texIndex: number | undefined) => number | undefined,
 ): PbrMaterialData {
   const pbr = def?.pbrMetallicRoughness;
   const material: PbrMaterialData = {
@@ -445,6 +455,10 @@ function readMaterial(
   if (mrTex) {
     material.metallicRoughnessImageBytes = mrTex.bytes;
     material.metallicRoughnessMimeType = mrTex.mimeType;
+    const occlusion = def?.occlusionTexture;
+    if (occlusion && imageIndex(occlusion.index) === imageIndex(pbr!.metallicRoughnessTexture!.index)) {
+      material.occlusionStrength = occlusion.strength ?? 1;
+    }
   }
   const emissiveTex = readTexture(def?.emissiveTexture?.index);
   if (emissiveTex) {
@@ -745,7 +759,7 @@ export function parseGlbPbrAsset(buffer: ArrayBuffer): PbrMeshAsset {
   // A file whose primitives name no material at all uses its first one.
   const noneAssigned = indicesByMaterial.size <= 1 && !Array.from(indicesByMaterial.keys()).some((i) => i >= 0);
   const materialAt = (index: number): PbrMaterialData =>
-    readMaterial(doc!.materials?.[index < 0 && noneAssigned ? 0 : index], readTexture);
+    readMaterial(doc!.materials?.[index < 0 && noneAssigned ? 0 : index], readTexture, (i) => imageOf(doc!, i));
 
   const groups = Array.from(indicesByMaterial).sort(([a], [b]) => Number(a < 0) - Number(b < 0));
   const indices = new Uint32Array(groups.reduce((sum, [, list]) => sum + list.length, 0));

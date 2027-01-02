@@ -192,8 +192,8 @@ describe('createBridgeGeometry', () => {
       const o0 = mesh.indices[t]! * UNIT_VERTEX_FLOATS;
       const o1 = mesh.indices[t + 1]! * UNIT_VERTEX_FLOATS;
       const o2 = mesh.indices[t + 2]! * UNIT_VERTEX_FLOATS;
-      // Roadway top faces are PART_MAIN (0), point upward (ny > 0.9), and span the interior roadway
-      if (mesh.vertices[o0 + 8]! !== 0) continue;
+      // Roadway top faces are PART_ROAD (0.1), point upward (ny > 0.9), and span the interior roadway
+      if (mesh.vertices[o0 + 8]! !== Math.fround(0.1)) continue;
       const ny = mesh.vertices[o0 + 4]!;
       if (ny <= 0.9) continue;
       const avgX = (mesh.vertices[o0]! + mesh.vertices[o1]! + mesh.vertices[o2]!) / 3;

@@ -97,6 +97,8 @@ struct UnitMaterial {
   hasAlbedoMap: u32,
   // What takes the team's colour in the brightness of the texture: 0 nothing, 1 everything, 2 by its alpha
   teamColor: u32,
+  // How much the red of `mrTexture` darkens corners, 0 when it means nothing (glTF's occlusion strength)
+  occlusion: f32,
 }
 @group(1) @binding(5) var<uniform> unitMaterial: UnitMaterial;
 
@@ -1936,7 +1938,7 @@ fn unit_fs(input: UnitVsOut) -> @location(0) vec4<f32> {
   let underAo = mix(0.72, 1.0, smoothstep(-0.45, 0.25, baseN.y));
   let groundContact = mix(0.76, 1.0, smoothstep(0.0, 0.16, input.localHeight));
   let shadowVis = sample_shadow_pcf(input.worldPos, baseN, input.clipPos.xy) * groundContact;
-  let baseAo = heightAo * underAo;
+  let baseAo = heightAo * underAo * mix(1.0, mrSample.r, unitMaterial.occlusion);
   var color = eval_pbr_lighting(albedo, metallic, roughness, n, viewDir, shadowVis, baseAo);
   color += eval_point_lights(input.worldPos, albedo, metallic, roughness, n, viewDir);
 

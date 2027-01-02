@@ -114,6 +114,25 @@ export function inTunnel(decks: readonly MapDeck[], x: number, y: number, z: num
   });
 }
 
+/** Pictures for a surface of the built-in bridges and tunnel portals, by URL or as file bytes. */
+export interface DeckMaterial {
+  albedo: string | Uint8Array;
+  /** glTF-style normal map (green up). */
+  normal?: string | Uint8Array;
+  /** Ambient occlusion, roughness and metalness in red, green and blue, as Poly Haven's `arm` and glTF have them. */
+  orm?: string | Uint8Array;
+  /** Metres one copy of the pictures covers, 3 if left out. */
+  tileSize?: number;
+}
+
+/** For `renderer.setDeckMaterials`. A surface left out keeps its plain colour. */
+export interface DeckMaterials {
+  /** The roadway. */
+  road?: DeckMaterial;
+  /** Kerbs, sides, underside, piers and portals. */
+  concrete?: DeckMaterial;
+}
+
 /** What the renderer and the page's loose bodies need to know of the decks. */
 export interface DeckScene {
   /** The built-in meshes, with the ids they are to be registered under. */
