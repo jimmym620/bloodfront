@@ -535,6 +535,7 @@ export const NATIVE_CMD = {
   galaxyLaunchInvasion: 33,
   setParam: 34,
   gameCommandFor: 35,
+  selectUnits: 36,
 } as const;
 
 /** `OP_QUERY` subqueries. */
@@ -853,6 +854,10 @@ export function decodeInit(r: ByteReader): NativeBootPacket {
  * `SimHost`'s counterpart for the native binary: the same ticks and the same `SIM_API`, each made
  * of one or more round trips. Callers must run one operation at a time.
  */
+/** The native simulation is the engine's own program; a game's exports are only in its WASM. */
+const noGameExports = (name: string): Promise<never> =>
+  Promise.reject(new Error(`Cannot call "${name}": the desktop's native simulation has no WASM exports. Use ?worker=1 for the WASM build.`));
+
 class NativeSim {
   private seed = NATIVE_BOOT_SEED;
   /** Tick of the last frame. Only frames advance the battle, so this is always current. */
@@ -933,6 +938,10 @@ class NativeSim {
           w.f32(...viewProj.subarray(0, 16), minX, minY, maxX, maxY).u8(additive),
         )
       ).u32(),
+    callExport: noGameExports,
+    queryExport: noGameExports,
+    queryExportJson: noGameExports,
+    selectUnits: (ids, additive) => this.count('selectUnits', (w) => w.ids(ids).u8(additive)),
     controlGroup: (group, assign, additive) =>
       this.count('controlGroup', (w) => w.u32(group).u8(assign).u8(additive)),
     selectionCenter: async () => {

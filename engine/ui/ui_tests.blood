@@ -73,6 +73,19 @@ test "ray picking, screen box select, control groups, and drag-facing commands w
     assert sel.selected.len() == 3 && sel.groups[1].len() == 3
 }
 
+test "selecting by id takes only the player's own live units, without their squads" {
+    let b = ui_battle()
+    let sel = SelectionState.new(0)
+    let own = b.world.id_at(2)
+    let hostile = b.world.id_at(4)
+    assert sel.select_ids(b.world, [own, hostile, own, bfcore.EntityId.none()], false) == 1
+    assert sel.selected[0] == own
+    assert sel.select_ids(b.world, [b.world.id_at(0)], true) == 2
+    let dead = b.world.id_at(1)
+    assert b.world.despawn(dead)
+    assert sel.select_ids(b.world, [dead, hostile], false) == 0
+}
+
 test "hud snapshot serializes selection card, minimap blips, and orbital abilities cleanly" {
     let b = ui_battle()
     let sel = SelectionState.new(0)

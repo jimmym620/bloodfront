@@ -197,6 +197,9 @@ pub fn bf_selected_count(handle: u64) -> u32 { bfweb.selected_count(handle) }
 @export("bf_write_selected_ids")
 pub fn bf_write_selected_ids(handle: u64, mut out: [u64]) -> u32 { bfweb.write_selected_ids(handle, mut out) }
 
+@export("bf_select_units")
+pub fn bf_select_units(handle: u64, units: [u64], additive: u32) -> u32 { bfweb.select_units(handle, units, additive) }
+
 @export("bf_game_word_count")
 pub fn bf_game_word_count(handle: u64) -> u32 { bfweb.game_word_count(handle) }
 

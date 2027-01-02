@@ -1349,6 +1349,17 @@ export async function createGame(options: GameOptions) {
     sim,
     camera,
     inputMap,
+    /**
+     * Selects units as a click would, so the HUD and `onSelectionChanged` follow. Only the
+     * player's own units are taken. Resolves to how many are then selected.
+     */
+    select: async (ids: readonly bigint[], options: { additive?: boolean } = {}): Promise<number> => {
+      const count = await sim.selectUnits([...ids], options.additive ?? false);
+      notifySelection();
+      losDirty = true;
+      hudDirty = true;
+      return count;
+    },
     /** The controller and touch support; `controls.gamepad.rumble` shakes the pad. */
     controls,
     audio,
