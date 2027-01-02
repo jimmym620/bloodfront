@@ -51,6 +51,7 @@ import { TheaterController, type TheaterMode } from './theaters';
 import { isBiomeThemeName } from './theme';
 import { UnitInterpolator } from './unit_interp';
 import { startUpdater } from './updater';
+import { CollapseManager } from './collapse';
 import { WreckManager } from './wrecks';
 import {
   type AbilitySlotHud,
@@ -283,6 +284,7 @@ async function boot(): Promise<void> {
   const audio = new WebAudioRuntime();
   const particles = new VisualParticleSystem();
   const wrecks = new WreckManager();
+  const collapses = new CollapseManager(renderer);
   const assets = new AssetManager({
     gpuDevice: renderer.getDevice?.() ?? null,
     audioContext: () => audio.getAudioContext(),
@@ -808,6 +810,7 @@ async function boot(): Promise<void> {
   const syncTerrainFull = (reframeCamera: boolean): void => {
     const stats = renderer.initTerrainChunks(sim.terrainSource(), sim.heights);
     sim.releaseChunks();
+    collapses.noteStructures(sim.obstacles);
     bakeMinimap();
     losDirty = true;
     fowDirty = true;
@@ -853,6 +856,7 @@ async function boot(): Promise<void> {
     // rapid crater height edits throttle minimap re-bake to 4 Hz so bombardment doesn't stall CPU.
     if (frame.obstacles) {
       renderer.uploadObstacles(frame.obstacles);
+      collapses.noteStructures(frame.obstacles);
       bakeMinimap();
       minimapCraterDirty = false;
       lastMinimapBakeMs = arriveMs;
@@ -902,6 +906,8 @@ async function boot(): Promise<void> {
     particles.clear();
     wrecks.clear();
     renderer.setWrecks([]);
+    collapses.clear();
+    renderer.setDebris([]);
     syncTerrainFull(benchReframe);
   };
 
@@ -1846,10 +1852,14 @@ async function boot(): Promise<void> {
     if (benchRunner) {
       wrecks.clear();
       renderer.setWrecks([]);
+      collapses.clear();
+      renderer.setDebris([]);
     } else {
       wrecks.ingestUnits(sim.tick, units, unitCount, RENDER_UNIT_STRIDE_FLOATS);
       wrecks.throwBy(particles.blasts);
       renderer.setWrecks(wrecks.step(paused ? 0 : dt, particles, sampleHeight));
+      collapses.throwBy(particles.blasts);
+      renderer.setDebris(collapses.step(paused ? 0 : dt, vfx, vfxCount, sampleHeight, particles));
     }
     if (!interpEnabled || paused || benchRunner) {
       // Show the exact tick, and start afresh later so the wait does not count as a slow tick.

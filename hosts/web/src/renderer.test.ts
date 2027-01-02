@@ -247,6 +247,43 @@ describe('structure boxes', () => {
   });
 });
 
+describe('collapsed buildings', () => {
+  const box = new Float32Array([4, 2, 0, 8, 4, 8, 0, -2]);
+  const all = (source: number, pieces: number) => Array.from({ length: pieces }, (_, piece) => ({ meshId: source, piece, x: 0, y: 0, z: 0 }));
+
+  test('a building breaks into pieces of the mesh it is drawn with, once per mesh', () => {
+    const boxed = renderer.breakStructure(box)!;
+    expect([boxed.source, boxed.y, boxed.pieces.length > 8]).toEqual([-1, 0, true]);
+    renderer.registerStaticPropMesh(9, buildBoulderMesh());
+    renderer.setStructureMeshMap({ 1: { meshId: 9, scale: [6, 6, 6] } });
+    const meshed = renderer.breakStructure(box)!;
+    expect([meshed.source, meshed.scale]).toEqual([9, [6, 6, 6]]);
+    renderer.breakStructure(box);
+    expect(gpu.live('Broken Mesh 9 VB').length).toBe(1);
+    renderer.setDebris([...all(-1, boxed.pieces.length), ...all(9, meshed.pieces.length)]);
+    const drawn = () => {
+      render();
+      return renderer.getFrameStats().drawCalls;
+    };
+    const many = drawn();
+    renderer.setDebris([]);
+    expect(many - drawn()).toBeGreaterThanOrEqual(boxed.pieces.length + meshed.pieces.length);
+  });
+
+  test('another mesh under the same id is broken anew, and nothing outlives the renderer', () => {
+    renderer.registerStaticPropMesh(9, buildBoulderMesh());
+    renderer.setStructureMeshMap({ 1: { meshId: 9 } });
+    const { source, pieces } = renderer.breakStructure(box)!;
+    renderer.setDebris(all(source, pieces.length));
+    renderer.registerStaticPropMesh(9, buildBoulderMesh());
+    expect(gpu.live('Broken Mesh').length).toBe(0);
+    render();
+    renderer.breakStructure(box);
+    renderer.destroy();
+    expect(gpu.live('Broken Mesh').length + gpu.live('Debris').length).toBe(0);
+  });
+});
+
 describe('device loss', () => {
   test('is reported', async () => {
     gpu.loseDevice('driver reset');
