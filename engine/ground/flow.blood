@@ -10,6 +10,8 @@ pub struct FlowField {
     /// `Terrain.nav_version` the field was built for.
     pub nav_version: u64
     pub cost: Vec<u32>
+    /// Movement class the field is for.
+    pub class: u32 = 0
     /// Changes of the ground the costs account for, counted like `Terrain.edit_count`. The
     /// default is for a field whose ground is not known.
     edits: u64 = std.u64.MAX
@@ -22,14 +24,15 @@ priv const NEIGHBOURS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 
 /// A closed goal cell leaves the field unreachable (`Battle` snaps movement goals to
 /// `Terrain.nearest_open` before requesting a field).
 @overflow(wrap)
-pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
+pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2, class: u32 = 0) -> FlowField {
+    let open = t.costs(class)
     let goal_cell = t.index_at(goal)
     let cost: Vec<u32> = Vec.filled(t.width * t.depth, UNREACHABLE)
-    if t.cost[goal_cell] == 0 { return FlowField { goal: goal_cell, nav_version: t.nav_version, cost, edits: t.edit_count() } }
+    if open[goal_cell] == 0 { return FlowField { goal: goal_cell, nav_version: t.nav_version, cost, class, edits: t.edit_count() } }
     // Steps are small whole numbers, so the open cells can be kept by cost in a ring of
     // buckets, one longer than the dearest step.
     let dearest: u8 = 1
-    for c in t.cost {
+    for c in open {
         dearest = std.num.max(dearest, c)
     }
     let ring = 14 * dearest.to_u64() + 1
@@ -49,7 +52,7 @@ pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
             buckets[slot].truncate(buckets[slot].len() - 1)
             pending -= 1
             // A cell found again at a lower cost was settled there; nothing enters a closed one.
-            if cost[cell] != here || t.cost[cell] == 0 { continue }
+            if cost[cell] != here || open[cell] == 0 { continue }
             let x = cell % t.width
             let z = cell / t.width
             for n in 0u64..8 {
@@ -57,9 +60,9 @@ pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
                 if t.beside(x, z, n) is .Some(from) {
                     // Most neighbours are already as cheap as a step from here could make them,
                     // which is quicker to see than whether the step is open.
-                    let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                    let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * open[cell].to_u32()
                     if total < cost[from.cell]
-                        && t.step_over(from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
+                        && t.step_over(open, from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
                     {
                         cost[from.cell] = total
                         buckets[total.to_u64() % ring].push(from.cell)
@@ -70,7 +73,7 @@ pub fn FlowField.build(t: Terrain, goal: bfcore.Vec2) -> FlowField {
         }
         here += 1
     }
-    FlowField { goal: goal_cell, nav_version: t.nav_version, cost, edits: t.edit_count() }
+    FlowField { goal: goal_cell, nav_version: t.nav_version, cost, class, edits: t.edit_count() }
 }
 
 /// Changes of the ground so far.
@@ -140,13 +143,14 @@ priv fn seed(cell: u64, cost: u32) -> u64 { (cost.to_u64() << 32) | cell }
 /// The cheapest way on from `cell` by the costs of its neighbours, `UNREACHABLE` without one.
 @overflow(wrap)
 priv fn FlowField.cheapest(f: FlowField, t: Terrain, cell: u64) -> u32 {
+    let open = t.costs(f.class)
     let best = UNREACHABLE
     let x = cell % t.width
     let z = cell / t.width
     for n in 0u64..8 {
         if t.beside(x, z, n) is .Some(to) {
             let onward = f.cost[to.cell]
-            if onward < best && t.step_over(cell, to.cell, to.diagonal, to.beside_to, to.beside_from) is .Some(step) {
+            if onward < best && t.step_over(open, cell, to.cell, to.diagonal, to.beside_to, to.beside_from) is .Some(step) {
                 best = std.num.min(best, onward + step)
             }
         }
@@ -158,7 +162,7 @@ priv fn FlowField.cheapest(f: FlowField, t: Terrain, cell: u64) -> u32 {
 /// them, but where little changed only the cells whose way led through it are worked out again.
 pub fn FlowField.refresh(mut f: FlowField, t: Terrain) {
     if !f.repair(t) {
-        let fresh = FlowField.build(t, t.cell_center(f.goal))
+        let fresh = FlowField.build(t, t.cell_center(f.goal), f.class)
         f.cost = std.mem.take(mut fresh.cost)
     }
     f.nav_version = t.nav_version
@@ -170,7 +174,8 @@ pub fn FlowField.refresh(mut f: FlowField, t: Terrain) {
 @overflow(wrap)
 fn FlowField.repair(mut f: FlowField, t: Terrain) -> bool {
     if f.edits < t.edits_dropped || f.edits > t.edit_count() || t.edits_nav != t.nav_version { return false }
-    if t.cost[f.goal] == 0 || f.cost[f.goal] != 0 { return false }
+    let open = t.costs(f.class)
+    if open[f.goal] == 0 || f.cost[f.goal] != 0 { return false }
     let front = Front.new()
     // Only steps out of cells in or beside the changed ground can have opened, closed or
     // changed their cost.
@@ -208,7 +213,7 @@ fn FlowField.repair(mut f: FlowField, t: Terrain) -> bool {
         let z = cell / t.width
         for n in 0u64..8 {
             if t.beside(x, z, n) is .Some(from) {
-                let leaned = was + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                let leaned = was + (if from.diagonal { 14u32 } else { 10u32 }) * open[cell].to_u32()
                 if f.cost[from.cell] == leaned && from.cell != f.goal { front.push(from.cell, leaned) }
             }
         }
@@ -228,14 +233,14 @@ fn FlowField.repair(mut f: FlowField, t: Terrain) -> bool {
     front.start(move seeds)
     while front.next() is .Some(next) {
         let (cell, here) = next
-        if f.cost[cell] != here || t.cost[cell] == 0 { continue }
+        if f.cost[cell] != here || open[cell] == 0 { continue }
         let x = cell % t.width
         let z = cell / t.width
         for n in 0u64..8 {
             if t.beside(x, z, n) is .Some(from) {
-                let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * t.cost[cell].to_u32()
+                let total = here + (if from.diagonal { 14u32 } else { 10u32 }) * open[cell].to_u32()
                 if total < f.cost[from.cell]
-                    && t.step_over(from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
+                    && t.step_over(open, from.cell, cell, from.diagonal, from.beside_from, from.beside_to).is_some()
                 {
                     f.cost[from.cell] = total
                     front.push(from.cell, total)
@@ -281,6 +286,7 @@ pub fn FlowField.reachable(f: FlowField, t: Terrain, from: bfcore.Vec2) -> bool 
 @overflow(wrap)
 pub fn FlowField.next_cell(f: FlowField, t: Terrain, cell: u64) -> Option<u64> {
     if f.cost[cell] == UNREACHABLE || cell == f.goal { return .None }
+    let open = t.costs(f.class)
     let best: Option<u64> = .None
     let best_cost = f.cost[cell]
     let x = cell % t.width
@@ -288,7 +294,7 @@ pub fn FlowField.next_cell(f: FlowField, t: Terrain, cell: u64) -> Option<u64> {
     for n in 0u64..8 {
         if t.beside(x, z, n) is .Some(to) {
             // The step goes out of this cell, so the neighbour's row is the one it ends in.
-            if f.cost[to.cell] < best_cost && t.step_over(cell, to.cell, to.diagonal, to.beside_to, to.beside_from).is_some() {
+            if f.cost[to.cell] < best_cost && t.step_over(open, cell, to.cell, to.diagonal, to.beside_to, to.beside_from).is_some() {
                 best = .Some(to.cell)
                 best_cost = f.cost[to.cell]
             }
@@ -297,14 +303,14 @@ pub fn FlowField.next_cell(f: FlowField, t: Terrain, cell: u64) -> Option<u64> {
     best
 }
 
-/// True when a unit can walk the straight line between two points: every cell the line
+/// True when a unit of movement class `class` can walk the straight line between two points: every cell the line
 /// passes through is open and no step along it is too steep.
-pub fn Terrain.walkable_line(t: Terrain, from: bfcore.Vec2, to: bfcore.Vec2) -> bool {
+pub fn Terrain.walkable_line(t: Terrain, from: bfcore.Vec2, to: bfcore.Vec2, class: u32 = 0) -> bool {
     let steps = std.num.max(1u64, (from.dist(to) / (t.cell * 0.5)).ceil().to_u64())
     loop (i: u64 = 1, cell: u64 = t.index_at(from)) {
         if i > steps { break true }
         let next = t.index_at(from.add(to.sub(from).scale(i.to_f32() / steps.to_f32())))
-        if next != cell && t.step_cost(cell, next).is_none() { break false }
+        if next != cell && t.step_cost(cell, next, class).is_none() { break false }
         continue(i + 1, next)
     }
 }

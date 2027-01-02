@@ -1,0 +1,209 @@
+namespace bfground
+
+// Water: who can cross it, how routes, orders, spawning and craters respect it, where things float
+// and where shells burst.
+
+priv const WT_SHIP: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 5 }
+priv const WT_AMPHIBIAN: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 6 }
+priv const WT_LEVEL: f32 = -0.5
+
+/// `sc_registry` with a ship of 2 m draught and an amphibious walker.
+priv fn wt_registry() -> bfsim.Registry {
+    let r = sc_registry()
+    let tank = r.archetype(SC_TANK.index)
+    let walker = r.archetype(SC_WALKER.index)
+    let _ = r.add_archetype("ship", bfsim.ArchetypeDef { locomotion: .Ship, draught: 2.0, weapon: .None, ..tank })
+    let _ = r.add_archetype("amphibian", bfsim.ArchetypeDef { locomotion: .Amphibious, draught: 0.8, ..walker })
+    r
+}
+
+/// A flat field split by a river from north to south: 4 m deep and 20 m wide, its surface at `WT_LEVEL`.
+/// From z = 30 on a ford crosses it, `ford` metres deep.
+priv fn wt_river(ford: f32) -> Battle {
+    let t = Terrain.flat(65, 65, 2.0, sc_v2(-64.0, -64.0), 0.0)
+    for iz in 0u64..65 {
+        for ix in 27u64..38 {
+            t.set_height(ix, iz, if t.world_z(iz) >= 30.0 { WT_LEVEL - ford } else { WT_LEVEL - 4.0 })
+        }
+    }
+    t.set_water(.Some(WT_LEVEL))
+    Battle.new(wt_registry(), move t, bforbital.OrbitalTheater.new(), 7, 1.0 / 30.0, Config.default())
+}
+
+priv fn wt_at(b: Battle, unit: bfcore.EntityId) -> bfcore.Vec2 { b.world.ground_position(unit.index.to_u64()) }
+
+test "units wade a ford and never deeper than they can" {
+    let b = wt_river(0.4)
+    let unit = sc_place(mut b, SC_WALKER, SC_US, -20.0, 0.0)
+    b.command(0, .Move { unit, to: sc_v2(20.0, 0.0) })
+    for _ in 0..1400 {
+        b.step()
+        assert b.terrain.water_depth(wt_at(b, unit)) <= bfsim.WADE_DEPTH + 1.0
+        assert b.terrain.costs(b.class_at(0))[b.terrain.index_at(wt_at(b, unit))] != 0
+    }
+    assert wt_at(b, unit).dist(sc_v2(20.0, 0.0)) < 1.0
+
+    // A ford too deep for it is no way across; a taller unit takes it.
+    let deep = wt_river(0.9)
+    let small = sc_place(mut deep, SC_WALKER, SC_US, -20.0, 0.0)
+    deep.command(0, .Move { unit: small, to: sc_v2(20.0, 0.0) })
+    deep.run(1400)
+    assert wt_at(deep, small).x < -10.0
+    let tall = wt_river(0.9)
+    tall.registry.archetypes[SC_WALKER.index.to_u64()].wade_depth = 1.0
+    let big = sc_place(mut tall, SC_WALKER, SC_US, -20.0, 0.0)
+    tall.command(0, .Move { unit: big, to: sc_v2(20.0, 0.0) })
+    tall.run(1400)
+    assert wt_at(tall, big).dist(sc_v2(20.0, 0.0)) < 1.0
+}
+
+test "ships keep to water deep enough for them, and amphibious units go straight across" {
+    let b = wt_river(0.4)
+    let ship = sc_place(mut b, WT_SHIP, SC_US, 0.0, -50.0)
+    let swimmer = sc_place(mut b, WT_AMPHIBIAN, SC_US, -20.0, 0.0)
+    // The ford stops the ship: it goes as near as it can.
+    b.command(0, .Move { unit: ship, to: sc_v2(0.0, 26.0) })
+    b.command(0, .Move { unit: swimmer, to: sc_v2(20.0, 0.0) })
+    for _ in 0..500 {
+        b.step()
+        assert b.terrain.water_depth(wt_at(b, ship)) >= 2.0
+        assert b.world.pos_y[ship.index.to_u64()] == WT_LEVEL
+        assert wt_at(b, swimmer).y.abs() < 8.0
+        let feet = b.world.pos_y[swimmer.index.to_u64()]
+        assert feet == std.f32.max(b.terrain.height_at(wt_at(b, swimmer).x, wt_at(b, swimmer).y), WT_LEVEL - 0.8)
+    }
+    assert wt_at(b, ship).dist(sc_v2(0.0, 26.0)) < 1.0 && wt_at(b, swimmer).dist(sc_v2(20.0, 0.0)) < 1.0
+    b.command(b.world.tick, .Move { unit: ship, to: sc_v2(30.0, 0.0) })
+    b.run(600)
+    assert b.terrain.water_depth(wt_at(b, ship)) >= 2.0 && wt_at(b, ship).x > 6.0
+}
+
+test "units start, land and build only where they can be" {
+    let b = wt_river(0.4)
+    let ship = sc_place(mut b, WT_SHIP, SC_US, 16.0, 0.0)
+    let walker = sc_place(mut b, SC_WALKER, SC_US, 6.0, 0.0)
+    assert b.terrain.water_depth(wt_at(b, ship)) >= 2.0 && b.terrain.water_depth(wt_at(b, walker)) <= 0.5
+    // A pod over the middle of the river puts its walkers ashore.
+    b.land_pod(0, SC_WALKER.index, 4, sc_v2(0.0, 0.0))
+    for i in 2u64..6 {
+        assert b.terrain.costs(b.class_at(i))[b.terrain.index_at(b.world.ground_position(i))] != 0
+    }
+    let def = sc_barracks(mut b)
+    let open = b.terrain.footprint_dry(Footprint { center: sc_v2(-30.0, 0.0), radius: b.rts.structure_defs[def.index.to_u64()].radius })
+    assert open && !b.terrain.footprint_dry(Footprint { center: sc_v2(-12.0, 0.0), radius: 4.0 })
+    assert b.can_place_structure(0, def.index, sc_v2(-30.0, 0.0)) && !b.can_place_structure(0, def.index, sc_v2(0.0, 0.0))
+}
+
+test "a formation ordered to the bank keeps every member out of the river" {
+    let b = wt_river(0.4)
+    let squad = b.world.new_squad()
+    let lead = b.spawn(SC_WALKER, SC_US, sc_v2(-40.0, 0.0), 0.0, squad)
+    for k in 1u64..12 { let _ = b.spawn(SC_WALKER, SC_US, sc_v2(-40.0 - k.to_f32(), 0.0), 0.0, squad) }
+    b.command(0, .Move { unit: lead, to: sc_v2(-11.0, 0.0) })
+    b.step()
+    for i in 0u64..12 {
+        let .Move { to } = b.world.order[i] else { assert false; continue }
+        assert b.terrain.costs(b.class_at(i))[b.terrain.index_at(to)] != 0
+    }
+}
+
+test "a crater opens a way for water, and raised ground closes it" {
+    // A dam across the river, its top just under the surface: no way through for a ship.
+    let b = wt_river(0.4)
+    for ix in 27u64..38 { b.terrain.set_height(ix, 32, WT_LEVEL - 0.3) }
+    let walker = sc_place(mut b, SC_WALKER, SC_US, -20.0, 0.0)
+    let ship = sc_place(mut b, WT_SHIP, SC_US, 0.0, -30.0)
+    b.command(0, .Move { unit: ship, to: sc_v2(0.0, 20.0) })
+    b.run(400)
+    assert wt_at(b, ship).y < 0.0
+    assert b.terrain.walkable_line(wt_at(b, walker), sc_v2(20.0, 0.0), b.class_at(0))
+    for _ in 0..3 { let _ = b.terrain.crater(sc_v2(0.0, 0.0), 6.0, 2.0) }
+    assert !b.terrain.walkable_line(wt_at(b, walker), sc_v2(20.0, 0.0), b.class_at(0))
+    b.command(b.world.tick, .Move { unit: ship, to: sc_v2(0.0, 20.0) })
+    b.run(600)
+    assert wt_at(b, ship).dist(sc_v2(0.0, 20.0)) < 1.0
+    // Every class still finds the costs it would on a map made like this from the start.
+    for class in 1u32..=b.terrain.grids.len().to_u32() {
+        let kept = b.terrain.costs(class).to_vec()
+        b.terrain.regrid_all()
+        assert b.terrain.costs(class).to_vec() == kept
+    }
+}
+
+test "routes of every movement class follow the ground as fresh ones would" {
+    let b = wt_river(0.4)
+    let fields: Vec<FlowField> = []
+    for class in 0u32..=b.terrain.grids.len().to_u32() {
+        fields.push(FlowField.build(b.terrain, if class == b.move_class(WT_SHIP) { sc_v2(0.0, -40.0) } else { sc_v2(30.0, 0.0) }, class))
+    }
+    let rng = bfcore.Rng.new(5)
+    for _ in 0u64..12 {
+        let _ = b.terrain.crater(sc_v2(rng.range_f32(-20.0, 20.0), rng.range_f32(-50.0, 50.0)), 6.0, 1.5)
+        for k in 0..fields.len() {
+            fields[k].refresh(b.terrain)
+            assert fields[k].cost == FlowField.build(b.terrain, b.terrain.cell_center(fields[k].goal), fields[k].class).cost
+        }
+    }
+}
+
+test "shells burst on the water, and sight passes through it" {
+    let b = wt_river(0.4)
+    let high = bfcore.Vec3 { x: 0.0, y: 9.5, z: 0.0 }
+    let bed = bfcore.Vec3 { x: 0.0, y: -10.5, z: 0.0 }
+    assert b.terrain.first_hit(high, bed) == .Some(0.5)
+    // From under the water only the ground is in the way.
+    let sunk = bfcore.Vec3 { x: 0.0, y: -2.0, z: 0.0 }
+    assert (b.terrain.first_hit(sunk, bed) ?? 0.0) > 0.2
+    b.record_events = true
+    b.shots.push(Shot {
+        pos: high, vel: bfcore.Vec3 { x: 0.0, y: -60.0, z: 0.0 }, faction: 0, damage: 1.0, penetration: 1.0
+        blast_radius: 2.0, crater_radius: 2.0, crater_depth: 1.0, cargo: .Shell, age: 0
+    })
+    b.run(20)
+    let told = b.take_events()
+    assert told.len() == 1 && b.stats.craters == 0
+    let .Impact { at, .. } = told[0] else { assert false; return }
+    assert (at.y - WT_LEVEL).abs() < 0.001
+}
+
+test "a dry map keeps one set of costs, and water can come and go" {
+    let b = sc_battle(33, 4)
+    let unit = sc_place(mut b, SC_WALKER, SC_US, -20.0, 0.0)
+    b.command(0, .Move { unit, to: sc_v2(20.0, 0.0) })
+    b.step()
+    assert b.terrain.grids.len() == 0 && b.class_at(0) == 0
+    b.terrain.set_water(.Some(0.3))
+    b.step()
+    assert b.terrain.grids.len() == 1 && b.class_at(0) == 1
+    b.terrain.set_water(.None)
+    b.run(400)
+    assert b.terrain.grids.len() == 0 && wt_at(b, unit).dist(sc_v2(20.0, 0.0)) < 1.0
+}
+
+priv fn wt_save_matches() -> () needs { std.tasks.Tasks } fails { BadSnapshot } {
+    let b = wt_river(0.4)
+    for k in 0u64..300 {
+        let z = -60.0 + (k % 50).to_f32() * 1.7
+        let row = (k / 50).to_f32() * 2.0
+        let kind = [SC_TANK, SC_RIFLE, WT_SHIP, WT_AMPHIBIAN, SC_MORTAR, SC_WALKER][k % 6]
+        let side = if k % 2 == 0 { SC_US } else { SC_THEM }
+        let unit = sc_place(mut b, kind, side, if kind == WT_SHIP { 0.0 } else if k % 2 == 0 { -30.0 - row } else { 30.0 + row }, z)
+        b.command(0, .AttackMove { unit, to: sc_v2(if k % 2 == 0 { 25.0 } else { -25.0 }, 0.0 - z) })
+    }
+    b.run(40)
+    let bytes = b.save_snapshot()
+    let r = Battle.load_snapshot(bytes, b.registry.clone(), b.theater.clone())?
+    assert r.terrain.water == .Some(WT_LEVEL) && r.save_snapshot() == bytes
+    for _ in 0..40 {
+        b.step()
+        r.step_parallel()
+        assert b.state_hash() == r.state_hash()
+    }
+    let level = b.state_hash()
+    b.terrain.water = .Some(WT_LEVEL + 0.1)
+    assert b.state_hash() != level
+}
+
+test "a battle on water saves, loads and goes on the same, in parallel too" {
+    provide { std.tasks.PoolTasks } { wt_save_matches()? }
+}

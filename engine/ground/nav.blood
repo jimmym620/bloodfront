@@ -1,0 +1,151 @@
+namespace bfground
+
+// Which ground each kind of unit can stand on. Cells closed to everyone are in `Terrain.cost`; water
+// closes some to those that cannot cross it, and everything but water to ships. Units with the same
+// needs form a movement class, and each class has its own copy of the costs with its closed cells at
+// 0, kept up to date as the ground changes. Class 0 is `Terrain.cost` itself, so a map where no unit
+// is told apart has no copies.
+
+/// What a kind of unit needs of a cell, besides that it is not closed to everyone.
+@derive(Copy, Eq, Show)
+pub struct MoveClass {
+    /// Metres of water over the ground, at least and at most. Dry ground has endlessly little.
+    pub min_depth: f32
+    pub max_depth: f32
+}
+
+/// Class 0: goes wherever anything does.
+const ANYWHERE: MoveClass = MoveClass { min_depth: -std.f32.INFINITY, max_depth: std.f32.INFINITY }
+
+/// The costs as one class finds them.
+struct NavGrid {
+    class: MoveClass
+    cost: Vec<u8>
+}
+
+/// What a unit of `def` needs on this map. `ANYWHERE` unless the map tells it apart.
+fn Terrain.class_for(t: Terrain, def: bfsim.ArchetypeDef) -> MoveClass {
+    match def.locomotion {
+        .Ship => MoveClass { min_depth: def.draught, ..ANYWHERE },
+        .Foot | .Vehicle => if t.water.is_some() { MoveClass { max_depth: def.wade_depth, ..ANYWHERE } } else { ANYWHERE },
+        .Amphibious | .Air => ANYWHERE,
+    }
+}
+
+/// Metres of water over ground of `height`.
+fn Terrain.depth_over(t: Terrain, height: f32) -> f32 {
+    if t.water is .Some(level) { level - height } else { -std.f32.INFINITY }
+}
+
+/// Metres of water at `p`, 0 on dry ground.
+pub fn Terrain.water_depth(t: Terrain, p: bfcore.Vec2) -> f32 { std.f32.max(0.0, t.depth_over(t.height_at(p.x, p.y))) }
+
+/// The point under `p` on the ground, or on the water where the ground lies under it.
+pub fn Terrain.on_surface(t: Terrain, p: bfcore.Vec2) -> bfcore.Vec3 {
+    let ground = t.on_ground(p)
+    if t.water is .Some(level) { bfcore.Vec3 { y: std.f32.max(ground.y, level), ..ground } } else { ground }
+}
+
+/// Sets the height of the water's surface for the whole map, or drains it with `.None`. Counts as a
+/// change of the ground in `version`.
+pub fn Terrain.set_water(mut t: Terrain, level: Option<f32>) {
+    t.water = level
+    t.version += 1
+    t.changed(CellRect { min_x: 0, min_z: 0, max_x: t.width - 1, max_z: t.depth - 1 }, true)
+}
+
+/// Whether `class` can be in `cell`, as far as anyone can.
+priv fn Terrain.fits(t: Terrain, class: MoveClass, cell: u64) -> bool {
+    let depth = t.depth_over(t.heights[cell])
+    depth >= class.min_depth && depth <= class.max_depth
+}
+
+/// The costs for movement class `class`: 0 where it cannot go.
+@inline(always) fn Terrain.costs(t: Terrain, class: u32) -> [u8] from { t } {
+    if class == 0 { t.cost } else { t.grids[class.to_u64() - 1].cost }
+}
+
+/// Keeps a grid for each of `classes`, the movement classes from 1 on.
+fn Terrain.set_classes(mut t: Terrain, classes: Vec<MoveClass>) {
+    t.grids.clear()
+    for class in classes {
+        t.grids.push(NavGrid { class, cost: t.cost.clone() })
+    }
+    t.regrid_all()
+}
+
+/// Brings the grids up to date with cells in `r`.
+fn Terrain.regrid(mut t: Terrain, r: CellRect) {
+    for g in 0..t.grids.len() {
+        let class = t.grids[g].class
+        for iz in r.min_z..=r.max_z {
+            for ix in r.min_x..=r.max_x {
+                let cell = t.index(ix, iz)
+                t.grids[g].cost[cell] = if t.fits(class, cell) { t.cost[cell] } else { 0u8 }
+            }
+        }
+    }
+}
+
+fn Terrain.regrid_all(mut t: Terrain) {
+    t.regrid(CellRect { min_x: 0, min_z: 0, max_x: t.width - 1, max_z: t.depth - 1 })
+    t.grids_nav = t.nav_version
+}
+
+/// Whether every cell under `f` is shallow enough to build in.
+fn Terrain.footprint_dry(t: Terrain, f: Footprint) -> bool {
+    for cell in t.footprint_cells(f) {
+        if t.depth_over(t.heights[cell]) > bfsim.WADE_DEPTH { return false }
+    }
+    true
+}
+
+/// Works out the movement classes anew from the registry and the map, and brings their grids up to
+/// date. Routes are dropped when the classes changed, since they are kept by class.
+fn Battle.sync_classes(mut b: Battle) {
+    b.class_of.clear()
+    let classes: Vec<MoveClass> = []
+    for def in b.registry.archetypes {
+        let class = b.terrain.class_for(def)
+        let index: u64 = 0
+        if class != ANYWHERE {
+            index = classes.len() + 1
+            for k in 0..classes.len() {
+                if classes[k] == class { index = k + 1 }
+            }
+            if index > classes.len() { classes.push(class) }
+        }
+        b.class_of.push(index.to_u32())
+    }
+    let same = classes.len() == b.terrain.grids.len()
+    for k in 0..classes.len() {
+        if same && b.terrain.grids[k].class != classes[k] { same = false }
+    }
+    if !same {
+        b.terrain.set_classes(classes)
+        b.drop_flows()
+    } else if b.terrain.grids_nav != b.terrain.nav_version {
+        // Someone changed the ground by hand.
+        b.terrain.regrid_all()
+    }
+}
+
+/// Movement class of an archetype, for `Terrain.nearest_open` and the like. It can change when the
+/// registry or the map's water does.
+pub fn Battle.move_class(b: Battle, archetype: bfsim.ArchetypeId) -> u32 { b.class_of[archetype.index.to_u64()] }
+
+/// Movement class of the unit in slot `i`.
+@inline(always) fn Battle.class_at(b: Battle, i: u64) -> u32 { b.class_of[b.world.archetype[i].to_u64()] }
+
+/// Whether unit `i` may be at `to`, coming from `from`: in a cell open to it, or anywhere while it is
+/// in a closed one, so that it can get out.
+@inline(always) fn Battle.may_enter(b: Battle, i: u64, from: bfcore.Vec2, to: bfcore.Vec2) -> bool {
+    let open = b.terrain.costs(b.class_at(i))
+    open[b.terrain.index_at(to)] != 0 || open[b.terrain.index_at(from)] == 0
+}
+
+/// How far above its feet the hull of a unit at `at` can be seen and hit: the part under water cannot.
+fn Terrain.hull_showing(t: Terrain, def: bfsim.ArchetypeDef, at: bfcore.Vec3) -> f32 {
+    let .Some(level) = t.water else { return def.hull_height }
+    std.f32.max(def.hull_height, std.f32.min(level - at.y + 0.1, def.eye_height))
+}

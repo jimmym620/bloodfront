@@ -128,3 +128,12 @@ test "a large field is the same every time, and sound as its armies meet" (seed:
     assert a.state_hash() == b.state_hash()
     assert problems(a).len() == 0
 }
+
+test "water, wading depth and draught can be set as parameters, and what floats is not a problem" {
+    let b = tiny(1)
+    b.registry.archetypes[0].locomotion = .Amphibious
+    apply_params(mut b, [parse_override("terrain.water=2.5")?, parse_override("archetype.walker.draught=0.5")?, parse_override("archetype.walker.wade_depth=0.9")?])?
+    assert b.terrain.water == .Some(2.5) && b.registry.archetypes[0].draught == 0.5 && b.registry.archetypes[0].wade_depth == 0.9f32
+    b.step()
+    assert problems(b).len() == 0 && b.world.pos_y[0] == 2.0
+}

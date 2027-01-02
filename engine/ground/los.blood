@@ -108,9 +108,16 @@ priv fn Terrain.obstacle_blocks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> b
     false
 }
 
-/// Where the segment first meets the ground or a rigid obstacle.
+/// Where the segment first meets the ground, a rigid obstacle or, coming from above, the water.
 pub fn Terrain.first_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> {
     let best = t.ground_hit(a, b)
+    if t.water is .Some(level) {
+        // Where the ground stands above the water, the segment has met it before it gets this low.
+        if a.y >= level && b.y < level {
+            let at = (a.y - level) / (a.y - b.y)
+            if at < (best ?? 2.0) { best = .Some(at) }
+        }
+    }
     let around = sweep(a, b)
     for o in t.obstacles {
         if !near_box(around, o.bounds) { continue }
