@@ -2,6 +2,42 @@
 
 Bloodfront is an engine-only repository (`engine/*` + `hosts/web/src/sdk.ts`). Downstream games should vendor or sync Bloodfront cleanly **without forking `tactical.wgsl`, `postfx.wgsl`, or `renderer.ts`**. If the shaders live at another path in your repository, edit only `hosts/web/src/shaders.ts`.
 
+## Moving a Game From a Copied Engine to the Package
+
+The engine is now an installed dependency, so a game no longer copies or edits its files. The rest
+of this guide still applies to games that keep a copy.
+
+1. Add the dependency to the game's `package.json` (`"bloodfront": "github:<owner>/<repo>#vX.Y.Z"`,
+   `file:` or a packed tarball), with `vite` and `typescript`, and run `bun install`.
+2. Delete the copy (`vendor/bloodfront`, the copied web host) and run `bunx bloodfront sync`. It
+   points `workspace.blood` at `node_modules/bloodfront` and writes `abi_exports.blood`, the `bf_*`
+   forwarders. Then delete from your `web.blood` every export you had only copied: keep `bf_create`
+   and whatever you do your own way, and run `bunx bloodfront exports`. Keep `fn rules()` in a
+   `.blood` file of the package; the generated `bf_step` and `bf_step_fast` pass it.
+3. Add `plugins: [bloodfront()]` (`import bloodfront from 'bloodfront/vite'`) to `vite.config.ts`.
+4. Replace the copied `main.ts` with your own page over `createGame` (`bloodfront new` writes a small
+   one to start from). Your code imports from `bloodfront` and `bloodfront/style.css` only.
+5. Upgrade later with `bun run bloodfront upgrade [version]`.
+
+What used to need an edit, and what replaces it:
+
+| Edit in the copy | Hook or option |
+| --- | --- |
+| Own unit, obstacle, prop and structure meshes | `meshes` |
+| Own theme, particle effects | `theme`, `effects` |
+| Particle cap, LOD and other preset numbers | `qualityProfiles` |
+| Camera pitch, distance, shake, trauma, start pose | `camera`, `cameraShake`, `camera.addTrauma` |
+| WASM somewhere else, own seed | `wasmUrl`, `seed` |
+| Own 3D marks (rings, lines, translucent triangles, domes) | `onDraw` with `shapes` |
+| Labels and icons over the world | `worldToClient` in `onFrame` |
+| Own effects or sounds from battle events | `onVfx`, `onPacket`, `particles`, `audio` |
+| Own HUD, menus, end screens | your HTML, filled in `onHud`; `setPaused` |
+| HUD of the engine with other radar colours | `attachTacticalHud(game, { minimap })` |
+| Clicks, hover, hotkeys of your own | `onPointerDown`, `onPointerMove`, `onKeyDown` |
+| State your rules keep, shown on the page | `game.hud.gameWords` (your `Battle.game`) |
+| Orders your rules understand | `game.dispatch({ kind: 'Game', ... })`, section 7 |
+| Spectating | `setFaction` |
+
 ## 1. Shader / Host ABI Version (`SHADER_ABI_VERSION`)
 
 `hosts/web/src/theme.ts` (re-exported from `hosts/web/src/sdk.ts` and `renderer.ts`) exports:

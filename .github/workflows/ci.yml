@@ -78,14 +78,18 @@ jobs:
 
       - uses: ./.github/actions/setup-blood
 
-      - name: Scaffold, check, test and build a new game
+      # From a packed tarball, outside the repository, so the game gets only what a release ships.
+      - name: Make a game from the packed engine, then check, test, build and start it
         run: |
-          ./bloodfront new "$RUNNER_TEMP/new-game" --name new_game
+          bun pm pack --destination "$RUNNER_TEMP/engine"
+          ./bloodfront new "$RUNNER_TEMP/new-game" --name new_game --engine "file:$(ls "$RUNNER_TEMP"/engine/*.tgz)"
           cd "$RUNNER_TEMP/new-game"
-          blood check
+          bun install
           blood lint
-          blood test .
-          ./scripts/build-web.sh
+          bun run test
+          bun run build
+          bun run check
+          bun "$GITHUB_WORKSPACE/scripts/smoke-game.ts" .
 
   wasm-web:
     name: WASM & web host
@@ -118,6 +122,7 @@ jobs:
           bun test tools/net/lockstep.test.ts
           bun test tools/rig-asset.test.ts
           bun test tools/import-glb.test.ts
+          bun test tools/exports.test.ts tools/upgrade.test.ts
 
       - name: Test and build hosts/web
         working-directory: hosts/web
