@@ -1,7 +1,7 @@
 # Bloodfront — Phased Build Plan
 
 > **Current Phase:** Phases 0–8 complete
-> **Pinned Blood Toolchain:** `0.0.28` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
+> **Pinned Blood Toolchain:** `0.0.30` (`scripts/BLOOD_VERSION` + `workspace.blood`; Blood is pre-alpha with no backward-compatibility guarantee before 1.0).
 
 ## Core Principles
 
