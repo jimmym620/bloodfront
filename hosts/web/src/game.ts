@@ -1369,7 +1369,8 @@ export async function createGame(options: GameOptions) {
     renderer.uploadVfx(mergedVfx.data, mergedVfx.count);
     renderer.uploadParticles(particles.takeGpuFrame());
 
-    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, nowMs * 0.001);
+    const { targetX, targetY, targetZ } = camera.getPose();
+    renderer.render(camera.viewProj, camera.invViewProj, camera.eye, nowMs * 0.001, [targetX, targetY, targetZ]);
 
     const renderElapsedMs = performance.now() - renderStartMs;
     smoothRenderMs = smoothRenderMs * 0.85 + renderElapsedMs * 0.15;
