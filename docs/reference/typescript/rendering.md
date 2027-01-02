@@ -52,7 +52,13 @@ class DynamicScaleController {
   getMsaa(): boolean;
   /** Switches mode. `auto` starts over from full resolution with MSAA. */
   setMode(mode: RenderScaleMode): void;
-  /** Takes note of a frame that began at `nowMs`. Call it for every frame, with the time `requestAnimationFrame` gives. */
+  /**
+   * Whether to draw at this refresh of the screen. Where a fast screen's own rate is out of reach, `auto` draws at
+   * every second refresh: as fast as it goes, frames would take one, two or three refreshes in turns, which
+   * looks worse than the lower rate. Ask it at every `requestAnimationFrame`, and skip the frame if it says no.
+   */
+  due(nowMs: number): boolean;
+  /** Takes note of a frame that is drawn, at the time `nowMs` that `requestAnimationFrame` gives. Call it once for each. */
   frame(nowMs: number): void;
   /** Feeds the GPU time of a frame finished at `nowMs`, and returns the scale for the next one. */
   update(gpuMs: number, nowMs: number): number;

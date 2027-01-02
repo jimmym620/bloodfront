@@ -3039,8 +3039,10 @@ describe('render scale', () => {
    * A screen and a graphics card: `fullMs` is what a full-size frame costs at full clock. One with time to
    * spare clocks down until a frame takes `lazy` of the time there is. Frames come late when it is not done in time.
    */
-  const play = (c: DynamicScaleController, fullMs: number, seconds: number, screenMs = 1000 / 60, lazy = 0.6, from = 0): { now: number; scales: number[]; late: number } => {
+  const play = (c: DynamicScaleController, fullMs: number, seconds: number, screenMs = 1000 / 60, lazy = 0.6, from = 0): { now: number; scales: number[]; late: number; refreshes: number[] } => {
     let now = from;
+    let drawn = from;
+    const refreshes: number[] = [];
     const scales: number[] = [c.getScale()];
     let late = 0;
     let frames = 0;
@@ -3048,13 +3050,16 @@ describe('render scale', () => {
       const cost = fullMs * (0.2 + 0.8 * c.getScale() ** 2) * (c.getMsaa() ? 1.1 : 1);
       const gap = Math.ceil(cost / screenMs - 1e-6) * screenMs;
       now += gap;
+      while (!c.due(now)) now += screenMs;
       frames++;
       if (gap > screenMs * 1.5) late++;
+      refreshes.push(Math.round((now - drawn) / screenMs));
+      drawn = now;
       c.frame(now);
       const scale = c.update(Math.max(cost, screenMs * lazy), now);
       if (scale !== scales[scales.length - 1]) scales.push(scale);
     }
-    return { now, scales, late: late / frames };
+    return { now, scales, late: late / frames, refreshes };
   };
 
   test('auto leaves the picture alone while no frame is late, however long a card at low clock takes', () => {
@@ -3100,6 +3105,42 @@ describe('render scale', () => {
     const weak = loaded();
     play(weak, 14, 40, fast, 0.6, 500);
     expect(weak.getScale()).toBe(1);
+  });
+
+  test('at half the rate of a fast screen every frame is shown for two refreshes', () => {
+    const fast = 1000 / 144;
+    const c = new DynamicScaleController();
+    for (let t = 0; t < 60; t++) c.frame(t * fast);
+    // Between one refresh and two at full size, so that frames would come after one or two in turns
+    const { now } = play(c, 9.5, 6, fast, 0.5, 500);
+    expect(c.getScale()).toBe(1);
+    const steady = play(c, 9.5, 60, fast, 0.5, now);
+    expect(new Set(steady.refreshes)).toEqual(new Set([2]));
+    expect(steady.scales).toEqual([1]);
+
+    // An easy scene brings the full rate back, and keeps it
+    const easy = play(c, 4, 12, fast, 0.5, steady.now);
+    expect(new Set(play(c, 4, 10, fast, 0.5, easy.now).refreshes)).toEqual(new Set([1]));
+  });
+
+  test('a 90 Hz screen is not halved to 45', () => {
+    const c = new DynamicScaleController();
+    for (let t = 0; t < 60; t++) c.frame((t * 1000) / 90);
+    play(c, 20, 20, 1000 / 90, 0.5, 700);
+    expect(c['halfRate']).toBe(true);
+    for (let now = 30_000, t = 0; t < 50; t++, now += 1000 / 90) {
+      expect(c.due(now)).toBe(true);
+      c.frame(now);
+    }
+  });
+
+  test('a fixed scale draws at every refresh', () => {
+    const c = new DynamicScaleController('100');
+    for (let t = 0; t < 200; t++) {
+      expect(c.due(t * 7)).toBe(true);
+      c.frame(t * 7);
+      c.update(12, t * 7);
+    }
   });
 
   test('late frames of a card with little to do do not lower the resolution', () => {

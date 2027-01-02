@@ -1478,7 +1478,7 @@ export async function createGame(options: GameOptions) {
   const tickLoop = (nowMs: number): void => {
     if (deviceLost || destroyed) return;
     controls.gamepad.poll(nowMs);
-    drawFrame(nowMs);
+    if (renderScale.due(nowMs)) drawFrame(nowMs);
     frameHandle = requestAnimationFrame(tickLoop);
   };
 
