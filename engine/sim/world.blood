@@ -47,11 +47,15 @@ pub struct World {
     /// Radians about +Y; 0 faces +Z.
     pub yaw: Vec<f32>
     /// Metres per second along its facing, backwards if negative. Only kept for archetypes with an
-    /// `acceleration`; 0 for all others, however fast they go.
+    /// `acceleration` or a `min_speed`; 0 for all others, however fast they go.
     pub speed: Vec<f32>
     /// Metres per second at which a blast has it sliding over the ground, whatever it drives.
     pub slide_x: Vec<f32>
     pub slide_z: Vec<f32>
+    /// Metres per second the unit moved over the ground in the last tick, however it moved. Kept only while
+    /// a weapon of the registry leads its target, else 0.
+    pub vel_x: Vec<f32>
+    pub vel_z: Vec<f32>
     /// Independent turret / weapon azimuth in radians; tracks aimed target separately from hull.
     pub turret_yaw: Vec<f32>
     /// Visual/kinematic barrel recoil in `[0, 1]`, bumped on fire and decaying each tick.
@@ -96,6 +100,8 @@ pub fn World.new(seed: u64, dt: f32) -> World {
         speed: []
         slide_x: []
         slide_z: []
+        vel_x: []
+        vel_z: []
         recoil: []
         health: []
         cooldown: []
@@ -175,6 +181,8 @@ priv fn World.push_row(mut w: World) {
     w.speed.push(0.0)
     w.slide_x.push(0.0)
     w.slide_z.push(0.0)
+    w.vel_x.push(0.0)
+    w.vel_z.push(0.0)
     w.recoil.push(0.0)
     w.health.push(0.0)
     w.cooldown.push(0)
@@ -209,9 +217,12 @@ pub fn World.spawn(mut w: World, registry: Registry, s: Spawn) -> bfcore.EntityI
     let wrapped_yaw = bfcore.wrap_angle(s.yaw)
     w.yaw[i] = wrapped_yaw
     w.turret_yaw[i] = wrapped_yaw
-    w.speed[i] = 0.0
+    // What cannot stop starts off flying.
+    w.speed[i] = registry.archetype(s.archetype.index).min_speed
     w.slide_x[i] = 0.0
     w.slide_z[i] = 0.0
+    w.vel_x[i] = 0.0
+    w.vel_z[i] = 0.0
     w.recoil[i] = 0.0
     w.health[i] = registry.archetype(s.archetype.index).max_health
     w.cooldown[i] = 0
@@ -309,6 +320,7 @@ pub fn World.hash(w: World, seed: u64) -> u64 {
             h = bfcore.mix_f32(h, w.recoil[i])
             if w.speed[i] != 0.0 { h = bfcore.mix_f32(h, w.speed[i]) }
             if w.slide_x[i] != 0.0 || w.slide_z[i] != 0.0 { h = bfcore.mix_f32(bfcore.mix_f32(h, w.slide_x[i]), w.slide_z[i]) }
+            if w.vel_x[i] != 0.0 || w.vel_z[i] != 0.0 { h = bfcore.mix_f32(bfcore.mix_f32(h, w.vel_x[i]), w.vel_z[i]) }
             h = bfcore.mix_f32(h, w.health[i])
             h = bfcore.mix_u64(h, w.cooldown[i].to_u64())
             h = mix_order(h, w.order[i])

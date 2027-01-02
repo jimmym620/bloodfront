@@ -267,6 +267,11 @@ interface GameOptions {
   map?: MapDocument | string;
   /** Draw units between ticks. True by default. */
   interpolate?: boolean;
+  /**
+   * Soldiers with a skeleton killed near the camera fall as ragdolls, as many as the graphics preset
+   * allows. True by default; false leaves them to fall as one box, like other wrecks.
+   */
+  ragdolls?: boolean;
   /** Shake the camera for nearby blasts; it gets used to a barrage. True by default. */
   cameraShake?: boolean;
   /** The element that shows the selection box; one is made if left out. */

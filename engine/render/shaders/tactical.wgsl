@@ -1777,6 +1777,61 @@ fn skinned_unit_vs(input: SkinnedUnitVsIn) -> UnitVsOut {
   return out;
 }
 
+// ============================================================================
+// Fallen soldiers with a skeleton (`ragdoll_gpu.ts`): each has 64 joint matrices
+// of its own, which take the bind pose straight to the world
+// ============================================================================
+
+@group(2) @binding(1) var<storage, read> ragdollJoints: array<mat4x4<f32>>;
+
+struct RagdollVsIn {
+  @location(0) localPos: vec3<f32>,
+  @location(1) localNormal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) partId: f32,
+  @location(9) joints: vec4<f32>,
+  @location(10) weights: vec4<f32>,
+  // x: slot, y: health, z, w: the bind height of its base and one over its longest side
+  @location(4) slotHp: vec4<f32>,
+  @location(5) primary: vec4<f32>,
+  @location(6) accent: vec4<f32>,
+}
+
+fn ragdoll_matrix(slot: f32, joints: vec4<f32>, weights: vec4<f32>) -> mat4x4<f32> {
+  let j = min(vec4<u32>(round(max(joints, vec4<f32>(0.0)))), vec4<u32>(63u)) + vec4<u32>(u32(slot) * 64u);
+  let w = weights / max(weights.x + weights.y + weights.z + weights.w, 1e-5);
+  return ragdollJoints[j.x] * w.x + ragdollJoints[j.y] * w.y + ragdollJoints[j.z] * w.z + ragdollJoints[j.w] * w.w;
+}
+
+@vertex
+fn ragdoll_vs(input: RagdollVsIn) -> UnitVsOut {
+  let m = ragdoll_matrix(input.slotHp.x, input.joints, input.weights);
+  let worldPos = (m * vec4<f32>(input.localPos, 1.0)).xyz;
+
+  var out: UnitVsOut;
+  out.clipPos = frame.viewProj * vec4<f32>(worldPos, 1.0);
+  out.worldPos = worldPos;
+  out.worldNormal = normalize(mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz) * input.localNormal);
+  out.primaryColor = input.primary.rgb;
+  out.accentColor = input.accent.rgb;
+  out.uv = input.uv;
+  out.partId = input.partId;
+  out.localHeight = clamp((input.localPos.y - input.slotHp.z) * input.slotHp.w, 0.0, 1.0);
+  out.hpAndFlags = vec2<f32>(input.slotHp.y, 0.0);
+  out.vetAndSupp = vec2<f32>(0.0);
+  return out;
+}
+
+@vertex
+fn shadow_ragdoll_vs(
+  @location(0) localPos: vec3<f32>,
+  @location(4) slotHp: vec4<f32>,
+  @location(9) joints: vec4<f32>,
+  @location(10) weights: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+  return frame.lightViewProj * (ragdoll_matrix(slotHp.x, joints, weights) * vec4<f32>(localPos, 1.0));
+}
+
 struct StaticPropVsIn {
   @location(0) localPos: vec3<f32>,
   @location(1) localNormal: vec3<f32>,

@@ -1,0 +1,227 @@
+namespace bfground
+
+// Fixed-wing flight, what a weapon may be aimed at, lead, and proximity fuses.
+
+const WG_JET: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 5 }
+const WG_HELI: bfsim.ArchetypeId = bfsim.ArchetypeId { index: 6 }
+
+/// Weapons of `sc_registry`.
+const WG_GUN: u64 = 0
+
+/// `sc_registry` with an unarmed jet (25 to 40 m/s, turning on 50 m at full speed) and an unarmed
+/// helicopter, on a field `2 * (points - 1)` metres across.
+priv fn wg_battle(points: u64) -> Battle {
+    let b = sc_battle(points, 5)
+    let tank = b.registry.archetype(SC_TANK.index)
+    let _ = b.registry.add_archetype("jet", bfsim.ArchetypeDef {
+        locomotion: .Air, cruise_altitude: 30.0, speed: 40.0, min_speed: 25.0, turn_rate: 0.8, acceleration: 10.0
+        max_health: 2000.0, sight_range: 300.0, weapon: .None, ..tank
+    })
+    let _ = b.registry.add_archetype("heli", bfsim.ArchetypeDef {
+        locomotion: .Air, cruise_altitude: 30.0, speed: 10.0, weapon: .None, ..tank
+    })
+    b
+}
+
+/// What a flight came to: how often the aircraft came within `near` of `goal`, the slowest it flew, how
+/// often it changed from turning one way to the other, and whether it stayed on the map.
+@derive(Copy)
+priv struct Flown { passes: u64, slowest: f32, swaps: u64, inside: bool, farthest: f32 }
+
+priv fn wg_fly(mut b: Battle, i: u64, goal: bfcore.Vec2, ticks: u64, near: f32) -> Flown {
+    let out = Flown { passes: 0, slowest: std.f32.MAX, swaps: 0, inside: true, farthest: 0.0 }
+    let was_near = false
+    let turning: f32 = 0.0
+    for _ in 0..ticks {
+        let yaw = b.world.yaw[i]
+        let before = b.world.ground_position(i)
+        b.step()
+        let at = b.world.ground_position(i)
+        let is_near = at.dist(goal) <= near
+        if is_near && !was_near { out.passes += 1 }
+        was_near = is_near
+        out.farthest = std.f32.max(out.farthest, at.dist(goal))
+        // What it covered, not what it says it did.
+        out.slowest = std.f32.min(out.slowest, at.dist(before) / b.world.dt)
+        out.inside = out.inside && b.terrain.contains(at)
+        let turn = bfcore.wrap_angle(b.world.yaw[i] - yaw)
+        if turn.abs() > 0.005 {
+            if turn * turning < 0.0 { out.swaps += 1 }
+            turning = turn
+        }
+    }
+    out
+}
+
+test "a jet ordered to a point passes over it again and again and never slows below min_speed" {
+    let b = wg_battle(201)
+    let jet = sc_place(mut b, WG_JET, SC_US, -120.0, -100.0)
+    let goal = sc_v2(20.0, 30.0)
+    b.command(0, .Move { unit: jet, to: goal })
+    let flown = wg_fly(mut b, 0, goal, 1800, 6.0)
+    assert flown.passes >= 3
+    assert flown.slowest >= 24.99 && flown.inside && flown.swaps <= flown.passes * 2
+    // The order stands, and the aircraft is up at its height.
+    assert b.world.order[0] is .Move { .. }
+    assert (b.world.pos_y[0] - 30.0).abs() < 0.01
+}
+
+test "a goal in a corner or by the edge keeps the jet on the map and does not make it wriggle" {
+    for goal in [sc_v2(199.0, 199.0), sc_v2(-200.0, 3.0), sc_v2(0.0, 200.0)] {
+        let b = wg_battle(201)
+        let jet = sc_place(mut b, WG_JET, SC_US, 0.0, 0.0)
+        b.command(0, .AttackMove { unit: jet, to: goal })
+        // The point flown over lies a turn radius inside the edge, two in a corner.
+        let near: f32 = if goal.x.abs() > 150.0 && goal.y.abs() > 150.0 { 145.0 } else { 60.0 }
+        let flown = wg_fly(mut b, 0, goal, 1800, near)
+        assert flown.passes >= 2
+        assert flown.inside
+        assert flown.slowest >= 24.99
+        assert flown.swaps <= 12
+    }
+}
+
+test "with nothing to do a jet circles wide, and again where it is stopped" {
+    let b = wg_battle(201)
+    let jet = sc_place(mut b, WG_JET, SC_US, 0.0, 0.0)
+    b.run(450)
+    let home = wg_fly(mut b, 0, sc_v2(0.0, 0.0), 450, 1.0)
+    // Three times its tightest turn at 25 m/s, and never standing.
+    assert home.farthest < 120.0 && home.passes == 0 && home.inside && home.slowest >= 24.99 && home.swaps == 0
+    assert b.world.ground_position(0).dist(sc_v2(0.0, 0.0)) > 60.0
+    b.command(b.world.tick, .Stop { unit: jet })
+    b.step()
+    let here = b.world.ground_position(0)
+    b.run(450)
+    assert b.world.ground_position(0).dist(here) < 120.0 && b.world.order[0] is .Idle
+    // On a field too small for its circle it still stays on it.
+    let small = wg_battle(33)
+    let _ = sc_place(mut small, WG_JET, SC_US, 30.0, -30.0)
+    assert wg_fly(mut small, 0, sc_v2(0.0, 0.0), 900, 1.0).inside
+}
+
+test "a jet pushes nobody and nobody pushes it, and a Defensive one is not called back" {
+    let b = wg_battle(201)
+    let a = sc_place(mut b, WG_JET, SC_US, 0.0, 0.0)
+    let _ = sc_place(mut b, WG_JET, SC_US, 0.1, 0.0)
+    let _ = sc_place(mut b, WG_HELI, SC_US, 0.0, 0.9)
+    b.command(0, .SetStance { unit: a, stance: .Defensive })
+    b.command(0, .Move { unit: a, to: sc_v2(150.0, 0.0) })
+    b.step()
+    assert b.world.ground_position(2) == sc_v2(0.0, 0.9)
+    assert (b.world.pos_x[1] - 0.1).abs() < 0.001
+    b.run(120)
+    assert b.world.order[0] is .Move { .. } && b.world.pos_x[0] > 60.0
+}
+
+test "a jet fires on what it flies over, and falls the way it flew when shot down" {
+    let b = wg_battle(201)
+    b.registry.archetypes[WG_JET.index.to_u64()].weapon = .Some(bfsim.WeaponId { index: WG_GUN.to_u32() })
+    b.registry.archetypes[WG_JET.index.to_u64()].crash_damage = 0.01
+    b.registry.weapons[WG_GUN].range = 80.0
+    let jet = sc_place(mut b, WG_JET, SC_US, -150.0, 0.0)
+    let _ = sc_place(mut b, SC_DUMMY, SC_THEM, 0.0, 0.0)
+    b.command(0, .Move { unit: jet, to: sc_v2(0.0, 0.0) })
+    b.run(240)
+    assert b.stats.hits > 0
+    let speed = b.world.speed[0]
+    b.world.health[0] = 0.0
+    b.remove_dead(0, NO_SHOOTER)
+    assert speed >= 25.0 && b.wrecks.len() == 1 && (b.wrecks[0].vel.ground().len() - speed).abs() < 0.01
+}
+
+test "a weapon is only aimed at what it may be aimed at, by itself or by order" {
+    for may in [false, true] {
+        let b = wg_battle(201)
+        b.registry.weapons[1].targets_air = may
+        let rifle = sc_place(mut b, SC_RIFLE, SC_US, 0.0, 0.0)
+        // Low and slow enough to be well within the rifle's reach.
+        b.registry.archetypes[WG_JET.index.to_u64()].cruise_altitude = 5.0
+        let _ = sc_place(mut b, WG_JET, SC_THEM, 5.0, 0.0)
+        b.command(0, .FocusTarget { unit: rifle, target: b.world.id_at(1) })
+        b.run(2)
+        assert (b.stats.rejected == 0) == may
+        b.command(b.world.tick, .Stop { unit: rifle })
+        b.run(300)
+        assert (b.stats.shots > 0) == may
+    }
+    // Nor at the ground, structures included.
+    let b = wg_battle(201)
+    b.registry.weapons[WG_GUN].targets_ground = false
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let _ = sc_place(mut b, SC_DUMMY, SC_THEM, 20.0, 0.0)
+    let def = b.rts.add_structure_def(bfsim.StructureDef { name: "post", max_health: 500.0, build_ticks: 1, radius: 2.0, supply_grant: 0, costs: [], recipes: [], prereq_tech: .None })
+    let _ = b.rts.place_structure(1, def, sc_v2(0.0, 20.0), true)
+    b.run(90)
+    assert b.stats.shots == 0
+    let _ = sc_place(mut b, WG_HELI, SC_THEM, -20.0, 0.0)
+    b.registry.archetypes[WG_HELI.index.to_u64()].cruise_altitude = 4.0
+    b.run(90)
+    assert b.stats.shots > 0
+}
+
+/// A gun under a jet crossing 100 m away at full speed: the hits it scores in one pass.
+priv fn wg_crossing(lead: bool) -> u64 {
+    let b = wg_battle(257)
+    b.registry.weapons[WG_GUN] = bfsim.WeaponDef { range: 200.0, muzzle_speed: 250.0, cooldown_ticks: 5, damage: 1.0, lead, ..b.registry.weapons[WG_GUN] }
+    b.registry.archetypes[SC_TANK.index.to_u64()].sight_range = 250.0
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let jet = sc_place(mut b, WG_JET, SC_THEM, -200.0, 100.0)
+    b.world.yaw[1] = std.f32.PI * 0.5
+    b.command(0, .Move { unit: jet, to: sc_v2(200.0, 100.0) })
+    b.run(300)
+    b.stats.hits
+}
+
+test "a gun that leads hits a crossing jet far more often than one that does not" {
+    let (plain, led) = (wg_crossing(false), wg_crossing(true))
+    assert led >= 20 && led > plain * 4
+}
+
+/// A flak gun and a jet that crosses over it.
+priv fn wg_flak() -> Battle {
+    let b = wg_battle(201)
+    b.registry.weapons[WG_GUN] = bfsim.WeaponDef {
+        range: 150.0, muzzle_speed: 220.0, cooldown_ticks: 15, damage: 40.0, blast_radius: 8.0, fuse_radius: 5.0
+        crater_radius: 3.0, crater_depth: 1.0, lead: true, targets_ground: false, dispersion: 0.01, ..b.registry.weapons[WG_GUN]
+    }
+    b.registry.archetypes[SC_TANK.index.to_u64()].sight_range = 200.0
+    let _ = sc_place(mut b, SC_TANK, SC_US, 0.0, 0.0)
+    let jet = sc_place(mut b, WG_JET, SC_THEM, -160.0, 30.0)
+    b.world.yaw[1] = std.f32.PI * 0.5
+    b.command(0, .Move { unit: jet, to: sc_v2(160.0, 30.0) })
+    b
+}
+
+test "flak goes off in the air, hurts by its blast and digs nothing" {
+    let b = wg_flak()
+    b.record_events = true
+    let bursts: u64 = 0
+    for _ in 0..240 {
+        b.step()
+        for e in b.take_events() {
+            if e is .Impact { at, blast_radius, hit_unit, .. } {
+                if at.y > 20.0 && !hit_unit && blast_radius == 8.0 { bursts += 1 }
+            }
+        }
+    }
+    assert bursts >= 5 && b.stats.craters == 0
+    assert b.world.health[1] < 2000.0
+}
+
+test "jets, shells with a fuse and the speeds a leading gun goes by are saved and hashed" {
+    let b = wg_flak()
+    while !(b.shots.any { s => s.cargo is .Flak { .. } }) && b.world.tick < 300 { b.step() }
+    assert b.world.vel_x[1] > 20.0 && b.world.speed[1] >= 25.0
+    let r = Battle.load_snapshot(b.save_snapshot(), b.registry.clone(), b.theater.clone())?
+    assert r.state_hash() == b.state_hash() && r.world.vel_x[1] == b.world.vel_x[1]
+    b.run(120)
+    r.run(120)
+    assert r.state_hash() == b.state_hash()
+    // Without a weapon that leads nothing is measured.
+    let plain = wg_battle(201)
+    let jet = sc_place(mut plain, WG_JET, SC_US, 0.0, 0.0)
+    plain.command(0, .Move { unit: jet, to: sc_v2(100.0, 0.0) })
+    plain.run(30)
+    assert plain.world.vel_x[0] == 0.0 && plain.world.vel_z[0] == 0.0
+}

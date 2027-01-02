@@ -61,6 +61,15 @@ pub struct WeaponDef {
     /// How hard a hit shoves: metres per second given to a unit of mass 1, a heavier one getting
     /// less in proportion. A blast shoves outwards, fading to its edge; a direct hit along the shot.
     pub knockback: f32 = 0.0
+    /// Whether it may be aimed at what stands or drives, structures included, and at units that fly
+    /// (`Locomotion.Air`). Only aiming: its blast hurts whoever is in it.
+    pub targets_ground: bool = true
+    pub targets_air: bool = true
+    /// A `Direct` weapon aims where a moving target will be when the shell gets there.
+    pub lead: bool = false
+    /// Its shell goes off, in the air and without a crater, when it passes this near to an enemy that
+    /// flies: flak. 0 has no such fuse. At most `blast_radius`, which does the harm.
+    pub fuse_radius: f32 = 0.0
 }
 
 /// A kind of unit: how it moves, what it takes to destroy it, what it sees and what it carries.
@@ -110,6 +119,10 @@ pub struct ArchetypeDef {
     /// `mass` times its speed squared. Armor does not help. A wreck goes on as the unit went, one in the
     /// air falls. 0 leaves no wreck that could hit anyone.
     pub crash_damage: f32 = 0.0
+    /// Above 0 an `Air` unit flies like a fixed-wing aircraft, never slower than this, in metres per second.
+    /// It cannot stop or turn on the spot: it turns at `turn_rate` in an arc, passes over the point it was
+    /// ordered to and comes round again, and circles when it has nothing to do. See `docs/sync-guide.md`.
+    pub min_speed: f32 = 0.0
 }
 
 /// A side in the battle.
@@ -210,6 +223,11 @@ pub fn Registry.problems(r: Registry) -> Vec<str> {
         }
         if !non_negative(w.knockback) { out.push("weapon $name: knockback must not be negative") }
         if !non_negative(w.orbit_damage) { out.push("weapon $name: orbit_damage must not be negative") }
+        if !(w.targets_ground || w.targets_air || w.orbit_damage > 0.0) { out.push("weapon $name: needs targets_ground or targets_air") }
+        if w.lead && w.trajectory != Trajectory.Direct { out.push("weapon $name: lead is only for direct fire") }
+        if !(non_negative(w.fuse_radius) && w.fuse_radius <= std.f32.max(w.blast_radius, 0.0)) {
+            out.push("weapon $name: needs 0 <= fuse_radius <= blast_radius")
+        }
     }
     for i in 0..r.archetypes.len() {
         let a = r.archetypes[i]
@@ -240,6 +258,13 @@ pub fn Registry.problems(r: Registry) -> Vec<str> {
             if w.index.to_u64() >= r.weapons.len() { out.push("archetype $name: unknown death_weapon") }
         }
         if !non_negative(a.crash_damage) { out.push("archetype $name: crash_damage must not be negative") }
+        if !non_negative(a.min_speed) {
+            out.push("archetype $name: min_speed must not be negative")
+        } else if a.min_speed > 0.0 {
+            if a.locomotion != Locomotion.Air { out.push("archetype $name: only air units have a min_speed") }
+            if a.min_speed > a.speed { out.push("archetype $name: min_speed must not be above speed") }
+            if !positive(a.turn_rate) { out.push("archetype $name: a unit with a min_speed needs a turn_rate") }
+        }
     }
     out
 }

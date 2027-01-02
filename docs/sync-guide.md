@@ -163,6 +163,7 @@ missile.moveTo(nextX, nextY, nextZ); // every frame, then missile.stop()
 - **Tumbling wrecks:** pass the height of the ground as well, `wrecks.step(dt, particles, sampleHeight)`, and wrecks go on as they drove, fall, tumble and come to rest, soldiers fall over and aircraft come down. Call `wrecks.throwBy(particles.blasts)` between `ingestUnits` and `step` so that explosions throw them about. Without `sampleHeight` they lie where the unit died, as before. This is only drawn; 256 of them tumbling at once cost about 0.2 ms a frame.
 - **Walkers that topple:** vehicles stay upright when they die. Name those that should fall on their side with `wrecks.setToppling([16 + slot, ...])`, by mesh id.
 - **Walls and piles:** make one `new Solids()` and pass it last to both, `wrecks.step(dt, particles, sampleHeight, solids)` and `collapses.step(dt, vfx, vfxCount, sampleHeight, particles, solids)`. Call `solids.setBuildings(boxes)` wherever you call `collapses.noteStructures(boxes)`, and `solids.clear()` wherever you clear those two. Then nothing flies through a building, things come to lie on roofs, rubble and wrecks, and fall on when those go. Without it, wrecks touch only the ground, and pieces of buildings the ground and each other.
+- **Ragdolls:** a soldier with a skeleton who dies near the camera falls as a ragdoll, in the pose he was drawn in, thrown by what killed him, in place of the box. The skeleton needs named hands, feet and a head, with knees and elbows (`thigh`, `shin`, `foot` and the like); any other falls as before, as do vehicles. The presets set how many move at once and how near (`ragdolls` and `ragdollDistance`: low 0, medium 24, high 72; 72 moving cost under 1 ms a frame). `createGame` does it by itself; `ragdolls: false` turns it off. On a page of your own: `const ragdolls = new RagdollManager((unit) => renderer.ragdollPose(unit))`, `ragdolls.setLimits(profile.ragdolls, profile.ragdollDistance)`, `wrecks.setRagdolls(ragdolls)`, and each frame `ragdolls.setViewpoint(camera.eye)` before `ingestUnits` and `renderer.setRagdolls(ragdolls)` after `step`. It is only drawn.
 - A skinned unit without far models now leaves its own shape as a wreck, where it used to leave a plain box. Give big models an LOD, which the wreck uses instead.
 - **Collapsing buildings:** `new CollapseManager(renderer)` breaks a destroyed structure's mesh into up to 28 pieces that fall, pile up and sink away, in a cloud of dust. It works with the engine's boxes and with your own models, textures included. Call `collapses.noteStructures(boxes)` after every `renderer.uploadObstacles(boxes)` and when a battle starts, then each frame `renderer.setDebris(collapses.step(dt, vfx, vfxCount, sampleHeight, particles))`, and `collapses.clear()` with `renderer.setDebris([])` when another battle loads. The pieces look as the building was drawn last, by `syncStructuresFromHud` or as one of your own `setStaticProps`; either way the mesh has to be in `setStructureMeshMap`. A game rule that damages structures should call `Battle.damage_structure`, as `RtsState.damage_structure` gives no event and so no explosion and no collapse. A structure that fog hides does not collapse. Only drawn: the field is clear the moment the structure is destroyed. A mesh is cut up when it is first seen, about 2 ms per 1,000 triangles. `breakMesh` is there for other things that should shatter.
 - For loose things of your own, `looseBody`, `throwBody` and `stepBody` in `bodies.ts` do the same for any box. With a `Solids` they also touch buildings and what lies still; call `solids.track(body)` after each `stepBody` if others may land on it, and `solids.remove(body)` when it is gone. Two that move at the same time pass through each other.
@@ -212,12 +213,26 @@ Two optional fields of `ArchetypeDef`. Left out, a destroyed unit is simply gone
 
 Turning any of these on changes how battles go, so check your balance afterwards.
 
+### Fixed-wing aircraft, anti-air and attack drones
+
+Everything here is off by default, and battles that use none of it run and hash as before.
+
+- `ArchetypeDef.min_speed` (default 0): above 0, an `Air` unit flies like a fixed-wing aircraft and is never slower than this. It turns at `turn_rate` rad/s, so its arc is `speed / turn_rate` metres wide, slows a little towards `min_speed` in turns, takes `acceleration` into account, and stays over the map. It neither pushes nor is pushed by others, and no `Defensive` leash calls it back. It must not be above `speed`.
+  - A `Move` or `AttackMove` does not complete: the aircraft passes over the point, flies on, and comes round again, firing as it goes. `FocusTarget` does the same over the target. With nothing to do (after `Stop`, say) it circles the spot at `min_speed`, on three times its tightest radius. A game that wants it to do something else after one pass watches for the pass and gives the next order.
+  - A point closer to the edge than the turn radius is passed at that distance, in a corner at twice that.
+  - When destroyed, its wreck falls with its speed (`crash_damage`, `death_weapon`, above). The page banks it into its turns, as it does all flyers (`ArchetypeStyle.lean`).
+- `WeaponDef.targets_ground` and `targets_air` (both default true): what the weapon is aimed at, by itself and by `FocusTarget`, which is refused for a kind it may not aim at. Structures are ground. This only concerns aiming: a blast hurts whoever is in it.
+- `WeaponDef.lead` (default false, direct fire only): aim where a moving target will be when the shell gets there. `World.vel_x` and `vel_z` hold how fast each unit moved in the last tick, kept only while some weapon leads.
+- `WeaponDef.fuse_radius` (default 0): a proximity fuse, for flak. The shell goes off when it passes this near to a hostile flyer, without digging a crater, and hurts by `blast_radius`, which must be at least as large. It sends the usual `Event.Impact`.
+- A small attack drone is an `Air` unit with a weapon, or with `death_weapon` and `crash_damage`. Flying it into its target and setting it off is a rule of the game's (section 7).
+- Aircraft with ranged weapons need a `sight_range` that reaches from `cruise_altitude`, and the guns that answer them a `range` and `sight_range` to match: range is measured over the ground.
+
 ## 6. Simulation Changes That Affect Existing Games
 
 - **Structures are solid.** Ground units path around them, and `PlaceStructure` is refused on closed ground or too close to another structure. Scenario setup through `rts.place_structure(..., true)` is not checked, but ground units standing under a structure are moved beside it on the first tick.
 - **Flyers:** `Trajectory.Arcing` weapons no longer aim at `Locomotion.Air` units, and flyers neither capture points nor harvest.
 - **Muzzle speed of `Arcing` weapons:** they take the high arc, so more speed means a longer flight. Set `muzzle_speed` to 1.1 to 1.3 times `sqrt(9.81 * range)`. At 146 m/s, a shell aimed 85 m away stays up for 30 seconds and misses anything that moves.
-- **Snapshots are written as `BFS7`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going, the map's water, and its bridges and tunnels, and wrecks that still move. `BFS2` to `BFS6` saves still load, with defaults for what they lack.
+- **Snapshots are written as `BFS8`** and keep cached routes, `formation_width_bias`, `flow_refresh_budget`, the game's own words (section 7), how fast each unit is going, the map's water, and its bridges and tunnels, wrecks that still move, how worn obstacles are (section 17), shells with a proximity fuse and the speeds that leading weapons go by. `BFS2` to `BFS7` saves still load, with defaults for what they lack.
 - **Replay hashes differ** from earlier versions, so lockstep peers must run the same build.
 - **The picture tells less about the enemy, and more about your game** (nothing to change): order lines show the player's own side and its allies only, and everyone's to a spectator. The engine's HUD shows each faction in the `primary` colour of its `FactionStyle`, which `hud.factions[i].color` carries as `#rrggbb` for a HUD of your own. It leaves out the orbital panel in a game without orbital support, and the order buttons for units the player does not command.
 - **Near models reach further in small battles** (nothing to change): with fewer than 500 units on the map, LOD1 and LOD2 begin up to three times further away, so that a few tanks no longer turn into plain boxes in plain sight. Battles with 500 units and more look and cost as before.
@@ -492,3 +507,23 @@ await editor.close();         // the page is as before
 - The arrows pan the camera and a right drag turns it. While it is being dragged, letters fly it as in the game.
 - `game.on(hooks, { first: true })` puts a tool of your own before the other hooks in the same way.
 - The demo's first map editor (`editor.ts`, `MapEditorController`) is gone. Maps it exported still open.
+
+## 17. Destructible obstacles, crater rims and stripped cover
+
+All of it is off unless you ask for it: an obstacle without health is as it was, and battles replay to the same hashes.
+
+```blood
+// A house that takes 300 points of damage, and leaves rubble that hurts those beside it as it falls.
+terrain.add_obstacle(bounds, 300.0, bfground.Rubble { cover: 50, cost: 3, collapse_damage: 40.0 })
+
+let down = b.damage_obstacle(index, 120.0)  // true when this hit brings it down
+```
+
+- **Damage:** as for structures, all of it counts. A shell that hits an obstacle does its full damage, a blast that reaches one its damage less the further off it is, and wrecks that fall on one their crash damage. Whoever fired: obstacles are neutral. A rifle wears a house down too, so give it health to match.
+- **When it falls:** it stops blocking movement, sight and shells, routes are planned anew, and the cells under it get the rubble's `cover` and `cost` (0 leaves them closed). Units on the ground within or beside it lose `collapse_damage` hit points. `Event.ObstacleDestroyed { index, at, size }` says so. It stays in `Terrain.obstacles` (`Obstacle.standing()` is false), so the other indices do not change.
+- **Web host:** `bf_write_obstacles` keeps a fallen box in its place with a size of 0, and `createGame` does the rest: it breaks up and falls as structures do, and rubble, wrecks and scattered props stop treating it as solid. Where your own static prop is drawn in its place, set `obstacle: index` on the prop (index in the order you added them): the prop goes, and its mesh is what breaks. Several props may name one obstacle. One that also has `afterFall: true` is the other way round: it appears when the obstacle falls, for the rubble it leaves. A host that reads the boxes itself skips those of size 0.
+- **Map files:** an `obstacle` object may have `max_health`, `rubble_cover`, `rubble_cost` and `collapse_damage`. `Battle.map_json` writes them for standing ones and leaves out fallen ones, whose rubble is in `cost` and `cover`.
+- **Crater rims:** `Config.crater_rim` (0 to 1) is the share of the dug earth thrown up into a ring around each crater, out to 1.6 radii. `Terrain.crater` takes it as an optional `rim`.
+- **Stripped cover:** `Config.cover_strip` is the percent of cover that a blast of 100 damage takes from the cell at its centre, fading to nothing at its radius, so that woods thin out. A blast high above the ground takes none.
+- **Saves and hashes:** snapshots are `BFS8` and keep all of it.
+- **Action for a game:** none unless you use it. Rebuild the WASM and the web host together. Code that matches every `bfground.Event` needs an arm for `ObstacleDestroyed`, and code that builds `bfground.Obstacle` or reads `Terrain.obstacles` should check `standing()`.

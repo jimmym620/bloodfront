@@ -249,7 +249,12 @@ export function createDataWorkspace(
     const lbl = el('label', 'bfe-field-label', { for: id });
     lbl.textContent = label;
 
-    if (spec.type === 'size') {
+    if (spec.type === 'flag') {
+      const box = el('input', errorMsg ? 'bfe-error' : '', { id, type: 'checkbox' });
+      box.checked = typeof value === 'boolean' ? value : spec.on ?? false;
+      box.addEventListener('change', () => commit(box.checked === (spec.on ?? false) ? undefined : box.checked));
+      wrap.append(lbl, box);
+    } else if (spec.type === 'size') {
       const size = Array.isArray(value) ? value : [0, 0, 0];
       wrap.className = 'bfe-data-nested';
       const row = el('div', 'bfe-grid-3');

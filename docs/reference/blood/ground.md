@@ -52,6 +52,14 @@ pub fn bfground.Battle.alive(b: Battle, faction: u32) -> u64
 
 Live units of one faction.
 
+#### Battle.anchor_here
+
+```blood
+fn bfground.Battle.anchor_here(mut b: Battle, i: u64)
+```
+
+Makes the unit's current position the one its `Defensive` leash is measured from.
+
 #### Battle.apply
 
 ```blood
@@ -117,6 +125,17 @@ pub fn bfground.Battle.damage_deck(mut b: Battle, level: u32, damage: f32) -> bo
 Damages the bridge or tunnel of `level`; true when this brings it down. Shells and blasts do so to
 bridges by themselves, whoever fired them. One without `max_health` takes no damage. What happens to
 those on it: see `Config.fall_damage`.
+
+#### Battle.damage_obstacle
+
+```blood
+pub fn bfground.Battle.damage_obstacle(mut b: Battle, index: u64, damage: f32) -> bool
+```
+
+Damages obstacle `index`, all of it counting as on a structure. Returns true when this hit brings
+it down: it no longer blocks anything, its ground turns to rubble and those beside it take the
+`Rubble.collapse_damage`. Shells and blasts do so by themselves, whoever fired them. Nothing
+happens to one without `max_health`, or to one already down.
 
 #### Battle.damage_structure
 
@@ -194,6 +213,15 @@ fn bfground.Battle.flow_named(b: Battle, key: u64) -> (u64, u32)
 
 The goal cell and the movement class of the field named `key`.
 
+#### Battle.fly_wing
+
+```blood
+fn bfground.Battle.fly_wing(mut b: Battle, i: u64, def: bfsim.ArchetypeDef)
+```
+
+Flies aircraft `i` on for a tick. A `Move` or `AttackMove` stands until another order replaces it,
+the aircraft passing over its point time after time; so does `Focus`, over the target.
+
 #### Battle.footing
 
 ```blood
@@ -223,6 +251,20 @@ fn bfground.Battle.land_pod(
     level: u32 = 0,
 )
 ```
+
+#### Battle.led
+
+```blood
+fn bfground.Battle.led(
+    b: Battle,
+    j: u64,
+    at: bfcore.Vec3,
+    muzzle: bfcore.Vec3,
+    weapon: bfsim.WeaponDef,
+) -> bfcore.Vec3
+```
+
+`at`, moved on by as far as unit `j` gets while a shell of `weapon` flies there from `muzzle`.
 
 #### Battle.level_now
 
@@ -290,6 +332,21 @@ pub fn bfground.Battle.move_class(b: Battle, archetype: bfsim.ArchetypeId) -> u3
 Movement class of an archetype, for `Terrain.nearest_open` and the like. It can change when the
 registry or the map's water does.
 
+#### Battle.nearest_flyer
+
+```blood
+fn bfground.Battle.nearest_flyer(
+    b: Battle,
+    shot: Shot,
+    to: bfcore.Vec3,
+    fuse: f32,
+    limit: f32,
+) -> Option<(f32, u64)>
+```
+
+The first hostile flyer a shell passes within `fuse` metres of on its way to `to`, before fraction
+`limit` of it, and where it is nearest. One it is still closing in on is left for the next tick.
+
 #### Battle.new
 
 ```blood
@@ -304,6 +361,22 @@ pub fn bfground.Battle.new(
 ```
 
 A battle with no units yet. `dt` is the length of a tick in seconds.
+
+#### Battle.note_motion
+
+```blood
+fn bfground.Battle.note_motion(mut b: Battle)
+```
+
+Sets `World.vel_x` and `vel_z` to what this tick's movement came to.
+
+#### Battle.note_places
+
+```blood
+fn bfground.Battle.note_places(mut b: Battle)
+```
+
+Notes where everyone stands before moving, for `note_motion`.
 
 #### Battle.note_tunnels
 
@@ -539,6 +612,8 @@ A cell closed by a structure standing on it, and the cost it goes back to.
 pub enum Cargo {
     /// Does damage where it lands.
     Shell
+    /// A shell that also goes off within `fuse` metres of a hostile flyer. See `WeaponDef.fuse_radius`.
+    Flak { fuse: f32 }
     /// Lands `count` units of `archetype` where it comes down.
     Pod { archetype: u16, count: u16 }
 }
@@ -589,6 +664,12 @@ pub struct Config {
     /// ground open to them. For rules of its own a game sets 0 and acts on `Event.DeckChanged`, or
     /// does what it likes before it calls `Battle.damage_deck`.
     pub fall_damage: f32 = 0.1
+    /// Share of the earth a shell digs out of a crater that is thrown up into a rim around it, see
+    /// `Terrain.crater`. 0 digs the bowl alone.
+    pub crater_rim: f32 = 0.0
+    /// Percent of cover a blast of 100 damage takes from the cell at its centre, fading to nothing at
+    /// its radius, so that woods thin out under shelling. 0 leaves cover alone.
+    pub cover_strip: f32 = 0.0
 }
 ```
 
@@ -791,6 +872,8 @@ pub enum Event {
     OrbitFire { from: bfcore.Vec3, faction: u32, hit: bool }
     /// The bridge or tunnel of `level` was destroyed, or stands again. `at` is its middle.
     DeckChanged { level: u32, at: bfcore.Vec3, standing: bool }
+    /// The obstacle of `Terrain.obstacles[index]` fell. `at` is the middle of its foot.
+    ObstacleDestroyed { index: u32, at: bfcore.Vec3, size: bfcore.Vec3 }
 }
 ```
 
@@ -1082,10 +1165,33 @@ The costs as one class finds them.
 ```blood
 pub struct Obstacle {
     pub bounds: bfcore.Aabb
+    /// 0 for one that nothing can destroy.
+    pub max_health: f32 = 0.0
+    pub health: f32 = 0.0
+    /// What is left where it stood once it falls.
+    pub rubble: Rubble = Rubble { cover: 30, cost: 2, collapse_damage: 0.0 }
 }
 ```
 
-Rigid box on the map (a bunker, a wall, a wreck): blocks sight, shots and movement.
+Rigid box on the map (a bunker, a wall, a wreck): blocks sight, shots and movement. With a
+`max_health` it can be shot down, see `Battle.damage_obstacle`; once down it blocks nothing, but
+stays in `Terrain.obstacles`, so that the others keep their indices.
+
+#### Obstacle.distance
+
+```blood
+pub fn bfground.Obstacle.distance(o: Obstacle, p: bfcore.Vec3) -> f32
+```
+
+Metres from `p` to the nearest point of the box.
+
+#### Obstacle.standing
+
+```blood
+pub fn bfground.Obstacle.standing(o: Obstacle) -> bool
+```
+
+False once it has been destroyed.
 
 ### Pass
 
@@ -1141,6 +1247,30 @@ struct Pushed {
 ```
 
 What the searching unit is like.
+
+### Rubble
+
+```blood
+pub struct Rubble {
+    /// Cover of the cells it stood on, as `Terrain.set_cover` takes it.
+    pub cover: u8 = 30
+    /// Movement cost of those cells; 0 leaves them closed.
+    pub cost: u8 = 2
+    /// Hit points every unit on the ground within or right beside it loses as it falls, whatever its
+    /// armor and side.
+    pub collapse_damage: f32 = 0.0
+}
+```
+
+What a destructible obstacle leaves behind.
+
+#### Rubble.default
+
+```blood
+pub fn bfground.Rubble.default() -> Rubble
+```
+
+Half cover and rough going, and nobody hurt.
 
 ### Shot
 
@@ -1323,6 +1453,8 @@ pub struct Terrain {
     /// Movement cost multiplier of the cell; 0 means nothing can enter it.
     pub cost: Vec<u8>
     pub obstacles: Vec<Obstacle>
+    /// Whether the battle has changed any `cover` (rubble, stripped woods), which `hash` then folds in.
+    pub cover_changed: bool
     /// Height of the water's surface: ground below it is under water. `.None` on a dry map. Change it
     /// with `set_water`.
     pub water: Option<f32>
@@ -1360,10 +1492,16 @@ leaves from, as the ground right under its roadway is closed.
 #### Terrain.add_obstacle
 
 ```blood
-pub fn bfground.Terrain.add_obstacle(mut t: Terrain, bounds: bfcore.Aabb)
+pub fn bfground.Terrain.add_obstacle(
+    mut t: Terrain,
+    bounds: bfcore.Aabb,
+    max_health: f32 = 0.0,
+    rubble: Rubble = Rubble.default(),
+)
 ```
 
-Adds a rigid box and closes every cell whose sample lies inside its footprint.
+Adds a rigid box and closes every cell whose sample lies inside its footprint. With a `max_health`
+above 0 it can be destroyed, and leaves `rubble`.
 
 #### Terrain.beside
 
@@ -1476,12 +1614,19 @@ pub fn bfground.Terrain.cover_at(t: Terrain, p: bfcore.Vec2) -> f32
 #### Terrain.crater
 
 ```blood
-pub fn bfground.Terrain.crater(mut t: Terrain, center: bfcore.Vec2, radius: f32, depth: f32) -> u64
+pub fn bfground.Terrain.crater(
+    mut t: Terrain,
+    center: bfcore.Vec2,
+    radius: f32,
+    depth: f32,
+    rim: f32 = 0.0,
+) -> u64
 ```
 
 Digs a bowl into the ground: `depth` metres at `center`, fading smoothly to nothing at
-`radius`. Returns how many samples moved. Routes are re-planned only if the dig made a
-step too steep to cross (or opened one), or went below the water.
+`radius`. With a `rim` above 0, that share of the dug earth (1 for all of it) is thrown up into a
+ring around the bowl, out to `RIM_REACH` radii. Returns how many samples moved. Routes are
+re-planned only if the dig made a step too steep to cross (or opened one), or went below the water.
 
 #### Terrain.deck
 
@@ -1896,6 +2041,24 @@ fn bfground.Terrain.step_over(
 between `side_a` (the row of `from`) and `side_b` (the row of `to`). `open` are the `costs` of the
 class that steps.
 
+#### Terrain.strew_rubble
+
+```blood
+fn bfground.Terrain.strew_rubble(mut t: Terrain, k: u64)
+```
+
+Turns the ground under obstacle `k`, which no longer stands, into its rubble. Cells another
+standing obstacle covers stay closed.
+
+#### Terrain.strip_cover
+
+```blood
+fn bfground.Terrain.strip_cover(mut t: Terrain, at: bfcore.Vec2, radius: f32, amount: f32)
+```
+
+Takes up to `amount` percent of cover from the cells within `radius` of `at`, less the further off
+they are.
+
 #### Terrain.take_dirty
 
 ```blood
@@ -2123,6 +2286,12 @@ pub fn bfground.facing_hit(target_yaw: f32, travel: bfcore.Vec3) -> Facing
 Resolves the arc from the target's hull yaw and the shell's direction of travel. A shell
 descending steeper than 45 degrees strikes the top; otherwise the 90-degree arcs ahead
 and astern are front and rear, and the rest is side.
+
+### fixed_wing
+
+```blood
+fn bfground.fixed_wing(def: bfsim.ArchetypeDef) -> bool
+```
 
 ### fly
 
@@ -2360,6 +2529,14 @@ const BRAKING: f32 = 2.0
 
 How much harder units brake than they speed up.
 
+### CORNER_RADII
+
+```blood
+const CORNER_RADII: f32 = 2.0
+```
+
+Turn radii from both edges it keeps in a corner.
+
 ### DECK_SNAP
 
 ```blood
@@ -2452,6 +2629,14 @@ const LAYER_WATER: u32 = 1
 
 Which of its optional layers the map has; each that is there follows.
 
+### LOITER_RADII
+
+```blood
+const LOITER_RADII: f32 = 3.0
+```
+
+Turn radii an aircraft with nothing to do keeps from the point it circles.
+
 ### MAP_VERSION
 
 ```blood
@@ -2527,6 +2712,22 @@ const REVERSE_ARC: f32 = 2.2
 
 Goal bearings further than this off the nose count as "behind" for reversing.
 
+### RIM_REACH
+
+```blood
+pub const RIM_REACH: f32 = 1.6
+```
+
+How far out a crater's rim reaches, in radii of the bowl.
+
+### RUN_IN_RADII
+
+```blood
+const RUN_IN_RADII: f32 = 3.0
+```
+
+Turn radii it flies on past its goal before it comes round again.
+
 ### SAME_LEVEL
 
 ```blood
@@ -2571,7 +2772,7 @@ Distance ahead over which a unit feels the ground rise.
 ### SNAPSHOT_MAGIC
 
 ```blood
-pub const SNAPSHOT_MAGIC: u32 = 0x42465337u32
+pub const SNAPSHOT_MAGIC: u32 = 0x42465338u32
 ```
 
 First bytes of a snapshot; its last byte counts up when the layout changes. "BFS1" saves are
@@ -2584,6 +2785,10 @@ const SNAPSHOT_OLDEST: u32 = 0x42465332u32
 ```
 
 The oldest still loaded, "BFS2". What the older ones lack:
+- before 8: obstacle health and rubble, `Config.crater_rim` and `Config.cover_strip`. Their
+  obstacles are indestructible.
+- before 8: `World.vel_x`/`vel_z` and shells with a proximity fuse. Weapons that lead aim at where
+  their target is for the first tick.
 - before 7: `Battle.wrecks`. Those in the air come down on nobody.
 - before 6: the map's layers (`LAYER_WATER`, `LAYER_DECKS`). Theirs are dry, without bridges or tunnels.
 - before 5: `World.speed`, what slides and how hard shots shove. Units with an `acceleration` set

@@ -103,7 +103,7 @@ priv fn sweep(a: bfcore.Vec3, b: bfcore.Vec3) -> bfcore.Aabb {
 priv fn Terrain.obstacle_blocks(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> bool {
     let around = sweep(a, b)
     for o in t.obstacles {
-        if near_box(around, o.bounds) && o.bounds.segment_hit(a, b).is_some() { return true }
+        if near_box(around, o.bounds) && o.standing() && o.bounds.segment_hit(a, b).is_some() { return true }
     }
     false
 }
@@ -129,7 +129,7 @@ fn Terrain.plain_hit(t: Terrain, a: bfcore.Vec3, b: bfcore.Vec3) -> Option<f32> 
     }
     let around = sweep(a, b)
     for o in t.obstacles {
-        if !near_box(around, o.bounds) { continue }
+        if !near_box(around, o.bounds) || !o.standing() { continue }
         if o.bounds.segment_hit(a, b) is .Some(at) {
             if at < (best ?? 2.0) { best = .Some(at) }
         }

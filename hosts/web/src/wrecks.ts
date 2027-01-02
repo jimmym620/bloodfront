@@ -4,6 +4,7 @@
 
 import { footOf, heightOf, looseBody, stepBody, thenTurn, throwBody, type Blast, type GroundHeight, type LooseBody } from './bodies';
 import type { ParticleEmitter, VisualParticleSystem } from './particles';
+import type { FallenUnit, RagdollManager } from './ragdoll';
 import type { StaticPropInstance } from './renderer';
 import type { Solids } from './solids';
 import { COL_LEAN_X, COL_LEAN_Z } from './unit_interp';
@@ -26,23 +27,7 @@ const OUT_OF_CONTROL = 1.6;
 /** What topples does so with this many times the spin that just tips it. */
 const TIPPED_WELL = 1.35;
 
-interface TrackedUnit {
-  meshId: number;
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  sx: number;
-  sy: number;
-  sz: number;
-  r: number;
-  g: number;
-  b: number;
-  ar: number;
-  ag: number;
-  ab: number;
-  leanX: number;
-  leanZ: number;
+interface TrackedUnit extends FallenUnit {
   onFoot: boolean;
   /** Metres per second over the ticks since it was last seen. */
   vx: number;
@@ -104,6 +89,7 @@ export class WreckManager {
   private readonly evicted: LooseBody[] = [];
   private rng = 0x51a7_7e3d;
   private toppling: ReadonlySet<number> = new Set();
+  private ragdolls: RagdollManager | null = null;
   /** As the last `step` had it. */
   private ground: GroundHeight | undefined;
 
@@ -117,6 +103,15 @@ export class WreckManager {
    */
   public setToppling(meshIds: Iterable<number>): void {
     this.toppling = new Set(meshIds);
+  }
+
+  /**
+   * Soldiers whose death `ragdolls` takes fall as ragdolls and leave no wreck. It is moved, thrown and
+   * cleared along with the wrecks. Null (the default) turns this off.
+   */
+  public setRagdolls(ragdolls: RagdollManager | null): void {
+    this.ragdolls?.clear();
+    this.ragdolls = ragdolls;
   }
 
   private nextRand(): number {
@@ -138,6 +133,7 @@ export class WreckManager {
     this.outInstances.length = 0;
     this.deaths.clear();
     this.lastTick = -1;
+    this.ragdolls?.clear();
   }
 
   /**
@@ -201,6 +197,10 @@ export class WreckManager {
         vx: 0,
         vy: 0,
         vz: 0,
+        tag: slotTag,
+        flags: flags & 0xff,
+        hpFrac: units[o + 7]!,
+        recoil: stride > 17 ? units[o + 17]! : 0,
       });
       const before = perSecond > 0 ? this.prevUnits.get(slotTag) : undefined;
       if (before) this.noteSpeed(this.currUnits.get(slotTag)!, before, perSecond);
@@ -239,6 +239,7 @@ export class WreckManager {
   public throwBy(blasts: readonly Blast[]): void {
     for (const blast of blasts) {
       for (const w of this.wrecks) if (w.onFoot || !this.flew(w.body)) throwBody(w.body, blast, () => this.nextRand());
+      this.ragdolls?.throwBy(blast, () => this.nextRand());
     }
   }
 
@@ -278,6 +279,8 @@ export class WreckManager {
   }
 
   private spawnWreck(u: TrackedUnit): void {
+    // A ragdoll starts with the same speed and topple as the wreck it stands in for
+    if (u.onFoot && this.ragdolls?.spawn(u, this.bodyOf(u, u.yaw, leanToTurn(u.leanX, u.leanZ)), 11 + this.nextRand() * 4, 2.5)) return;
     if (this.wrecks.length >= this.maxWrecks) {
       const oldest = this.wrecks.shift();
       oldest?.fire?.stop();
@@ -391,6 +394,7 @@ export class WreckManager {
       this.wrecks[write++] = w;
     }
     this.wrecks.length = write;
+    this.ragdolls?.step(dt, ground, solids);
     return this.outInstances;
   }
 }

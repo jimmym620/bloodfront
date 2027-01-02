@@ -163,3 +163,20 @@ test "on a bridge a hull lies on the roadway, its order line ends there, and the
     let _ = write_layers(b.terrain, mut floats)
     assert floats[LAYER_HEAD_FLOATS + 10] == 0.0
 }
+
+test "a fixed-wing aircraft banks the way it circles, through the whole turn" {
+    let b = on_slope(0.0, .Air, 0.0)
+    b.registry.archetypes[0].min_speed = 10.0
+    b.registry.archetypes[0].speed = 12.0
+    b.registry.archetypes[0].turn_rate = 1.0
+    b.world.speed[0] = 10.0
+    let rs = rendering(b, .None)
+    // Long enough to be in its circle.
+    for _ in 0..180 { play(mut rs, mut b) }
+    for _ in 0..90 {
+        play(mut rs, mut b)
+        let right = bfcore.Vec2 { x: b.world.yaw[0].cos(), y: 0.0 - b.world.yaw[0].sin() }
+        // It circles towards +yaw, which is where its lift points.
+        assert drawn(rs, b).0.dot(right) > 0.15
+    }
+}

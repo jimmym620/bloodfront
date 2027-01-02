@@ -121,9 +121,9 @@ export function looseBody(
 
 /**
  * Throws a body away from a blast and sets it spinning: light ones far, a tank hardly off the ground.
- * `random` gives numbers from 0 to 1.
+ * `random` gives numbers from 0 to 1. `heft` is how many times heavier it is than its size says.
  */
-export function throwBody(b: LooseBody, blast: Blast, random: () => number): void {
+export function throwBody(b: LooseBody, blast: Blast, random: () => number, heft = 1): void {
   const dx = b.x - blast.x;
   const dy = b.y - blast.y;
   const dz = b.z - blast.z;
@@ -131,7 +131,7 @@ export function throwBody(b: LooseBody, blast: Blast, random: () => number): voi
   const distance = Math.hypot(dx, dy, dz);
   if (distance >= reach) return;
   // The square root of the volume would be too kind to tanks, the volume itself too hard on them.
-  const weight = Math.max(0.6, (8 * b.hx * b.hy * b.hz) ** 0.4);
+  const weight = Math.max(0.6, (8 * b.hx * b.hy * b.hz) ** 0.4) * heft;
   const speed = ((1 - distance / reach) * (3.5 + 1.1 * Math.min(blast.radius, 9))) / weight;
   const flat = Math.hypot(dx, dz);
   // Right above the blast there is no way out but up.

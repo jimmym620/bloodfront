@@ -26,7 +26,7 @@ priv fn refused(path: str, reason: str) -> bfsim.LoadError { bfsim.LoadError { p
 priv enum Placed {
     Unit { at: bfcore.Vec2, yaw: f32, archetype: str, faction: str }
     Structure { at: bfcore.Vec2, structure: str, faction: str }
-    Obstacle { at: bfcore.Vec2, size: bfcore.Vec3 }
+    Obstacle { at: bfcore.Vec2, size: bfcore.Vec3, max_health: f32, rubble: Rubble }
     Deck { deck: Deck, tunnel: bool }
     Capture { at: bfcore.Vec2, radius: f32, owner: Option<str>, capture_rate: f32, resource: Option<str>, income: f32, victory_points: f32 }
     Node { at: bfcore.Vec2, radius: f32, resource: str, amount: f32, harvest: f32 }
@@ -73,6 +73,13 @@ priv fn not_negative(n: std.json.DocNode, key: str, path: str) -> f32 fails { bf
     v
 }
 
+/// A number from 0 to `most`, or `fallback` where the file leaves it out.
+priv fn at_most(n: std.json.DocNode, key: str, path: str, fallback: f32, most: f32) -> f32 fails { bfsim.LoadError } {
+    let v = bfsim.number_or(n, key, path, fallback)?
+    if !(v >= 0.0 && v <= most) { fail refused("$path.$key", "expected 0 to $most") }
+    v
+}
+
 /// The keys of `map.objects[index]` in the order the editor checks them. `.None` for a prop, which the
 /// simulation has no part in.
 priv fn read_object(n: std.json.DocNode, path: str, mut ids: std.Set<str>, index: u64) -> Option<Placed> fails { bfsim.LoadError } {
@@ -101,7 +108,15 @@ priv fn read_object(n: std.json.DocNode, path: str, mut ids: std.Set<str>, index
             let at = ground_spot(n, path)?
             let size = vec3(n, "size", path)?
             if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0) { fail refused("$path.size", "must be positive") }
-            .Some(Placed.Obstacle { at, size })
+            // Without `max_health` nothing can destroy it; the rest says what it leaves when it falls.
+            let max_health = at_most(n, "max_health", path, 0.0, 1.0e9)?
+            let plain = Rubble.default()
+            let rubble = Rubble {
+                cover: at_most(n, "rubble_cover", path, plain.cover.to_f32(), 100.0)?.round().to_u64().to_u8()
+                cost: at_most(n, "rubble_cost", path, plain.cost.to_f32(), 255.0)?.round().to_u64().to_u8()
+                collapse_damage: at_most(n, "collapse_damage", path, 0.0, 1.0e9)?
+            }
+            .Some(Placed.Obstacle { at, size, max_health, rubble })
         },
         "prop" => {
             let _ = bfsim.text_of(n, "model", path)?
@@ -315,7 +330,9 @@ pub fn load_map_json(
         }
     }
     for e in objects {
-        if e.thing is .Obstacle { at, size } { terrain.add_obstacle(box_on_ground(terrain, at, size)) }
+        if e.thing is .Obstacle { at, size, max_health, rubble } {
+            terrain.add_obstacle(box_on_ground(terrain, at, size), max_health, rubble)
+        }
     }
 
     let b = Battle.new(move registry, move terrain, move theater, 0, running.world.dt, running.config)
@@ -411,6 +428,7 @@ priv fn write_data(b: Battle) -> Vec<str> {
             "\"cooldown_ticks\":${w.cooldown_ticks}", "\"damage\":${w.damage}", "\"penetration\":${w.penetration}"
             "\"blast_radius\":${w.blast_radius}", "\"crater_radius\":${w.crater_radius}", "\"crater_depth\":${w.crater_depth}"
             "\"dispersion\":${w.dispersion}", "\"orbit_damage\":${w.orbit_damage}", "\"knockback\":${w.knockback}"
+            "\"targets_ground\":${w.targets_ground}", "\"targets_air\":${w.targets_air}", "\"lead\":${w.lead}", "\"fuse_radius\":${w.fuse_radius}"
         ]))
     }
     let archetypes: Vec<str> = []
@@ -424,7 +442,7 @@ priv fn write_data(b: Battle) -> Vec<str> {
             "\"sight_range\":${a.sight_range}", "\"armor\":${quoted(r.armor_names[a.armor.index.to_u64()])}"
             "\"cruise_altitude\":${a.cruise_altitude}", "\"acceleration\":${a.acceleration}", "\"mass\":${a.mass}"
             "\"slope_slowdown\":${a.slope_slowdown}", "\"wade_depth\":${a.wade_depth}", "\"draught\":${a.draught}"
-            "\"crash_damage\":${a.crash_damage}"
+            "\"crash_damage\":${a.crash_damage}", "\"min_speed\":${a.min_speed}"
         ]
         if a.weapon is .Some(w) { fields.push("\"weapon\":${quoted(r.weapon_names[w.index.to_u64()])}") }
         if a.death_weapon is .Some(w) { fields.push("\"death_weapon\":${quoted(r.weapon_names[w.index.to_u64()])}") }
@@ -492,7 +510,8 @@ priv fn middle_and_size(min: f32, max: f32) -> (f32, f32) {
     (middle, size)
 }
 
-priv fn obstacle_json(t: Terrain, bounds: bfcore.Aabb, n: u64) -> str {
+priv fn obstacle_json(t: Terrain, o: Obstacle, n: u64) -> str {
+    let bounds = o.bounds
     let (x, width) = middle_and_size(bounds.min.x, bounds.max.x)
     let (z, length) = middle_and_size(bounds.min.z, bounds.max.z)
     // The box is stood on the ground again when read.
@@ -503,7 +522,14 @@ priv fn obstacle_json(t: Terrain, bounds: bfcore.Aabb, n: u64) -> str {
         if next == height { break }
         height = next
     }
-    object(["\"kind\":\"obstacle\"", "\"id\":\"o$n\"", "\"x\":$x", "\"z\":$z", "\"size\":[$width,$height,$length]"])
+    let fields: Vec<str> = ["\"kind\":\"obstacle\"", "\"id\":\"o$n\"", "\"x\":$x", "\"z\":$z", "\"size\":[$width,$height,$length]"]
+    if o.max_health > 0.0 {
+        fields.push("\"max_health\":${o.max_health}")
+        fields.push("\"rubble_cover\":${o.rubble.cover}")
+        fields.push("\"rubble_cost\":${o.rubble.cost}")
+        if o.rubble.collapse_damage > 0.0 { fields.push("\"collapse_damage\":${o.rubble.collapse_damage}") }
+    }
+    object(fields)
 }
 
 priv fn deck_json(d: Deck, n: u64) -> str {
@@ -529,6 +555,7 @@ priv fn own_costs(t: Terrain) -> Vec<u8> {
     let out = t.cost.clone()
     for b in t.built { out[b.cell] = b.cost }
     for o in t.obstacles {
+        if !o.standing() { continue }
         for cell in t.box_cells(o.bounds) {
             if out[cell] == 0 { out[cell] = 1 }
         }
@@ -557,7 +584,13 @@ pub fn Battle.map_json(b: Battle, name: str) -> str {
         decks += 1
         objects.push(deck_json(d, decks))
     }
-    for k in 0..t.obstacles.len() { objects.push(obstacle_json(t, t.obstacles[k].bounds, k + 1)) }
+    // Fallen ones are left out, as fallen bridges are: their rubble is in the costs and the cover.
+    let obstacles: u64 = 0
+    for o in t.obstacles {
+        if !o.standing() { continue }
+        obstacles += 1
+        objects.push(obstacle_json(t, o, obstacles))
+    }
     let structures: u64 = 0
     for s in b.rts.structures {
         if !s.alive { continue }

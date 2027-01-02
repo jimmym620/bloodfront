@@ -41,6 +41,7 @@ import {
   type FactionHud,
   type HudSnapshot,
   OBSTACLE_STRIDE_FLOATS,
+  boxFallen,
   RENDER_UNIT_STRIDE_FLOATS,
   type ResourceCostHud,
   type ResourceHud,
@@ -690,6 +691,7 @@ export class TacticalHud {
     ctx.fillStyle = this.colors.obstacle;
     for (let i = 0; i < obsCount; i++) {
       const b = i * OBSTACLE_STRIDE_FLOATS;
+      if (boxFallen(obstacles, b)) continue;
       const cx = obstacles[b]!;
       const cz = obstacles[b + 2]!;
       const sx = obstacles[b + 3]!;

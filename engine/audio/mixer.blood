@@ -106,6 +106,9 @@ pub fn AudioMixer.ingest_events(mut m: AudioMixer, events: [bfground.Event]) {
             .OrbitFire { from, .. } => {
                 m.push_cue(.SkyBeamFire, from, 0.68, true)
             },
+            .ObstacleDestroyed { at, .. } => {
+                m.push_cue(.HeavyExplosion, at, 0.9, true)
+            },
             .DeckChanged { at, standing, .. } => {
                 if !standing { m.push_cue(.HeavyExplosion, at, 1.0, true) }
             },

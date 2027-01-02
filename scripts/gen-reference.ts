@@ -172,7 +172,7 @@ const SUBJECTS: ReadonlyArray<[file: string, title: string, modules: string[]]> 
   ['ground', 'Painted ground, water and bridges', ['ground_paint', 'decks', 'layers']],
   ['models', 'Models and assets', ['assets', 'gltf_pbr']],
   ['particles', 'Particles', ['particles', 'particle_effects', 'particle_editor', 'particle_gpu']],
-  ['destruction', 'Wrecks, rubble and thrown bodies', ['wrecks', 'bodies', 'collapse', 'fracture', 'solids']],
+  ['destruction', 'Wrecks, rubble and thrown bodies', ['wrecks', 'ragdoll', 'bodies', 'collapse', 'fracture', 'solids']],
   ['text', 'Text in the world', ['world_text']],
   ['audio', 'Sound', ['audio']],
   ['multiplayer', 'Multiplayer', ['net', 'net_commands']],

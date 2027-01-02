@@ -16,7 +16,7 @@
 //     "objects": [ { "kind", "id", ... } ],     `id` is unique; `yaw` is in radians
 //         unit       archetype, faction (names), x, z, yaw
 //         structure  structure, faction (names), x, z
-//         obstacle   x, z, size: [width, height, length]
+//         obstacle   x, z, size: [width, height, length]; optional max_health, rubble_cover, rubble_cost, collapse_damage
 //         prop       model (asset key), x, lift, z, yaw, scale
 //         bridge, tunnel   from: [x,y,z], to: [x,y,z], width, thickness, headroom, max_health,
 //                          model (asset key | null)
@@ -59,7 +59,10 @@ type Json = Record<string, unknown>;
 type Keys = Readonly<Record<string, string>>;
 
 const TERRAIN_KEYS: Keys = { cellSize: 'cell_size', originX: 'origin_x', originZ: 'origin_z' };
-export const OBJECT_KEYS: Keys = { maxHealth: 'max_health', captureRate: 'capture_rate', victoryPoints: 'victory_points' };
+export const OBJECT_KEYS: Keys = {
+  maxHealth: 'max_health', captureRate: 'capture_rate', victoryPoints: 'victory_points',
+  rubbleCover: 'rubble_cover', rubbleCost: 'rubble_cost', collapseDamage: 'collapse_damage',
+};
 const LAYER_KEYS: Keys = { tileSize: 'tile_size', roughnessValue: 'roughness_value' };
 const WEATHER_KEYS: Keys = { snowCover: 'snow_cover' };
 const PICTURES = ['albedo', 'normal', 'roughness'] as const;

@@ -4,7 +4,7 @@
 
 From `import ... from 'bloodfront'`. [All subjects](../README.md).
 
-[`Blast`](#blast) · [`BridgeSpan`](#bridgespan) · [`BrokenMesh`](#brokenmesh) · [`BrokenStructure`](#brokenstructure) · [`CollapseManager`](#collapsemanager) · [`DebrisInstance`](#debrisinstance) · [`GroundHeight`](#groundheight) · [`LooseBody`](#loosebody) · [`MAX_RUBBLE`](#max_rubble) · [`MAX_WRECKS`](#max_wrecks) · [`MeshPiece`](#meshpiece) · [`Solid`](#solid) · [`Solids`](#solids) · [`StructureBreaker`](#structurebreaker) · [`WreckManager`](#wreckmanager) · [`breakMesh`](#breakmesh) · [`footOf`](#footof) · [`leanToTurn`](#leantoturn) · [`looseBody`](#loosebody) · [`stepBody`](#stepbody) · [`throwBody`](#throwbody)
+[`Blast`](#blast) · [`BridgeSpan`](#bridgespan) · [`BrokenMesh`](#brokenmesh) · [`BrokenStructure`](#brokenstructure) · [`CollapseManager`](#collapsemanager) · [`DeathPose`](#deathpose) · [`DebrisInstance`](#debrisinstance) · [`FallenUnit`](#fallenunit) · [`GroundHeight`](#groundheight) · [`LooseBody`](#loosebody) · [`MAX_RUBBLE`](#max_rubble) · [`MAX_WRECKS`](#max_wrecks) · [`MeshPiece`](#meshpiece) · [`PoseSource`](#posesource) · [`RagdollInstance`](#ragdollinstance) · [`RagdollManager`](#ragdollmanager) · [`RagdollRig`](#ragdollrig) · [`Solid`](#solid) · [`Solids`](#solids) · [`StructureBreaker`](#structurebreaker) · [`WreckManager`](#wreckmanager) · [`breakMesh`](#breakmesh) · [`buildRagdollRig`](#buildragdollrig) · [`footOf`](#footof) · [`leanToTurn`](#leantoturn) · [`looseBody`](#loosebody) · [`stepBody`](#stepbody) · [`throwBody`](#throwbody)
 
 ## Blast
 
@@ -101,9 +101,23 @@ class CollapseManager {
 }
 ```
 
-Watches the structure boxes the renderer draws, and the bridges. One that vanishes as an explosion goes
+Watches the structure and obstacle boxes the renderer draws, and the bridges. One that vanishes as an explosion goes
 off in its middle (for a bridge, anywhere along it) has been destroyed, and falls down in pieces; one
 that vanishes without is only hidden by the Fog of War, or was taken off the map.
+
+## DeathPose
+
+```ts
+interface DeathPose {
+  rig: RagdollRig;
+  /** World matrices of the nodes in the model's own space, as `computeNodeWorldMatrices` writes them. */
+  nodeWorlds: Float32Array;
+  /** Joint matrices of the same pose, as `computeGpuJointMatrices` writes them. */
+  joints: Float32Array;
+}
+```
+
+How a unit was drawn when it died.
 
 ## DebrisInstance
 
@@ -114,6 +128,35 @@ interface DebrisInstance extends StaticPropInstance {
 ```
 
 One piece to draw. It is placed as a prop would be, `meshId` being the broken mesh.
+
+## FallenUnit
+
+```ts
+interface FallenUnit {
+  meshId: number;
+  tag: number;
+  flags: number;
+  hpFrac: number;
+  recoil: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  r: number;
+  g: number;
+  b: number;
+  ar: number;
+  ag: number;
+  ab: number;
+  leanX: number;
+  leanZ: number;
+}
+```
+
+The unit that died. `flags`, `hpFrac` and `recoil` are as in the render stream.
 
 ## GroundHeight
 
@@ -181,6 +224,82 @@ interface MeshPiece {
 }
 ```
 
+## PoseSource
+
+```ts
+type PoseSource = (unit: FallenUnit) => DeathPose | null;
+```
+
+## RagdollInstance
+
+```ts
+interface RagdollInstance {
+  slot: number;
+  meshId: number;
+  primary: [number, number, number];
+  accent: [number, number, number];
+  hpFrac: number;
+  /** World position of it, for the distance to the camera. */
+  x: number;
+  y: number;
+  z: number;
+}
+```
+
+One ragdoll to draw: its joint matrices are slot `slot` of the palette.
+
+## RagdollManager
+
+```ts
+class RagdollManager {
+  /** Joint matrices, `RAGDOLL_SLOT_FLOATS` a slot. */
+  palette: Float32Array<ArrayBuffer>;
+  /** Slots whose matrices changed since the drawing last took them. */
+  readonly dirty: Set<number>;
+  readonly instances: RagdollInstance[];
+  /** `pose` gives how a unit was drawn when it died, or null if it cannot be a ragdoll. */
+  constructor(private readonly pose: PoseSource);
+  /**
+   * At most `moving` ragdolls move at once, each within `distance` metres of the camera when it dies. As
+   * many still corpses are kept again. 0 turns ragdolls off. A change drops those there are.
+   */
+  setLimits(moving: number, distance: number): void;
+  /** Where the camera is. */
+  setViewpoint(eye: ArrayLike<number>): void;
+  get count(): number;
+  /** How many still move or may move. */
+  get moving(): number;
+  clear(): void;
+  /**
+   * Makes a ragdoll of a unit that died, with the speed and spin of `push`. False if it cannot be one or
+   * the limits are reached. It lives `life` seconds, sinking in the last `sinkWindow`.
+   */
+  spawn(unit: FallenUnit, push: LooseBody, life: number, sinkWindow: number): boolean;
+  throwBy(blast: Blast, random: () => number): void;
+  step(dt: number, ground?: GroundHeight, solids?: Solids): void;
+}
+```
+
+The ragdolls of a battlefield. It takes the deaths `WreckManager` offers it (`setRagdolls`), moves them,
+and holds their joint matrices for drawing. Beyond its limits it turns a death down, which leaves it to
+the wreck as before.
+
+## RagdollRig
+
+```ts
+interface RagdollRig {
+  /** Node of each particle; `HEAD_TOP` repeats the head. */
+  readonly nodes: readonly number[];
+  /** For each skin joint, the frame (0..10) that moves it. */
+  readonly drivers: Uint8Array;
+  /** Takes the model's node positions to the space the joint matrices end in: minus this, over `span`. */
+  readonly offset: readonly [number, number, number];
+  readonly span: number;
+}
+```
+
+What a skeleton needs to be a ragdoll: which nodes are its joints.
+
 ## Solid
 
 ```ts
@@ -231,8 +350,10 @@ The buildings and resting bodies of a battlefield, by where they are. Share one 
 ```ts
 interface StructureBreaker {
   breakStructure(box: ArrayLike<number>): BrokenStructure | null;
-  /** The pieces of a prop's mesh, for bridges. */
+  /** The pieces of a prop's mesh, for bridges and for the props that stand for obstacles. */
   breakProp?(prop: StaticPropInstance): BrokenStructure | null;
+  /** The props that draw the obstacle of this index, in place of its box. */
+  obstacleProps?(index: number): readonly StaticPropInstance[];
 }
 ```
 
@@ -248,6 +369,11 @@ class WreckManager {
    * by the mesh ids in the unit stream: 16 and up for your own models. Soldiers always do.
    */
   setToppling(meshIds: Iterable<number>): void;
+  /**
+   * Soldiers whose death `ragdolls` takes fall as ragdolls and leave no wreck. It is moved, thrown and
+   * cleared along with the wrecks. Null (the default) turns this off.
+   */
+  setRagdolls(ragdolls: RagdollManager | null): void;
   /** Clears tracked units and active wrecks (call on battle reset or snapshot reload). */
   clear(): void;
   /**
@@ -307,6 +433,15 @@ function breakMesh(
 Cuts `geometry` into at most `count` pieces. `scale` is the size it is drawn at, so that cuts go
 across what is long in the world. Walls have no thickness, so each piece also gets its inner side.
 
+## buildRagdollRig
+
+```ts
+function buildRagdollRig(asset: Rig): RagdollRig | null
+```
+
+Builds the ragdoll of a humanoid skeleton, or null if it is not one: it needs named hands, feet and a
+head, each hand and foot two bones below the shoulder or hip it hangs from.
+
 ## footOf
 
 ```ts
@@ -346,8 +481,8 @@ Moves a body on by `dt` seconds. With `solids` it does not pass through what is 
 ## throwBody
 
 ```ts
-function throwBody(b: LooseBody, blast: Blast, random: () => number): void
+function throwBody(b: LooseBody, blast: Blast, random: () => number, heft = 1): void
 ```
 
 Throws a body away from a blast and sets it spinning: light ones far, a tank hardly off the ground.
-`random` gives numbers from 0 to 1.
+`random` gives numbers from 0 to 1. `heft` is how many times heavier it is than its size says.

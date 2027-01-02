@@ -13,7 +13,7 @@ const FIRST_ID = 500;
 /** [model, x, z, yaw], set by hand. */
 type Placed = readonly [Model, number, number, number];
 
-/** On the footprints that `houses()` of `scenario.blood` makes solid. */
+/** On the footprints that `houses()` of `scenario.blood` makes solid, in its order: each stands for that obstacle. */
 const BUILDINGS: readonly Placed[] = [
   ['farmhouse_a', -118, 34, 0],
   ['chapel', -97, 43, 0],
@@ -95,21 +95,22 @@ export async function buildScenery(game: Game): Promise<Scenery> {
   });
   await renderer.setDeckMaterials({ road: scan('asphalt', 3), concrete: scan('concrete', 2.7) });
 
-  // The simulation's boxes for the houses stay solid, but the models stand in for them.
+  // The simulation's boxes for the houses stay solid, but the models stand in for them, and fall with them.
   renderer.registerObstacleMesh(0, { vertices: new Float32Array(27), indices: new Uint32Array(3) });
 
   const props: StaticPropInstance[] = [];
-  const add = (model: Model, x: number, z: number, yaw: number, scale = 1): void => {
+  const add = (model: Model, x: number, z: number, yaw: number, scale = 1, obstacle?: number): void => {
     const id = MODELS.indexOf(model);
     const { offset, size } = boxes[id]!;
     const [ox, oy, oz] = offset.map((v) => v * scale) as [number, number, number];
     const [c, s] = [Math.cos(yaw), Math.sin(yaw)];
     props.push({
       meshId: FIRST_ID + id, yaw, x: x + ox * c + oz * s, y: game.sampleHeight(x, z) + oy, z: z - ox * s + oz * c,
-      sx: size[0]! * scale, sy: size[1]! * scale, sz: size[2]! * scale,
+      sx: size[0]! * scale, sy: size[1]! * scale, sz: size[2]! * scale, obstacle,
     });
   };
-  for (const [model, x, z, yaw] of [...BUILDINGS, ...DRESSING]) add(model, x, z, yaw);
+  BUILDINGS.forEach(([model, x, z, yaw], house) => add(model, x, z, yaw, 1, house));
+  for (const [model, x, z, yaw] of DRESSING) add(model, x, z, yaw);
   scatterTrees(game, add);
 
   // Dry stone walls along two sides of each field, and bales on the first.
