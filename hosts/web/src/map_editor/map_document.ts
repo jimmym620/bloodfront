@@ -86,6 +86,19 @@ export interface MapDeck {
 
 export type MapObject = MapUnit | MapStructure | MapObstacle | MapProp | MapDeck;
 
+export type ObjectFieldType = 'text' | 'model' | 'number' | 'vec3';
+const AT = { x: 'number', z: 'number' } as const;
+const DECK = { from: 'vec3', to: 'vec3', width: 'number', thickness: 'number', headroom: 'number', maxHealth: 'number', model: 'model' } as const;
+/** The fields of each kind besides `kind` and `id`, in the order a file keeps them. `model` is text or `null`. */
+export const OBJECT_FIELDS: Record<MapObject['kind'], Readonly<Record<string, ObjectFieldType>>> = {
+  unit: { archetype: 'text', faction: 'text', ...AT, yaw: 'number' },
+  structure: { structure: 'text', faction: 'text', ...AT },
+  obstacle: { ...AT, size: 'vec3' },
+  prop: { model: 'text', x: 'number', lift: 'number', z: 'number', yaw: 'number', scale: 'number' },
+  bridge: DECK,
+  tunnel: DECK,
+};
+
 export interface MapEnvironment {
   /** 0 to 24, or `null` for the theme's fixed sun. */
   hours: number | null;
@@ -111,4 +124,8 @@ export interface MapDocument {
   readonly groundLayers: readonly GroundLayer[] | null;
   readonly environment: Readonly<MapEnvironment>;
   readonly data: MapData;
+  /** Keys of the file's `map` that this version does not know, to be written back. */
+  readonly mapExtra?: Readonly<Record<string, unknown>>;
+  /** Top-level sections of the file that are neither data nor the map, e.g. a game's own rules. */
+  readonly fileExtra?: Readonly<Record<string, unknown>>;
 }
